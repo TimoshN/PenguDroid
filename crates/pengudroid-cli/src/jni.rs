@@ -602,6 +602,13 @@ impl JniEnv {
     }
 
     /// `SetObjectArrayElement(array, index, value)`.
+    /// `GetObjectArrayElement(array, index)`.
+    pub fn object_array_element(&self, array: JObject, index: i32) -> JObject {
+        let f: unsafe extern "C" fn(*mut c_void, JObject, i32) -> JObject =
+            unsafe { self.func(slot::GET_OBJECT_ARRAY_ELEMENT) };
+        unsafe { f(self.0, array, index) }
+    }
+
     pub fn set_object_array_element(&self, array: JObject, index: i32, value: JObject) {
         let f: unsafe extern "C" fn(*mut c_void, JObject, i32, JObject) =
             unsafe { self.func(slot::SET_OBJECT_ARRAY_ELEMENT) };

@@ -59,21 +59,28 @@ pub unsafe extern "C" fn _ZN7android14AndroidRuntime21registerNativeMethodsEP7_J
     }
     let original = std::slice::from_raw_parts(methods, count as usize);
     let mut replaced = 0;
-    let patched: Vec<NativeMethod> = original.iter().map(|m| {
-        let replacement = if m.name.is_null() {
-            None
-        } else {
-            crate::blast::override_for(&name, &CStr::from_ptr(m.name).to_string_lossy())
-        };
-        if replacement.is_some() { replaced += 1; }
-        NativeMethod {
-            name: m.name,
-            signature: m.signature,
-            fn_ptr: replacement.unwrap_or(m.fn_ptr),
-        }
-    }).collect();
+    let patched: Vec<NativeMethod> = original
+        .iter()
+        .map(|m| {
+            let replacement = if m.name.is_null() {
+                None
+            } else {
+                crate::blast::override_for(&name, &CStr::from_ptr(m.name).to_string_lossy())
+            };
+            if replacement.is_some() {
+                replaced += 1;
+            }
+            NativeMethod {
+                name: m.name,
+                signature: m.signature,
+                fn_ptr: replacement.unwrap_or(m.fn_ptr),
+            }
+        })
+        .collect();
     let class = jni_find_class(env, CStr::from_ptr(class_name));
-    if class.is_null() || jni::exception_check(env) { return -1; }
+    if class.is_null() || jni::exception_check(env) {
+        return -1;
+    }
     let rc = jni::register_natives(env, class, &patched);
     jni::delete_local_ref(env, class);
     eprintln!("blast: hosted {replaced} native(s) of {name} (rc={rc})");

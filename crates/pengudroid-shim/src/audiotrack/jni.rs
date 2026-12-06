@@ -39,10 +39,14 @@ pub(super) unsafe fn exception_check(env: Env) -> bool {
     call!(env, 228, (): () -> u8) != 0
 }
 pub(super) unsafe fn delete_local_ref(env: Env, object: Object) {
-    if !object.is_null() { call!(env, 23, (object): (Object) -> ()); }
+    if !object.is_null() {
+        call!(env, 23, (object): (Object) -> ());
+    }
 }
 pub(super) unsafe fn delete_global_ref(env: Env, object: Object) {
-    if !object.is_null() { call!(env, 22, (object): (Object) -> ()); }
+    if !object.is_null() {
+        call!(env, 22, (object): (Object) -> ());
+    }
 }
 pub(super) unsafe fn new_global_ref(env: Env, object: Object) -> Object {
     call!(env, 21, (object): (Object) -> Object)
@@ -125,34 +129,58 @@ pub(super) unsafe fn register_natives(env: Env, class: Object, methods: &[Native
 pub(super) unsafe fn java_vm(env: Env) -> Result<usize, ()> {
     let mut vm: *mut c_void = std::ptr::null_mut();
     let rc = call!(env, 219, (&mut vm): (*mut *mut c_void) -> i32);
-    if rc != 0 || vm.is_null() || exception_check(env) { Err(()) } else { Ok(vm as usize) }
+    if rc != 0 || vm.is_null() || exception_check(env) {
+        Err(())
+    } else {
+        Ok(vm as usize)
+    }
 }
 pub(super) unsafe fn sdk_int(env: Env) -> Result<i32, ()> {
     let class = find_class(env, c"android/os/Build$VERSION");
-    if class.is_null() || exception_check(env) { return Err(()); }
+    if class.is_null() || exception_check(env) {
+        return Err(());
+    }
     let id = call!(env, 144, (class, c"SDK_INT".as_ptr(), c"I".as_ptr()):
         (Object, *const c_char, *const c_char) -> Id);
-    if id.is_null() || exception_check(env) { delete_local_ref(env, class); return Err(()); }
+    if id.is_null() || exception_check(env) {
+        delete_local_ref(env, class);
+        return Err(());
+    }
     let value = call!(env, 150, (class, id): (Object, Id) -> i32);
     delete_local_ref(env, class);
-    if exception_check(env) { Err(()) } else { Ok(value) }
+    if exception_check(env) {
+        Err(())
+    } else {
+        Ok(value)
+    }
 }
 
 pub(super) unsafe fn string(env: Env, object: Object) -> Result<String, ()> {
-    if object.is_null() || exception_check(env) { return Err(()); }
+    if object.is_null() || exception_check(env) {
+        return Err(());
+    }
     let ptr = call!(env, 169, (object, std::ptr::null_mut()):
         (Object, *mut u8) -> *const c_char);
-    if ptr.is_null() || exception_check(env) { return Err(()); }
+    if ptr.is_null() || exception_check(env) {
+        return Err(());
+    }
     // Class/method names and descriptors are ASCII in this contract.
-    let value = CStr::from_ptr(ptr).to_str().map(str::to_owned).map_err(|_| ());
+    let value = CStr::from_ptr(ptr)
+        .to_str()
+        .map(str::to_owned)
+        .map_err(|_| ());
     call!(env, 170, (object, ptr): (Object, *const c_char) -> ());
     value
 }
 
 pub(super) unsafe fn throw(env: Env, class: &CStr, message: &str) {
-    if env.is_null() || exception_check(env) { return; }
+    if env.is_null() || exception_check(env) {
+        return;
+    }
     let kind = find_class(env, class);
-    if kind.is_null() || exception_check(env) { return; }
+    if kind.is_null() || exception_check(env) {
+        return;
+    }
     let message = CString::new(message).expect("audio exception contains no NUL");
     call!(env, 14, (kind, message.as_ptr()): (Object, *const c_char) -> i32);
     delete_local_ref(env, kind);
@@ -164,11 +192,15 @@ impl LocalFrame {
     pub(super) unsafe fn new(env: Env, capacity: i32) -> Result<Self, ()> {
         if call!(env, 19, (capacity): (i32) -> i32) != 0 || exception_check(env) {
             Err(())
-        } else { Ok(Self(env)) }
+        } else {
+            Ok(Self(env))
+        }
     }
 }
 impl Drop for LocalFrame {
     fn drop(&mut self) {
-        unsafe { call!(self.0, 20, (std::ptr::null_mut()): (Object) -> Object); }
+        unsafe {
+            call!(self.0, 20, (std::ptr::null_mut()): (Object) -> Object);
+        }
     }
 }

@@ -1,25 +1,48 @@
 #!/bin/sh
-# Materialise the Android 17 data-only runtime used by the AArch64 Aurora RPM.
-# Extraction is a build-host operation only: the resulting files are installed
-# directly by RPM and are never unpacked by the application launcher.
+# Materialise the Android 17 data-only runtime used by the Aurora RPMs
+# (AArch64 and ARMv7). Extraction is a build-host operation only: the resulting
+# files are installed directly by RPM and are never unpacked by the application
+# launcher.
+#
+# Usage: tools/prepare-aurora-minimal-runtime.sh [arm64|arm]
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-ARCHIVE="$ROOT/target/aurora/android17-arm64.tar.gz"
-FULL="$ROOT/target/aurora/android17-arm64-full/android17-arm64"
-OUT="$ROOT/target/aurora/android17-arm64-minimal/android17-arm64"
-MANIFEST="$ROOT/rpm/aurora/android17-arm64-minimal.files"
+ARCH=${1:-arm64}
+
+case "$ARCH" in
+    arm64)
+        # Pristine GSI extraction kept on the build host.
+        ARCHIVE="$ROOT/target/aurora/android17-arm64.tar.gz"
+        FULLDIR="$ROOT/target/aurora/android17-arm64-full"
+        FULLTREE=android17-arm64
+        OUT="$ROOT/target/aurora/android17-arm64-minimal/android17-arm64"
+        MANIFEST="$ROOT/rpm/aurora/android17-arm64-minimal.files"
+        BOOTIMG=system/framework/arm64/boot.art
+        ;;
+    arm)
+        # Aggressive-pass ARM32 tree, packaged next to its source directory.
+        ARCHIVE="$ROOT/android_runtime/android17-armv7.tar.gz"
+        FULLDIR="$ROOT/target/aurora/android17-arm-full"
+        FULLTREE=armv7
+        OUT="$ROOT/target/aurora/android17-armv7-minimal/android17-armv7"
+        MANIFEST="$ROOT/rpm/aurora/android17-armv7-minimal.files"
+        BOOTIMG=system/framework/arm/boot.art
+        ;;
+    *) echo "error: unsupported runtime arch: $ARCH (use arm64 or arm)" >&2; exit 1 ;;
+esac
+FULL="$FULLDIR/$FULLTREE"
 
 [ -f "$ARCHIVE" ] || { echo "error: missing $ARCHIVE" >&2; exit 1; }
 [ -f "$MANIFEST" ] || { echo "error: missing $MANIFEST" >&2; exit 1; }
 
 if [ ! -f "$FULL/system/framework/framework.jar" ]; then
-    rm -rf "$ROOT/target/aurora/android17-arm64-full"
-    mkdir -p "$ROOT/target/aurora/android17-arm64-full"
-    tar -xzf "$ARCHIVE" -C "$ROOT/target/aurora/android17-arm64-full"
+    rm -rf "$FULLDIR"
+    mkdir -p "$FULLDIR"
+    tar -xzf "$ARCHIVE" -C "$FULLDIR"
 fi
 
-rm -rf "$ROOT/target/aurora/android17-arm64-minimal"
+rm -rf "$(dirname "$OUT")"
 mkdir -p "$OUT"
 (
     cd "$FULL"
@@ -32,8 +55,9 @@ mkdir -p "$OUT"
     # unlisted regular files. Broken optional links are harmless to the guest.
     find . -type l -exec cp -a --parents -- '{}' "$OUT/" ';'
 )
-# Preserve required data behind links (notably framework/arm64/boot*.vdex)
-# as ordinary files. Links to omitted native binaries remain absent.
+# Preserve required data behind links as ordinary files (data the allow-list
+# keeps, such as icu and tzdata payloads behind /apex links). Links to omitted
+# native binaries remain absent.
 find "$OUT" -type l | while IFS= read -r link; do
     if [ -f "$link" ]; then
         cp -L "$link" "$link.pengudroid-copy"
@@ -62,13 +86,23 @@ PY
 # ART rejects writable DEX inputs. RPM installs these files read-only as well.
 find "$OUT" -type f \( -name '*.apk' -o -name '*.jar' -o -name '*.art' \
     -o -name '*.oat' -o -name '*.odex' -o -name '*.vdex' \) -exec chmod a-w '{}' '+'
+# Boot images (framework/<arch>, framework/oat, framework/boot*.vdex) are
+# deliberately excluded: the translation bridge cannot resume after the uffd
+# GC's SIGBUS, so imageless -Xint is the only supported mode and the AOT
+# payload is dead weight. The hashes remain in pengudroid-runtime.json for
+# restoring image mode later.
 for required in \
     system/build.prop \
     system/framework/framework.jar \
-    system/framework/arm64/boot.art \
     system/apex/com.android.art/javalib/core-oj.jar \
+    system/apex/com.android.art/javalib/core-libart.jar \
     system/apex/com.android.i18n/javalib/core-icu4j.jar; do
     [ -f "$OUT/$required" ] || { echo "error: incomplete minimal runtime: $required" >&2; exit 1; }
+done
+# services.jar is system_server's code; no service process is ever started, so
+# it must not slip back into the payload.
+for excluded in system/framework/services.jar "$BOOTIMG"; do
+    [ ! -e "$OUT/$excluded" ] || { echo "error: excluded file present: $excluded" >&2; exit 1; }
 done
 
 du -sh "$OUT"

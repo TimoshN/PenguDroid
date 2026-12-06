@@ -477,6 +477,60 @@ The first collection that compacts still kills it, so this is a *diagnostic*,
 not a shipping configuration: `launcher.rs` keeps the imageless `-Xint` path as
 the default.
 
+### MS + stock image experiment on AArch64 Aurora (2026-11-28)
+
+The prebuilt library was also tested on the Dialog-S at `192.168.1.110`
+(Aurora 5.2.1.200, kernel 4.19.191). Its kernel explicitly has
+`CONFIG_USERFAULTFD` **unset**, so `KernelSupportsUffd()` cannot enable the
+image-compatible mode even when the property is true.
+
+The stock staged `libart.so` is SHA-256
+`72758c9c365c45686b6b5a25bc4eeb15b8df65812e121c946e4a0d16fc364e23`.
+The most successful experiment did not fake uffd. It changed the sole
+`gUseReadBarrier = !gUseUserfaultfd` derivation at VA `0x83f20c` from
+`eor w8,w8,#1` to `mov w8,wzr`, then used:
+
+```sh
+--vm-option -Xgc:MS --vm-option -XX:BackgroundGC=MS
+```
+
+The explicit background option matters: when uffd/read barriers are enabled,
+`Runtime::Init` otherwise forces CMCBackground/CCBackground rather than reading
+`BackgroundGC`, and the moving/non-moving pair CHECK rejects MS.
+
+A second shim issue had to be fixed for the AArch64 target build:
+`android_dlopen_ext` used to ignore `ANDROID_DLEXT_RESERVED_ADDRESS`. glibc then
+loaded OAT elsewhere and ART's reservation lookup aborted. Returning `NULL` now
+selects ART's upstream `ElfOatFile` fallback. All 14 image components then load
+and relocate successfully.
+
+The result is **not application-ready**:
+
+* Read-barriers-off MS reaches the first boot-class initialization, but an image
+  object has lock word `0x20000000` (a GC mark bit). GDB showed current thread ID
+  1 and lock-owner ID 0. The non-CC/non-CMC `MonitorEnter` path fails to mask
+  that bit and aborts with `thread_id != kInvalidThreadId`.
+* Retargeting that branch to the existing GC-bit-masking path reached
+  `JNI_CreateJavaVM = JNI_OK` and started six ART threads, but the same invalid
+  owner appeared later in `IdentityHashCode -> InflateThinLocked`. Thus there
+  are more inlined lock-word paths to fix; this is not a two-CHECK patch.
+* Forcing `KernelSupportsUffd=true` instead is worse: neutralizing the CMC CHECKs,
+  honoring `BackgroundGC=MS`, and locally suppressing uffd in `FaultManager`
+  still reaches a null `MarkCompact` call from `GcVisitedArenaPool::AllocArena`.
+  Other shared runtime paths assume that the global uffd flag implies CMC.
+* The same invalid-owner abort occurs with SS/SS. An imageless MS/MS control on
+  the same package reached `OneMeApplication.onCreate` and completed multiple
+  real MarkSweep collections, so the collector itself works; the remaining
+  failure is specific to the stock-image combination.
+
+Evidence is under `target/aurora/art-ms-device/`; in particular,
+`art-ms-B194.log`, `art-ms-B196.log`, `art-ms-D195-imageless.log`, and
+`monitor-gdb.log`. The device was rolled back to the stock library and shim as
+release 198. Their hashes are again the original `72758c9c…` and `448cf232…`;
+an ordinary MaxNext launch survived a 20-second smoke run and was then stopped.
+No production launcher setting changed. A coherent ART source build, or a
+CC-compatible image, remains preferable to accumulating these binary patches.
+
 ### Kernel 6.8+ `UFFDIO_MOVE` masking (kept, with an opt-out)
 
 Host kernel 7.0.0 advertises the new `UFFD_FEATURE_MOVE`, which makes ART take

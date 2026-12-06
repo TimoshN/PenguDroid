@@ -9,106 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::clear_legacy_tls_key;
 use crate::{cast_fn, mapped_elf_base, sym_ptr};
 
-fn clear_legacy_linux_binder_key(old: u32) {
-    clear_legacy_tls_key(old);
-}
-
 fn clear_legacy_hybris_hidl_key(old: u32) {
     clear_legacy_tls_key(old);
-}
-
-/// Android 17 ARMv7 guest Binder, build-id
-/// 431d0f7a3d2516285a810e5d94da765c.
-pub fn rekey_linux_binder() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    static LEGACY_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
-    if DONE.load(Ordering::Relaxed) {
-        clear_legacy_linux_binder_key(LEGACY_KEY.load(Ordering::Relaxed));
-        return;
-    }
-    let Some(binder) = mapped_elf_base("/data/lib/libbinder.so") else {
-        if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!("[gleshim] ARM guest libbinder mapping is absent for TLS separation");
-        }
-        return;
-    };
-    // Thumb android::IPCThreadState::self() is at +0x32190. The literal at
-    // +0x3220c and add pc at +0x321ec resolve gTLS to +0x8afac. The constructor
-    // allocation at +0x321f8 is 264 bytes, independently of AArch64's 496.
-    let signatures = [
-        (binder + 0x32190, 0xb5b0u16),
-        (binder + 0x321e2, 0x480eu16),
-        (binder + 0x321e4, 0x4478u16),
-        (binder + 0x321e6, 0xf04cu16),
-        (binder + 0x321ee, 0x6800u16),
-        (binder + 0x321f8, 0xf44fu16),
-        (binder + 0x321fa, 0x7084u16),
-    ];
-    let literal_matches =
-        unsafe { std::ptr::read_unaligned((binder + 0x3220c) as *const u32) == 0x0005_8dbc };
-    if !literal_matches
-        || signatures.iter().any(|(address, expected)| unsafe {
-            std::ptr::read_unaligned(*address as *const u16) != *expected
-        })
-    {
-        if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!("[gleshim] ARM guest Binder IPCThreadState signatures do not match");
-        }
-        return;
-    }
-    type KeyCreate =
-        unsafe extern "C" fn(*mut u32, Option<unsafe extern "C" fn(*mut c_void)>) -> c_int;
-    type GetSpecific = unsafe extern "C" fn(u32) -> *mut c_void;
-    type SetSpecific = unsafe extern "C" fn(u32, *mut c_void) -> c_int;
-    let handle = unsafe { libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW) };
-    if handle.is_null() {
-        return;
-    }
-    let (Some(create), Some(get), Some(set)) = (
-        sym_ptr(handle, "pthread_key_create").and_then(cast_fn),
-        sym_ptr(handle, "pthread_getspecific").and_then(cast_fn),
-        sym_ptr(handle, "pthread_setspecific").and_then(cast_fn),
-    ) else {
-        return;
-    };
-    let (create, get, set): (KeyCreate, GetSpecific, SetSpecific) = (create, get, set);
-    unsafe {
-        let key = (binder + 0x8afac) as *mut u32;
-        let old = *key;
-        if old == u32::MAX {
-            return;
-        }
-        if old >= 16 {
-            DONE.store(true, Ordering::Relaxed);
-            return;
-        }
-        let current = get(old);
-        let mut new = 0u32;
-        while new < 16 {
-            if create(&mut new, None) != 0 {
-                return;
-            }
-        }
-        // Some ARM Hybris namespaces expose a sentinel rather than a guest
-        // pointer through the host key. Never migrate that sentinel as a state.
-        let replacement = if (current as usize) >= 0x10000 {
-            current
-        } else {
-            std::ptr::null_mut()
-        };
-        if set(new, replacement) != 0 {
-            return;
-        }
-        *key = new;
-        LEGACY_KEY.store(old, Ordering::Relaxed);
-        clear_legacy_linux_binder_key(old);
-        DONE.store(true, Ordering::Relaxed);
-        if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!(
-                "[gleshim] separated ARM guest Binder TLS key {old} -> {new} (state={replacement:p})"
-            );
-        }
-    }
 }
 
 /// Aurora ARMv7 Hybris HIDL. Supported layouts are selected by instructions
@@ -234,5 +136,5 @@ pub fn rekey_hybris_hidl() {
 }
 
 pub fn rekey_egl() {
-    rekey_linux_binder();
+    super::rekey_linux_binder();
 }

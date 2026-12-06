@@ -44,7 +44,9 @@ impl Archive {
             format!("{prefix}/")
         };
         for name in self.entries.keys() {
-            let Some(rest) = name.strip_prefix(&prefix) else { continue };
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
             if rest.is_empty() {
                 continue;
             }
@@ -79,20 +81,23 @@ impl Archive {
             .ok_or_else(|| format!("truncated data for `{name}`"))?;
         match entry.method {
             0 => Ok(compressed.to_vec()),
-            8 => decompress_to_vec(compressed)
-                .map_err(|e| format!("inflate `{name}`: {e:?}")),
+            8 => decompress_to_vec(compressed).map_err(|e| format!("inflate `{name}`: {e:?}")),
             m => Err(format!("unsupported compression method {m} for `{name}`")),
         }
     }
 }
 
 fn le_u16(d: &[u8], o: usize) -> Result<u16, String> {
-    let b = d.get(o..o + 2).ok_or_else(|| format!("truncated u16 at {o}"))?;
+    let b = d
+        .get(o..o + 2)
+        .ok_or_else(|| format!("truncated u16 at {o}"))?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn le_u32(d: &[u8], o: usize) -> Result<u32, String> {
-    let b = d.get(o..o + 4).ok_or_else(|| format!("truncated u32 at {o}"))?;
+    let b = d
+        .get(o..o + 4)
+        .ok_or_else(|| format!("truncated u32 at {o}"))?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -133,7 +138,14 @@ fn read_central_directory(data: &[u8]) -> Result<BTreeMap<String, Entry>, String
             .ok_or_else(|| format!("truncated filename for entry {n}"))?;
         let name = String::from_utf8_lossy(name_bytes).into_owned();
         let _ = uncompressed_size;
-        out.insert(name, Entry { method, compressed_size, local_offset });
+        out.insert(
+            name,
+            Entry {
+                method,
+                compressed_size,
+                local_offset,
+            },
+        );
         off = name_start + name_len + extra_len + comment_len;
     }
     Ok(out)

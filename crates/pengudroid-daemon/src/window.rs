@@ -103,7 +103,15 @@ where
         let object = shell.get_shell_surface(&wl_surface, qh, surface_id.clone());
         object.set_toplevel();
         object.set_title(title.to_string());
-        object.set_class("io.github.denizomer10.PenguDroid".to_string());
+        // Lipstick's application/window association on this compositor is the
+        // wl_shell class, just as it is xdg_toplevel.app_id on xdg-shell.
+        // Standalone packages therefore use their own desktop id instead of
+        // the generic PenguDroid fallback.
+        let class = std::env::var("PENGUDROID_DESKTOP_ID")
+            .ok()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "io.github.denizomer10.PenguDroid".to_string());
+        object.set_class(class);
         shell_surface = Some(object);
     }
 

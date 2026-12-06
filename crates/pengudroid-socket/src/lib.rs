@@ -149,7 +149,11 @@ impl Connection {
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        let flags = if nonblocking { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+        let flags = if nonblocking {
+            flags | libc::O_NONBLOCK
+        } else {
+            flags & !libc::O_NONBLOCK
+        };
         if unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, flags) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -211,9 +215,8 @@ fn set_socket_timeouts(fd: RawFd, timeout: Option<Duration>) -> io::Result<()> {
     // Timeouts are plain socket state; setting them cannot invalidate the fd.
     for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
         // SAFETY: `fd` is a live socket and `ptr`/`len` describe a `timeval`.
-        let rc = unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, opt, ptr as *const libc::c_void, len)
-        };
+        let rc =
+            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, ptr as *const libc::c_void, len) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -258,7 +261,11 @@ impl Listener {
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(0o600);
         std::fs::set_permissions(path, perms)?;
-        Ok(Listener { inner, path: path.to_path_buf(), abstract_name: None })
+        Ok(Listener {
+            inner,
+            path: path.to_path_buf(),
+            abstract_name: None,
+        })
     }
 
     /// Bind `path`, falling back to an abstract socket when the filesystem bind
@@ -339,7 +346,10 @@ fn bind_abstract(name: &str) -> io::Result<UnixListener> {
     let bytes = name.as_bytes();
     if bytes.len() + 1 > addr.sun_path.len() {
         unsafe { libc::close(fd) };
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "abstract name too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "abstract name too long",
+        ));
     }
     // The first byte being NUL is what makes the address abstract.
     for (i, b) in bytes.iter().enumerate() {
@@ -348,7 +358,11 @@ fn bind_abstract(name: &str) -> io::Result<UnixListener> {
     let len = std::mem::size_of::<libc::sa_family_t>() + 1 + bytes.len();
     // SAFETY: `addr` is initialised for `len` bytes and `fd` is a fresh socket.
     let rc = unsafe {
-        libc::bind(fd, &addr as *const libc::sockaddr_un as *const libc::sockaddr, len as libc::socklen_t)
+        libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            len as libc::socklen_t,
+        )
     };
     if rc != 0 {
         let e = io::Error::last_os_error();
@@ -386,7 +400,10 @@ fn connect_abstract(name: &str) -> io::Result<UnixStream> {
     let bytes = name.as_bytes();
     if bytes.len() + 1 > addr.sun_path.len() {
         unsafe { libc::close(fd) };
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "abstract name too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "abstract name too long",
+        ));
     }
     for (i, b) in bytes.iter().enumerate() {
         addr.sun_path[i + 1] = *b as libc::c_char;
@@ -394,7 +411,11 @@ fn connect_abstract(name: &str) -> io::Result<UnixStream> {
     let len = std::mem::size_of::<libc::sa_family_t>() + 1 + bytes.len();
     // SAFETY: `addr` is initialised for `len` bytes and `fd` is a fresh socket.
     let rc = unsafe {
-        libc::connect(fd, &addr as *const libc::sockaddr_un as *const libc::sockaddr, len as libc::socklen_t)
+        libc::connect(
+            fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            len as libc::socklen_t,
+        )
     };
     if rc != 0 {
         let e = io::Error::last_os_error();
@@ -454,8 +475,7 @@ fn recv_once(fd: RawFd, buf: &mut [u8], fds: &mut Vec<RawFd>) -> Result<usize> {
             // Walk the control-message chain for SCM_RIGHTS payloads.
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
             while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                     let header = libc::CMSG_LEN(0) as usize;
                     let total = (*cmsg).cmsg_len as usize;
                     let payload = total.saturating_sub(header);
@@ -507,8 +527,8 @@ fn send_all_with_fds(fd: RawFd, buf: &[u8], fds: &[RawFd]) -> Result<()> {
 
             if control_pending {
                 msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-                msg.msg_controllen = libc::CMSG_SPACE((fds.len() * mem::size_of::<RawFd>()) as u32)
-                    as usize;
+                msg.msg_controllen =
+                    libc::CMSG_SPACE((fds.len() * mem::size_of::<RawFd>()) as u32) as usize;
                 let cmsg = libc::CMSG_FIRSTHDR(&msg);
                 if cmsg.is_null() {
                     return Err(SocketError::Io(io::Error::new(
@@ -554,11 +574,21 @@ mod tests {
     fn socketpair() -> (Connection, Connection) {
         let mut fds = [0 as RawFd; 2];
         let rc = unsafe {
-            libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
         };
         assert_eq!(rc, 0, "socketpair failed");
         // SAFETY: socketpair produced two fresh, connected fds.
-        unsafe { (Connection::from_raw_fd(fds[0]), Connection::from_raw_fd(fds[1])) }
+        unsafe {
+            (
+                Connection::from_raw_fd(fds[0]),
+                Connection::from_raw_fd(fds[1]),
+            )
+        }
     }
 
     #[test]
@@ -629,10 +659,15 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         // The call must return promptly, not spin on the timeout.
-        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
 
         // A frame that arrives in time is still delivered normally.
-        a.send_message(&pengudroid_proto::Message::Ping, &[]).unwrap();
+        a.send_message(&pengudroid_proto::Message::Ping, &[])
+            .unwrap();
         assert_eq!(b.recv_message().unwrap().0, pengudroid_proto::Message::Ping);
     }
 
@@ -640,8 +675,11 @@ mod tests {
     fn nonblocking_socket_reports_would_block_without_blocking() {
         let (a, b) = socketpair();
         b.set_nonblocking(true).unwrap();
-        assert!(matches!(b.recv_message(), Err(SocketError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
-        a.send_message(&pengudroid_proto::Message::Ping, &[]).unwrap();
+        assert!(
+            matches!(b.recv_message(), Err(SocketError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        a.send_message(&pengudroid_proto::Message::Ping, &[])
+            .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             // A non-blocking socket reports WouldBlock instantly; retry a few
@@ -678,8 +716,13 @@ mod tests {
         };
         let server = Connection::from_stream(listener.accept().unwrap().0);
         let client = Connection::from_stream(client);
-        server.send_message(&pengudroid_proto::Message::Pong, &[]).unwrap();
-        assert_eq!(client.recv_message().unwrap().0, pengudroid_proto::Message::Pong);
+        server
+            .send_message(&pengudroid_proto::Message::Pong, &[])
+            .unwrap();
+        assert_eq!(
+            client.recv_message().unwrap().0,
+            pengudroid_proto::Message::Pong
+        );
     }
 
     #[test]
@@ -695,8 +738,11 @@ mod tests {
     fn multiple_frames_are_ordered() {
         let (a, b) = socketpair();
         for i in 0..5u32 {
-            a.send_message(&pengudroid_proto::Message::PresentFrame { surface_id: i }, &[])
-                .unwrap();
+            a.send_message(
+                &pengudroid_proto::Message::PresentFrame { surface_id: i },
+                &[],
+            )
+            .unwrap();
         }
         for i in 0..5u32 {
             let (m, _) = b.recv_message().unwrap();

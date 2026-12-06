@@ -27,14 +27,25 @@ impl Drop for Daemon {
 
 fn binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("test exe path");
-    let profile = exe.parent().expect("deps dir").parent().expect("profile dir");
+    let profile = exe
+        .parent()
+        .expect("deps dir")
+        .parent()
+        .expect("profile dir");
     profile.join(name)
 }
 
 fn handshake(endpoint: &Path) -> Option<Connection> {
     let conn = Connection::connect_endpoint(endpoint).ok()?;
-    conn.send_message(&Message::Hello { version: PROTO_VERSION, role: Role::Cli, pid: 1 }, &[])
-        .ok()?;
+    conn.send_message(
+        &Message::Hello {
+            version: PROTO_VERSION,
+            role: Role::Cli,
+            pid: 1,
+        },
+        &[],
+    )
+    .ok()?;
     match conn.recv_message().ok()?.0 {
         Message::Welcome { .. } => Some(conn),
         _ => None,
@@ -57,7 +68,8 @@ fn start_daemon(tag: &str) -> (Daemon, PathBuf) {
         .arg("--socket")
         .arg(&socket)
         .arg("--no-wayland")
-        .env("XDG_RUNTIME_DIR", &runtime).env_remove("PENGUDROID_SOCKET")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("PENGUDROID_SOCKET")
         .env("PENGUDROID_CLI", binary("pengudroid"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -71,7 +83,11 @@ fn start_daemon(tag: &str) -> (Daemon, PathBuf) {
         if let Ok(Some(status)) = daemon.child.try_wait() {
             panic!("daemon exited during startup ({status})\n{}", read_log());
         }
-        assert!(Instant::now() < deadline, "daemon never came up\n{}", read_log());
+        assert!(
+            Instant::now() < deadline,
+            "daemon never came up\n{}",
+            read_log()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     (daemon, runtime)
@@ -87,7 +103,11 @@ fn log_path() -> PathBuf {
 // The log helper stays shared: only diagnostics read it.
 
 fn daemon_log() -> std::fs::File {
-    std::fs::OpenOptions::new().create(true).append(true).open(log_path()).expect("open daemon log")
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path())
+        .expect("open daemon log")
 }
 
 fn read_log() -> String {
@@ -97,7 +117,8 @@ fn read_log() -> String {
 fn cli(runtime: &Path, args: &[&str]) -> Output {
     Command::new(binary("pengudroid"))
         .args(args)
-        .env("XDG_RUNTIME_DIR", runtime).env_remove("PENGUDROID_SOCKET")
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env_remove("PENGUDROID_SOCKET")
         .env("PENGUDROID_DAEMON", binary("pengudroid-daemon"))
         .output()
         .expect("run cli")
@@ -110,8 +131,8 @@ fn start_runs_the_guest_and_reports_its_exit() {
     // `--wait` blocks until the guest is gone. Without a Wayland session the
     // guest exits non-zero, which is the observable proof that it ran.
     let out = cli(&runtime, &["start", "--wait", "--demo"]);
-    let text = String::from_utf8_lossy(&out.stdout).into_owned()
-        + &String::from_utf8_lossy(&out.stderr);
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("started guest: pid"), "{text}");
     assert!(
         text.contains("guest exited") || text.contains("graphics"),
@@ -145,8 +166,8 @@ fn detached_launch_unknown_apk_is_an_error() {
     let out = cli(&runtime, &["start", "/definitely/not/here.apk"]);
     assert!(!out.status.success());
     // `start` prints the daemon's message for `RunApk` failures.
-    let text = String::from_utf8_lossy(&out.stdout).into_owned()
-        + &String::from_utf8_lossy(&out.stderr);
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("no such file"), "{text}");
     assert!(cli(&runtime, &["stop"]).status.success());
 }

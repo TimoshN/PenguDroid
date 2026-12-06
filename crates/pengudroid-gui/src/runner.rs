@@ -29,7 +29,9 @@ pub struct RunningApp {
 }
 
 impl RunningApp {
-    pub fn id(&self) -> u32 { self.child.id() }
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
 
     pub fn launch(entry: &Entry, fps: bool, keymapper: bool) -> Result<Self, String> {
         use std::os::unix::process::CommandExt;
@@ -39,13 +41,20 @@ impl RunningApp {
             .map_err(|e| e.to_string())?;
         let mut cmd = Command::new(pengudroid_binary());
         cmd.arg("launch").arg(&entry.apk);
-        if let Some(sysroot) = sysroot() { cmd.arg("--sysroot").arg(sysroot); }
+        if let Some(sysroot) = sysroot() {
+            cmd.arg("--sysroot").arg(sysroot);
+        }
         launch_preferences(&mut cmd, fps, keymapper);
         cmd.env("PENGUDROID_APP_LABEL", &entry.label)
-            .stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log).process_group(0);
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log)
+            .process_group(0);
         let child = cmd.spawn().map_err(|e| format!("cannot launch app: {e}"))?;
-        Ok(Self { group: child.id() as i32, child })
+        Ok(Self {
+            group: child.id() as i32,
+            child,
+        })
     }
 
     pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -53,7 +62,9 @@ impl RunningApp {
         if status.is_some() {
             // The launcher can fail before one of its children notices. Retire
             // that entire group rather than orphaning the Android/audio helper.
-            unsafe { libc::kill(-self.group, libc::SIGKILL); }
+            unsafe {
+                libc::kill(-self.group, libc::SIGKILL);
+            }
             self.group = 0;
         }
         Ok(status)
@@ -63,9 +74,15 @@ impl RunningApp {
     /// group even if the launcher exits before its hung Android child does.
     pub fn stop(mut self) -> Result<(), String> {
         let signal = |sig| {
-            if unsafe { libc::kill(-self.group, sig) } == 0 { return Ok(()); }
+            if unsafe { libc::kill(-self.group, sig) } == 0 {
+                return Ok(());
+            }
             let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(e.to_string()) }
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(e.to_string())
+            }
         };
         signal(libc::SIGTERM)?;
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -78,7 +95,11 @@ impl RunningApp {
 
 impl Drop for RunningApp {
     fn drop(&mut self) {
-        if self.group > 1 { unsafe { libc::kill(-self.group, libc::SIGKILL); } }
+        if self.group > 1 {
+            unsafe {
+                libc::kill(-self.group, libc::SIGKILL);
+            }
+        }
         // After SIGKILL the owned launcher must be reaped, including during
         // window shutdown. Do not wait for guest cooperation.
         let _ = self.child.wait();
@@ -92,7 +113,10 @@ fn launch_preferences(cmd: &mut Command, fps: bool, keymapper: bool) {
         .env("MANGOHUD", fps_val)
         .env("PENGUDROID_KEYMAPPER", if keymapper { "1" } else { "0" });
     if fps && std::env::var_os("MANGOHUD_CONFIG").is_none() {
-        cmd.env("MANGOHUD_CONFIG", "fps,frametime,frame_timing=1,position=top-left");
+        cmd.env(
+            "MANGOHUD_CONFIG",
+            "fps,frametime,frame_timing=1,position=top-left",
+        );
     }
 }
 
@@ -115,11 +139,17 @@ pub fn sysroot() -> Option<PathBuf> {
         candidates.push(cwd.join(CHECKOUT_SYSROOT));
     }
     if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(cache).join("pengudroid/runtime").join(RUNTIME_DIR));
+        candidates.push(
+            PathBuf::from(cache)
+                .join("pengudroid/runtime")
+                .join(RUNTIME_DIR),
+        );
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         candidates.push(
-            PathBuf::from(&home).join(".cache/pengudroid/runtime").join(RUNTIME_DIR),
+            PathBuf::from(&home)
+                .join(".cache/pengudroid/runtime")
+                .join(RUNTIME_DIR),
         );
         candidates.push(PathBuf::from(&home).join(".local/share/pengudroid/sysroot"));
     }
@@ -140,14 +170,17 @@ mod tests {
         for enabled in [false, true] {
             let mut child = Command::new("/bin/sh");
             child.args(["-c", "printf '%s:%s:%s' \"$PENGUDROID_KEYMAPPER\" \"$PENGUDROID_FPS_METER\" \"$MANGOHUD\""]);
-            child.env("PENGUDROID_KEYMAPPER", "inherited")
+            child
+                .env("PENGUDROID_KEYMAPPER", "inherited")
                 .env("PENGUDROID_FPS_METER", "inherited")
                 .env("MANGOHUD", "inherited");
             launch_preferences(&mut child, !enabled, enabled);
             let output = child.output().unwrap();
             assert!(output.status.success());
-            assert_eq!(String::from_utf8(output.stdout).unwrap(),
-                if enabled { "1:0:0" } else { "0:1:1" });
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                if enabled { "1:0:0" } else { "0:1:1" }
+            );
         }
     }
 
@@ -155,9 +188,14 @@ mod tests {
     fn stopping_launcher_also_kills_a_hung_android_child() {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "trap '' TERM; sleep 30 & echo $!; wait"])
-            .stdout(Stdio::piped()).process_group(0).spawn().unwrap();
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
         let descendant: u32 = line.trim().parse().unwrap();
         let group = child.id() as i32;
         let running = RunningApp { child, group };
@@ -170,10 +208,19 @@ mod tests {
         // scheduler has already delivered the signal to every descendant.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
-            let state = std::fs::read_to_string(format!("/proc/{descendant}/stat")).ok()
-                .and_then(|text| text.rsplit_once(") ").map(|(_, fields)| fields.chars().next().unwrap()));
-            if state.is_none() || state == Some('Z') { break; }
-            assert!(std::time::Instant::now() < deadline, "descendant is still alive: {state:?}");
+            let state = std::fs::read_to_string(format!("/proc/{descendant}/stat"))
+                .ok()
+                .and_then(|text| {
+                    text.rsplit_once(") ")
+                        .map(|(_, fields)| fields.chars().next().unwrap())
+                });
+            if state.is_none() || state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant is still alive: {state:?}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

@@ -31,6 +31,8 @@ extern int __pengudroid_binder_open(const char *path);
 extern long __pengudroid_binder_ioctl(int fd, unsigned long request, void *arg);
 extern void __pengudroid_binder_mapping(int fd, void *addr, unsigned long len);
 extern int __pengudroid_binder_mmap_prot(int fd, int prot);
+extern void __pengudroid_trace_memory_mapping(const void *caller, const void *mapping,
+    __SIZE_TYPE__ len, int prot, int flags, int fd, long long off);
 
 #define PD_IOCTL_NOT_HANDLED (-4096L)
 
@@ -172,7 +174,8 @@ int openat64(int dirfd, const char *path, int flags, ...) {
  * Only the emulated binder device is interesting: libbinder maps the transfer
  * area and replies must be written inside that same mapping. Everything else
  * is a plain syscall. */
-static void *pd_mmap(void *addr, __SIZE_TYPE__ len, int prot, int flags, int fd, long long off) {
+static void *pd_mmap(void *addr, __SIZE_TYPE__ len, int prot, int flags, int fd, long long off,
+    const void *caller) {
     /* The emulated device keeps its transfer area in a memfd. libbinder maps it
      * read-only, but replies have to be written into it, so ask for write
      * permission on the device fd only. */
@@ -191,32 +194,117 @@ static void *pd_mmap(void *addr, __SIZE_TYPE__ len, int prot, int flags, int fd,
     if (fd >= 0) {
         __pengudroid_binder_mapping(fd, (void *)r, (unsigned long)len);
     }
+    if (r != -1) {
+        __pengudroid_trace_memory_mapping(caller, (void *)r, len, prot, flags, fd, off);
+    }
     return (void *)r;
 }
 
 void *mmap(void *addr, __SIZE_TYPE__ len, int prot, int flags, int fd, long off) {
-    return pd_mmap(addr, len, prot, flags, fd, off);
+    return pd_mmap(addr, len, prot, flags, fd, off, __builtin_return_address(0));
 }
 
 void *mmap64(void *addr, __SIZE_TYPE__ len, int prot, int flags, int fd, long long off) {
-    return pd_mmap(addr, len, prot, flags, fd, off);
+    return pd_mmap(addr, len, prot, flags, fd, off, __builtin_return_address(0));
 }
 "#;
 
 /// Every symbol this translation unit defines.
 #[allow(dead_code)]
 pub const C_SYMBOLS: &[&str] = &[
-    "open",
-    "open64",
-    "openat",
-    "openat64",
-    "ioctl",
-    "mmap",
-    "mmap64",
+    "open", "open64", "openat", "openat64", "ioctl", "mmap", "mmap64",
 ];
 
 /// The translation unit `build.rs` compiles.
 #[allow(dead_code)]
 pub fn source() -> String {
     PATHSHIM_C.to_string()
+}
+
+/// Opt-in attribution for large anonymous mappings. The mapping address lets
+/// us correlate a later smaps growth snapshot with the library that created
+/// the reservation; normal launches return before doing any formatting.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_trace_memory_mapping(
+    caller: *const std::ffi::c_void,
+    mapping: *const std::ffi::c_void,
+    len: usize,
+    prot: std::ffi::c_int,
+    flags: std::ffi::c_int,
+    fd: std::ffi::c_int,
+    off: i64,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    // build.rs also compiles this module to obtain the C source, so keep this
+    // helper independent of Cargo-only dependencies such as the libc crate.
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const std::ffi::c_char,
+        fbase: *mut std::ffi::c_void,
+        sname: *const std::ffi::c_char,
+        saddr: *mut std::ffi::c_void,
+    }
+    extern "C" {
+        fn dladdr(address: *const std::ffi::c_void, info: *mut DlInfo) -> std::ffi::c_int;
+    }
+    const MAP_ANONYMOUS: std::ffi::c_int = 0x20;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static LOGGING: AtomicBool = AtomicBool::new(false);
+    if !*ENABLED.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_MMAP").is_some())
+        || fd >= 0
+        || len < 256 * 1024
+        || flags & MAP_ANONYMOUS == 0
+        || LOGGING.swap(true, Ordering::Acquire)
+    {
+        return;
+    }
+    let mut info: DlInfo = unsafe { std::mem::zeroed() };
+    let known = unsafe { dladdr(caller, &mut info) } != 0 && !info.fname.is_null();
+    let library = if known {
+        unsafe { std::ffi::CStr::from_ptr(info.fname) }.to_string_lossy()
+    } else {
+        std::borrow::Cow::Borrowed("<unknown>")
+    };
+    let offset = if known {
+        (caller as usize).wrapping_sub(info.fbase as usize)
+    } else {
+        0
+    };
+    eprintln!(
+        "[memory:mmap] caller={caller:p} library={library} offset={offset:#x} mapping={mapping:p} len={len} prot={prot:#x} flags={flags:#x} off={off}"
+    );
+    static BACKTRACE: OnceLock<bool> = OnceLock::new();
+    if *BACKTRACE.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_MMAP_BACKTRACE").is_some()) {
+        extern "C" {
+            fn backtrace(
+                buffer: *mut *mut std::ffi::c_void,
+                size: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        let mut frames = [std::ptr::null_mut(); 12];
+        let count = unsafe { backtrace(frames.as_mut_ptr(), frames.len() as std::ffi::c_int) }
+            .max(0) as usize;
+        for (index, frame) in frames[..count].iter().enumerate() {
+            let mut frame_info: DlInfo = unsafe { std::mem::zeroed() };
+            let frame_known =
+                unsafe { dladdr(*frame, &mut frame_info) } != 0 && !frame_info.fname.is_null();
+            let frame_library = if frame_known {
+                unsafe { std::ffi::CStr::from_ptr(frame_info.fname) }.to_string_lossy()
+            } else {
+                std::borrow::Cow::Borrowed("<unknown>")
+            };
+            let frame_offset = if frame_known {
+                (*frame as usize).wrapping_sub(frame_info.fbase as usize)
+            } else {
+                0
+            };
+            eprintln!(
+                "[memory:mmap:bt] mapping={mapping:p} frame={index} pc={frame:p} library={frame_library} offset={frame_offset:#x}"
+            );
+        }
+    }
+    LOGGING.store(false, Ordering::Release);
 }

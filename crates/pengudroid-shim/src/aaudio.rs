@@ -82,9 +82,22 @@ struct Builder {
 }
 impl Default for Builder {
     fn default() -> Self {
-        Builder { direction: DIRECTION_OUTPUT, rate: 0, channels: 0, format: FORMAT_UNSPECIFIED,
-            performance: PERFORMANCE_NONE, usage: USAGE_MEDIA, content: CONTENT_MUSIC, session: -1,
-            capacity: 0, frames_per_callback: 0, data: None, data_user: 0, error: None, error_user: 0 }
+        Builder {
+            direction: DIRECTION_OUTPUT,
+            rate: 0,
+            channels: 0,
+            format: FORMAT_UNSPECIFIED,
+            performance: PERFORMANCE_NONE,
+            usage: USAGE_MEDIA,
+            content: CONTENT_MUSIC,
+            session: -1,
+            capacity: 0,
+            frames_per_callback: 0,
+            data: None,
+            data_user: 0,
+            error: None,
+            error_user: 0,
+        }
     }
 }
 
@@ -114,7 +127,9 @@ impl Stream {
     /// Convert `frames` of the stream's format at `data` to S16 and queue them
     /// on the sink, first sleeping until no more than `AHEAD` is queued.
     unsafe fn push(&self, data: *const c_void, frames: i32, deadline: Option<Instant>) -> i32 {
-        if frames <= 0 { return 0; }
+        if frames <= 0 {
+            return 0;
+        }
         let samples = frames as usize * self.channels as usize;
         let mut pcm = Vec::with_capacity(samples * 2);
         if self.format == FORMAT_I16 {
@@ -127,13 +142,22 @@ impl Stream {
         }
         // Pace to real time.
         let written = self.written.load(Ordering::Acquire);
-        let origin = *self.clock.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert((Instant::now(), written));
-        let due = origin.0 + Duration::from_nanos(((written - origin.1).max(0) as u64) * 1_000_000_000 / self.rate as u64);
+        let origin = *self
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert((Instant::now(), written));
+        let due = origin.0
+            + Duration::from_nanos(
+                ((written - origin.1).max(0) as u64) * 1_000_000_000 / self.rate as u64,
+            );
         let wake = due.checked_sub(AHEAD).unwrap_or(due);
         let now = Instant::now();
         if wake > now {
             if let Some(deadline) = deadline {
-                if wake > deadline { return 0; }
+                if wake > deadline {
+                    return 0;
+                }
             }
             std::thread::sleep(wake - now);
         } else if now > due + Duration::from_millis(200) {
@@ -157,7 +181,9 @@ impl Stream {
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
             // A callback may call requestStop on its own stream: never join self.
-            if handle.thread().id() != std::thread::current().id() { let _ = handle.join(); }
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -174,13 +200,17 @@ unsafe fn builder<'a>(pointer: *mut c_void) -> Option<&'a mut Builder> {
 
 #[no_mangle]
 pub unsafe extern "C" fn AAudio_createStreamBuilder(out: *mut *mut c_void) -> i32 {
-    if out.is_null() { return AAUDIO_ERROR_NULL; }
+    if out.is_null() {
+        return AAUDIO_ERROR_NULL;
+    }
     *out = Box::into_raw(Box::<Builder>::default()).cast();
     AAUDIO_OK
 }
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStreamBuilder_delete(b: *mut c_void) -> i32 {
-    if b.is_null() { return AAUDIO_ERROR_NULL; }
+    if b.is_null() {
+        return AAUDIO_ERROR_NULL;
+    }
     drop(Box::from_raw(b as *mut Builder));
     AAUDIO_OK
 }
@@ -189,7 +219,9 @@ macro_rules! builder_setter {
     ($name:ident, $field:ident) => {
         #[no_mangle]
         pub unsafe extern "C" fn $name(b: *mut c_void, value: i32) {
-            if let Some(b) = builder(b) { b.$field = value; }
+            if let Some(b) = builder(b) {
+                b.$field = value;
+            }
         }
     };
 }
@@ -203,7 +235,10 @@ builder_setter!(AAudioStreamBuilder_setUsage, usage);
 builder_setter!(AAudioStreamBuilder_setContentType, content);
 builder_setter!(AAudioStreamBuilder_setSessionId, session);
 builder_setter!(AAudioStreamBuilder_setBufferCapacityInFrames, capacity);
-builder_setter!(AAudioStreamBuilder_setFramesPerDataCallback, frames_per_callback);
+builder_setter!(
+    AAudioStreamBuilder_setFramesPerDataCallback,
+    frames_per_callback
+);
 
 /// Settings with no effect on a shared host stream; accepted and ignored.
 macro_rules! builder_ignored {
@@ -211,53 +246,119 @@ macro_rules! builder_ignored {
         $(#[no_mangle] pub unsafe extern "C" fn $name(_b: *mut c_void, _value: $ty) {})*
     };
 }
-builder_ignored!(AAudioStreamBuilder_setDeviceId(i32), AAudioStreamBuilder_setSharingMode(i32),
-    AAudioStreamBuilder_setInputPreset(i32), AAudioStreamBuilder_setAllowedCapturePolicy(i32),
-    AAudioStreamBuilder_setPrivacySensitive(bool), AAudioStreamBuilder_setSpatializationBehavior(i32),
-    AAudioStreamBuilder_setIsContentSpatialized(bool), AAudioStreamBuilder_setChannelMask(u32),
-    AAudioStreamBuilder_setPackageName(*const c_char), AAudioStreamBuilder_setAttributionTag(*const c_char));
+builder_ignored!(
+    AAudioStreamBuilder_setDeviceId(i32),
+    AAudioStreamBuilder_setSharingMode(i32),
+    AAudioStreamBuilder_setInputPreset(i32),
+    AAudioStreamBuilder_setAllowedCapturePolicy(i32),
+    AAudioStreamBuilder_setPrivacySensitive(bool),
+    AAudioStreamBuilder_setSpatializationBehavior(i32),
+    AAudioStreamBuilder_setIsContentSpatialized(bool),
+    AAudioStreamBuilder_setChannelMask(u32),
+    AAudioStreamBuilder_setPackageName(*const c_char),
+    AAudioStreamBuilder_setAttributionTag(*const c_char)
+);
 
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_setDataCallback(b: *mut c_void, callback: DataCallback, user: *mut c_void) {
-    if let Some(b) = builder(b) { b.data = callback; b.data_user = user as usize; }
+pub unsafe extern "C" fn AAudioStreamBuilder_setDataCallback(
+    b: *mut c_void,
+    callback: DataCallback,
+    user: *mut c_void,
+) {
+    if let Some(b) = builder(b) {
+        b.data = callback;
+        b.data_user = user as usize;
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_setErrorCallback(b: *mut c_void, callback: ErrorCallback, user: *mut c_void) {
-    if let Some(b) = builder(b) { b.error = callback; b.error_user = user as usize; }
+pub unsafe extern "C" fn AAudioStreamBuilder_setErrorCallback(
+    b: *mut c_void,
+    callback: ErrorCallback,
+    user: *mut c_void,
+) {
+    if let Some(b) = builder(b) {
+        b.error = callback;
+        b.error_user = user as usize;
+    }
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_setPartialDataCallback(_b: *mut c_void, _callback: *mut c_void, _user: *mut c_void) -> i32 {
+pub unsafe extern "C" fn AAudioStreamBuilder_setPartialDataCallback(
+    _b: *mut c_void,
+    _callback: *mut c_void,
+    _user: *mut c_void,
+) -> i32 {
     AAUDIO_ERROR_UNIMPLEMENTED
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_setPresentationEndCallback(_b: *mut c_void, _callback: *mut c_void, _user: *mut c_void) {}
+pub unsafe extern "C" fn AAudioStreamBuilder_setPresentationEndCallback(
+    _b: *mut c_void,
+    _callback: *mut c_void,
+    _user: *mut c_void,
+) {
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_setRoutingChangedCallback(_b: *mut c_void, _callback: *mut c_void, _user: *mut c_void) {}
+pub unsafe extern "C" fn AAudioStreamBuilder_setRoutingChangedCallback(
+    _b: *mut c_void,
+    _callback: *mut c_void,
+    _user: *mut c_void,
+) {
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_addTag(_b: *mut c_void, _tag: *const c_char) -> i32 { AAUDIO_OK }
+pub unsafe extern "C" fn AAudioStreamBuilder_addTag(_b: *mut c_void, _tag: *const c_char) -> i32 {
+    AAUDIO_OK
+}
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStreamBuilder_clearTags(_b: *mut c_void) {}
 
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStreamBuilder_openStream(b: *mut c_void, out: *mut *mut c_void) -> i32 {
-    let (Some(settings), false) = (builder(b), out.is_null()) else { return AAUDIO_ERROR_NULL };
-    if settings.direction != DIRECTION_OUTPUT { return AAUDIO_ERROR_UNAVAILABLE; }
+pub unsafe extern "C" fn AAudioStreamBuilder_openStream(
+    b: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let (Some(settings), false) = (builder(b), out.is_null()) else {
+        return AAUDIO_ERROR_NULL;
+    };
+    if settings.direction != DIRECTION_OUTPUT {
+        return AAUDIO_ERROR_UNAVAILABLE;
+    }
     let format = match settings.format {
         FORMAT_UNSPECIFIED => FORMAT_FLOAT,
         FORMAT_I16 | FORMAT_FLOAT => settings.format,
         _ => return AAUDIO_ERROR_INVALID_FORMAT,
     };
-    let rate = if settings.rate > 0 { settings.rate } else { DEFAULT_RATE };
-    let channels = if settings.channels > 0 { settings.channels } else { DEFAULT_CHANNELS };
-    if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&channels) { return AAUDIO_ERROR_ILLEGAL_ARGUMENT; }
-    let burst = if settings.frames_per_callback > 0 { settings.frames_per_callback } else { BURST_FRAMES * rate / DEFAULT_RATE };
+    let rate = if settings.rate > 0 {
+        settings.rate
+    } else {
+        DEFAULT_RATE
+    };
+    let channels = if settings.channels > 0 {
+        settings.channels
+    } else {
+        DEFAULT_CHANNELS
+    };
+    if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&channels) {
+        return AAUDIO_ERROR_ILLEGAL_ARGUMENT;
+    }
+    let burst = if settings.frames_per_callback > 0 {
+        settings.frames_per_callback
+    } else {
+        BURST_FRAMES * rate / DEFAULT_RATE
+    };
     let capacity = settings.capacity.max(burst * 4);
     let stream = Arc::new(Stream {
-        settings: *settings, rate, channels, format,
-        buffer_size: AtomicI32::new(burst * 2), capacity, burst,
-        state: AtomicI32::new(STATE_OPEN), written: AtomicI64::new(0),
-        clock: Mutex::new(None), sink: Mutex::new(None),
-        running: AtomicBool::new(false), thread: Mutex::new(None),
+        settings: *settings,
+        rate,
+        channels,
+        format,
+        buffer_size: AtomicI32::new(burst * 2),
+        capacity,
+        burst,
+        state: AtomicI32::new(STATE_OPEN),
+        written: AtomicI64::new(0),
+        clock: Mutex::new(None),
+        sink: Mutex::new(None),
+        running: AtomicBool::new(false),
+        thread: Mutex::new(None),
     });
     *out = Arc::into_raw(stream) as *mut c_void;
     AAUDIO_OK
@@ -265,7 +366,9 @@ pub unsafe extern "C" fn AAudioStreamBuilder_openStream(b: *mut c_void, out: *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_requestStart(s: *mut c_void) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
     match stream.state.load(Ordering::Acquire) {
         STATE_STARTED => return AAUDIO_OK,
         STATE_CLOSED | STATE_DISCONNECTED => return AAUDIO_ERROR_INVALID_STATE,
@@ -277,31 +380,46 @@ pub unsafe extern "C" fn AAudioStream_requestStart(s: *mut c_void) -> i32 {
         stream.running.store(true, Ordering::Release);
         let pointer = StreamPtr(stream as *const Stream);
         let user = stream.settings.data_user;
-        let handle = std::thread::Builder::new().name("AAudio".into()).spawn(move || {
-            let pointer = pointer;
-            let stream = &*pointer.0;
-            let mut buffer = vec![0u8; stream.burst as usize * stream.frame_bytes()];
-            while stream.running.load(Ordering::Acquire) {
-                buffer.fill(0);
-                let result = callback(pointer.0 as *mut c_void, user as *mut c_void, buffer.as_mut_ptr().cast(), stream.burst);
-                stream.push(buffer.as_ptr().cast(), stream.burst, None);
-                if result != CALLBACK_CONTINUE {
-                    stream.state.store(STATE_STOPPED, Ordering::Release);
-                    break;
+        let handle = std::thread::Builder::new()
+            .name("AAudio".into())
+            .spawn(move || {
+                let pointer = pointer;
+                let stream = &*pointer.0;
+                let mut buffer = vec![0u8; stream.burst as usize * stream.frame_bytes()];
+                while stream.running.load(Ordering::Acquire) {
+                    buffer.fill(0);
+                    let result = callback(
+                        pointer.0 as *mut c_void,
+                        user as *mut c_void,
+                        buffer.as_mut_ptr().cast(),
+                        stream.burst,
+                    );
+                    stream.push(buffer.as_ptr().cast(), stream.burst, None);
+                    if result != CALLBACK_CONTINUE {
+                        stream.state.store(STATE_STOPPED, Ordering::Release);
+                        break;
+                    }
                 }
-            }
-        });
+            });
         match handle {
             Ok(handle) => *stream.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
-            Err(_) => { stream.state.store(STATE_OPEN, Ordering::Release); return AAUDIO_ERROR_UNAVAILABLE; }
+            Err(_) => {
+                stream.state.store(STATE_OPEN, Ordering::Release);
+                return AAUDIO_ERROR_UNAVAILABLE;
+            }
         }
     }
     AAUDIO_OK
 }
 
 unsafe fn transition(s: *mut c_void, state: i32) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
-    if matches!(stream.state.load(Ordering::Acquire), STATE_CLOSED | STATE_DISCONNECTED) {
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
+    if matches!(
+        stream.state.load(Ordering::Acquire),
+        STATE_CLOSED | STATE_DISCONNECTED
+    ) {
         return AAUDIO_ERROR_INVALID_STATE;
     }
     stream.stop_thread();
@@ -309,26 +427,38 @@ unsafe fn transition(s: *mut c_void, state: i32) -> i32 {
     AAUDIO_OK
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_requestPause(s: *mut c_void) -> i32 { transition(s, STATE_PAUSED) }
+pub unsafe extern "C" fn AAudioStream_requestPause(s: *mut c_void) -> i32 {
+    transition(s, STATE_PAUSED)
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_requestStop(s: *mut c_void) -> i32 { transition(s, STATE_STOPPED) }
+pub unsafe extern "C" fn AAudioStream_requestStop(s: *mut c_void) -> i32 {
+    transition(s, STATE_STOPPED)
+}
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_requestFlush(s: *mut c_void) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
-    if stream.state.load(Ordering::Acquire) != STATE_PAUSED { return AAUDIO_ERROR_INVALID_STATE; }
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
+    if stream.state.load(Ordering::Acquire) != STATE_PAUSED {
+        return AAUDIO_ERROR_INVALID_STATE;
+    }
     stream.state.store(STATE_FLUSHED, Ordering::Release);
     AAUDIO_OK
 }
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_release(s: *mut c_void) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
     stream.stop_thread();
     *stream.sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
     AAUDIO_OK
 }
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_close(s: *mut c_void) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
     stream.stop_thread();
     stream.state.store(STATE_CLOSED, Ordering::Release);
     drop(Arc::from_raw(s as *const Stream));
@@ -336,10 +466,21 @@ pub unsafe extern "C" fn AAudioStream_close(s: *mut c_void) -> i32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_write(s: *mut c_void, data: *const c_void, frames: i32, timeout_ns: i64) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
-    if data.is_null() || frames < 0 { return AAUDIO_ERROR_ILLEGAL_ARGUMENT; }
-    if stream.settings.data.is_some() { return AAUDIO_ERROR_INVALID_STATE; }
+pub unsafe extern "C" fn AAudioStream_write(
+    s: *mut c_void,
+    data: *const c_void,
+    frames: i32,
+    timeout_ns: i64,
+) -> i32 {
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
+    if data.is_null() || frames < 0 {
+        return AAUDIO_ERROR_ILLEGAL_ARGUMENT;
+    }
+    if stream.settings.data.is_some() {
+        return AAUDIO_ERROR_INVALID_STATE;
+    }
     match stream.state.load(Ordering::Acquire) {
         STATE_CLOSED | STATE_DISCONNECTED => return AAUDIO_ERROR_INVALID_STATE,
         _ => {}
@@ -348,22 +489,38 @@ pub unsafe extern "C" fn AAudioStream_write(s: *mut c_void, data: *const c_void,
     stream.push(data, frames, Some(deadline))
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_read(_s: *mut c_void, _data: *mut c_void, _frames: i32, _timeout_ns: i64) -> i32 {
+pub unsafe extern "C" fn AAudioStream_read(
+    _s: *mut c_void,
+    _data: *mut c_void,
+    _frames: i32,
+    _timeout_ns: i64,
+) -> i32 {
     AAUDIO_ERROR_UNAVAILABLE
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_waitForStateChange(s: *mut c_void, input: i32, next: *mut i32, timeout_ns: i64) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
+pub unsafe extern "C" fn AAudioStream_waitForStateChange(
+    s: *mut c_void,
+    input: i32,
+    next: *mut i32,
+    timeout_ns: i64,
+) -> i32 {
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
     let deadline = Instant::now() + Duration::from_nanos(timeout_ns.max(0) as u64);
     loop {
         let state = stream.state.load(Ordering::Acquire);
         if state != input {
-            if !next.is_null() { *next = state; }
+            if !next.is_null() {
+                *next = state;
+            }
             return AAUDIO_OK;
         }
         if Instant::now() >= deadline {
-            if !next.is_null() { *next = state; }
+            if !next.is_null() {
+                *next = state;
+            }
             return AAUDIO_ERROR_TIMEOUT;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -371,15 +528,33 @@ pub unsafe extern "C" fn AAudioStream_waitForStateChange(s: *mut c_void, input: 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_getTimestamp(s: *mut c_void, clock: i32, position: *mut i64, time: *mut i64) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
-    if stream.state.load(Ordering::Acquire) != STATE_STARTED { return AAUDIO_ERROR_INVALID_STATE; }
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    if libc::clock_gettime(clock, &mut now) != 0 { return AAUDIO_ERROR_ILLEGAL_ARGUMENT; }
+pub unsafe extern "C" fn AAudioStream_getTimestamp(
+    s: *mut c_void,
+    clock: i32,
+    position: *mut i64,
+    time: *mut i64,
+) -> i32 {
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
+    if stream.state.load(Ordering::Acquire) != STATE_STARTED {
+        return AAUDIO_ERROR_INVALID_STATE;
+    }
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if libc::clock_gettime(clock, &mut now) != 0 {
+        return AAUDIO_ERROR_ILLEGAL_ARGUMENT;
+    }
     // Everything queued ahead of real time has not been heard yet.
     let ahead = (AHEAD.as_nanos() as i64 * stream.rate as i64) / 1_000_000_000;
-    if !position.is_null() { *position = (stream.written.load(Ordering::Acquire) - ahead).max(0); }
-    if !time.is_null() { *time = i64::from(now.tv_sec) * 1_000_000_000 + i64::from(now.tv_nsec); }
+    if !position.is_null() {
+        *position = (stream.written.load(Ordering::Acquire) - ahead).max(0);
+    }
+    if !time.is_null() {
+        *time = i64::from(now.tv_sec) * 1_000_000_000 + i64::from(now.tv_nsec);
+    }
     AAUDIO_OK
 }
 
@@ -387,7 +562,10 @@ macro_rules! stream_getter {
     ($name:ident -> $ty:ty, $stream:ident => $value:expr, $missing:expr) => {
         #[no_mangle]
         pub unsafe extern "C" fn $name(s: *mut c_void) -> $ty {
-            match stream(s) { Some($stream) => $value, None => $missing }
+            match stream(s) {
+                Some($stream) => $value,
+                None => $missing,
+            }
         }
     };
 }
@@ -426,44 +604,91 @@ stream_getter!(AAudioStream_isContentSpatialized -> bool, s => { let _ = s; fals
 
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_setBufferSizeInFrames(s: *mut c_void, frames: i32) -> i32 {
-    let Some(stream) = stream(s) else { return AAUDIO_ERROR_NULL };
+    let Some(stream) = stream(s) else {
+        return AAUDIO_ERROR_NULL;
+    };
     let size = frames.clamp(stream.burst, stream.capacity);
     stream.buffer_size.store(size, Ordering::Release);
     size
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_getDeviceIds(s: *mut c_void, ids: *mut i32, count: *mut i32) -> i32 {
-    if stream(s).is_none() || count.is_null() { return AAUDIO_ERROR_NULL; }
-    if *count >= 1 && !ids.is_null() { *ids = 0; }
+pub unsafe extern "C" fn AAudioStream_getDeviceIds(
+    s: *mut c_void,
+    ids: *mut i32,
+    count: *mut i32,
+) -> i32 {
+    if stream(s).is_none() || count.is_null() {
+        return AAUDIO_ERROR_NULL;
+    }
+    if *count >= 1 && !ids.is_null() {
+        *ids = 0;
+    }
     *count = 1;
     AAUDIO_OK
 }
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_setOffloadDelayPadding(_s: *mut c_void, _delay: i32, _padding: i32) -> i32 { AAUDIO_ERROR_UNIMPLEMENTED }
+pub unsafe extern "C" fn AAudioStream_setOffloadDelayPadding(
+    _s: *mut c_void,
+    _delay: i32,
+    _padding: i32,
+) -> i32 {
+    AAUDIO_ERROR_UNIMPLEMENTED
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_flushFromFrame(_s: *mut c_void, _accuracy: u32, _position: *mut i64) -> i32 { AAUDIO_ERROR_UNIMPLEMENTED }
+pub unsafe extern "C" fn AAudioStream_flushFromFrame(
+    _s: *mut c_void,
+    _accuracy: u32,
+    _position: *mut i64,
+) -> i32 {
+    AAUDIO_ERROR_UNIMPLEMENTED
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_getPlaybackParameters(_s: *mut c_void, _params: *mut c_void) -> i32 { AAUDIO_ERROR_UNIMPLEMENTED }
+pub unsafe extern "C" fn AAudioStream_getPlaybackParameters(
+    _s: *mut c_void,
+    _params: *mut c_void,
+) -> i32 {
+    AAUDIO_ERROR_UNIMPLEMENTED
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_setPlaybackParameters(_s: *mut c_void, _params: *const c_void) -> i32 { AAUDIO_ERROR_UNIMPLEMENTED }
+pub unsafe extern "C" fn AAudioStream_setPlaybackParameters(
+    _s: *mut c_void,
+    _params: *const c_void,
+) -> i32 {
+    AAUDIO_ERROR_UNIMPLEMENTED
+}
 #[no_mangle]
-pub unsafe extern "C" fn AAudioStream_obtainTags(_s: *mut c_void, tags: *mut *mut *mut c_char) -> i32 {
-    if !tags.is_null() { *tags = std::ptr::null_mut(); }
+pub unsafe extern "C" fn AAudioStream_obtainTags(
+    _s: *mut c_void,
+    tags: *mut *mut *mut c_char,
+) -> i32 {
+    if !tags.is_null() {
+        *tags = std::ptr::null_mut();
+    }
     0
 }
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_destroyTags(_s: *mut c_void, _tags: *mut *mut c_char) {}
 
 #[no_mangle]
-pub extern "C" fn AAudio_getMMapPolicy() -> i32 { 1 } // AAUDIO_POLICY_NEVER
+pub extern "C" fn AAudio_getMMapPolicy() -> i32 {
+    1
+} // AAUDIO_POLICY_NEVER
 #[no_mangle]
-pub extern "C" fn AAudio_setMMapPolicy(_policy: i32) -> i32 { AAUDIO_OK }
+pub extern "C" fn AAudio_setMMapPolicy(_policy: i32) -> i32 {
+    AAUDIO_OK
+}
 #[no_mangle]
-pub extern "C" fn AAudio_getPlatformMMapPolicy(_device: u32, _direction: i32) -> i32 { 1 }
+pub extern "C" fn AAudio_getPlatformMMapPolicy(_device: u32, _direction: i32) -> i32 {
+    1
+}
 #[no_mangle]
-pub extern "C" fn AAudio_getPlatformMMapExclusivePolicy(_device: u32, _direction: i32) -> i32 { 1 }
+pub extern "C" fn AAudio_getPlatformMMapExclusivePolicy(_device: u32, _direction: i32) -> i32 {
+    1
+}
 #[no_mangle]
-pub extern "C" fn AAudio_getFlushFromFrameSupport(_builder: *const c_void) -> u32 { 0 }
+pub extern "C" fn AAudio_getFlushFromFrameSupport(_builder: *const c_void) -> u32 {
+    0
+}
 
 #[no_mangle]
 pub extern "C" fn AAudio_convertResultToText(result: i32) -> *const c_char {
@@ -483,12 +708,28 @@ pub extern "C" fn AAudio_convertResultToText(result: i32) -> *const c_char {
 }
 #[no_mangle]
 pub extern "C" fn AAudio_convertStreamStateToText(state: i32) -> *const c_char {
-    const NAMES: [&[u8]; 14] = [b"AAUDIO_STREAM_STATE_UNINITIALIZED\0", b"AAUDIO_STREAM_STATE_UNKNOWN\0",
-        b"AAUDIO_STREAM_STATE_OPEN\0", b"AAUDIO_STREAM_STATE_STARTING\0", b"AAUDIO_STREAM_STATE_STARTED\0",
-        b"AAUDIO_STREAM_STATE_PAUSING\0", b"AAUDIO_STREAM_STATE_PAUSED\0", b"AAUDIO_STREAM_STATE_FLUSHING\0",
-        b"AAUDIO_STREAM_STATE_FLUSHED\0", b"AAUDIO_STREAM_STATE_STOPPING\0", b"AAUDIO_STREAM_STATE_STOPPED\0",
-        b"AAUDIO_STREAM_STATE_CLOSING\0", b"AAUDIO_STREAM_STATE_CLOSED\0", b"AAUDIO_STREAM_STATE_DISCONNECTED\0"];
-    NAMES.get(state as usize).copied().unwrap_or(b"Unrecognized AAudio state.\0").as_ptr().cast()
+    const NAMES: [&[u8]; 14] = [
+        b"AAUDIO_STREAM_STATE_UNINITIALIZED\0",
+        b"AAUDIO_STREAM_STATE_UNKNOWN\0",
+        b"AAUDIO_STREAM_STATE_OPEN\0",
+        b"AAUDIO_STREAM_STATE_STARTING\0",
+        b"AAUDIO_STREAM_STATE_STARTED\0",
+        b"AAUDIO_STREAM_STATE_PAUSING\0",
+        b"AAUDIO_STREAM_STATE_PAUSED\0",
+        b"AAUDIO_STREAM_STATE_FLUSHING\0",
+        b"AAUDIO_STREAM_STATE_FLUSHED\0",
+        b"AAUDIO_STREAM_STATE_STOPPING\0",
+        b"AAUDIO_STREAM_STATE_STOPPED\0",
+        b"AAUDIO_STREAM_STATE_CLOSING\0",
+        b"AAUDIO_STREAM_STATE_CLOSED\0",
+        b"AAUDIO_STREAM_STATE_DISCONNECTED\0",
+    ];
+    NAMES
+        .get(state as usize)
+        .copied()
+        .unwrap_or(b"Unrecognized AAudio state.\0")
+        .as_ptr()
+        .cast()
 }
 
 #[cfg(test)]
@@ -502,24 +743,46 @@ mod tests {
             assert_eq!(AAudio_createStreamBuilder(&mut builder), AAUDIO_OK);
             AAudioStreamBuilder_setDirection(builder, 1);
             let mut stream = std::ptr::null_mut();
-            assert_eq!(AAudioStreamBuilder_openStream(builder, &mut stream), AAUDIO_ERROR_UNAVAILABLE);
+            assert_eq!(
+                AAudioStreamBuilder_openStream(builder, &mut stream),
+                AAUDIO_ERROR_UNAVAILABLE
+            );
             AAudioStreamBuilder_setDirection(builder, DIRECTION_OUTPUT);
             AAudioStreamBuilder_setFormat(builder, 7);
-            assert_eq!(AAudioStreamBuilder_openStream(builder, &mut stream), AAUDIO_ERROR_INVALID_FORMAT);
+            assert_eq!(
+                AAudioStreamBuilder_openStream(builder, &mut stream),
+                AAUDIO_ERROR_INVALID_FORMAT
+            );
             AAudioStreamBuilder_setFormat(builder, FORMAT_UNSPECIFIED);
-            assert_eq!(AAudioStreamBuilder_openStream(builder, &mut stream), AAUDIO_OK);
+            assert_eq!(
+                AAudioStreamBuilder_openStream(builder, &mut stream),
+                AAUDIO_OK
+            );
             assert_eq!(AAudioStreamBuilder_delete(builder), AAUDIO_OK);
-            assert_eq!((AAudioStream_getSampleRate(stream), AAudioStream_getChannelCount(stream),
-                AAudioStream_getFormat(stream)), (48_000, 2, FORMAT_FLOAT));
+            assert_eq!(
+                (
+                    AAudioStream_getSampleRate(stream),
+                    AAudioStream_getChannelCount(stream),
+                    AAudioStream_getFormat(stream)
+                ),
+                (48_000, 2, FORMAT_FLOAT)
+            );
             assert_eq!(AAudioStream_getState(stream), STATE_OPEN);
             let mut next = 0;
-            assert_eq!(AAudioStream_waitForStateChange(stream, STATE_OPEN, &mut next, 1_000_000), AAUDIO_ERROR_TIMEOUT);
+            assert_eq!(
+                AAudioStream_waitForStateChange(stream, STATE_OPEN, &mut next, 1_000_000),
+                AAUDIO_ERROR_TIMEOUT
+            );
             assert_eq!(AAudioStream_requestPause(stream), AAUDIO_OK);
             assert_eq!(AAudioStream_requestFlush(stream), AAUDIO_OK);
             assert_eq!(AAudioStream_getState(stream), STATE_FLUSHED);
             assert_eq!(AAudioStream_close(stream), AAUDIO_OK);
-            assert_eq!(std::ffi::CStr::from_ptr(AAudio_convertStreamStateToText(STATE_STARTED)).to_str().unwrap(),
-                "AAUDIO_STREAM_STATE_STARTED");
+            assert_eq!(
+                std::ffi::CStr::from_ptr(AAudio_convertStreamStateToText(STATE_STARTED))
+                    .to_str()
+                    .unwrap(),
+                "AAUDIO_STREAM_STATE_STARTED"
+            );
         }
     }
 }

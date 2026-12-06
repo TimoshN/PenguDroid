@@ -51,7 +51,9 @@ static ASSET_MANAGER: OnceLock<AssetManager> = OnceLock::new();
 
 fn asset_manager() -> &'static AssetManager {
     ASSET_MANAGER.get_or_init(|| {
-        let apk = std::env::var("PENGUDROID_APK").ok().filter(|p| !p.is_empty());
+        let apk = std::env::var("PENGUDROID_APK")
+            .ok()
+            .filter(|p| !p.is_empty());
         let archive = match apk.as_deref() {
             Some(path) => match zip::Archive::open(path) {
                 Ok(a) => Some(a),
@@ -151,7 +153,9 @@ pub unsafe extern "C" fn AAsset_read(
     buf: *mut c_void,
     count: usize,
 ) -> c_int {
-    let Some(a) = asset_ref(asset_ptr) else { return -1 };
+    let Some(a) = asset_ref(asset_ptr) else {
+        return -1;
+    };
     if buf.is_null() {
         return -1;
     }
@@ -165,7 +169,9 @@ pub unsafe extern "C" fn AAsset_read(
 /// `AAsset_seek(asset, offset, whence)` — returns the new position or `-1`.
 #[no_mangle]
 pub unsafe extern "C" fn AAsset_seek(asset_ptr: *mut c_void, offset: i32, whence: c_int) -> i32 {
-    let Some(a) = asset_ref(asset_ptr) else { return -1 };
+    let Some(a) = asset_ref(asset_ptr) else {
+        return -1;
+    };
     let base = match whence {
         libc::SEEK_SET => 0i64,
         libc::SEEK_CUR => a.pos as i64,
@@ -183,7 +189,9 @@ pub unsafe extern "C" fn AAsset_seek(asset_ptr: *mut c_void, offset: i32, whence
 /// `AAsset_seek64(asset, offset, whence)`.
 #[no_mangle]
 pub unsafe extern "C" fn AAsset_seek64(asset_ptr: *mut c_void, offset: i64, whence: c_int) -> i64 {
-    let Some(a) = asset_ref(asset_ptr) else { return -1 };
+    let Some(a) = asset_ref(asset_ptr) else {
+        return -1;
+    };
     let base = match whence {
         libc::SEEK_SET => 0i64,
         libc::SEEK_CUR => a.pos as i64,
@@ -249,7 +257,11 @@ pub unsafe extern "C" fn AAssetManager_openDir(
         .as_ref()
         .map(|a| a.list_dir(name.trim_matches('/')))
         .unwrap_or_default();
-    Box::into_raw(Box::new(AssetDir { names, index: 0, current: None })) as *mut c_void
+    Box::into_raw(Box::new(AssetDir {
+        names,
+        index: 0,
+        current: None,
+    })) as *mut c_void
 }
 
 /// `AAssetDir_getNextFileName(dir)` — `NULL` at the end.
@@ -325,12 +337,30 @@ pub unsafe extern "C" fn ANativeWindow_fromSurface(
 }
 
 /// `ANativeWindow_acquire(w)`.
+///
+/// hwui resolves `ANativeWindow_fromSurface` through `dlopen("libandroid")`,
+/// so that call takes a *real* strong reference on the native Surface. Its
+/// paired `ANativeWindow_acquire`/`ANativeWindow_release` calls instead resolve
+/// through the PLT to this shim. A no-op pair therefore leaked exactly one
+/// strong reference per window swap (measured: +1 per navigation, one
+/// full-screen gralloc buffer chain retained). Balance them with real
+/// `RefBase::incStrong`/`decStrong`: the Surface's RefBase sits at offset 0.
 #[no_mangle]
-pub unsafe extern "C" fn ANativeWindow_acquire(_w: *mut c_void) {}
+pub unsafe extern "C" fn ANativeWindow_acquire(w: *mut c_void) {
+    if w != std::ptr::addr_of!(WINDOW_SENTINEL) as *mut c_void {
+        crate::blast::anw_acquire(w);
+    }
+}
 
-/// `ANativeWindow_release(w)`.
+/// `ANativeWindow_release(w)` — the balancing half of the reference pair
+/// above. The last release may run the real `Surface` destructor, which drops
+/// the producer reference chain and releases the queue's gralloc buffers.
 #[no_mangle]
-pub unsafe extern "C" fn ANativeWindow_release(_w: *mut c_void) {}
+pub unsafe extern "C" fn ANativeWindow_release(w: *mut c_void) {
+    if w != std::ptr::addr_of!(WINDOW_SENTINEL) as *mut c_void {
+        crate::blast::anw_release(w);
+    }
+}
 
 /// `ANativeWindow_getWidth(w)`.
 #[no_mangle]
@@ -496,12 +526,20 @@ struct Looper {
 static LOOPER: OnceLock<Looper> = OnceLock::new();
 
 unsafe fn framework_looper_fn<F: Copy>(name: &std::ffi::CStr) -> Option<F> {
-    if std::env::var_os("PENGUDROID_FRAMEWORK_LOOPER").is_none() { return None; }
+    if std::env::var_os("PENGUDROID_FRAMEWORK_LOOPER").is_none() {
+        return None;
+    }
     static ANDROID: OnceLock<usize> = OnceLock::new();
-    let handle = *ANDROID.get_or_init(|| libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) as usize);
-    if handle == 0 { return None; }
+    let handle = *ANDROID.get_or_init(|| {
+        libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) as usize
+    });
+    if handle == 0 {
+        return None;
+    }
     let pointer = libc::dlsym(handle as *mut c_void, name.as_ptr());
-    if pointer.is_null() { return None; }
+    if pointer.is_null() {
+        return None;
+    }
     assert_eq!(std::mem::size_of::<F>(), std::mem::size_of_val(&pointer));
     Some(std::mem::transmute_copy(&pointer))
 }
@@ -513,39 +551,58 @@ fn looper() -> &'static Looper {
         let rc = unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
         if rc != 0 {
             // Fall back to /dev/null descriptors so the looper still works.
-            let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            let devnull =
+                unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
             pipe = [devnull, devnull];
         }
         // SAFETY: both descriptors are fresh and owned by us.
         let (r, w) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
-        Looper { fds: Mutex::new(Vec::new()), wake_read: r, wake_write: w }
+        Looper {
+            fds: Mutex::new(Vec::new()),
+            wake_read: r,
+            wake_write: w,
+        }
     })
 }
 
 /// `ALooper_prepare(opts)` — the process-wide looper.
 #[no_mangle]
 pub unsafe extern "C" fn ALooper_prepare(_opts: c_int) -> *mut c_void {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(c_int) -> *mut c_void>(c"ALooper_prepare") { return real(_opts); }
+    if let Some(real) =
+        framework_looper_fn::<unsafe extern "C" fn(c_int) -> *mut c_void>(c"ALooper_prepare")
+    {
+        return real(_opts);
+    }
     looper() as *const Looper as *mut c_void
 }
 
 /// `ALooper_forThread()` — the same looper (PenguDroid runs one per process).
 #[no_mangle]
 pub unsafe extern "C" fn ALooper_forThread() -> *mut c_void {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn() -> *mut c_void>(c"ALooper_forThread") { return real(); }
+    if let Some(real) =
+        framework_looper_fn::<unsafe extern "C" fn() -> *mut c_void>(c"ALooper_forThread")
+    {
+        return real();
+    }
     looper() as *const Looper as *mut c_void
 }
 
 /// `ALooper_acquire(looper)`.
 #[no_mangle]
 pub unsafe extern "C" fn ALooper_acquire(_looper: *mut c_void) {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void)>(c"ALooper_acquire") { real(_looper); }
+    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void)>(c"ALooper_acquire")
+    {
+        real(_looper);
+    }
 }
 
 /// `ALooper_release(looper)`.
 #[no_mangle]
 pub unsafe extern "C" fn ALooper_release(_looper: *mut c_void) {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void)>(c"ALooper_release") { real(_looper); }
+    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void)>(c"ALooper_release")
+    {
+        real(_looper);
+    }
 }
 
 /// `ALooper_addFd(looper, fd, ident, events, callback, data)`.
@@ -558,17 +615,39 @@ pub unsafe extern "C" fn ALooper_addFd(
     callback: LooperCallback,
     data: *mut c_void,
 ) -> c_int {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, LooperCallback, *mut c_void) -> c_int>(c"ALooper_addFd") { return real(_looper, fd, ident, events, callback, data); }
+    if let Some(real) = framework_looper_fn::<
+        unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            c_int,
+            c_int,
+            LooperCallback,
+            *mut c_void,
+        ) -> c_int,
+    >(c"ALooper_addFd")
+    {
+        return real(_looper, fd, ident, events, callback, data);
+    }
     let mut fds = looper().fds.lock().unwrap_or_else(|e| e.into_inner());
     fds.retain(|e| e.fd != fd);
-    fds.push(FdEntry { fd, ident, events, callback, data });
+    fds.push(FdEntry {
+        fd,
+        ident,
+        events,
+        callback,
+        data,
+    });
     1
 }
 
 /// `ALooper_removeFd(looper, fd)`.
 #[no_mangle]
 pub unsafe extern "C" fn ALooper_removeFd(_looper: *mut c_void, fd: c_int) -> c_int {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>(c"ALooper_removeFd") { return real(_looper, fd); }
+    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>(
+        c"ALooper_removeFd",
+    ) {
+        return real(_looper, fd);
+    }
     let mut fds = looper().fds.lock().unwrap_or_else(|e| e.into_inner());
     let before = fds.len();
     fds.retain(|e| e.fd != fd);
@@ -614,11 +693,18 @@ pub unsafe extern "C" fn ALooper_pollOnce(
     out_events: *mut c_int,
     out_data: *mut *mut c_void,
 ) -> c_int {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(c_int, *mut c_int, *mut c_int, *mut *mut c_void) -> c_int>(c"ALooper_pollOnce") { return real(timeout_millis, out_fd, out_events, out_data); }
+    if let Some(real) = framework_looper_fn::<
+        unsafe extern "C" fn(c_int, *mut c_int, *mut c_int, *mut *mut c_void) -> c_int,
+    >(c"ALooper_pollOnce")
+    {
+        return real(timeout_millis, out_fd, out_events, out_data);
+    }
     let l = looper();
     let entries: Vec<(RawFd, c_int, c_int, LooperCallback, *mut c_void)> = {
         let fds = l.fds.lock().unwrap_or_else(|e| e.into_inner());
-        fds.iter().map(|e| (e.fd, e.ident, e.events, e.callback, e.data)).collect()
+        fds.iter()
+            .map(|e| (e.fd, e.ident, e.events, e.callback, e.data))
+            .collect()
     };
 
     let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(entries.len() + 1);
@@ -628,11 +714,19 @@ pub unsafe extern "C" fn ALooper_pollOnce(
         revents: 0,
     });
     for (fd, _, events, _, _) in &entries {
-        pollfds.push(libc::pollfd { fd: *fd, events: poll_events(*events), revents: 0 });
+        pollfds.push(libc::pollfd {
+            fd: *fd,
+            events: poll_events(*events),
+            revents: 0,
+        });
     }
 
     // SAFETY: `pollfds` is a valid array of `pollfd` for its length.
-    let rc = libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout_millis);
+    let rc = libc::poll(
+        pollfds.as_mut_ptr(),
+        pollfds.len() as libc::nfds_t,
+        timeout_millis,
+    );
     if rc < 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINTR) {
@@ -647,7 +741,11 @@ pub unsafe extern "C" fn ALooper_pollOnce(
     if pollfds[0].revents & libc::POLLIN != 0 {
         let mut buf = [0u8; 64];
         // SAFETY: draining the non-blocking wake pipe into a local buffer.
-        let _ = libc::read(l.wake_read.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len());
+        let _ = libc::read(
+            l.wake_read.as_raw_fd(),
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len(),
+        );
         return ALOOPER_POLL_WAKE;
     }
 
@@ -708,7 +806,9 @@ pub unsafe extern "C" fn ALooper_pollAll(
 /// `ALooper_wake(looper)`.
 #[no_mangle]
 pub unsafe extern "C" fn ALooper_wake(_looper: *mut c_void) {
-    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void)>(c"ALooper_wake") { return real(_looper); }
+    if let Some(real) = framework_looper_fn::<unsafe extern "C" fn(*mut c_void)>(c"ALooper_wake") {
+        return real(_looper);
+    }
     let byte = 1u8;
     // SAFETY: writing one byte to our own non-blocking pipe.
     let _ = libc::write(
@@ -737,7 +837,9 @@ mod tests {
     #[test]
     fn preallocation_hint_does_not_touch_the_opaque_window() {
         let mut opaque = [0xa5u8; 64];
-        unsafe { ANativeWindow_tryAllocateBuffers(opaque.as_mut_ptr().cast()); }
+        unsafe {
+            ANativeWindow_tryAllocateBuffers(opaque.as_mut_ptr().cast());
+        }
         assert_eq!(opaque, [0xa5; 64]);
     }
 
@@ -745,8 +847,14 @@ mod tests {
     fn window_geometry_comes_from_the_environment() {
         std::env::set_var("PENGUDROID_SURFACE_W", "1024");
         std::env::set_var("PENGUDROID_SURFACE_H", "768");
-        assert_eq!(unsafe { ANativeWindow_getWidth(std::ptr::null_mut()) }, 1024);
-        assert_eq!(unsafe { ANativeWindow_getHeight(std::ptr::null_mut()) }, 768);
+        assert_eq!(
+            unsafe { ANativeWindow_getWidth(std::ptr::null_mut()) },
+            1024
+        );
+        assert_eq!(
+            unsafe { ANativeWindow_getHeight(std::ptr::null_mut()) },
+            768
+        );
         std::env::remove_var("PENGUDROID_SURFACE_W");
         std::env::remove_var("PENGUDROID_SURFACE_H");
     }
@@ -764,14 +872,24 @@ mod tests {
     fn looper_times_out_and_wakes() {
         let start = std::time::Instant::now();
         let r = unsafe {
-            ALooper_pollOnce(20, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            ALooper_pollOnce(
+                20,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
         assert_eq!(r, ALOOPER_POLL_TIMEOUT);
         assert!(start.elapsed().as_millis() >= 15);
 
         unsafe { ALooper_wake(std::ptr::null_mut()) };
         let r = unsafe {
-            ALooper_pollOnce(1000, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            ALooper_pollOnce(
+                1000,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
         };
         assert_eq!(r, ALOOPER_POLL_WAKE);
     }

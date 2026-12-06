@@ -3,11 +3,15 @@
 //! The dispatch in this file contains no ELF offsets. Each backend validates
 //! its own mapped instructions before changing a library's gTLS key.
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
 use std::ffi::{c_int, c_void};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
 use super::{cast_fn, sym_ptr};
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+#[path = "hybris_tls/symbolic.rs"]
+mod symbolic;
 
 #[cfg(target_arch = "aarch64")]
 #[path = "hybris_tls/aarch64.rs"]
@@ -17,9 +21,11 @@ mod imp;
 #[path = "hybris_tls/arm.rs"]
 mod imp;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub fn rekey_linux_binder() {
-    imp::rekey_linux_binder();
+    if let Err(error) = symbolic::rekey() {
+        eprintln!("[gleshim] symbolic guest Binder TLS separation failed: {error}");
+    }
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -40,7 +46,7 @@ pub fn rekey_gralloc() {}
 /// Clear a legacy key through the host pthread implementation. Bionic and
 /// glibc key values are not interchangeable, so architecture backends validate
 /// their ELF and gTLS layouts before reaching here.
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
 fn clear_legacy_tls_key(old: u32) {
     thread_local! { static CLEARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     CLEARED.with(|cleared| {

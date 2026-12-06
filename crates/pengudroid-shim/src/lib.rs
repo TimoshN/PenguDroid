@@ -78,7 +78,11 @@ pub unsafe extern "C" fn __pthread_cleanup_push(
 pub unsafe extern "C" fn __pthread_cleanup_pop(cleanup: *mut BionicCleanup, execute: c_int) {
     if execute != 0 {
         if let Some(routine) = cleanup.as_ref().and_then(|frame| frame.routine) {
-            routine(cleanup.as_ref().map_or(std::ptr::null_mut(), |frame| frame.arg));
+            routine(
+                cleanup
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |frame| frame.arg),
+            );
         }
     }
 }
@@ -87,18 +91,14 @@ use pengudroid_proto::abi::{
     HOST_CPU_ABI32, HOST_CPU_ABI64, HOST_RUNTIME_ARCH,
 };
 
+mod aaudio;
 mod ahardwarebuffer;
 mod android_native;
+mod audiofocus;
 mod audiotrack;
-mod aaudio;
 mod avc_hw;
 mod binder;
-mod audiofocus;
-mod mediasession;
-mod virtual_input;
 mod blast;
-mod codec2;
-mod clipboard;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",
@@ -113,14 +113,20 @@ mod bridge_exec;
     target_pointer_width = "64"
 ))]
 mod bridge_tls;
+mod clipboard;
+mod codec2;
+mod mediasession;
 mod netdb;
 mod pathshim;
 #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
 mod pthread_sync;
 mod rootfs;
+#[cfg(any(target_arch = "aarch64", test))]
+mod rwlock;
 mod semaphore;
 #[cfg(target_arch = "arm")]
 mod stat_arm;
+mod virtual_input;
 #[cfg(target_arch = "arm")]
 include!(concat!(env!("OUT_DIR"), "/math_arm.rs"));
 mod syscall_paths;
@@ -203,6 +209,10 @@ pub fn log_to_stderr(prio: i32, tag: &str, text: &str) -> isize {
     if tag != "bt" {
         unsafe { maybe_backtrace(text) };
     }
+    if text.starts_with("SuspendThreadByPeer timed out:") {
+        dump_thread_after_suspend_timeout(text);
+    }
+    maybe_dump_hwui_threads(text);
     let mut line = format_log_line(prio, tag, text).into_bytes();
     line.push(b'\n');
 
@@ -232,6 +242,162 @@ pub fn log_to_stderr(prio: i32, tag: &str, text: &str) -> isize {
     written as isize
 }
 
+fn dump_current_native_backtrace(reason: &str) {
+    eprintln!(
+        "[pengudroid] native requester backtrace ({reason}) tid={}",
+        unsafe { libc::gettid() }
+    );
+    unsafe {
+        let mut frames = [std::ptr::null_mut::<c_void>(); 48];
+        let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int).max(0) as usize;
+        for (index, &frame) in frames[..count].iter().enumerate() {
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            let mut line = format!("[pengudroid] requester #{index} {frame:p}");
+            if libc::dladdr(frame, &mut info) != 0 {
+                if !info.dli_fbase.is_null() {
+                    line.push_str(&format!(
+                        " +{:#x}",
+                        frame as usize - info.dli_fbase as usize
+                    ));
+                }
+                if !info.dli_sname.is_null() {
+                    line.push(' ');
+                    line.push_str(&CStr::from_ptr(info.dli_sname).to_string_lossy());
+                }
+                if !info.dli_fname.is_null() {
+                    line.push_str(" (");
+                    line.push_str(&CStr::from_ptr(info.dli_fname).to_string_lossy());
+                    line.push(')');
+                }
+            }
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn dump_hwui_threads(reason: &str) {
+    let pid = unsafe { libc::getpid() };
+    let mut dumped_render = false;
+    let mut dumped_video = false;
+    if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+        for task in tasks.flatten() {
+            let Ok(tid) = task.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                continue;
+            };
+            let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) else {
+                continue;
+            };
+            let comm = comm.trim();
+            let selected = comm == "RenderThread" || comm.starts_with("OneVideoRenderT");
+            if !selected {
+                continue;
+            }
+            eprintln!("[pengudroid] HWUI probe ({reason}) requests {comm} tid={tid}");
+            unsafe {
+                __pengudroid_dump_native_thread(tid);
+            }
+            dumped_render |= comm == "RenderThread";
+            dumped_video |= comm.starts_with("OneVideoRenderT");
+        }
+    }
+    eprintln!(
+        "[pengudroid] HWUI probe ({reason}) requests main tid={pid}; render={dumped_render} video={dumped_video}"
+    );
+    unsafe {
+        __pengudroid_dump_native_thread(pid);
+    }
+    // tgkill only queues a signal. Let the targets run their non-fatal handlers
+    // before ART continues into its fatal timeout path.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+fn maybe_dump_hwui_threads(text: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DUMPED: AtomicBool = AtomicBool::new(false);
+    if std::env::var_os("PENGUDROID_TRACE_HWUI_HANG").is_none() {
+        return;
+    }
+    let Some(rest) = text.strip_prefix("Skipped ") else {
+        return;
+    };
+    let Some(frames) = rest
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return;
+    };
+    if frames < 120 || DUMPED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    dump_hwui_threads(&format!("Choreographer skipped {frames} frames"));
+}
+
+fn dump_thread_after_suspend_timeout(text: &str) {
+    dump_current_native_backtrace("ART suspend timeout");
+    dump_hwui_threads("ART suspend timeout");
+    let Some(rest) = text.strip_prefix("SuspendThreadByPeer timed out:") else {
+        return;
+    };
+    let name = rest
+        .trim_start()
+        .split(": state&flags:")
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if name.is_empty() {
+        return;
+    }
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    for task in tasks.flatten() {
+        let Ok(tid) = task.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) else {
+            continue;
+        };
+        let comm = comm.trim();
+        let matches = comm == name
+            || (comm.len() >= 6 && name.contains(comm));
+        if !matches {
+            continue;
+        }
+        let rc = unsafe { __pengudroid_dump_native_thread(tid) };
+        eprintln!("[pengudroid] requested live stack for {name} tid={tid}, rc={rc}");
+        // tgkill queues the signal; give the culprit a brief opportunity to run
+        // its non-fatal dump handler before ART proceeds with the watchdog abort.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        #[cfg(target_arch = "aarch64")]
+        if let Some(owner) = pthread_sync::dump_boringssl_destructors_mutex_owner() {
+            let comm = std::fs::read_to_string(format!("/proc/self/task/{owner}/comm"))
+                .unwrap_or_else(|_| "<exited>".into());
+            eprintln!("[pengudroid] BoringSSL mutex owner tid={owner} comm={}", comm.trim());
+            if owner != tid {
+                let owner_rc = unsafe { __pengudroid_dump_native_thread(owner) };
+                eprintln!("[pengudroid] requested owner stack tid={owner}, rc={owner_rc}");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        } else if std::env::var_os("PENGUDROID_TRACE_ALL_NATIVE").is_some() {
+            eprintln!("[pengudroid] no tracked mutex owner; dumping all native threads");
+            let current = unsafe { libc::gettid() };
+            if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+                for task in tasks.flatten() {
+                    let Ok(other) = task.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                        continue;
+                    };
+                    if other != current && other != tid {
+                        unsafe { __pengudroid_dump_native_thread(other) };
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(750));
+        }
+        return;
+    }
+}
+
 /// Borrow a `*const c_char` as an owned `String`, treating `NULL` as empty and
 /// invalid UTF-8 lossily.
 unsafe fn cstr_lossy(ptr: *const c_char) -> String {
@@ -255,7 +421,12 @@ extern "C" {
 
     /// `__android_log_assert(cond, tag, fmt, ...)` — Bionic's `noreturn`
     /// assertion logger, also defined in C.
-    pub fn __android_log_assert(cond: *const c_char, tag: *const c_char, fmt: *const c_char, ...) -> !;
+    pub fn __android_log_assert(
+        cond: *const c_char,
+        tag: *const c_char,
+        fmt: *const c_char,
+        ...
+    ) -> !;
 }
 
 /// Emit a fully rendered variadic log line. Called only from the C shim.
@@ -280,11 +451,7 @@ extern "C" {
 /// does not suspend the VM, and unlike the fatal handler the target continues.
 const THREAD_DUMP_SIGNAL: c_int = libc::SIGSTKFLT;
 
-extern "C" fn pengudroid_thread_dump_handler(
-    _sig: c_int,
-    _info: *mut c_void,
-    ctx: *mut c_void,
-) {
+extern "C" fn pengudroid_thread_dump_handler(_sig: c_int, _info: *mut c_void, ctx: *mut c_void) {
     let pc = unsafe { fault_rip(ctx) };
     let sp = unsafe { fault_rsp(ctx) };
     let mut out = [0u8; 8192];
@@ -292,7 +459,10 @@ extern "C" fn pengudroid_thread_dump_handler(
     append(
         &mut out,
         &mut n,
-        &format!("[pengudroid] live thread tid={} pc={pc:#x} sp={sp:#x}\n", unsafe { libc::gettid() }),
+        &format!(
+            "[pengudroid] live thread tid={} pc={pc:#x} sp={sp:#x}\n",
+            unsafe { libc::gettid() }
+        ),
     );
     unsafe {
         let mut frames = [std::ptr::null_mut::<c_void>(); 48];
@@ -302,7 +472,10 @@ extern "C" fn pengudroid_thread_dump_handler(
             let mut line = format!("[pengudroid]   #{index} {frame:p}");
             if libc::dladdr(frame, &mut info) != 0 {
                 if !info.dli_fbase.is_null() {
-                    line.push_str(&format!(" +{:#x}", frame as usize - info.dli_fbase as usize));
+                    line.push_str(&format!(
+                        " +{:#x}",
+                        frame as usize - info.dli_fbase as usize
+                    ));
                 }
                 if !info.dli_sname.is_null() {
                     line.push(' ');
@@ -358,15 +531,17 @@ struct SavedHandler {
     flags: c_int,
 }
 
-const NO_HANDLER: SavedHandler = SavedHandler { action: 0, flags: 0 };
+const NO_HANDLER: SavedHandler = SavedHandler {
+    action: 0,
+    flags: 0,
+};
 
 /// Previously installed handlers, indexed like [`CRASH_SIGNALS`].
 ///
 /// Written once from [`__pengudroid_install_crash_handler`] before any fault can
 /// be taken, then only read from the handler. A `static mut` keeps the handler
 /// lock-free (a mutex in a signal handler can deadlock).
-static mut SAVED_HANDLERS: [SavedHandler; CRASH_SIGNALS.len()] =
-    [NO_HANDLER; CRASH_SIGNALS.len()];
+static mut SAVED_HANDLERS: [SavedHandler; CRASH_SIGNALS.len()] = [NO_HANDLER; CRASH_SIGNALS.len()];
 
 /// Install a last-resort fault handler that prints a native backtrace.
 ///
@@ -381,7 +556,9 @@ pub extern "C" fn __pengudroid_install_crash_handler() {
     if std::env::var_os("PENGUDROID_TRACE_EARLY_NATIVE").is_some() {
         // Early loader probe: ART has not replaced unexpected-signal handlers
         // yet. A non-positive TID installs the handler without sending a signal.
-        unsafe { __pengudroid_dump_native_thread(0); }
+        unsafe {
+            __pengudroid_dump_native_thread(0);
+        }
     }
     // `sigaction`/`sigaltstack` are *interposed* by this shim (Bionic layout in,
     // glibc layout out), so naming them directly binds to our own translation
@@ -391,7 +568,8 @@ pub extern "C" fn __pengudroid_install_crash_handler() {
         let Some(real_sigaction) = dlsym_next::<RealSigaction>(b"sigaction\0") else {
             return;
         };
-        type RealSigaltstack = unsafe extern "C" fn(*const libc::stack_t, *mut libc::stack_t) -> c_int;
+        type RealSigaltstack =
+            unsafe extern "C" fn(*const libc::stack_t, *mut libc::stack_t) -> c_int;
         let Some(real_sigaltstack) = dlsym_next::<RealSigaltstack>(b"sigaltstack\0") else {
             return;
         };
@@ -417,13 +595,12 @@ pub extern "C" fn __pengudroid_install_crash_handler() {
                     flags: old.sa_flags,
                 };
                 // Ignore `SIG_DFL`/`SIG_IGN` and a re-install over ourselves.
-                SAVED_HANDLERS[i] = if prior.action > 1
-                    && prior.action != pengudroid_fault_handler as usize
-                {
-                    prior
-                } else {
-                    NO_HANDLER
-                };
+                SAVED_HANDLERS[i] =
+                    if prior.action > 1 && prior.action != pengudroid_fault_handler as usize {
+                        prior
+                    } else {
+                        NO_HANDLER
+                    };
             }
             real_sigaction(sig, &sa, std::ptr::null_mut());
         }
@@ -459,10 +636,10 @@ unsafe fn chain_to_saved_handler(sig: c_int, info: *mut c_void, ctx: *mut c_void
         return false;
     }
     if saved.flags & libc::SA_SIGINFO != 0 {
-        let f: unsafe extern "C" fn(c_int, *mut c_void, *mut c_void) =
-            std::mem::transmute::<usize, unsafe extern "C" fn(c_int, *mut c_void, *mut c_void)>(
-                saved.action,
-            );
+        let f: unsafe extern "C" fn(c_int, *mut c_void, *mut c_void) = std::mem::transmute::<
+            usize,
+            unsafe extern "C" fn(c_int, *mut c_void, *mut c_void),
+        >(saved.action);
         f(sig, info, ctx);
     } else {
         let f: unsafe extern "C" fn(c_int) =
@@ -484,15 +661,19 @@ unsafe fn is_nterp_virtual_null(pc: u64) -> bool {
         if libc::dladdr(pc as *const c_void, &mut info) != 0
             && !info.dli_fbase.is_null()
             && !info.dli_fname.is_null()
-            && std::ffi::CStr::from_ptr(info.dli_fname).to_bytes().ends_with(b"/libart.so")
+            && std::ffi::CStr::from_ptr(info.dli_fname)
+                .to_bytes()
+                .ends_with(b"/libart.so")
             && pc == info.dli_fbase as u64 + 0x719ba4
         {
             let base = info.dli_fbase as usize;
             NTERP_NPE_ENTRY.store(
-                (base + 0x298510) as u64, std::sync::atomic::Ordering::Release,
+                (base + 0x298510) as u64,
+                std::sync::atomic::Ordering::Release,
             );
             NTERP_VIRTUAL_PC.store(
-                (base + 0x719ba4) as u64, std::sync::atomic::Ordering::Release,
+                (base + 0x719ba4) as u64,
+                std::sync::atomic::Ordering::Release,
             );
         }
     }
@@ -510,18 +691,26 @@ unsafe fn recover_nterp_null(ctx: *mut c_void, fault_address: u64) -> bool {
     let valid_method: ValidMethod = std::mem::transmute(base + 0x67787c);
     let valid_return: ValidReturn = std::mem::transmute(base + 0x306210);
     let trace = std::env::var_os("PENGUDROID_TRACE_NTERP").is_some();
-    if trace { eprintln!("[nterp-null] pc={pc:#x} sp={sp:p} method={method:#x}"); }
+    if trace {
+        eprintln!("[nterp-null] pc={pc:#x} sp={sp:p} method={method:#x}");
+    }
     let method_ok = valid_method(method);
     let return_ok = valid_return(sp, pc + 4);
-    if trace { eprintln!("[nterp-null] valid_method={method_ok} valid_return={return_ok}"); }
-    if !method_ok || !return_ok { return false; }
+    if trace {
+        eprintln!("[nterp-null] valid_method={method_ok} valid_return={return_ok}");
+    }
+    if !method_ok || !return_ok {
+        return false;
+    }
     // Exact NullPointerHandler::Action recovery from ART's arm64 handler.
     let uc = ctx as *mut libc::ucontext_t;
     (*uc).uc_mcontext.sp -= std::mem::size_of::<u64>() as u64;
     std::ptr::write((*uc).uc_mcontext.sp as *mut u64, pc + 4);
     (*uc).uc_mcontext.regs[30] = fault_address;
     (*uc).uc_mcontext.pc = NTERP_NPE_ENTRY.load(std::sync::atomic::Ordering::Acquire);
-    if trace { eprintln!("[nterp-null] recovered through ART NPE entrypoint"); }
+    if trace {
+        eprintln!("[nterp-null] recovered through ART NPE entrypoint");
+    }
     true
 }
 
@@ -533,7 +722,9 @@ extern "C" fn pengudroid_fault_handler(sig: c_int, info: *mut c_void, ctx: *mut 
         } else {
             unsafe { (*(info as *const libc::siginfo_t)).si_addr() as u64 }
         };
-        if unsafe { recover_nterp_null(ctx, address) } { return; }
+        if unsafe { recover_nterp_null(ctx, address) } {
+            return;
+        }
     }
     // Let whoever had the signal first resolve it. ART's userfaultfd `SIGBUS`
     // handler returns after copying the missing page in, and the faulting
@@ -603,7 +794,11 @@ extern "C" fn pengudroid_fault_handler(sig: c_int, info: *mut c_void, ctx: *mut 
             }
         }
         append(&mut out, &mut n, "[pengudroid] end of backtrace\n");
-        append(&mut out, &mut n, "[pengudroid] frame-pointer chain (interrupted thread):\n");
+        append(
+            &mut out,
+            &mut n,
+            "[pengudroid] frame-pointer chain (interrupted thread):\n",
+        );
         append_frame_chain(&mut out, &mut n, fault_rbp(ctx), rsp);
         append(&mut out, &mut n, "[pengudroid] end of frame chain\n");
         libc::write(2, out.as_ptr() as *const c_void, n);
@@ -646,7 +841,9 @@ unsafe fn fault_rip(ctx: *mut c_void) -> u64 {
 /// `ctx` must be the `ucontext_t*` from the signal frame.
 #[cfg(target_arch = "arm")]
 unsafe fn fault_rip(ctx: *mut c_void) -> u64 {
-    if ctx.is_null() { return 0; }
+    if ctx.is_null() {
+        return 0;
+    }
     (*(ctx as *const libc::ucontext_t)).uc_mcontext.arm_pc as u64
 }
 
@@ -678,7 +875,9 @@ unsafe fn fault_rsp(ctx: *mut c_void) -> u64 {
 /// `ctx` must be the `ucontext_t*` from the signal frame.
 #[cfg(target_arch = "arm")]
 unsafe fn fault_rsp(ctx: *mut c_void) -> u64 {
-    if ctx.is_null() { return 0; }
+    if ctx.is_null() {
+        return 0;
+    }
     (*(ctx as *const libc::ucontext_t)).uc_mcontext.arm_sp as u64
 }
 
@@ -710,7 +909,9 @@ unsafe fn fault_rbp(ctx: *mut c_void) -> u64 {
 /// `ctx` must be the `ucontext_t*` from the signal frame.
 #[cfg(target_arch = "arm")]
 unsafe fn fault_rbp(ctx: *mut c_void) -> u64 {
-    if ctx.is_null() { return 0; }
+    if ctx.is_null() {
+        return 0;
+    }
     (*(ctx as *const libc::ucontext_t)).uc_mcontext.arm_fp as u64
 }
 
@@ -728,11 +929,15 @@ unsafe fn fault_rbp(ctx: *mut c_void) -> u64 {
 unsafe fn append_frame_chain(out: &mut [u8], n: &mut usize, mut rbp: u64, mut rsp: u64) {
     let alignment = (std::mem::size_of::<usize>() - 1) as u64;
     for depth in 0..32u32 {
-        if rbp < 0x10000 || rbp & alignment != 0 || rbp <= rsp { return; }
+        if rbp < 0x10000 || rbp & alignment != 0 || rbp <= rsp {
+            return;
+        }
         let slot = rbp as *const usize;
         let next = unsafe { std::ptr::read_volatile(slot) } as u64;
         let ret = unsafe { std::ptr::read_volatile(slot.add(1)) } as u64;
-        if ret < 0x10000 { return; }
+        if ret < 0x10000 {
+            return;
+        }
         let mut info: libc::Dl_info = std::mem::zeroed();
         let mut line = format!("[pengudroid]   fp#{depth} {ret:#x}");
         if unsafe { libc::dladdr(ret as *const c_void, &mut info) } != 0 {
@@ -755,7 +960,9 @@ unsafe fn append_frame_chain(out: &mut [u8], n: &mut usize, mut rbp: u64, mut rs
         }
         line.push('\n');
         append(out, n, &line);
-        if *n >= out.len() { return; }
+        if *n >= out.len() {
+            return;
+        }
         rsp = rbp;
         rbp = next;
     }
@@ -827,7 +1034,11 @@ pub unsafe extern "C" fn __pengudroid_assert_message(
     let cond = cstr_lossy(cond);
     let _ = log_to_stderr(ANDROID_LOG_FATAL, &tag, &cstr_lossy(rendered));
     if !cond.is_empty() {
-        let _ = log_to_stderr(ANDROID_LOG_FATAL, &tag, &format!("assertion failed: {cond}"));
+        let _ = log_to_stderr(
+            ANDROID_LOG_FATAL,
+            &tag,
+            &format!("assertion failed: {cond}"),
+        );
     }
     libc::abort()
 }
@@ -911,7 +1122,11 @@ pub unsafe extern "C" fn __android_log_assert(
     let tag = cstr_lossy(tag);
     let _ = log_to_stderr(ANDROID_LOG_FATAL, &tag, &cstr_lossy(fmt));
     if !cond.is_null() {
-        let _ = log_to_stderr(ANDROID_LOG_FATAL, &tag, &format!("assertion failed: {}", cstr_lossy(cond)));
+        let _ = log_to_stderr(
+            ANDROID_LOG_FATAL,
+            &tag,
+            &format!("assertion failed: {}", cstr_lossy(cond)),
+        );
     }
     libc::abort()
 }
@@ -947,7 +1162,11 @@ pub unsafe extern "C" fn __android_log_is_loggable(
     tag: *const c_char,
     _default_prio: c_int,
 ) -> c_int {
-    i32::from(log_tag_priority_enabled(prio, &cstr_lossy(tag), debug_log_enabled()))
+    i32::from(log_tag_priority_enabled(
+        prio,
+        &cstr_lossy(tag),
+        debug_log_enabled(),
+    ))
 }
 
 /// `__android_log_is_loggable_len(prio, tag, len, default_prio)`.
@@ -960,7 +1179,11 @@ pub unsafe extern "C" fn __android_log_is_loggable_len(
     _len: usize,
     _default_prio: c_int,
 ) -> c_int {
-    i32::from(log_tag_priority_enabled(prio, &cstr_lossy(tag), debug_log_enabled()))
+    i32::from(log_tag_priority_enabled(
+        prio,
+        &cstr_lossy(tag),
+        debug_log_enabled(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,7 +1224,11 @@ pub fn create_ashmem(name: &str, size: usize) -> std::io::Result<RawFd> {
     }
 
     let trimmed = name.split('\0').next().unwrap_or("");
-    let effective = if trimmed.is_empty() { "ashmem" } else { trimmed };
+    let effective = if trimmed.is_empty() {
+        "ashmem"
+    } else {
+        trimmed
+    };
     // `effective` is guaranteed NUL-free by the split above.
     let cname = CString::new(effective)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -1039,7 +1266,9 @@ pub unsafe extern "C" fn ashmem_create_region(name: *const c_char, size: usize) 
 #[no_mangle]
 pub unsafe extern "C" fn ashmem_set_prot_region(fd: c_int, prot: c_int) -> c_int {
     let seals = libc::fcntl(fd, libc::F_GET_SEALS);
-    if seals < 0 { return -1; }
+    if seals < 0 {
+        return -1;
+    }
     if prot & libc::PROT_WRITE != 0 {
         if seals & (libc::F_SEAL_WRITE | libc::F_SEAL_FUTURE_WRITE) != 0 {
             *libc::__errno_location() = libc::EINVAL;
@@ -1161,6 +1390,7 @@ pub unsafe extern "C" fn android_set_abort_message(msg: *const c_char) {
 // at this shim, so whichever name a guest uses resolves here.
 
 /// `android_dlextinfo.flags` bits we act on.
+const ANDROID_DLEXT_RESERVED_ADDRESS: u64 = 0x1;
 const ANDROID_DLEXT_USE_LIBRARY_FD: u64 = 0x10;
 const ANDROID_DLEXT_USE_LIBRARY_FD_OFFSET: u64 = 0x20;
 
@@ -1190,9 +1420,12 @@ static TARGET_SDK: AtomicU32 = AtomicU32::new(0);
 /// extended options.
 ///
 /// `ANDROID_DLEXT_USE_LIBRARY_FD` is honoured by reopening the file through
-/// `/proc/self/fd/<fd>`; every other option (reserved address, relro, namespace)
-/// is ignored, which is safe because glibc picks its own load address and
-/// PenguDroid has no relro-sharing or namespace isolation.
+/// `/proc/self/fd/<fd>`. Relro and namespace options are ignored because
+/// PenguDroid has no relro-sharing or namespace isolation. A mandatory
+/// `ANDROID_DLEXT_RESERVED_ADDRESS`, however, cannot be ignored: glibc would
+/// load elsewhere, after which ART's `dl_iterate_phdr` reservation lookup
+/// aborts. Returning `NULL` selects ART's upstream `ElfOatFile` fallback, which
+/// maps OAT into the reservation without involving the host dynamic loader.
 #[no_mangle]
 pub unsafe extern "C" fn android_dlopen_ext(
     filename: *const c_char,
@@ -1203,6 +1436,14 @@ pub unsafe extern "C" fn android_dlopen_ext(
     path = resolve_app_library_path(path);
     if !extinfo.is_null() {
         let info = &*extinfo;
+        if info.flags & ANDROID_DLEXT_RESERVED_ADDRESS != 0 {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                eprintln!("[pengudroid:dlopen] mandatory reserved address is unsupported by glibc; failing load so ART uses its internal OAT loader");
+            }
+            return std::ptr::null_mut();
+        }
         if info.flags & ANDROID_DLEXT_USE_LIBRARY_FD != 0 {
             // A non-zero `library_fd_offset` (an APK's embedded `.so`) cannot be
             // expressed as a path; fall back to the plain filename in that case.
@@ -1315,7 +1556,15 @@ pub unsafe extern "C" fn getnameinfo(
     service_len: libc::socklen_t,
     flags: c_int,
 ) -> c_int {
-    netdb::resolve_name(address, address_len, host, host_len, service, service_len, flags)
+    netdb::resolve_name(
+        address,
+        address_len,
+        host,
+        host_len,
+        service,
+        service_len,
+        flags,
+    )
 }
 
 /// `gai_strerror` — Bionic's wording and numbering.
@@ -1344,11 +1593,7 @@ pub unsafe extern "C" fn __b64_ntop(
 
 /// `__b64_pton(src, target, targsize)` — Bionic's base64 decoder.
 #[no_mangle]
-pub unsafe extern "C" fn __b64_pton(
-    src: *const c_char,
-    target: *mut u8,
-    targsize: usize,
-) -> c_int {
+pub unsafe extern "C" fn __b64_pton(src: *const c_char, target: *mut u8, targsize: usize) -> c_int {
     type F = unsafe extern "C" fn(*const c_char, *mut u8, usize) -> c_int;
     match dlsym_next::<F>(b"__b64_pton\0") {
         Some(f) => f(src, target, targsize),
@@ -1380,8 +1625,8 @@ pub unsafe extern "C" fn png_set_longjmp_fn(
         // verified both in its setjmp.h ABI and png_set_longjmp_fn machine
         // code. The actual non-local jump still uses our Bionic longjmp_fn;
         // only libpng's capacity check needs the host size.
-        host_libpng16 = cfg!(any(target_arch = "aarch64", target_arch = "arm"))
-            && path.contains("libpng16.so");
+        host_libpng16 =
+            cfg!(any(target_arch = "aarch64", target_arch = "arm")) && path.contains("libpng16.so");
         if trace {
             eprintln!(
                 "[png] real={real:p} library={} offset={:#x}",
@@ -1391,7 +1636,11 @@ pub unsafe extern "C" fn png_set_longjmp_fn(
         }
     }
     let real_size = if host_libpng16 && size == 256 {
-        if cfg!(target_arch = "arm") { 392 } else { 312 }
+        if cfg!(target_arch = "arm") {
+            392
+        } else {
+            312
+        }
     } else {
         size
     };
@@ -1513,12 +1762,7 @@ pub unsafe extern "C" fn android_init_anonymous_namespace(
 /// `android_dlwarning(obj, f, arg)` — the linker's "this library is not
 /// accessible" callback. Nothing is ever inaccessible here, so do nothing.
 #[no_mangle]
-pub unsafe extern "C" fn android_dlwarning(
-    _obj: *mut c_void,
-    _f: *mut c_void,
-    _arg: *mut c_void,
-) {
-}
+pub unsafe extern "C" fn android_dlwarning(_obj: *mut c_void, _f: *mut c_void, _arg: *mut c_void) {}
 
 /// `android_set_application_target_sdk_version(target)` — remember the target
 /// and report success.
@@ -1594,7 +1838,9 @@ pub unsafe extern "C" fn __loader_android_create_namespace(
 /// `__loader_android_get_exported_namespace` — see
 /// [`android_get_exported_namespace`].
 #[no_mangle]
-pub unsafe extern "C" fn __loader_android_get_exported_namespace(name: *const c_char) -> *mut c_void {
+pub unsafe extern "C" fn __loader_android_get_exported_namespace(
+    name: *const c_char,
+) -> *mut c_void {
     android_get_exported_namespace(name)
 }
 
@@ -1789,7 +2035,11 @@ pub unsafe extern "C" fn __loader_dladdr(addr: *const c_void, info: *mut libc::D
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dl_iterate_phdr(
     callback: Option<
-        unsafe extern "C" fn(info: *mut libc::dl_phdr_info, size: usize, data: *mut c_void) -> c_int,
+        unsafe extern "C" fn(
+            info: *mut libc::dl_phdr_info,
+            size: usize,
+            data: *mut c_void,
+        ) -> c_int,
     >,
     data: *mut c_void,
 ) -> c_int {
@@ -1802,7 +2052,8 @@ pub unsafe extern "C" fn __loader_dl_iterate_phdr(
 
 /// Process-local property store, keyed by name. Seeded on first use by
 /// [`seeded_props`].
-static PROPS: LazyLock<Mutex<BTreeMap<String, String>>> = LazyLock::new(|| Mutex::new(seeded_props()));
+static PROPS: LazyLock<Mutex<BTreeMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(seeded_props()));
 
 /// The property store's initial contents: [`default_props`] overlaid with the
 /// supported sysroot's own `build.prop` version metadata.
@@ -1819,19 +2070,23 @@ fn seeded_props() -> BTreeMap<String, String> {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!("cannot verify Android {ANDROID_RELEASE} / API {ANDROID_API_LEVEL} sysroot identity at {}: {error}", path.display())
     });
-    overlay_version_properties(&mut props, &text).unwrap_or_else(|error| {
-        panic!("invalid sysroot identity at {}: {error}", path.display())
-    });
+    overlay_version_properties(&mut props, &text)
+        .unwrap_or_else(|error| panic!("invalid sysroot identity at {}: {error}", path.display()));
     props
 }
 
 /// Validate the image before changing any properties; defaults must not mask
 /// missing or incompatible SDK/release declarations. Preserve image version
 /// metadata, including the full SDK, but never its hardware/device identity.
-fn overlay_version_properties(props: &mut BTreeMap<String, String>, text: &str) -> Result<(), String> {
+fn overlay_version_properties(
+    props: &mut BTreeMap<String, String>,
+    text: &str,
+) -> Result<(), String> {
     let mut image = BTreeMap::new();
     for line in text.lines().map(str::trim) {
-        if line.starts_with('#') { continue; }
+        if line.starts_with('#') {
+            continue;
+        }
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
             if key.starts_with("ro.build.version.") {
@@ -1863,7 +2118,11 @@ fn overlay_version_properties(props: &mut BTreeMap<String, String>, text: &str) 
         }
     }
 
-    props.extend(image.into_iter().map(|(key, value)| (key.to_string(), value.to_string())));
+    props.extend(
+        image
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
     Ok(())
 }
 
@@ -1884,17 +2143,24 @@ pub fn default_props() -> BTreeMap<String, String> {
     default_props_with_overrides(std::env::vars())
 }
 
-fn default_props_with_overrides(overrides: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+fn default_props_with_overrides(
+    overrides: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
     let mut props = BTreeMap::new();
     let sdk = ANDROID_API_LEVEL.to_string();
     let sdk_full = format!("{ANDROID_API_LEVEL}.0");
-    let fingerprint = format!("google/pixel11/pixel11:{ANDROID_RELEASE}/CP2A.260605.012/eng.pengudroid:user/release-keys");
+    let fingerprint = format!(
+        "google/pixel11/pixel11:{ANDROID_RELEASE}/CP2A.260605.012/eng.pengudroid:user/release-keys"
+    );
     let seed: &[(&str, &str)] = &[
         ("ro.build.version.sdk", &sdk),
         ("ro.build.version.sdk_full", &sdk_full),
         ("ro.build.version.release", ANDROID_RELEASE),
         ("ro.build.version.release_or_codename", ANDROID_RELEASE),
-        ("ro.build.version.release_or_preview_display", ANDROID_RELEASE),
+        (
+            "ro.build.version.release_or_preview_display",
+            ANDROID_RELEASE,
+        ),
         ("ro.build.version.codename", "REL"),
         // `Build.VERSION.ACTIVE_CODENAMES` indexes `ALL_CODENAMES[0]` and
         // `getStringList` returns a *zero-length* array when the property is
@@ -1988,16 +2254,19 @@ fn default_props_with_overrides(overrides: impl IntoIterator<Item = (String, Str
     for (key, value) in overrides {
         if let Some(rest) = key.strip_prefix("PENGUDROID_PROP_") {
             if !rest.is_empty() {
-                apply_property_override(&mut props, rest, &value).unwrap_or_else(|error| {
-                    panic!("invalid environment override {key}: {error}")
-                });
+                apply_property_override(&mut props, rest, &value)
+                    .unwrap_or_else(|error| panic!("invalid environment override {key}: {error}"));
             }
         }
     }
     props
 }
 
-fn apply_property_override(props: &mut BTreeMap<String, String>, name: &str, value: &str) -> Result<(), String> {
+fn apply_property_override(
+    props: &mut BTreeMap<String, String>,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
     validate_platform_property_override(name, value, props.get(name).map(String::as_str))?;
     props.insert(name.to_string(), value.to_string());
     Ok(())
@@ -2006,7 +2275,9 @@ fn apply_property_override(props: &mut BTreeMap<String, String>, name: &str, val
 /// Lock the property store, recovering from a poisoned mutex (a panic in
 /// another thread must not wedge the shim).
 fn props_lock() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
-    PROPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    PROPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Safe accessor: look up a property, returning `None` if unset.
@@ -2048,7 +2319,9 @@ fn set_prop_from_c(name: &str, value: &str) -> c_int {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("[pengudroid:props] {error}");
-            unsafe { *libc::__errno_location() = libc::EPERM; }
+            unsafe {
+                *libc::__errno_location() = libc::EPERM;
+            }
             -1
         }
     }
@@ -2094,10 +2367,7 @@ pub unsafe extern "C" fn __system_property_get(name: *const c_char, value: *mut 
 /// Returns `0` on an accepted write or `-1` for a null `name`. Attempts to
 /// change platform identity return `-1` with `errno = EPERM` and a diagnostic.
 #[no_mangle]
-pub unsafe extern "C" fn __system_property_set(
-    name: *const c_char,
-    value: *const c_char,
-) -> c_int {
+pub unsafe extern "C" fn __system_property_set(name: *const c_char, value: *const c_char) -> c_int {
     if name.is_null() {
         return -1;
     }
@@ -2175,12 +2445,18 @@ pub unsafe extern "C" fn __system_property_find(name: *const c_char) -> *const c
     let override_name = format!("ro.appcompat_override.{name}");
     let effective = if appcompat_properties_enabled() && props_lock().contains_key(&override_name) {
         override_name.as_str()
-    } else { name.as_ref() };
+    } else {
+        name.as_ref()
+    };
     let found = fake_prop_for(effective);
     if std::env::var_os("PENGUDROID_TRACE_PROPS").is_some() {
         eprintln!(
             "[props] find({name}) -> {}\n",
-            if found.is_null() { "NULL".to_string() } else { format!("{found:p}") }
+            if found.is_null() {
+                "NULL".to_string()
+            } else {
+                format!("{found:p}")
+            }
         );
     }
     found
@@ -2328,11 +2604,19 @@ pub unsafe extern "C" fn __system_property_read(
     };
     if !name.is_null() {
         let n = prop.name.as_bytes_with_nul();
-        std::ptr::copy_nonoverlapping(n.as_ptr() as *const c_char, name, n.len().min(PROP_NAME_MAX));
+        std::ptr::copy_nonoverlapping(
+            n.as_ptr() as *const c_char,
+            name,
+            n.len().min(PROP_NAME_MAX),
+        );
     }
     if !value.is_null() {
         let v = prop.value.as_bytes_with_nul();
-        std::ptr::copy_nonoverlapping(v.as_ptr() as *const c_char, value, v.len().min(PROP_VALUE_MAX));
+        std::ptr::copy_nonoverlapping(
+            v.as_ptr() as *const c_char,
+            value,
+            v.len().min(PROP_VALUE_MAX),
+        );
     }
     prop.value.as_bytes().len() as c_int
 }
@@ -2618,7 +2902,9 @@ pub unsafe extern "C" fn pthread_getspecific(key: c_int) -> *mut c_void {
     };
     let result = real(key);
     if std::env::var_os("PENGUDROID_TRACE_TLS").is_some() {
-        eprintln!("[tls] get key={key} -> {result:p}");
+        eprintln!("[tls] get key={key} tid={} -> {result:p}", unsafe {
+            libc::gettid()
+        });
     }
     result
 }
@@ -2632,7 +2918,9 @@ pub unsafe extern "C" fn pthread_setspecific(key: c_int, value: *mut c_void) -> 
         return libc::ENOSYS;
     };
     if std::env::var_os("PENGUDROID_TRACE_TLS").is_some() {
-        eprintln!("[tls] set key={key} value={value:p}");
+        eprintln!("[tls] set key={key} tid={} value={value:p}", unsafe {
+            libc::gettid()
+        });
     }
     real(key, value)
 }
@@ -2796,11 +3084,7 @@ pub unsafe extern "C" fn __memrchr_chk(
 
 /// Bionic's bounded `FD_SET`/`FD_CLR`/`FD_ISSET` variants.
 #[no_mangle]
-pub unsafe extern "C" fn __FD_SET_chk(
-    fd: c_int,
-    set: *mut libc::fd_set,
-    set_size: usize,
-) -> c_int {
+pub unsafe extern "C" fn __FD_SET_chk(fd: c_int, set: *mut libc::fd_set, set_size: usize) -> c_int {
     if fd < 0 || (fd as usize) >= set_size.saturating_mul(8) {
         libc::abort();
     }
@@ -2809,11 +3093,7 @@ pub unsafe extern "C" fn __FD_SET_chk(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn __FD_CLR_chk(
-    fd: c_int,
-    set: *mut libc::fd_set,
-    set_size: usize,
-) -> c_int {
+pub unsafe extern "C" fn __FD_CLR_chk(fd: c_int, set: *mut libc::fd_set, set_size: usize) -> c_int {
     if fd < 0 || (fd as usize) >= set_size.saturating_mul(8) {
         libc::abort();
     }
@@ -3189,6 +3469,81 @@ pub unsafe extern "C" fn getprogname() -> *const c_char {
 #[no_mangle]
 pub unsafe extern "C" fn setprogname(_name: *const c_char) {}
 
+/// `arc4random_buf(buf, n)` — Bionic's never-failing random bytes.
+///
+/// glibc only gained `arc4random_buf` in 2.36; `libartbase` and every
+/// `libexpat` built against Bionic import it, so on older hosts (Ubuntu 22.04
+/// is 2.35) the whole ART closure failed to load for want of this one symbol.
+/// Bionic aborts rather than return predictable bytes, and so does this.
+#[no_mangle]
+pub unsafe extern "C" fn arc4random_buf(buf: *mut c_void, n: usize) {
+    let mut filled = 0usize;
+    while filled < n {
+        let got = libc::getrandom((buf as *mut u8).add(filled).cast(), n - filled, 0);
+        if got > 0 {
+            filled += got as usize;
+        } else if *libc::__errno_location() != libc::EINTR {
+            std::process::abort();
+        }
+    }
+}
+
+/// `arc4random()` — 32 bits from [`arc4random_buf`].
+#[no_mangle]
+pub unsafe extern "C" fn arc4random() -> u32 {
+    let mut value = 0u32;
+    arc4random_buf((&mut value as *mut u32).cast(), std::mem::size_of::<u32>());
+    value
+}
+
+/// `pidfd_open(pid, flags)` — the Linux 5.3 syscall behind Bionic's wrapper.
+///
+/// glibc only gained it in 2.36; `libart` and `libandroid_runtime` call it
+/// directly. `syscall(2)` reports failure as `-1` with `errno` set, which is
+/// the contract callers expect.
+#[no_mangle]
+pub unsafe extern "C" fn pidfd_open(pid: libc::pid_t, flags: libc::c_uint) -> libc::c_int {
+    libc::syscall(libc::SYS_pidfd_open, pid, flags) as libc::c_int
+}
+
+#[cfg(test)]
+mod bionic_random_and_pidfd_tests {
+    use super::*;
+
+    #[test]
+    fn mandatory_dlext_reservation_fails_instead_of_loading_elsewhere() {
+        let name = CString::new("libc.so.6").unwrap();
+        let mut info: AndroidDlextinfo = unsafe { std::mem::zeroed() };
+        info.flags = ANDROID_DLEXT_RESERVED_ADDRESS;
+        info.reserved_addr = 0x1000 as *mut c_void;
+        info.reserved_size = 4096;
+        let handle = unsafe { android_dlopen_ext(name.as_ptr(), libc::RTLD_NOW, &info) };
+        assert!(handle.is_null());
+    }
+
+    #[test]
+    fn arc4random_buf_fills_the_buffer_differently_each_time() {
+        let (mut first, mut second) = ([0u8; 64], [0u8; 64]);
+        unsafe {
+            arc4random_buf(first.as_mut_ptr().cast(), first.len());
+            arc4random_buf(second.as_mut_ptr().cast(), second.len());
+            arc4random_buf((first.as_mut_ptr() as *mut u8).add(60).cast(), 0);
+        }
+        assert!(first.iter().any(|&byte| byte != 0));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn pidfd_open_opens_the_process_and_reports_a_missing_pid() {
+        unsafe {
+            assert!(pidfd_open(std::process::id() as libc::pid_t, 0) >= 0);
+            *libc::__errno_location() = 0;
+            assert_eq!(pidfd_open(libc::c_int::MAX, 0), -1);
+            assert_eq!(*libc::__errno_location(), libc::ESRCH);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ctype table
 // ---------------------------------------------------------------------------
@@ -3370,7 +3725,10 @@ pub unsafe extern "C" fn create_android_logger(_tag: u32) -> *mut c_void {
 /// Parsing is unsupported, so `NULL` is returned, which the API defines as
 /// failure.
 #[no_mangle]
-pub unsafe extern "C" fn create_android_log_parser(_msg: *const c_char, _len: usize) -> *mut c_void {
+pub unsafe extern "C" fn create_android_log_parser(
+    _msg: *const c_char,
+    _len: usize,
+) -> *mut c_void {
     std::ptr::null_mut()
 }
 
@@ -3824,7 +4182,10 @@ pub unsafe extern "C" fn __loader_cfi_fail(
 /// glibc has no equivalent region, so an empty window is reported; callers use
 /// this only to decide whether a pointer lies in static TLS.
 #[no_mangle]
-pub unsafe extern "C" fn __libc_get_static_tls_bounds(start: *mut *mut c_void, end: *mut *mut c_void) {
+pub unsafe extern "C" fn __libc_get_static_tls_bounds(
+    start: *mut *mut c_void,
+    end: *mut *mut c_void,
+) {
     if !start.is_null() {
         *start = std::ptr::null_mut();
     }
@@ -3868,8 +4229,11 @@ pub unsafe extern "C" fn __cxa_demangle(
 #[no_mangle]
 pub unsafe extern "C" fn android_set_16kb_appcompat_mode(enabled: bool) {
     if enabled && libc::sysconf(libc::_SC_PAGESIZE) > 4096 {
-        let _ = log_to_stderr(ANDROID_LOG_FATAL, "linker",
-            "16 KiB host app-compat mapping is not implemented");
+        let _ = log_to_stderr(
+            ANDROID_LOG_FATAL,
+            "linker",
+            "16 KiB host app-compat mapping is not implemented",
+        );
         libc::abort();
     }
 }
@@ -3902,11 +4266,18 @@ pub unsafe extern "C" fn android_reset_stack_guards() {
         let mut value = 0usize;
         let mut received = 0usize;
         while received < std::mem::size_of::<usize>() {
-            let rc = libc::syscall(libc::SYS_getrandom,
+            let rc = libc::syscall(
+                libc::SYS_getrandom,
                 (&mut value as *mut usize).cast::<u8>().add(received),
-                std::mem::size_of::<usize>() - received, 0) as isize;
-            if rc < 0 && *libc::__errno_location() == libc::EINTR { continue; }
-            if rc <= 0 { libc::abort(); }
+                std::mem::size_of::<usize>() - received,
+                0,
+            ) as isize;
+            if rc < 0 && *libc::__errno_location() == libc::EINTR {
+                continue;
+            }
+            if rc <= 0 {
+                libc::abort();
+            }
             received += rc as usize;
         }
         __stack_chk_guard.store(value, Ordering::Relaxed);
@@ -4037,7 +4408,11 @@ pub unsafe extern "C" fn _ZN7android14AndroidRuntime8setArgv0EPKcb(
             let bytes = CStr::from_ptr(proc_name).to_bytes();
             // Bionic keeps the *last* 15 bytes when the name is longer; the
             // kernel allows 15 bytes plus NUL.
-            let tail = if bytes.len() > 15 { &bytes[bytes.len() - 15..] } else { bytes };
+            let tail = if bytes.len() > 15 {
+                &bytes[bytes.len() - 15..]
+            } else {
+                bytes
+            };
             if let Ok(name) = std::ffi::CString::new(tail) {
                 libc::pthread_setname_np(libc::pthread_self(), name.as_ptr());
             }
@@ -4180,9 +4555,8 @@ fn sigaction_to_glibc(a: &BionicSigAction) -> libc::sigaction {
     out.sa_sigaction = a.sa_handler;
     out.sa_mask = sigset_to_glibc(a.sa_mask);
     out.sa_flags = a.sa_flags;
-    out.sa_restorer = unsafe {
-        std::mem::transmute::<usize, Option<extern "C" fn()>>(a.sa_restorer)
-    };
+    out.sa_restorer =
+        unsafe { std::mem::transmute::<usize, Option<extern "C" fn()>>(a.sa_restorer) };
     out
 }
 
@@ -4200,11 +4574,8 @@ fn sigaction_from_glibc(g: &libc::sigaction) -> BionicSigAction {
     }
 }
 
-type RealSigaction = unsafe extern "C" fn(
-    c_int,
-    *const libc::sigaction,
-    *mut libc::sigaction,
-) -> c_int;
+type RealSigaction =
+    unsafe extern "C" fn(c_int, *const libc::sigaction, *mut libc::sigaction) -> c_int;
 type RealSigprocmask =
     unsafe extern "C" fn(c_int, *const libc::sigset_t, *mut libc::sigset_t) -> c_int;
 type RealSigpending = unsafe extern "C" fn(*mut libc::sigset_t) -> c_int;
@@ -4266,7 +4637,8 @@ pub unsafe extern "C" fn __pengudroid_install_bridge_handler(
     };
     BRIDGE_REAL_SIGACTION.store(real as usize, Ordering::Release);
     if BRIDGE_PREVIOUS[slot].load(Ordering::Acquire) == 0 {
-        let handler: unsafe extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) = bridge_chain_handler;
+        let handler: unsafe extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) =
+            bridge_chain_handler;
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = handler as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
@@ -4275,7 +4647,10 @@ pub unsafe extern "C" fn __pengudroid_install_bridge_handler(
         if real(signum, &action, &mut previous) != 0 {
             return -1;
         }
-        BRIDGE_PREVIOUS[slot].store(Box::into_raw(Box::new(previous)) as usize, Ordering::Release);
+        BRIDGE_PREVIOUS[slot].store(
+            Box::into_raw(Box::new(previous)) as usize,
+            Ordering::Release,
+        );
     }
     BRIDGE_CALLBACKS[slot].store(callback as usize, Ordering::Release);
     0
@@ -4412,7 +4787,11 @@ pub unsafe extern "C" fn sigaction(
     let rc = real(
         signum,
         gact.as_ref().map_or(std::ptr::null(), |a| a as *const _),
-        if oldact.is_null() { std::ptr::null_mut() } else { &mut gold },
+        if oldact.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut gold
+        },
     );
     if rc == 0 && !oldact.is_null() {
         *oldact = sigaction_from_glibc(&gold);
@@ -4459,7 +4838,11 @@ pub unsafe extern "C" fn sigprocmask(
     let rc = real(
         how,
         gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
-        if oldset.is_null() { std::ptr::null_mut() } else { &mut gold },
+        if oldset.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut gold
+        },
     );
     if rc == 0 && !oldset.is_null() {
         *oldset = sigset_from_glibc(&gold);
@@ -4486,7 +4869,11 @@ pub unsafe extern "C" fn pthread_sigmask(
     let rc = real(
         how,
         gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
-        if oldset.is_null() { std::ptr::null_mut() } else { &mut gold },
+        if oldset.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut gold
+        },
     );
     if rc == 0 && !oldset.is_null() {
         *oldset = sigset_from_glibc(&gold);
@@ -4533,17 +4920,25 @@ pub unsafe extern "C" fn sigwait(set: *const BionicSigset, sig: *mut c_int) -> c
     } else {
         Some(sigset_to_glibc(*set))
     };
-    real(gset.as_ref().map_or(std::ptr::null(), |s| s as *const _), sig)
+    real(
+        gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
+        sig,
+    )
 }
 
 /// LP64 Bionic and glibc use the Linux siginfo and timespec layouts here;
 /// signal masks still require widening from 8 to 128 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sigtimedwait(
-    set: *const BionicSigset, info: *mut libc::siginfo_t, timeout: *const libc::timespec,
+    set: *const BionicSigset,
+    info: *mut libc::siginfo_t,
+    timeout: *const libc::timespec,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(*const libc::sigset_t, *mut libc::siginfo_t,
-        *const libc::timespec) -> c_int;
+    type Real = unsafe extern "C" fn(
+        *const libc::sigset_t,
+        *mut libc::siginfo_t,
+        *const libc::timespec,
+    ) -> c_int;
     let Some(real) = dlsym_next::<Real>(b"sigtimedwait\0") else {
         *libc::__errno_location() = libc::ENOSYS;
         return -1;
@@ -4553,19 +4948,27 @@ pub unsafe extern "C" fn sigtimedwait(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sigwaitinfo(set: *const BionicSigset, info: *mut libc::siginfo_t) -> c_int {
+pub unsafe extern "C" fn sigwaitinfo(
+    set: *const BionicSigset,
+    info: *mut libc::siginfo_t,
+) -> c_int {
     sigtimedwait(set, info, std::ptr::null())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigtimedwait64(
-    set: *const BionicSigset, info: *mut libc::siginfo_t, timeout: *const libc::timespec,
+    set: *const BionicSigset,
+    info: *mut libc::siginfo_t,
+    timeout: *const libc::timespec,
 ) -> c_int {
     sigtimedwait(set, info, timeout)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sigwaitinfo64(set: *const BionicSigset, info: *mut libc::siginfo_t) -> c_int {
+pub unsafe extern "C" fn sigwaitinfo64(
+    set: *const BionicSigset,
+    info: *mut libc::siginfo_t,
+) -> c_int {
     sigwaitinfo(set, info)
 }
 
@@ -4608,35 +5011,45 @@ pub unsafe extern "C" fn ppoll(
 /// `sigemptyset64(set)` — Bionic's always-64-bit signal-set variant.
 #[no_mangle]
 pub unsafe extern "C" fn sigemptyset64(set: *mut BionicSigset64) -> c_int {
-    if set.is_null() { return -1; }
+    if set.is_null() {
+        return -1;
+    }
     *set = 0;
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigfillset64(set: *mut BionicSigset64) -> c_int {
-    if set.is_null() { return -1; }
+    if set.is_null() {
+        return -1;
+    }
     *set = u64::MAX;
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigaddset64(set: *mut BionicSigset64, signum: c_int) -> c_int {
-    if set.is_null() || !(1..=64).contains(&signum) { return -1; }
+    if set.is_null() || !(1..=64).contains(&signum) {
+        return -1;
+    }
     *set |= 1u64 << (signum - 1);
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigdelset64(set: *mut BionicSigset64, signum: c_int) -> c_int {
-    if set.is_null() || !(1..=64).contains(&signum) { return -1; }
+    if set.is_null() || !(1..=64).contains(&signum) {
+        return -1;
+    }
     *set &= !(1u64 << (signum - 1));
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigismember64(set: *const BionicSigset64, signum: c_int) -> c_int {
-    if set.is_null() || !(1..=64).contains(&signum) { return -1; }
+    if set.is_null() || !(1..=64).contains(&signum) {
+        return -1;
+    }
     ((*set >> (signum - 1)) & 1) as c_int
 }
 
@@ -4646,12 +5059,27 @@ pub unsafe extern "C" fn sigprocmask64(
     set: *const BionicSigset64,
     oldset: *mut BionicSigset64,
 ) -> c_int {
-    let Some(real) = dlsym_next::<RealSigprocmask>(b"sigprocmask\0") else { return -1; };
-    let gset = if set.is_null() { None } else { Some(sigset64_to_glibc(*set)) };
+    let Some(real) = dlsym_next::<RealSigprocmask>(b"sigprocmask\0") else {
+        return -1;
+    };
+    let gset = if set.is_null() {
+        None
+    } else {
+        Some(sigset64_to_glibc(*set))
+    };
     let mut gold: libc::sigset_t = std::mem::zeroed();
-    let rc = real(how, gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
-        if oldset.is_null() { std::ptr::null_mut() } else { &mut gold });
-    if rc == 0 && !oldset.is_null() { *oldset = sigset64_from_glibc(&gold); }
+    let rc = real(
+        how,
+        gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
+        if oldset.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut gold
+        },
+    );
+    if rc == 0 && !oldset.is_null() {
+        *oldset = sigset64_from_glibc(&gold);
+    }
     rc
 }
 
@@ -4661,36 +5089,70 @@ pub unsafe extern "C" fn pthread_sigmask64(
     set: *const BionicSigset64,
     oldset: *mut BionicSigset64,
 ) -> c_int {
-    let Some(real) = dlsym_next::<RealSigprocmask>(b"pthread_sigmask\0") else { return -1; };
-    let gset = if set.is_null() { None } else { Some(sigset64_to_glibc(*set)) };
+    let Some(real) = dlsym_next::<RealSigprocmask>(b"pthread_sigmask\0") else {
+        return -1;
+    };
+    let gset = if set.is_null() {
+        None
+    } else {
+        Some(sigset64_to_glibc(*set))
+    };
     let mut gold: libc::sigset_t = std::mem::zeroed();
-    let rc = real(how, gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
-        if oldset.is_null() { std::ptr::null_mut() } else { &mut gold });
-    if rc == 0 && !oldset.is_null() { *oldset = sigset64_from_glibc(&gold); }
+    let rc = real(
+        how,
+        gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
+        if oldset.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut gold
+        },
+    );
+    if rc == 0 && !oldset.is_null() {
+        *oldset = sigset64_from_glibc(&gold);
+    }
     rc
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigpending64(set: *mut BionicSigset64) -> c_int {
-    let Some(real) = dlsym_next::<RealSigpending>(b"sigpending\0") else { return -1; };
+    let Some(real) = dlsym_next::<RealSigpending>(b"sigpending\0") else {
+        return -1;
+    };
     let mut gold: libc::sigset_t = std::mem::zeroed();
     let rc = real(&mut gold);
-    if rc == 0 && !set.is_null() { *set = sigset64_from_glibc(&gold); }
+    if rc == 0 && !set.is_null() {
+        *set = sigset64_from_glibc(&gold);
+    }
     rc
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigsuspend64(set: *const BionicSigset64) -> c_int {
-    let Some(real) = dlsym_next::<RealSigsuspend>(b"sigsuspend\0") else { return -1; };
-    let gset = if set.is_null() { None } else { Some(sigset64_to_glibc(*set)) };
+    let Some(real) = dlsym_next::<RealSigsuspend>(b"sigsuspend\0") else {
+        return -1;
+    };
+    let gset = if set.is_null() {
+        None
+    } else {
+        Some(sigset64_to_glibc(*set))
+    };
     real(gset.as_ref().map_or(std::ptr::null(), |s| s as *const _))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sigwait64(set: *const BionicSigset64, sig: *mut c_int) -> c_int {
-    let Some(real) = dlsym_next::<RealSigwait>(b"sigwait\0") else { return -1; };
-    let gset = if set.is_null() { None } else { Some(sigset64_to_glibc(*set)) };
-    real(gset.as_ref().map_or(std::ptr::null(), |s| s as *const _), sig)
+    let Some(real) = dlsym_next::<RealSigwait>(b"sigwait\0") else {
+        return -1;
+    };
+    let gset = if set.is_null() {
+        None
+    } else {
+        Some(sigset64_to_glibc(*set))
+    };
+    real(
+        gset.as_ref().map_or(std::ptr::null(), |s| s as *const _),
+        sig,
+    )
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -4710,7 +5172,9 @@ pub unsafe extern "C" fn sigaction64(
     act: *const BionicSigAction64,
     oldact: *mut BionicSigAction64,
 ) -> c_int {
-    let Some(real) = dlsym_next::<RealSigaction>(b"sigaction\0") else { return -1; };
+    let Some(real) = dlsym_next::<RealSigaction>(b"sigaction\0") else {
+        return -1;
+    };
     let gact = if act.is_null() {
         None
     } else {
@@ -4723,8 +5187,15 @@ pub unsafe extern "C" fn sigaction64(
         Some(out)
     };
     let mut gold: libc::sigaction = std::mem::zeroed();
-    let rc = real(signum, gact.as_ref().map_or(std::ptr::null(), |a| a as *const _),
-        if oldact.is_null() { std::ptr::null_mut() } else { &mut gold });
+    let rc = real(
+        signum,
+        gact.as_ref().map_or(std::ptr::null(), |a| a as *const _),
+        if oldact.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut gold
+        },
+    );
     if rc == 0 && !oldact.is_null() {
         *oldact = BionicSigAction64 {
             sa_handler: gold.sa_sigaction,
@@ -4750,8 +5221,15 @@ pub unsafe extern "C" fn sigaction64(
 /// be given (the common case: a thread asking about itself).
 #[no_mangle]
 pub unsafe extern "C" fn pthread_gettid_np(thread: libc::pthread_t) -> libc::pid_t {
-    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", target_pointer_width = "64"))]
-    if let Some(tid) = bridge_tls::guest_record_tid(thread as usize) { return tid; }
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    if let Some(tid) = bridge_tls::guest_record_tid(thread as usize) {
+        return tid;
+    }
     type Gettid = unsafe extern "C" fn(libc::pthread_t) -> libc::pid_t;
     static NEXT: OnceLock<Option<Gettid>> = OnceLock::new();
     match NEXT.get_or_init(|| dlsym_next(b"pthread_gettid_np\0")) {
@@ -4760,14 +5238,24 @@ pub unsafe extern "C" fn pthread_gettid_np(thread: libc::pthread_t) -> libc::pid
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", target_pointer_width = "64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 fn host_pthread_handle(handle: libc::pthread_t) -> libc::pthread_t {
     bridge_tls::host_handle(handle as usize) as libc::pthread_t
 }
 
 // Native AArch64 guests use real host pthread handles. Digitalis' synthetic
 // Bionic TLS records are an x86_64-host-only mechanism.
-#[cfg(not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", target_pointer_width = "64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+)))]
 fn host_pthread_handle(handle: libc::pthread_t) -> libc::pthread_t {
     handle
 }
@@ -4872,17 +5360,28 @@ pub unsafe extern "C" fn pthread_getattr_np(
     // Bionic's ILP32 attribute is 24 bytes and LP64 is 56; neither is a safe
     // destination for glibc's architecture-specific pthread_attr_t.
     type GetDetach = unsafe extern "C" fn(*const libc::pthread_attr_t, *mut c_int) -> c_int;
-    let Some(get_detach) = (unsafe { dlsym_next::<GetDetach>(b"pthread_attr_getdetachstate\0") }) else {
+    let Some(get_detach) = (unsafe { dlsym_next::<GetDetach>(b"pthread_attr_getdetachstate\0") })
+    else {
         return libc::ENOSYS;
     };
-    type GetStack = unsafe extern "C" fn(*const libc::pthread_attr_t, *mut *mut c_void, *mut usize) -> c_int;
+    type GetStack =
+        unsafe extern "C" fn(*const libc::pthread_attr_t, *mut *mut c_void, *mut usize) -> c_int;
     type GetSize = unsafe extern "C" fn(*const libc::pthread_attr_t, *mut usize) -> c_int;
     type GetPolicy = unsafe extern "C" fn(*const libc::pthread_attr_t, *mut c_int) -> c_int;
-    type GetParam = unsafe extern "C" fn(*const libc::pthread_attr_t, *mut libc::sched_param) -> c_int;
-    let Some(get_stack) = dlsym_next::<GetStack>(b"pthread_attr_getstack\0") else { return libc::ENOSYS; };
-    let Some(get_guard) = dlsym_next::<GetSize>(b"pthread_attr_getguardsize\0") else { return libc::ENOSYS; };
-    let Some(get_policy) = dlsym_next::<GetPolicy>(b"pthread_attr_getschedpolicy\0") else { return libc::ENOSYS; };
-    let Some(get_param) = dlsym_next::<GetParam>(b"pthread_attr_getschedparam\0") else { return libc::ENOSYS; };
+    type GetParam =
+        unsafe extern "C" fn(*const libc::pthread_attr_t, *mut libc::sched_param) -> c_int;
+    let Some(get_stack) = dlsym_next::<GetStack>(b"pthread_attr_getstack\0") else {
+        return libc::ENOSYS;
+    };
+    let Some(get_guard) = dlsym_next::<GetSize>(b"pthread_attr_getguardsize\0") else {
+        return libc::ENOSYS;
+    };
+    let Some(get_policy) = dlsym_next::<GetPolicy>(b"pthread_attr_getschedpolicy\0") else {
+        return libc::ENOSYS;
+    };
+    let Some(get_param) = dlsym_next::<GetParam>(b"pthread_attr_getschedparam\0") else {
+        return libc::ENOSYS;
+    };
     let mut detached = 0;
     let mut stack = std::ptr::null_mut();
     let mut stack_size = 0usize;
@@ -4895,7 +5394,9 @@ pub unsafe extern "C" fn pthread_getattr_np(
         || get_policy(&host, &mut policy) != 0
         || get_param(&host, &mut sched) != 0
     {
-        if let Some(destroy) = dlsym_next::<unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int>(b"pthread_attr_destroy\0") {
+        if let Some(destroy) = dlsym_next::<unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int>(
+            b"pthread_attr_destroy\0",
+        ) {
             destroy(&mut host);
         }
         return libc::EINVAL;
@@ -4910,7 +5411,9 @@ pub unsafe extern "C" fn pthread_getattr_np(
     out.guard_size = guard_size.min(4096);
     out.sched_policy = policy;
     out.sched_priority = sched.sched_priority;
-    if let Some(destroy) = dlsym_next::<unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int>(b"pthread_attr_destroy\0") {
+    if let Some(destroy) = dlsym_next::<unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int>(
+        b"pthread_attr_destroy\0",
+    ) {
         destroy(&mut host);
     }
     if std::env::var_os("PENGUDROID_TRACE_PTHREAD_ATTR").is_some() {
@@ -4922,10 +5425,7 @@ pub unsafe extern "C" fn pthread_getattr_np(
 
 #[cfg(target_arch = "arm")]
 #[no_mangle]
-pub unsafe extern "C" fn dl_unwind_find_exidx(
-    pc: *mut c_void,
-    count: *mut c_int,
-) -> *mut c_void {
+pub unsafe extern "C" fn dl_unwind_find_exidx(pc: *mut c_void, count: *mut c_int) -> *mut c_void {
     type Real = unsafe extern "C" fn(*mut c_void, *mut c_int) -> *mut c_void;
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
     match NEXT.get_or_init(|| dlsym_next(b"__gnu_Unwind_Find_exidx\0")) {
@@ -4968,7 +5468,9 @@ pub unsafe extern "C" fn pthread_attr_setstacksize(
     attr: *mut BionicPthreadAttr,
     stack_size: usize,
 ) -> c_int {
-    if stack_size < 16 * 1024 { return libc::EINVAL; }
+    if stack_size < 16 * 1024 {
+        return libc::EINVAL;
+    }
     (*attr).stack_size = stack_size;
     0
 }
@@ -5114,17 +5616,14 @@ pub unsafe extern "C" fn pthread_attr_setscope(
     scope: c_int,
 ) -> c_int {
     match scope {
-        0 => 0, // PTHREAD_SCOPE_SYSTEM
+        0 => 0,             // PTHREAD_SCOPE_SYSTEM
         1 => libc::ENOTSUP, // PTHREAD_SCOPE_PROCESS
         _ => libc::EINVAL,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pthread_setname_np(
-    thread: libc::pthread_t,
-    name: *const c_char,
-) -> c_int {
+pub unsafe extern "C" fn pthread_setname_np(thread: libc::pthread_t, name: *const c_char) -> c_int {
     type Next = unsafe extern "C" fn(libc::pthread_t, *const c_char) -> c_int;
     static NEXT: OnceLock<Option<Next>> = OnceLock::new();
     let Some(next) = *NEXT.get_or_init(|| dlsym_next(b"pthread_setname_np\0")) else {
@@ -5154,13 +5653,29 @@ pub extern "C" fn pthread_equal(a: libc::pthread_t, b: libc::pthread_t) -> c_int
 }
 
 /// Bionic's `__assert`/`__assert2`: report and abort (glibc's are different).
-unsafe fn bionic_assert(file: *const c_char, line: c_int, func: *const c_char, msg: *const c_char) -> ! {
-    let file = if file.is_null() { String::from("<unknown>") } else { cstr_lossy(file) };
-    let msg = if msg.is_null() { String::new() } else { cstr_lossy(msg) };
+unsafe fn bionic_assert(
+    file: *const c_char,
+    line: c_int,
+    func: *const c_char,
+    msg: *const c_char,
+) -> ! {
+    let file = if file.is_null() {
+        String::from("<unknown>")
+    } else {
+        cstr_lossy(file)
+    };
+    let msg = if msg.is_null() {
+        String::new()
+    } else {
+        cstr_lossy(msg)
+    };
     if func.is_null() {
         eprintln!("assertion failed: {msg} at {file}:{line}");
     } else {
-        eprintln!("assertion failed: {msg} at {}(), {file}:{line}", cstr_lossy(func));
+        eprintln!(
+            "assertion failed: {msg} at {}(), {file}:{line}",
+            cstr_lossy(func)
+        );
     }
     libc::abort();
 }
@@ -5239,8 +5754,89 @@ pub unsafe extern "C" fn AddSpecialSignalHandlerFn(_signal: c_int, _action: *con
 /// `RemoveSpecialSignalHandlerFn(signal, action)` — see
 /// [`AddSpecialSignalHandlerFn`].
 #[no_mangle]
-pub unsafe extern "C" fn RemoveSpecialSignalHandlerFn(_signal: c_int, _action: *const c_void) -> bool {
+pub unsafe extern "C" fn RemoveSpecialSignalHandlerFn(
+    _signal: c_int,
+    _action: *const c_void,
+) -> bool {
     true
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
+    debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+    let handle = libc::dlopen(
+        b"libnativedisplay.so\0".as_ptr() as *const c_char,
+        libc::RTLD_NOW | libc::RTLD_NOLOAD,
+    );
+    if handle.is_null() { return None; }
+    let p = libc::dlsym(handle, name.as_ptr() as *const c_char);
+    if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn trace_surface_texture(stage: &str, operation: &str, call: u32, started: std::time::Instant) {
+    if std::env::var_os("PENGUDROID_TRACE_SURFACE_TEXTURE").is_none() { return; }
+    let elapsed = started.elapsed();
+    if call < 64 || elapsed >= std::time::Duration::from_millis(50) {
+        eprintln!(
+            "[surface-texture] {operation} {stage} call={call} tid={} ms={}",
+            unsafe { libc::gettid() },
+            elapsed.as_millis(),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android39ASurfaceTexture_routeFromSurfaceTextureEP7_JNIEnvP8_jobject(
+    env: *mut c_void,
+    surface: *mut c_void,
+) -> *mut c_void {
+    type Real = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    trace_surface_texture("enter", "routeFrom", call, started);
+    let Some(real) = surface_texture_real::<Real>(b"ASurfaceTexture_fromSurfaceTexture\0") else {
+        return std::ptr::null_mut();
+    };
+    let result = real(env, surface);
+    trace_surface_texture("exit", "routeFrom", call, started);
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android28ASurfaceTexture_routeReleaseEP15ASurfaceTexture(
+    surface: *mut c_void,
+) {
+    type Real = unsafe extern "C" fn(*mut c_void);
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    trace_surface_texture("enter", "release", call, started);
+    if let Some(real) = surface_texture_real::<Real>(b"ASurfaceTexture_release\0") {
+        real(surface);
+    }
+    trace_surface_texture("exit", "release", call, started);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android39ASurfaceTexture_getCurrentTextureTargetEP15ASurfaceTexture(
+    surface: *mut c_void,
+) -> c_int {
+    type Real = unsafe extern "C" fn(*mut c_void) -> c_int;
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    trace_surface_texture("enter", "getTarget", call, started);
+    let Some(real) = surface_texture_real::<Real>(b"_ZN7android39ASurfaceTexture_getCurrentTextureTargetEP15ASurfaceTexture\0") else {
+        return 0;
+    };
+    let result = real(surface);
+    trace_surface_texture("exit", "getTarget", call, started);
+    result
 }
 
 unsafe fn dlsym_next<T: Copy>(name: &[u8]) -> Option<T> {
@@ -5587,13 +6183,17 @@ static PENGUDROID_CTOR: extern "C" fn() = pengudroid_init;
 
 extern "C" fn pengudroid_init() {
     if std::env::var_os("PENGUDROID_TRACE_EARLY_NATIVE").is_some() {
-        unsafe { __pengudroid_dump_native_thread(0); }
+        unsafe {
+            __pengudroid_dump_native_thread(0);
+        }
     }
     if std::env::var_os("PENGUDROID_DEBUG_EARLY_FAULTS").is_some() {
         __pengudroid_install_crash_handler();
     }
     #[cfg(target_arch = "x86_64")]
-    unsafe { __stack_chk_guard.store(host_stack_guard(), Ordering::Relaxed); }
+    unsafe {
+        __stack_chk_guard.store(host_stack_guard(), Ordering::Relaxed);
+    }
     // Android's libc++ (and ART) import the Itanium unwinder (`_Unwind_*`),
     // which lives in libgcc_s on glibc. The host binary may not link it, so load
     // it globally here; otherwise a Bionic C++ library fails with
@@ -5700,9 +6300,8 @@ struct SLAndroidSimpleBufferQueueState {
 // Vtables
 // ---------------------------------------------------------------------------
 
-type SlObjectCallback = Option<
-    unsafe extern "C" fn(*mut c_void, *const c_void, u32, u32, u32, *mut c_void),
->;
+type SlObjectCallback =
+    Option<unsafe extern "C" fn(*mut c_void, *const c_void, u32, u32, u32, *mut c_void)>;
 type SlPlayCallback = Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32)>;
 type SlBqCallback = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
 
@@ -5713,7 +6312,8 @@ struct SLObjectItf_ {
     Resume: Option<unsafe extern "C" fn(*mut c_void, u32) -> u32>,
     GetState: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> u32>,
     GetInterface: Option<unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> u32>,
-    RegisterCallback: Option<unsafe extern "C" fn(*mut c_void, SlObjectCallback, *mut c_void) -> u32>,
+    RegisterCallback:
+        Option<unsafe extern "C" fn(*mut c_void, SlObjectCallback, *mut c_void) -> u32>,
     AbortAsyncOperation: Option<unsafe extern "C" fn(*mut c_void)>,
     Destroy: Option<unsafe extern "C" fn(*mut c_void)>,
     SetPriority: Option<unsafe extern "C" fn(*mut c_void, i32, u32) -> u32>,
@@ -5829,15 +6429,13 @@ struct SLEngineItf_ {
             *const u32,
         ) -> u32,
     >,
-    QueryNumSupportedInterfaces:
-        Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> u32>,
+    QueryNumSupportedInterfaces: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> u32>,
     QuerySupportedInterfaces:
         Option<unsafe extern "C" fn(*mut c_void, u32, u32, *mut *const c_void) -> u32>,
     QueryNumSupportedExtensions: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> u32>,
     QuerySupportedExtension:
         Option<unsafe extern "C" fn(*mut c_void, u32, *mut c_char, *mut i16) -> u32>,
-    IsExtensionSupported:
-        Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32>,
+    IsExtensionSupported: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32) -> u32>,
 }
 
 #[repr(C)]
@@ -5862,7 +6460,8 @@ struct SLPlayItf_ {
 struct SLAndroidSimpleBufferQueueItf_ {
     Enqueue: Option<unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> u32>,
     Clear: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
-    GetState: Option<unsafe extern "C" fn(*mut c_void, *mut SLAndroidSimpleBufferQueueState) -> u32>,
+    GetState:
+        Option<unsafe extern "C" fn(*mut c_void, *mut SLAndroidSimpleBufferQueueState) -> u32>,
     RegisterCallback: Option<unsafe extern "C" fn(*mut c_void, SlBqCallback, *mut c_void) -> u32>,
 }
 
@@ -6339,10 +6938,7 @@ unsafe extern "C" fn play_set_callback_events_mask(_self: *mut c_void, _flags: u
     SL_RESULT_SUCCESS
 }
 
-unsafe extern "C" fn play_get_callback_events_mask(
-    _self: *mut c_void,
-    p_flags: *mut u32,
-) -> u32 {
+unsafe extern "C" fn play_get_callback_events_mask(_self: *mut c_void, p_flags: *mut u32) -> u32 {
     if !p_flags.is_null() {
         *p_flags = 0;
     }
@@ -6368,10 +6964,7 @@ unsafe extern "C" fn play_set_position_update_period(_self: *mut c_void, _msec: 
     SL_RESULT_SUCCESS
 }
 
-unsafe extern "C" fn play_get_position_update_period(
-    _self: *mut c_void,
-    p_msec: *mut u32,
-) -> u32 {
+unsafe extern "C" fn play_get_position_update_period(_self: *mut c_void, p_msec: *mut u32) -> u32 {
     if !p_msec.is_null() {
         *p_msec = 0;
     }
@@ -6407,7 +7000,9 @@ thread_local! {
 /// would inject Bionic interpositions into pw-cat/aplay and its plugins.
 fn host_sink_command(program: &str) -> Command {
     let mut command = Command::new(program);
-    command.env_remove("LD_PRELOAD").env_remove("LD_LIBRARY_PATH");
+    command
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_LIBRARY_PATH");
     command
 }
 
@@ -6417,7 +7012,17 @@ pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
     let channels = channels.to_string();
 
     let pw_cat = host_sink_command("pw-cat")
-        .args(["-p", "-a", "--rate", &rate, "--channels", &channels, "--format", "s16", "-"])
+        .args([
+            "-p",
+            "-a",
+            "--rate",
+            &rate,
+            "--channels",
+            &channels,
+            "--format",
+            "s16",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -6425,7 +7030,9 @@ pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
     let child = match pw_cat {
         Ok(child) => Some(child),
         Err(_) => host_sink_command("aplay")
-            .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", &channels, "-"])
+            .args([
+                "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", &channels, "-",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -6438,11 +7045,7 @@ pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
     Some(Sink { child, stdin })
 }
 
-unsafe extern "C" fn bq_enqueue(
-    self_: *mut c_void,
-    p_buffer: *const c_void,
-    size: u32,
-) -> u32 {
+unsafe extern "C" fn bq_enqueue(self_: *mut c_void, p_buffer: *const c_void, size: u32) -> u32 {
     let owner = itf_owner(self_);
     if owner.is_null() || p_buffer.is_null() || size == 0 {
         return SL_RESULT_PARAMETER_INVALID;
@@ -6701,7 +7304,10 @@ mod tests {
             let stream = libc::tmpfile();
             assert!(!stream.is_null());
             let line = b"cpu\n";
-            assert_eq!(libc::fwrite(line.as_ptr().cast(), 1, line.len(), stream), line.len());
+            assert_eq!(
+                libc::fwrite(line.as_ptr().cast(), 1, line.len(), stream),
+                line.len()
+            );
             libc::rewind(stream);
             let mut buf = [0 as c_char; 16];
             let result = __fgets_chk(buf.as_mut_ptr(), buf.len() as c_int, stream, buf.len());
@@ -6725,7 +7331,9 @@ mod tests {
 
     #[test]
     fn memset_explicit_zero_length_does_not_access_destination() {
-        let dst = std::ptr::NonNull::<u8>::dangling().as_ptr().cast::<c_void>();
+        let dst = std::ptr::NonNull::<u8>::dangling()
+            .as_ptr()
+            .cast::<c_void>();
         assert_eq!(unsafe { memset_explicit(dst, 0x55, 0) }, dst);
         let mut bytes = [0xa5u8; 8];
         let dst = bytes.as_mut_ptr().cast::<c_void>();
@@ -6750,7 +7358,10 @@ mod tests {
         ("ro.appcompat_override.ro.build.version.sdk", "33"),
         ("ro.appcompat_override.ro.build.version.release", "16"),
         ("ro.appcompat_override.ro.product.cpu.abilist32", "x86"),
-        ("ro.appcompat_override.ro.appcompat_override.ro.product.cpu.abi", "x86"),
+        (
+            "ro.appcompat_override.ro.appcompat_override.ro.product.cpu.abi",
+            "x86",
+        ),
     ];
 
     #[test]
@@ -6760,9 +7371,13 @@ mod tests {
             let key = format!("PENGUDROID_PROP_{name}");
             let failure = std::panic::catch_unwind(|| {
                 default_props_with_overrides([(key.clone(), value.to_string())])
-            }).expect_err("incompatible environment overrides must fail loudly");
-            let message = failure.downcast_ref::<String>().map(String::as_str)
-                .or_else(|| failure.downcast_ref::<&str>().copied()).unwrap_or("");
+            })
+            .expect_err("incompatible environment overrides must fail loudly");
+            let message = failure
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| failure.downcast_ref::<&str>().copied())
+                .unwrap_or("");
             assert!(message.contains(&key), "{message}");
 
             let mut props = original.clone();
@@ -6774,19 +7389,34 @@ mod tests {
     #[test]
     fn platform_contract_allows_identical_environment_values_and_unrelated_overrides() {
         let original = default_props_with_overrides([]);
-        let mut overrides: Vec<_> = original.iter().map(|(key, value)| {
-            (format!("PENGUDROID_PROP_{key}"), value.clone())
-        }).collect();
+        let mut overrides: Vec<_> = original
+            .iter()
+            .map(|(key, value)| (format!("PENGUDROID_PROP_{key}"), value.clone()))
+            .collect();
         overrides.extend([
-            ("PENGUDROID_PROP_pengudroid.app.target_sdk".into(), "33".into()),
-            ("PENGUDROID_PROP_ro.appcompat_override.persist.pengu.compat_probe".into(), "override".into()),
+            (
+                "PENGUDROID_PROP_pengudroid.app.target_sdk".into(),
+                "33".into(),
+            ),
+            (
+                "PENGUDROID_PROP_ro.appcompat_override.persist.pengu.compat_probe".into(),
+                "override".into(),
+            ),
         ]);
         let props = default_props_with_overrides(overrides);
         for (key, value) in original {
             assert_eq!(props.get(&key), Some(&value), "{key}");
         }
-        assert_eq!(props.get("pengudroid.app.target_sdk").map(String::as_str), Some("33"));
-        assert_eq!(props.get("ro.appcompat_override.persist.pengu.compat_probe").map(String::as_str), Some("override"));
+        assert_eq!(
+            props.get("pengudroid.app.target_sdk").map(String::as_str),
+            Some("33")
+        );
+        assert_eq!(
+            props
+                .get("ro.appcompat_override.persist.pengu.compat_probe")
+                .map(String::as_str),
+            Some("override")
+        );
     }
 
     #[test]
@@ -6796,25 +7426,40 @@ mod tests {
         const CHILD: &str = "PENGUDROID_TEST_PLATFORM_CONTRACT_CHILD";
         if std::env::var(CHILD).as_deref() != Ok("1") {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::platform_contract_guards_writes_without_restricting_app_target_sdk", "--nocapture"])
+                .args([
+                    "--exact",
+                    "tests::platform_contract_guards_writes_without_restricting_app_target_sdk",
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .env("BIONIC_APPCOMPAT_OVERRIDE", "1")
                 .env_remove("PENGUDROID_ROOT")
-                .output().unwrap();
-            assert!(output.status.success(), "{}{}",
-                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
 
-        let setters: [unsafe extern "C" fn(*const c_char, *const c_char) -> c_int; 2] = [
-            __system_property_set, property_set,
-        ];
+        let setters: [unsafe extern "C" fn(*const c_char, *const c_char) -> c_int; 2] =
+            [__system_property_set, property_set];
         for &(name, value) in PLATFORM_OVERRIDE_REJECTIONS {
             let before = get_prop(name);
             let serial = prop_serial();
-            assert!(std::panic::catch_unwind(|| set_prop(name, value)).is_err(), "{name}");
+            assert!(
+                std::panic::catch_unwind(|| set_prop(name, value)).is_err(),
+                "{name}"
+            );
             assert_eq!(get_prop(name), before, "{name}");
-            assert_eq!(prop_serial(), serial, "rejected Rust write changed serial: {name}");
+            assert_eq!(
+                prop_serial(),
+                serial,
+                "rejected Rust write changed serial: {name}"
+            );
             let cname = CString::new(name).unwrap();
             let cvalue = CString::new(value).unwrap();
             for setter in setters {
@@ -6824,28 +7469,52 @@ mod tests {
                     assert_eq!(*libc::__errno_location(), libc::EPERM, "{name}");
                 }
                 assert_eq!(get_prop(name), before, "{name}");
-                assert_eq!(prop_serial(), serial, "rejected C write changed serial: {name}");
+                assert_eq!(
+                    prop_serial(),
+                    serial,
+                    "rejected C write changed serial: {name}"
+                );
             }
         }
 
-        for name in ["ro.build.version.sdk", "ro.build.version.release", "ro.product.cpu.abilist32"] {
+        for name in [
+            "ro.build.version.sdk",
+            "ro.build.version.release",
+            "ro.product.cpu.abilist32",
+        ] {
             let value = get_prop(name).unwrap();
             set_prop(name, &value);
             let cname = CString::new(name).unwrap();
             let cvalue = CString::new(value).unwrap();
             for setter in setters {
-                assert_eq!(unsafe { setter(cname.as_ptr(), cvalue.as_ptr()) }, 0, "{name}");
+                assert_eq!(
+                    unsafe { setter(cname.as_ptr(), cvalue.as_ptr()) },
+                    0,
+                    "{name}"
+                );
             }
         }
         for target in [23, 33, 36, 37, 38, 10_000] {
             assert!(unsafe { android_set_application_target_sdk_version(target) });
-            assert_eq!(unsafe { android_get_application_target_sdk_version() }, target as c_int);
-            assert_eq!(unsafe { __loader_android_get_application_target_sdk_version() }, target as c_int);
+            assert_eq!(
+                unsafe { android_get_application_target_sdk_version() },
+                target as c_int
+            );
+            assert_eq!(
+                unsafe { __loader_android_get_application_target_sdk_version() },
+                target as c_int
+            );
             assert_eq!(unsafe { android_get_device_api_level() }, ANDROID_API_LEVEL);
-            assert_eq!(get_prop("ro.build.version.sdk"), Some(ANDROID_API_LEVEL.to_string()));
+            assert_eq!(
+                get_prop("ro.build.version.sdk"),
+                Some(ANDROID_API_LEVEL.to_string())
+            );
         }
         assert!(unsafe { __loader_android_set_application_target_sdk_version(0) });
-        assert_eq!(unsafe { android_get_application_target_sdk_version() }, ANDROID_API_LEVEL);
+        assert_eq!(
+            unsafe { android_get_application_target_sdk_version() },
+            ANDROID_API_LEVEL
+        );
 
         for (name, expected) in [
             ("ro.build.version.sdk", ANDROID_API_LEVEL.to_string()),
@@ -6856,12 +7525,23 @@ mod tests {
             let mut value = [0 as c_char; PROP_VALUE_MAX];
             let pi = unsafe { __system_property_find(cname.as_ptr()) };
             assert!(!pi.is_null(), "{name}");
-            unsafe { __system_property_read(pi, std::ptr::null_mut(), value.as_mut_ptr()); }
-            assert_eq!(unsafe { CStr::from_ptr(value.as_ptr()) }.to_str().unwrap(), expected);
+            unsafe {
+                __system_property_read(pi, std::ptr::null_mut(), value.as_mut_ptr());
+            }
+            assert_eq!(
+                unsafe { CStr::from_ptr(value.as_ptr()) }.to_str().unwrap(),
+                expected
+            );
         }
         set_prop("persist.pengu.compat_probe", "base");
-        set_prop("ro.appcompat_override.persist.pengu.compat_probe", "override");
-        assert_eq!(get_prop("persist.pengu.compat_probe").as_deref(), Some("override"));
+        set_prop(
+            "ro.appcompat_override.persist.pengu.compat_probe",
+            "override",
+        );
+        assert_eq!(
+            get_prop("persist.pengu.compat_probe").as_deref(),
+            Some("override")
+        );
     }
 
     #[test]
@@ -6871,27 +7551,58 @@ mod tests {
             "# image identity\n ro.build.version.sdk = {ANDROID_API_LEVEL}\nro.build.version.sdk_full={ANDROID_API_LEVEL}.0\nro.build.version.release={ANDROID_RELEASE}\nro.build.version.all_codenames=REL\nro.build.version.incremental=image-build\nro.product.model=Image Device\nro.product.cpu.abilist=arm64-v8a\nro.product.cpu.abilist32=armeabi-v7a\n"
         );
         overlay_version_properties(&mut props, &text).expect("supported image identity");
-        assert_eq!(props.get("ro.build.version.sdk_full"), Some(&format!("{ANDROID_API_LEVEL}.0")));
-        assert_eq!(props.get("ro.build.version.sdk"), Some(&ANDROID_API_LEVEL.to_string()));
-        assert_eq!(props.get("ro.build.version.release").map(String::as_str), Some(ANDROID_RELEASE));
-        assert_eq!(props.get("ro.build.version.incremental").map(String::as_str), Some("image-build"));
+        assert_eq!(
+            props.get("ro.build.version.sdk_full"),
+            Some(&format!("{ANDROID_API_LEVEL}.0"))
+        );
+        assert_eq!(
+            props.get("ro.build.version.sdk"),
+            Some(&ANDROID_API_LEVEL.to_string())
+        );
+        assert_eq!(
+            props.get("ro.build.version.release").map(String::as_str),
+            Some(ANDROID_RELEASE)
+        );
+        assert_eq!(
+            props
+                .get("ro.build.version.incremental")
+                .map(String::as_str),
+            Some("image-build")
+        );
         // The Pixel 11 compatibility profile is applied after the image's version
         // metadata, and it owns the product identity, not the runtime ABI.
-        assert_eq!(props.get("ro.product.model").map(String::as_str), Some("Pixel 11"));
-        assert_eq!(props.get("ro.product.cpu.abilist").map(String::as_str), Some("x86_64"));
-        assert_eq!(props.get("ro.product.cpu.abilist32").map(String::as_str), Some(""));
+        assert_eq!(
+            props.get("ro.product.model").map(String::as_str),
+            Some("Pixel 11")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abilist").map(String::as_str),
+            Some("x86_64")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abilist32").map(String::as_str),
+            Some("")
+        );
     }
 
     #[test]
     fn image_version_identity_rejects_other_platforms_before_mutation() {
         let original = default_props();
-        for (sdk, release) in [(33, "13"), (36, "16"), (38, "18"), (ANDROID_API_LEVEL, "16")] {
+        for (sdk, release) in [
+            (33, "13"),
+            (36, "16"),
+            (38, "18"),
+            (ANDROID_API_LEVEL, "16"),
+        ] {
             let mut props = original.clone();
             let text = format!("ro.build.version.sdk={sdk}\nro.build.version.release={release}\n");
             let error = overlay_version_properties(&mut props, &text).unwrap_err();
             assert!(error.contains("x86_64 only"), "{error}");
             assert!(error.contains("ro.build.version."), "{error}");
-            assert_eq!(props, original, "a rejected image must not partially change properties");
+            assert_eq!(
+                props, original,
+                "a rejected image must not partially change properties"
+            );
         }
     }
 
@@ -6929,10 +7640,14 @@ mod tests {
     fn host_audio_helpers_do_not_inherit_the_guest_loader() {
         let command = host_sink_command("pw-cat");
         for name in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
-            let entry = command.get_envs().find(|(key, _)| *key == std::ffi::OsStr::new(name));
+            let entry = command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name));
             assert_eq!(entry.map(|(_, value)| value), Some(None));
         }
-        assert!(!command.get_envs().any(|(key, _)| key == std::ffi::OsStr::new("XDG_RUNTIME_DIR")));
+        assert!(!command
+            .get_envs()
+            .any(|(key, _)| key == std::ffi::OsStr::new("XDG_RUNTIME_DIR")));
     }
 
     #[test]
@@ -6946,7 +7661,10 @@ mod tests {
             "[pengudroid:log] ERROR T: boom"
         );
         // Unknown priorities degrade to "UNKNOWN" rather than panicking.
-        assert_eq!(format_log_line(42, "T", "x"), "[pengudroid:log] UNKNOWN T: x");
+        assert_eq!(
+            format_log_line(42, "T", "x"),
+            "[pengudroid:log] UNKNOWN T: x"
+        );
     }
 
     #[test]
@@ -6955,12 +7673,29 @@ mod tests {
         assert!(!log_priority_enabled(ANDROID_LOG_DEBUG, false));
         assert!(log_priority_enabled(ANDROID_LOG_VERBOSE, true));
         assert!(log_priority_enabled(ANDROID_LOG_DEBUG, true));
-        for prio in [ANDROID_LOG_INFO, ANDROID_LOG_WARN, ANDROID_LOG_ERROR, ANDROID_LOG_FATAL] {
+        for prio in [
+            ANDROID_LOG_INFO,
+            ANDROID_LOG_WARN,
+            ANDROID_LOG_ERROR,
+            ANDROID_LOG_FATAL,
+        ] {
             assert!(log_priority_enabled(prio, false));
         }
-        assert!(!log_tag_priority_enabled(ANDROID_LOG_INFO, "VelocityTracker", false));
-        assert!(log_tag_priority_enabled(ANDROID_LOG_ERROR, "VelocityTracker", false));
-        assert!(log_tag_priority_enabled(ANDROID_LOG_INFO, "VelocityTracker", true));
+        assert!(!log_tag_priority_enabled(
+            ANDROID_LOG_INFO,
+            "VelocityTracker",
+            false
+        ));
+        assert!(log_tag_priority_enabled(
+            ANDROID_LOG_ERROR,
+            "VelocityTracker",
+            false
+        ));
+        assert!(log_tag_priority_enabled(
+            ANDROID_LOG_INFO,
+            "VelocityTracker",
+            true
+        ));
     }
 
     #[test]
@@ -7003,36 +7738,68 @@ mod tests {
     fn defaults_contain_sdk() {
         let props = default_props();
         let sdk = ANDROID_API_LEVEL.to_string();
-        assert_eq!(props.get("ro.build.version.sdk").map(String::as_str), Some(sdk.as_str()));
-        assert_eq!(props.get("ro.build.version.sdk_full"), Some(&format!("{ANDROID_API_LEVEL}.0")));
+        assert_eq!(
+            props.get("ro.build.version.sdk").map(String::as_str),
+            Some(sdk.as_str())
+        );
+        assert_eq!(
+            props.get("ro.build.version.sdk_full"),
+            Some(&format!("{ANDROID_API_LEVEL}.0"))
+        );
         for key in [
             "ro.build.version.release",
             "ro.build.version.release_or_codename",
             "ro.build.version.release_or_preview_display",
         ] {
-            assert_eq!(props.get(key).map(String::as_str), Some(ANDROID_RELEASE), "{key}");
+            assert_eq!(
+                props.get(key).map(String::as_str),
+                Some(ANDROID_RELEASE),
+                "{key}"
+            );
         }
         let fingerprint = format!("google/pixel11/pixel11:{ANDROID_RELEASE}/CP2A.260605.012/eng.pengudroid:user/release-keys");
         for key in ["ro.build.fingerprint", "ro.system.build.fingerprint"] {
             assert_eq!(props.get(key), Some(&fingerprint), "{key}");
         }
-        assert_eq!(props.get("ro.product.model").map(String::as_str), Some("Pixel 11"));
-        assert_eq!(props.get("ro.product.manufacturer").map(String::as_str), Some("Google"));
+        assert_eq!(
+            props.get("ro.product.model").map(String::as_str),
+            Some("Pixel 11")
+        );
+        assert_eq!(
+            props.get("ro.product.manufacturer").map(String::as_str),
+            Some("Google")
+        );
         assert_eq!(props.get("ro.build.type").map(String::as_str), Some("user"));
-        assert_eq!(props.get("ro.build.tags").map(String::as_str), Some("release-keys"));
+        assert_eq!(
+            props.get("ro.build.tags").map(String::as_str),
+            Some("release-keys")
+        );
         assert_eq!(props.get("ro.debuggable").map(String::as_str), Some("0"));
         assert_eq!(props.get("ro.secure").map(String::as_str), Some("1"));
-        for key in ["ro.product.cpu.abilist", "ro.product.cpu.abilist64", "ro.product.cpu.abi"] {
+        for key in [
+            "ro.product.cpu.abilist",
+            "ro.product.cpu.abilist64",
+            "ro.product.cpu.abi",
+        ] {
             assert_eq!(props.get(key).map(String::as_str), Some("x86_64"), "{key}");
         }
-        assert_eq!(props.get("ro.product.cpu.abilist32").map(String::as_str), Some(""));
-        assert_eq!(props.get("ro.hardware").map(String::as_str), Some("pengudroid"));
+        assert_eq!(
+            props.get("ro.product.cpu.abilist32").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            props.get("ro.hardware").map(String::as_str),
+            Some("pengudroid")
+        );
     }
 
     #[test]
     fn prop_get_set_roundtrip() {
         // An existing default is readable.
-        assert_eq!(get_prop("ro.build.version.sdk"), Some(ANDROID_API_LEVEL.to_string()));
+        assert_eq!(
+            get_prop("ro.build.version.sdk"),
+            Some(ANDROID_API_LEVEL.to_string())
+        );
 
         // A brand-new key round-trips.
         set_prop("pengudroid.test.key", "value-42");
@@ -7070,22 +7837,49 @@ mod tests {
         let fd = create_ashmem("readonly-test", 4096).unwrap();
         let _file = unsafe { std::fs::File::from_raw_fd(fd) };
         unsafe {
-            let writer = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            let writer = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
             assert_ne!(writer, libc::MAP_FAILED);
             assert_eq!(ashmem_set_prot_region(fd, libc::PROT_READ), 0);
-            assert_ne!(libc::fcntl(fd, libc::F_GET_SEALS) & libc::F_SEAL_FUTURE_WRITE, 0);
+            assert_ne!(
+                libc::fcntl(fd, libc::F_GET_SEALS) & libc::F_SEAL_FUTURE_WRITE,
+                0
+            );
             // A producer may retain its original writable mapping, while
             // consumers and duplicated descriptors cannot acquire a new one.
             *(writer as *mut u8) = 42;
             let duplicate = libc::dup(fd);
             assert!(duplicate >= 0);
-            let denied = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, duplicate, 0);
+            let denied = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                duplicate,
+                0,
+            );
             assert_eq!(denied, libc::MAP_FAILED);
             assert_eq!(*libc::__errno_location(), libc::EPERM);
-            let reader = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, duplicate, 0);
+            let reader = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                duplicate,
+                0,
+            );
             assert_ne!(reader, libc::MAP_FAILED);
             assert_eq!(*(reader as *const u8), 42);
-            assert_eq!(ashmem_set_prot_region(duplicate, libc::PROT_READ | libc::PROT_WRITE), -1);
+            assert_eq!(
+                ashmem_set_prot_region(duplicate, libc::PROT_READ | libc::PROT_WRITE),
+                -1
+            );
             assert_eq!(*libc::__errno_location(), libc::EINVAL);
             libc::munmap(reader, 4096);
             libc::munmap(writer, 4096);
@@ -7140,7 +7934,10 @@ mod tests {
         let mut buf = [0 as c_char; PROP_VALUE_MAX];
         let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
         assert_eq!(n, 6);
-        assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "from-c");
+        assert_eq!(
+            unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(),
+            "from-c"
+        );
     }
 
     #[test]
@@ -7158,24 +7955,45 @@ mod tests {
     #[test]
     fn identity_reports_api_37() {
         assert_eq!(unsafe { android_get_device_api_level() }, ANDROID_API_LEVEL);
-        assert_eq!(unsafe { android_get_application_target_sdk_version() }, ANDROID_API_LEVEL);
-        assert_eq!(get_prop("ro.build.version.sdk"), Some(ANDROID_API_LEVEL.to_string()));
-        assert_eq!(get_prop("ro.build.version.release").as_deref(), Some(ANDROID_RELEASE));
+        assert_eq!(
+            unsafe { android_get_application_target_sdk_version() },
+            ANDROID_API_LEVEL
+        );
+        assert_eq!(
+            get_prop("ro.build.version.sdk"),
+            Some(ANDROID_API_LEVEL.to_string())
+        );
+        assert_eq!(
+            get_prop("ro.build.version.release").as_deref(),
+            Some(ANDROID_RELEASE)
+        );
     }
 
     #[test]
     fn null_pointers_are_handled_gracefully() {
         let mut buf = [0 as c_char; PROP_VALUE_MAX];
         // Null name -> 0, no crash.
-        assert_eq!(unsafe { __system_property_get(std::ptr::null(), buf.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { __system_property_get(std::ptr::null(), buf.as_mut_ptr()) },
+            0
+        );
         // Null value pointer -> 0, no crash.
         let name = CString::new("ro.hardware").unwrap();
-        assert_eq!(unsafe { __system_property_get(name.as_ptr(), std::ptr::null_mut()) }, 0);
+        assert_eq!(
+            unsafe { __system_property_get(name.as_ptr(), std::ptr::null_mut()) },
+            0
+        );
         // Null name for set -> -1.
-        assert_eq!(unsafe { __system_property_set(std::ptr::null(), std::ptr::null()) }, -1);
+        assert_eq!(
+            unsafe { __system_property_set(std::ptr::null(), std::ptr::null()) },
+            -1
+        );
         // Null fmt for log -> negative, no crash.
         #[cfg(has_variadic_log)]
-        assert!(unsafe { __android_log_print(ANDROID_LOG_INFO, std::ptr::null(), std::ptr::null()) } < 0);
+        assert!(
+            unsafe { __android_log_print(ANDROID_LOG_INFO, std::ptr::null(), std::ptr::null()) }
+                < 0
+        );
     }
 
     #[cfg(has_variadic_log)]
@@ -7185,7 +8003,13 @@ mod tests {
         let fmt = CString::new("x=%d s=%s").unwrap();
         let word = CString::new("ok").unwrap();
         let n = unsafe {
-            __android_log_print(ANDROID_LOG_INFO, tag.as_ptr(), fmt.as_ptr(), 42 as c_int, word.as_ptr())
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                tag.as_ptr(),
+                fmt.as_ptr(),
+                42 as c_int,
+                word.as_ptr(),
+            )
         };
         assert_eq!(n, "x=42 s=ok".len() as c_int);
     }
@@ -7198,7 +8022,12 @@ mod tests {
         let fmt = CString::new("padding: %s").unwrap();
         let payload = CString::new("p".repeat(4096)).unwrap();
         let n = unsafe {
-            __android_log_print(ANDROID_LOG_INFO, tag.as_ptr(), fmt.as_ptr(), payload.as_ptr())
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                tag.as_ptr(),
+                fmt.as_ptr(),
+                payload.as_ptr(),
+            )
         };
         assert_eq!(n as usize, "padding: ".len() + 4096);
     }
@@ -7222,7 +8051,10 @@ mod tests {
 
         let n = unsafe { property_get(name.as_ptr(), buf.as_mut_ptr(), default.as_ptr()) };
         assert_eq!(n, "fallback".len() as c_int);
-        assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "fallback");
+        assert_eq!(
+            unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(),
+            "fallback"
+        );
     }
 
     #[test]
@@ -7233,7 +8065,10 @@ mod tests {
 
         let n = unsafe { property_get(name.as_ptr(), buf.as_mut_ptr(), default.as_ptr()) };
         assert_eq!(n as usize, ANDROID_API_LEVEL.to_string().len());
-        assert_eq!(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), ANDROID_API_LEVEL.to_string());
+        assert_eq!(
+            unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(),
+            ANDROID_API_LEVEL.to_string()
+        );
     }
 
     #[test]
@@ -7258,20 +8093,34 @@ mod tests {
 
         let name = CString::new("pengudroid.serial.test").unwrap();
         let value = CString::new("two").unwrap();
-        assert_eq!(unsafe { __system_property_set(name.as_ptr(), value.as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { __system_property_set(name.as_ptr(), value.as_ptr()) },
+            0
+        );
         let after_c = prop_serial();
-        assert!(after_c > after_safe, "C __system_property_set must bump the serial");
+        assert!(
+            after_c > after_safe,
+            "C __system_property_set must bump the serial"
+        );
 
         // `__system_property_serial` reports the same counter.
-        assert_eq!(unsafe { __system_property_serial(std::ptr::null()) }, after_c);
+        assert_eq!(
+            unsafe { __system_property_serial(std::ptr::null()) },
+            after_c
+        );
     }
 
     #[test]
     fn loggable_queries_report_one() {
         let tag = CString::new("PenguDroid").unwrap();
-        assert_eq!(unsafe { __android_log_is_loggable(ANDROID_LOG_INFO, tag.as_ptr(), ANDROID_LOG_INFO) }, 1);
         assert_eq!(
-            unsafe { __android_log_is_loggable_len(ANDROID_LOG_INFO, tag.as_ptr(), 9, ANDROID_LOG_INFO) },
+            unsafe { __android_log_is_loggable(ANDROID_LOG_INFO, tag.as_ptr(), ANDROID_LOG_INFO) },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                __android_log_is_loggable_len(ANDROID_LOG_INFO, tag.as_ptr(), 9, ANDROID_LOG_INFO)
+            },
             1
         );
     }
@@ -7333,7 +8182,9 @@ mod tests {
         assert_eq!(found, unsafe { s.as_ptr().add(2) } as *mut c_void);
 
         // A byte past the searched range (`n`) is not found.
-        assert!(unsafe { __memchr_chk(s.as_ptr() as *const c_void, 'o' as c_int, 4, 16) }.is_null());
+        assert!(
+            unsafe { __memchr_chk(s.as_ptr() as *const c_void, 'o' as c_int, 4, 16) }.is_null()
+        );
     }
 
     #[test]
@@ -7430,11 +8281,7 @@ mod tests {
 
             let mut engine_itf: *mut c_void = std::ptr::null_mut();
             assert_eq!(
-                (object_vt.GetInterface.unwrap())(
-                    engine,
-                    SL_IID_ENGINE.0.cast(),
-                    &mut engine_itf,
-                ),
+                (object_vt.GetInterface.unwrap())(engine, SL_IID_ENGINE.0.cast(), &mut engine_itf,),
                 SL_RESULT_SUCCESS
             );
             assert!(!engine_itf.is_null());
@@ -7496,11 +8343,7 @@ mod tests {
 
             let mut play_itf: *mut c_void = std::ptr::null_mut();
             assert_eq!(
-                (player_vt.GetInterface.unwrap())(
-                    player,
-                    SL_IID_PLAY.0.cast(),
-                    &mut play_itf,
-                ),
+                (player_vt.GetInterface.unwrap())(player, SL_IID_PLAY.0.cast(), &mut play_itf,),
                 SL_RESULT_SUCCESS
             );
             let play_vt = &*(*(play_itf as *const *const SLPlayItf_));
@@ -7534,11 +8377,7 @@ mod tests {
             // Unknown interfaces are refused rather than returning garbage.
             let mut unsupported: *mut c_void = std::ptr::null_mut();
             assert_eq!(
-                (player_vt.GetInterface.unwrap())(
-                    player,
-                    SL_IID_RECORD.0.cast(),
-                    &mut unsupported,
-                ),
+                (player_vt.GetInterface.unwrap())(player, SL_IID_RECORD.0.cast(), &mut unsupported,),
                 SL_RESULT_FEATURE_UNSUPPORTED
             );
 

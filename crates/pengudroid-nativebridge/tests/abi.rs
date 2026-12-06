@@ -10,14 +10,14 @@
 //! Android 17 / Digitalis sources and compares every field offset, so the Rust
 //! declaration is checked against the header, not against a copy.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pengudroid_nativebridge::{
-    ARM64_ISA, Callbacks, RuntimeCallbacks, Shorty, Translator, guest_library_dir, path_is_supported,
-    stage_guest_library,
+    guest_library_dir, path_is_supported, stage_guest_library, Callbacks, RuntimeCallbacks, Shorty,
+    Translator, ARM64_ISA,
 };
 
 /// Minimal stub translator. Declarations mirror the AOSP header's order.
@@ -107,12 +107,18 @@ enum FixtureError {
 
 impl Fixture {
     fn new(source: &str, name: &str, extra: &[&str]) -> Result<Fixture, FixtureError> {
-        let directory =
-            std::env::temp_dir().join(format!("pd-nb-{name}-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("pd-nb-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory).map_err(|e| FixtureError::Build(e.to_string()))?;
         let path = directory.join(format!("{name}.so"));
         let mut command = Command::new("c++");
-        command.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC"]);
+        command.args([
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+        ]);
         command.args(extra);
         command.args(["-x", "c++", "-", "-o"]).arg(&path);
         let mut child = match command.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn() {
@@ -125,7 +131,9 @@ impl Fixture {
             .ok_or_else(|| FixtureError::Build("no stdin".into()))?
             .write_all(source.as_bytes())
             .map_err(|e| FixtureError::Build(e.to_string()))?;
-        let result = child.wait_with_output().map_err(|e| FixtureError::Build(e.to_string()))?;
+        let result = child
+            .wait_with_output()
+            .map_err(|e| FixtureError::Build(e.to_string()))?;
         if !result.status.success() {
             let _ = std::fs::remove_dir_all(&directory);
             return Err(FixtureError::Build(
@@ -160,7 +168,9 @@ impl Drop for Fixture {
 
 #[test]
 fn stub_translator_drives_every_contract_in_order() {
-    let Some(fixture) = fixture_or_skip(STUB, "stub") else { return; };
+    let Some(fixture) = fixture_or_skip(STUB, "stub") else {
+        return;
+    };
 
     let mut translator = Translator::open(&fixture.path).expect("open stub bridge");
     assert_eq!(translator.version(), 8);
@@ -198,12 +208,16 @@ fn stub_translator_drives_every_contract_in_order() {
     assert_eq!(staged, guest_library_dir(&root).join("libfixture.so"));
     assert!(path_is_supported(&staged));
 
-    let library = translator.load_library(&staged).expect("load staged library");
+    let library = translator
+        .load_library(&staged)
+        .expect("load staged library");
 
     // A JNI descriptor is rejected by the type, before the bridge sees it.
     assert!(Shorty::parse("()I").is_err());
     let shorty = Shorty::parse("I").unwrap();
-    assert!(translator.guest_function(&library, "missing_symbol", &shorty).is_err());
+    assert!(translator
+        .guest_function(&library, "missing_symbol", &shorty)
+        .is_err());
     let function = translator
         .guest_function(&library, "stub_guest", &shorty)
         .expect("trampoline");
@@ -222,7 +236,9 @@ fn rejects_a_bridge_with_an_unusable_interface_version() {
         "NativeBridgeCallbacks NativeBridgeItf = {\n  99,",
     );
     assert_ne!(source, STUB, "the fixture must actually change the version");
-    let Some(fixture) = fixture_or_skip(&source, "future") else { return; };
+    let Some(fixture) = fixture_or_skip(&source, "future") else {
+        return;
+    };
     let error = Translator::open(&fixture.path).err().expect("must reject");
     assert!(error.to_string().contains("99"), "{error}");
 }
@@ -254,8 +270,16 @@ fn rust_table_matches_the_android17_header() {
         ".toolchain/references/binary_translation-android17/native_bridge/native_bridge.h",
         ".toolchain/platform_frameworks_libs_binary_translation-android16/native_bridge/native_bridge.h",
     ];
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-    let Some(header) = sources.iter().map(|p| workspace.join(p)).find(|p| p.exists()) else {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let Some(header) = sources
+        .iter()
+        .map(|p| workspace.join(p))
+        .find(|p| p.exists())
+    else {
         eprintln!("skipping: no native_bridge.h source tree supplied");
         return;
     };
@@ -295,7 +319,11 @@ int main() {{
     std::fs::write(&source, probe).unwrap();
     let compile = Command::new("c++")
         .args(["-std=c++17", "-O0"])
-        .args(jni_dirs.iter().flat_map(|dir| ["-I".as_ref(), dir.as_os_str()]))
+        .args(
+            jni_dirs
+                .iter()
+                .flat_map(|dir| ["-I".as_ref(), dir.as_os_str()]),
+        )
         .arg(&source)
         .arg("-o")
         .arg(&binary)
@@ -324,17 +352,32 @@ int main() {{
         ("getTrampoline", offset_of!(Callbacks, get_trampoline)),
         ("isSupported", offset_of!(Callbacks, is_supported)),
         ("getAppEnv", offset_of!(Callbacks, get_app_env)),
-        ("isCompatibleWith", offset_of!(Callbacks, is_compatible_with)),
-        ("getSignalHandler", offset_of!(Callbacks, get_signal_handler)),
+        (
+            "isCompatibleWith",
+            offset_of!(Callbacks, is_compatible_with),
+        ),
+        (
+            "getSignalHandler",
+            offset_of!(Callbacks, get_signal_handler),
+        ),
         ("unloadLibrary", offset_of!(Callbacks, unload_library)),
         ("getError", offset_of!(Callbacks, get_error)),
         ("isPathSupported", offset_of!(Callbacks, is_path_supported)),
-        ("initAnonymousNamespace", offset_of!(Callbacks, init_anonymous_namespace)),
+        (
+            "initAnonymousNamespace",
+            offset_of!(Callbacks, init_anonymous_namespace),
+        ),
         ("createNamespace", offset_of!(Callbacks, create_namespace)),
         ("linkNamespaces", offset_of!(Callbacks, link_namespaces)),
         ("loadLibraryExt", offset_of!(Callbacks, load_library_ext)),
-        ("getVendorNamespace", offset_of!(Callbacks, get_vendor_namespace)),
-        ("getExportedNamespace", offset_of!(Callbacks, get_exported_namespace)),
+        (
+            "getVendorNamespace",
+            offset_of!(Callbacks, get_vendor_namespace),
+        ),
+        (
+            "getExportedNamespace",
+            offset_of!(Callbacks, get_exported_namespace),
+        ),
         ("preZygoteFork", offset_of!(Callbacks, pre_zygote_fork)),
         (
             "getTrampolineWithJNICallType",
@@ -385,7 +428,11 @@ fn find_jni_includes() -> Option<Vec<PathBuf>> {
             }
         }
     }
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
     let ndk = workspace.join(".toolchain/ndk-refs_tags_ndk-r30-platform-sysroot/usr/include");
     if ndk.join("jni.h").exists() {
         candidates.push(ndk);
@@ -411,6 +458,12 @@ fn find_jni_includes() -> Option<Vec<PathBuf>> {
 fn shorty_text_survives_the_c_conversion() {
     let shorty = Shorty::parse("IL").unwrap();
     assert_eq!(shorty.as_str(), "IL");
-    assert_eq!(CStr::from_bytes_with_nul(b"IL\0").unwrap().to_str().unwrap(), "IL");
+    assert_eq!(
+        CStr::from_bytes_with_nul(b"IL\0")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "IL"
+    );
     let _ = CString::new("unused");
 }

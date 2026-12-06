@@ -100,36 +100,113 @@ pub(super) fn probe_tick(env: &JniEnv) {
         let _ = (|| -> Option<()> {
             let _frame = env.local_frame(16)?;
             let class = env.find_class("android/view/View")?;
-            let accelerated = env.call_boolean(view as JObject, env.method_id(class, "isHardwareAccelerated", "()Z")?, &[])?;
-            let layer = env.call_int(view as JObject, env.method_id(class, "getLayerType", "()I")?, &[])?;
-            let attached = env.call_boolean(view as JObject, env.method_id(class, "isAttachedToWindow", "()Z")?, &[])?;
+            let accelerated = env.call_boolean(
+                view as JObject,
+                env.method_id(class, "isHardwareAccelerated", "()Z")?,
+                &[],
+            )?;
+            let layer = env.call_int(
+                view as JObject,
+                env.method_id(class, "getLayerType", "()I")?,
+                &[],
+            )?;
+            let attached = env.call_boolean(
+                view as JObject,
+                env.method_id(class, "isAttachedToWindow", "()Z")?,
+                &[],
+            )?;
             println!("webview: probe view hardwareAccelerated={accelerated} layerType={layer} attached={attached}");
             // What Unity's internetReachability and most SDKs ask before
             // touching the network.
-            let context = env.call_object(view as JObject, env.method_id(class, "getContext", "()Landroid/content/Context;")?, &[])?;
+            let context = env.call_object(
+                view as JObject,
+                env.method_id(class, "getContext", "()Landroid/content/Context;")?,
+                &[],
+            )?;
             let context_class = env.find_class("android/content/Context")?;
-            let get_service = env.method_id(context_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;")?;
-            let cm = env.call_object(context, get_service, &[JValue { l: env.new_string("connectivity") }])?;
+            let get_service = env.method_id(
+                context_class,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+            )?;
+            let cm = env.call_object(
+                context,
+                get_service,
+                &[JValue {
+                    l: env.new_string("connectivity"),
+                }],
+            )?;
             let cm_class = env.find_class("android/net/ConnectivityManager")?;
-            let info = env.call_object(cm, env.method_id(cm_class, "getActiveNetworkInfo", "()Landroid/net/NetworkInfo;")?, &[])?;
-            let connected = if info.is_null() { None } else {
+            let info = env.call_object(
+                cm,
+                env.method_id(
+                    cm_class,
+                    "getActiveNetworkInfo",
+                    "()Landroid/net/NetworkInfo;",
+                )?,
+                &[],
+            )?;
+            let connected = if info.is_null() {
+                None
+            } else {
                 let info_class = env.find_class("android/net/NetworkInfo")?;
                 env.call_boolean(info, env.method_id(info_class, "isConnected", "()Z")?, &[])
             };
-            let network = env.call_object(cm, env.method_id(cm_class, "getActiveNetwork", "()Landroid/net/Network;")?, &[])?;
-            let internet = if network.is_null() { None } else {
-                let caps = env.call_object(cm, env.method_id(cm_class, "getNetworkCapabilities", "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;")?, &[JValue { l: network }])?;
-                if caps.is_null() { None } else {
+            let network = env.call_object(
+                cm,
+                env.method_id(cm_class, "getActiveNetwork", "()Landroid/net/Network;")?,
+                &[],
+            )?;
+            let internet = if network.is_null() {
+                None
+            } else {
+                let caps = env.call_object(
+                    cm,
+                    env.method_id(
+                        cm_class,
+                        "getNetworkCapabilities",
+                        "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;",
+                    )?,
+                    &[JValue { l: network }],
+                )?;
+                if caps.is_null() {
+                    None
+                } else {
                     let caps_class = env.find_class("android/net/NetworkCapabilities")?;
-                    env.call_boolean(caps, env.method_id(caps_class, "hasCapability", "(I)Z")?, &[JValue { i: 16 }])
+                    env.call_boolean(
+                        caps,
+                        env.method_id(caps_class, "hasCapability", "(I)Z")?,
+                        &[JValue { i: 16 }],
+                    )
                 }
             };
             // Chromium registers a NetworkCallback per WebView and unregisters
             // it when the last one goes away; that must not throw.
-            let callback_class = env.find_class("android/net/ConnectivityManager$NetworkCallback")?;
-            let callback = env.new_object(callback_class, env.method_id(callback_class, "<init>", "()V")?, &[])?;
-            env.call_void(cm, env.method_id(cm_class, "registerDefaultNetworkCallback", "(Landroid/net/ConnectivityManager$NetworkCallback;)V")?, &[JValue { l: callback }]);
-            let unregistered = env.call_void(cm, env.method_id(cm_class, "unregisterNetworkCallback", "(Landroid/net/ConnectivityManager$NetworkCallback;)V")?, &[JValue { l: callback }]);
+            let callback_class =
+                env.find_class("android/net/ConnectivityManager$NetworkCallback")?;
+            let callback = env.new_object(
+                callback_class,
+                env.method_id(callback_class, "<init>", "()V")?,
+                &[],
+            )?;
+            env.call_void(
+                cm,
+                env.method_id(
+                    cm_class,
+                    "registerDefaultNetworkCallback",
+                    "(Landroid/net/ConnectivityManager$NetworkCallback;)V",
+                )?,
+                &[JValue { l: callback }],
+            );
+            let unregistered = env.call_void(
+                cm,
+                env.method_id(
+                    cm_class,
+                    "unregisterNetworkCallback",
+                    "(Landroid/net/ConnectivityManager$NetworkCallback;)V",
+                )?,
+                &[JValue { l: callback }],
+            );
             println!("webview: probe connectivity activeNetworkInfo.connected={connected:?} validated={internet:?} callback unregisters={unregistered}");
             Some(())
         })();
@@ -142,8 +219,13 @@ pub(super) fn probe_tick(env: &JniEnv) {
         env.get_string(title)
     })();
     // A custom probe page may append its own measurements after the marker.
-    if let Some(title) = title.as_deref().filter(|t| t.starts_with("PenguDroid JS OK")) {
-        if title.len() > "PenguDroid JS OK".len() { println!("webview: probe page reports: {title}"); }
+    if let Some(title) = title
+        .as_deref()
+        .filter(|t| t.starts_with("PenguDroid JS OK"))
+    {
+        if title.len() > "PenguDroid JS OK".len() {
+            println!("webview: probe page reports: {title}");
+        }
         println!("webview: HTML and JavaScript page probe passed");
     } else if started.elapsed().as_secs() < 15 {
         return;
@@ -245,8 +327,9 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
         metadata.modified().ok()?
     );
     let marker = libdir.join("provider.identity");
-    if !packaged && (!native.is_file()
-        || std::fs::read_to_string(&marker).ok().as_deref() != Some(identity.as_str()))
+    if !packaged
+        && (!native.is_file()
+            || std::fs::read_to_string(&marker).ok().as_deref() != Some(identity.as_str()))
     {
         let rawdir = spec.data_dir.join("webview-provider/raw");
         let prefix = format!("lib/{}/", crate::nativelib::host_abi());
@@ -373,7 +456,7 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
         get,
         &[JValue { l: application }, JValue { l: compat }],
     )?;
-    if !install_class_loader_on(env, loaded, &apk, &libdir) {
+    if !install_class_loader_on(env, loaded, &apk, &libdir, "", None) {
         return None;
     }
     let loader_class = env.find_class("android/webkit/WebViewLibraryLoader")?;
@@ -497,8 +580,19 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
                     Some((name, value)) => (name, Some(value)),
                     None => (item, None),
                 };
-                let value = value.map(|v| env.new_string(v)).unwrap_or(std::ptr::null_mut());
-                if env.call_void(instance, append, &[JValue { l: env.new_string(name) }, JValue { l: value }]) {
+                let value = value
+                    .map(|v| env.new_string(v))
+                    .unwrap_or(std::ptr::null_mut());
+                if env.call_void(
+                    instance,
+                    append,
+                    &[
+                        JValue {
+                            l: env.new_string(name),
+                        },
+                        JValue { l: value },
+                    ],
+                ) {
                     println!("webview: Chromium switch --{item}");
                 }
             }
@@ -545,7 +639,8 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
         let load = env.method_id(view_class, "loadDataWithBaseURL", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V")?;
         // `PENGUDROID_PROBE_WEBVIEW_HTML=<file>` (test only) loads another page;
         // it must set `document.title = 'PenguDroid JS OK'` once it worked.
-        let custom = std::env::var_os("PENGUDROID_PROBE_WEBVIEW_HTML").and_then(|path| std::fs::read_to_string(path).ok());
+        let custom = std::env::var_os("PENGUDROID_PROBE_WEBVIEW_HTML")
+            .and_then(|path| std::fs::read_to_string(path).ok());
         let html = custom.as_deref().unwrap_or("<!doctype html><title>Loading</title><script>document.title='PenguDroid JS OK'</script><p>PenguDroid WebView</p>");
         if !env.call_void(
             view,
@@ -585,11 +680,25 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
 /// a software bitmap and GPU-only content (WebGL) never reaches the screen.
 fn report_aux_bitmap_flag(env: &JniEnv) -> Option<()> {
     let factory = env.find_class("android/webkit/WebView")?;
-    let get = env.static_method_id(factory, "getWebViewClassLoader", "()Ljava/lang/ClassLoader;")?;
+    let get = env.static_method_id(
+        factory,
+        "getWebViewClassLoader",
+        "()Ljava/lang/ClassLoader;",
+    )?;
     let loader = env.call_static_object(factory, get, &[])?;
     let loader_class = env.find_class("java/lang/ClassLoader")?;
-    let load = env.method_id(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")?;
-    let class = env.call_object(loader, load, &[JValue { l: env.new_string("WV.ld") }])?;
+    let load = env.method_id(
+        loader_class,
+        "loadClass",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+    )?;
+    let class = env.call_object(
+        loader,
+        load,
+        &[JValue {
+            l: env.new_string("WV.ld"),
+        }],
+    )?;
     if class.is_null() {
         return None;
     }

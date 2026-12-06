@@ -24,7 +24,10 @@ impl AshmemRegion {
     /// ashmem's contract.
     pub fn create(name: &str, size: u64) -> io::Result<AshmemRegion> {
         if size == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "ashmem size may not be 0"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ashmem size may not be 0",
+            ));
         }
         let cname = std::ffi::CString::new(name)
             .unwrap_or_else(|_| std::ffi::CString::new("ashmem").unwrap());
@@ -42,7 +45,11 @@ impl AshmemRegion {
         if unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(AshmemRegion { name: name.to_string(), size, fd })
+        Ok(AshmemRegion {
+            name: name.to_string(),
+            size,
+            fd,
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -67,7 +74,8 @@ impl AshmemRegion {
         let seals = abi::F_SEAL_SHRINK_MASK | abi::F_SEAL_GROW_MASK;
         // SAFETY: `fd` is valid; F_ADD_SEALS with these flags cannot fail in a
         // way that invalidates the fd.
-        let rc = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_ADD_SEALS, seals as libc::c_int) };
+        let rc =
+            unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_ADD_SEALS, seals as libc::c_int) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -105,7 +113,10 @@ impl Mapping {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Mapping { ptr: ptr as *mut u8, len })
+        Ok(Mapping {
+            ptr: ptr as *mut u8,
+            len,
+        })
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {

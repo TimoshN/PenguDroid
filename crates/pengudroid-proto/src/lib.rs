@@ -41,7 +41,11 @@ use std::fmt;
 /// v10 adds plain-text clipboard set/get/clear through Wayland data-device.
 /// v11 adds explicit Maliit Copy/Cut/Paste actions.
 /// v13 adds Android ViewRoot/native-Surface layer metadata.
-pub const PROTO_VERSION: u16 = 13;
+/// v14 separates the real native window identity from the WLEGL allocation id,
+/// so stale-root rejection also covers asynchronous native-buffer presents.
+/// v15 adds a per-EGLSurface presenter serial: Android may reuse native_window
+/// addresses, so pointer identity alone cannot reject late destroyed-root frames.
+pub const PROTO_VERSION: u16 = 16;
 
 /// Marker used by the daemon's pid/heartbeat file.
 pub const PROTO_MAGIC: u32 = 0x5044_5247; // "PDRG"
@@ -126,6 +130,11 @@ pub enum MsgKind {
     ResolveWindowLayer = 112,
     WindowLayer = 113,
 
+    /// Drop only this window's cached android_wlegl buffers, without
+    /// destroying the (early, shared) Wayland surface itself.
+    ReleaseSurfaceBuffers = 114,
+    SetSurfaceStatus = 115,
+
     Ack = 80,
 
     Shutdown = 90,
@@ -201,6 +210,8 @@ impl MsgKind {
             111 => RegisterWindowLayer,
             112 => ResolveWindowLayer,
             113 => WindowLayer,
+            114 => ReleaseSurfaceBuffers,
+            115 => SetSurfaceStatus,
             80 => Ack,
             90 => Shutdown,
             91 => Goodbye,
@@ -262,32 +273,61 @@ pub struct ProcInfo {
 /// what `MotionEvent` expects.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputKind {
-    PointerEnter { x: f32, y: f32 },
+    PointerEnter {
+        x: f32,
+        y: f32,
+    },
     PointerLeave,
-    PointerMotion { x: f32, y: f32 },
+    PointerMotion {
+        x: f32,
+        y: f32,
+    },
     /// `button` is a Linux `BTN_*` code (0x110 = left, 0x111 = right).
-    PointerButton { button: u32, pressed: bool },
+    PointerButton {
+        button: u32,
+        pressed: bool,
+    },
     /// `axis` is 0 for vertical, 1 for horizontal.
-    PointerAxis { axis: u8, value: f32 },
+    PointerAxis {
+        axis: u8,
+        value: f32,
+    },
     /// `keycode` is a Linux input keycode (`KEY_*`).
-    Key { keycode: u32, pressed: bool },
+    Key {
+        keycode: u32,
+        pressed: bool,
+    },
     /// Relative pointer motion while the pointer is locked to the surface
     /// (mouse-look). There is no position: the cursor does not move.
-    PointerRelative { dx: f32, dy: f32 },
+    PointerRelative {
+        dx: f32,
+        dy: f32,
+    },
     /// Committed Maliit text for the active Android InputConnection.
-    CommitText { text: String },
+    CommitText {
+        text: String,
+    },
     /// Current composing text; replaces, rather than commits, the composition.
-    PreeditText { text: String },
+    PreeditText {
+        text: String,
+    },
     /// Finish/reset composition after the input method hides or loses focus.
     FinishComposing,
     /// 0=copy, 1=cut, 2=paste for the focused Android editor.
-    ClipboardAction { action: u8 },
+    ClipboardAction {
+        action: u8,
+    },
     /// Actual compositor visibility for a mapped Android window.
-    WindowVisibility { visible: bool },
+    WindowVisibility {
+        visible: bool,
+    },
     /// One compositor frame callback: the guest's display clock is paced by
     /// this, not by a free-running timer. `vsync_time_ns` is CLOCK_MONOTONIC,
     /// `interval_ns` the measured compositor frame period.
-    Vsync { vsync_time_ns: i64, interval_ns: i64 },
+    Vsync {
+        vsync_time_ns: i64,
+        interval_ns: i64,
+    },
 }
 
 impl InputKind {
@@ -354,15 +394,32 @@ impl BufferCrop {
     /// Full allocation bounds. Dimensions are validated before sampling, not
     /// clamped or inferred from the destination surface or pixel format.
     pub const fn full(width: i32, height: i32) -> Self {
-        Self { left: 0, top: 0, right: width, bottom: height }
+        Self {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }
     }
 
-    pub fn dimensions(self, allocation_width: u32, allocation_height: u32) -> Result<(u32, u32), &'static str> {
-        if self.left < 0 || self.top < 0 || self.right <= self.left || self.bottom <= self.top
-            || self.right as u32 > allocation_width || self.bottom as u32 > allocation_height {
+    pub fn dimensions(
+        self,
+        allocation_width: u32,
+        allocation_height: u32,
+    ) -> Result<(u32, u32), &'static str> {
+        if self.left < 0
+            || self.top < 0
+            || self.right <= self.left
+            || self.bottom <= self.top
+            || self.right as u32 > allocation_width
+            || self.bottom as u32 > allocation_height
+        {
             return Err("software frame crop is empty or outside the allocation");
         }
-        Ok(((self.right - self.left) as u32, (self.bottom - self.top) as u32))
+        Ok((
+            (self.right - self.left) as u32,
+            (self.bottom - self.top) as u32,
+        ))
     }
 }
 
@@ -377,65 +434,184 @@ pub const WINDOW_STATE_KNOWN: u32 = WINDOW_MAXIMIZED | WINDOW_FULLSCREEN;
 /// Every control-plane message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
-    Hello { version: u16, role: Role, pid: i32 },
-    Welcome { version: u16, pid: i32 },
-    Error { code: i32, message: String },
+    Hello {
+        version: u16,
+        role: Role,
+        pid: i32,
+    },
+    Welcome {
+        version: u16,
+        pid: i32,
+    },
+    Error {
+        code: i32,
+        message: String,
+    },
     Ping,
     Pong,
 
-    RunApk { path: String, component: Option<String>, args: Vec<String> },
-    RunStarted { pid: i32, package: String, surface_id: u32 },
+    RunApk {
+        path: String,
+        component: Option<String>,
+        args: Vec<String>,
+    },
+    RunStarted {
+        pid: i32,
+        package: String,
+        surface_id: u32,
+    },
     /// Ask the daemon to track a host process as a guest (for `pengudroid ps`).
-    RegisterProc { pid: i32, package: String, component: String, surface_id: u32 },
+    RegisterProc {
+        pid: i32,
+        package: String,
+        component: String,
+        surface_id: u32,
+    },
 
     ListProcs,
-    ProcList { procs: Vec<ProcInfo> },
+    ProcList {
+        procs: Vec<ProcInfo>,
+    },
 
     /// Ask the daemon to allocate an ashmem-compatible region. The resulting
     /// memfd is delivered via `SCM_RIGHTS` alongside the `ShmemAllocd` reply.
-    AllocShmem { name: String, size: u64 },
-    ShmemAllocd { name: String, size: u64, seam: bool },
+    AllocShmem {
+        name: String,
+        size: u64,
+    },
+    ShmemAllocd {
+        name: String,
+        size: u64,
+        seam: bool,
+    },
 
-    RegisterService { name: String, iface: String },
-    ServiceRegistered { handle: u32 },
+    RegisterService {
+        name: String,
+        iface: String,
+    },
+    ServiceRegistered {
+        handle: u32,
+    },
 
     /// A userspace-broker binder transaction (used when the kernel binder
     /// driver is unavailable).
-    BinderTransact { handle: u32, code: u32, flags: u32, data: Vec<u8> },
-    BinderReply { status: i32, data: Vec<u8> },
+    BinderTransact {
+        handle: u32,
+        code: u32,
+        flags: u32,
+        data: Vec<u8>,
+    },
+    BinderReply {
+        status: i32,
+        data: Vec<u8>,
+    },
 
     /// Ask for a Wayland-toplevel-backed surface. The returned shm name can be
     /// mapped to write pixels translated from the guest's framebuffer.
-    CreateSurface { width: u32, height: u32, title: String },
-    SurfaceCreated { surface_id: u32, shm_name: String, stride: u32, size: u64, format: u32 },
-    PresentFrame { surface_id: u32 },
+    CreateSurface {
+        width: u32,
+        height: u32,
+        title: String,
+    },
+    SurfaceCreated {
+        surface_id: u32,
+        shm_name: String,
+        stride: u32,
+        size: u64,
+        format: u32,
+    },
+    PresentFrame {
+        surface_id: u32,
+    },
     /// Ask for a child layer of the surface owned by `parent_pid`.
     ///
     /// This is how a `SurfaceView`'s video output reaches the screen: Android
     /// composites it as a separate layer under the window, and the closest
     /// Wayland equivalent is a `wl_subsurface` positioned inside the parent.
-    CreateSubsurface { parent_pid: i32, x: i32, y: i32, width: u32, height: u32, native_window: u64 },
-    SubsurfaceCreated { surface_id: u32 },
+    CreateSubsurface {
+        parent_pid: i32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        native_window: u64,
+    },
+    SubsurfaceCreated {
+        surface_id: u32,
+    },
     /// Associate the native Surface used by HWUI with its real ViewRoot type.
-    RegisterWindowLayer { native_window: u64, root_id: u64, window_type: i32, visible: bool },
-    ResolveWindowLayer { native_window: u64 },
-    WindowLayer { native_window: u64, root_id: u64, window_type: i32, visible: bool },
-    SetSubsurfacePosition { surface_id: u32, x: i32, y: i32 },
-    DestroySurface { surface_id: u32 },
-    SetSurfaceOptions { surface_id: u32, fps_meter: bool },
+    RegisterWindowLayer {
+        native_window: u64,
+        root_id: u64,
+        window_type: i32,
+        visible: bool,
+    },
+    ResolveWindowLayer {
+        native_window: u64,
+        presenter_serial: u64,
+    },
+    WindowLayer {
+        native_window: u64,
+        root_id: u64,
+        window_type: i32,
+        visible: bool,
+    },
+    SetSubsurfacePosition {
+        surface_id: u32,
+        x: i32,
+        y: i32,
+    },
+    DestroySurface {
+        surface_id: u32,
+    },
+    ReleaseSurfaceBuffers {
+        surface_id: u32,
+    },
+    /// Replace a surface's contents with the daemon's text placeholder.
+    SetSurfaceStatus {
+        surface_id: u32,
+        status: String,
+    },
+    SetSurfaceOptions {
+        surface_id: u32,
+        fps_meter: bool,
+    },
     /// Ask what a surface is showing. `width`/`height` are the guest's own
     /// buffer (its internal resolution); `display_*` is the size the compositor
     /// currently scales that buffer into, which is what a window resize changes.
-    SurfaceGeometry { surface_id: u32, width: u32, height: u32, display_width: u32, display_height: u32 },
+    SurfaceGeometry {
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        display_width: u32,
+        display_height: u32,
+    },
     /// Change the window's state. The compositor answers with a `configure`,
     /// which is what actually moves `display_*` in a resize — the guest buffer
     /// keeps its internal resolution either way.
-    SetWindowState { surface_id: u32, state: u32 },
+    SetWindowState {
+        surface_id: u32,
+        state: u32,
+    },
     /// Snapshot a CPU buffer (memfd passed out-of-band), never a GPU dma-buf.
     /// `width`/`height` describe the allocation, `stride` is bytes per row, and
     /// `format` is an Android HAL pixel format. Only `crop` is displayed; even
     /// full-frame callers must supply explicit bounds for this submission.
-    PresentShm { surface_id: u32, width: u32, height: u32, stride: u32, format: u32, native_window: u64, crop: BufferCrop },
+    /// `native_window` identifies the Android root for stale-frame rejection.
+    /// `alloc_id` is the independent WLEGL allocation identity (zero for SHM).
+    /// `presenter_serial` identifies the EGLSurface, even when Android reuses
+    /// the same native_window address for a newer root (zero for legacy SHM).
+    PresentShm {
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        native_window: u64,
+        alloc_id: u32,
+        presenter_serial: u64,
+        crop: BufferCrop,
+    },
     /// Present a dma-buf (fd passed out-of-band) on an existing surface.
     PresentDmabuf {
         surface_id: u32,
@@ -449,14 +625,29 @@ pub enum Message {
     },
 
     /// One hardware decoder per connection, bound to an owned video surface.
-    VideoDecoderOpen { surface_id: u32, codec: String, device: String, extra: Vec<u8> },
+    VideoDecoderOpen {
+        surface_id: u32,
+        codec: String,
+        device: String,
+        extra: Vec<u8>,
+    },
     VideoDecoderReady,
     /// A complete access unit. EOS requires empty data; use Poll to drain.
-    VideoPacket { pts_us: i64, data: Vec<u8>, end_of_stream: bool },
+    VideoPacket {
+        pts_us: i64,
+        data: Vec<u8>,
+        end_of_stream: bool,
+    },
     /// Counters are cumulative since Open/Flush. Presented means submitted,
     /// not proof of display; source reuse still waits for compositor release.
-    VideoDecodeStatus { input_accepted: bool, decoded: u64, presented: u64,
-        end_of_stream: bool, blocked: bool, last_pts_us: Option<i64> },
+    VideoDecodeStatus {
+        input_accepted: bool,
+        decoded: u64,
+        presented: u64,
+        end_of_stream: bool,
+        blocked: bool,
+        last_pts_us: Option<i64>,
+    },
     VideoDecoderFlush,
     VideoDecoderClose,
     VideoDecoderPoll,
@@ -467,70 +658,142 @@ pub enum Message {
     /// it names the frame with `VideoHeldPresent` when its buffer is queued.
     /// One per connection, like `VideoDecoderOpen`; `VideoDecoderFlush` and
     /// `VideoDecoderClose` apply to it too.
-    VideoHeldOpen { codec: String, device: String, extra: Vec<u8> },
+    VideoHeldOpen {
+        codec: String,
+        device: String,
+        extra: Vec<u8>,
+    },
     /// One complete access unit, an empty EOS, or (empty, not EOS) a request
     /// for the next decoded frame only. Answered by `VideoHeldFrame`.
-    VideoHeldDecode { pts_us: i64, data: Vec<u8>, end_of_stream: bool },
+    VideoHeldDecode {
+        pts_us: i64,
+        data: Vec<u8>,
+        end_of_stream: bool,
+    },
     /// `frame` is the next decoded frame in output order, announced exactly
     /// once: `(id, pts_us, width, height)`. `drained` means EOS was sent and
     /// no frame is left.
-    VideoHeldFrame { accepted: bool, frame: Option<(u64, i64, u32, u32)>, drained: bool },
+    VideoHeldFrame {
+        accepted: bool,
+        frame: Option<(u64, i64, u32, u32)>,
+        drained: bool,
+    },
     /// Show a held frame on a video surface this process owns. A frame the
     /// daemon no longer holds is an error the guest may ignore (it was
     /// evicted because too many newer frames were decoded and never shown).
-    VideoHeldPresent { frame_id: u64, surface_id: u32 },
+    VideoHeldPresent {
+        frame_id: u64,
+        surface_id: u32,
+    },
 
-    GetProp { name: String },
-    PropValue { name: String, value: Option<String> },
-    SetProp { name: String, value: String },
+    GetProp {
+        name: String,
+    },
+    PropValue {
+        name: String,
+        value: Option<String>,
+    },
+    SetProp {
+        name: String,
+        value: String,
+    },
 
     /// Every property the daemon holds (answers with one `PropValue` each, in
     /// `PropList` batches).
     ListProps,
     /// One batch of `ListProps` results; `more` is true when another batch follows.
-    PropList { pairs: Vec<(String, String)>, more: bool },
+    PropList {
+        pairs: Vec<(String, String)>,
+        more: bool,
+    },
 
     /// Every service the broker advertises: `(name, interface, handle)`.
     ListServices,
-    ServiceList { services: Vec<(String, String, u32)> },
+    ServiceList {
+        services: Vec<(String, String, u32)>,
+    },
 
     /// Invoke a method on a guest-registered service. The owner receives this
     /// through its own connection; the daemon forwards the reply back to the
     /// caller.
-    GuestCall { handle: u32, code: u32, data: Vec<u8>, token: u32 },
+    GuestCall {
+        handle: u32,
+        code: u32,
+        data: Vec<u8>,
+        token: u32,
+    },
     /// A reply to the oldest outstanding `GuestCall` on this connection.
-    GuestCallReply { status: i32, data: Vec<u8> },
+    GuestCallReply {
+        status: i32,
+        data: Vec<u8>,
+    },
 
     /// Tell the daemon this process's guest connection is gone.
-    UnregisterProc { pid: i32 },
+    UnregisterProc {
+        pid: i32,
+    },
 
     /// Query the exit status of a guest launched through `RunApk`.
-    QueryRun { pid: i32 },
+    QueryRun {
+        pid: i32,
+    },
     /// Ask for the daemon's shared audio ring; the memfd is attached.
     GetAudioRing,
-    AudioRing { rate: u32, channels: u16, size: u32 },
+    AudioRing {
+        rate: u32,
+        channels: u16,
+        size: u32,
+    },
     /// Ask the daemon to forward `ring[offset .. offset+len]` to the audio sink.
-    AudioWrite { offset: u32, len: u32 },
+    AudioWrite {
+        offset: u32,
+        len: u32,
+    },
     /// A guest launched through `RunApk` has exited (`running` false) or is
     /// still alive.
-    RunStatus { pid: i32, running: bool, exit_code: i32, signal: i32 },
+    RunStatus {
+        pid: i32,
+        running: bool,
+        exit_code: i32,
+        signal: i32,
+    },
 
     /// Ask the daemon to forward input for a surface on this connection.
     /// The connection then only receives `InputEvent` messages.
-    SubscribeInput { surface_id: u32 },
+    SubscribeInput {
+        surface_id: u32,
+    },
     /// Pointer/keyboard input for a surface the receiver subscribed to.
-    InputEvent { surface_id: u32, event: InputKind },
+    InputEvent {
+        surface_id: u32,
+        event: InputKind,
+    },
     /// Lock (or release) the pointer to a surface the sender owns;
     /// `surface_id == 0` means the sender's surface that has the focus. While
     /// locked the cursor is hidden and motion arrives as `PointerRelative`.
     /// Replied to with `Ack`, or `Error` when the compositor cannot lock.
-    SetPointerLock { surface_id: u32, locked: bool },
+    SetPointerLock {
+        surface_id: u32,
+        locked: bool,
+    },
     /// Show/hide the host input method after Android text-focus changes.
-    SetImeState { surface_id: u32, visible: bool },
-    ClipboardSet { surface_id: u32, text: String },
-    ClipboardGet { surface_id: u32 },
-    ClipboardClear { surface_id: u32 },
-    ClipboardText { text: String },
+    SetImeState {
+        surface_id: u32,
+        visible: bool,
+    },
+    ClipboardSet {
+        surface_id: u32,
+        text: String,
+    },
+    ClipboardGet {
+        surface_id: u32,
+    },
+    ClipboardClear {
+        surface_id: u32,
+    },
+    ClipboardText {
+        text: String,
+    },
 
     /// Generic acknowledgement for fire-and-forget requests.
     Ack,
@@ -582,6 +845,8 @@ impl Message {
             WindowLayer { .. } => MsgKind::WindowLayer,
             SetSubsurfacePosition { .. } => MsgKind::SetSubsurfacePosition,
             DestroySurface { .. } => MsgKind::DestroySurface,
+            ReleaseSurfaceBuffers { .. } => MsgKind::ReleaseSurfaceBuffers,
+            SetSurfaceStatus { .. } => MsgKind::SetSurfaceStatus,
             SetSurfaceOptions { .. } => MsgKind::SetSurfaceOptions,
             SurfaceGeometry { .. } => MsgKind::SurfaceGeometry,
             SetWindowState { .. } => MsgKind::SetWindowState,
@@ -647,7 +912,11 @@ impl Message {
             }
             Ping | Pong | ListProcs | Shutdown | Goodbye | Ack => {}
             ListProps | ListServices => {}
-            RunApk { path, component, args } => {
+            RunApk {
+                path,
+                component,
+                args,
+            } => {
                 e.str(path);
                 match component {
                     Some(c) => {
@@ -661,12 +930,21 @@ impl Message {
                     e.str(a);
                 }
             }
-            RunStarted { pid, package, surface_id } => {
+            RunStarted {
+                pid,
+                package,
+                surface_id,
+            } => {
                 e.i32(*pid);
                 e.str(package);
                 e.u32(*surface_id);
             }
-            RegisterProc { pid, package, component, surface_id } => {
+            RegisterProc {
+                pid,
+                package,
+                component,
+                surface_id,
+            } => {
                 e.i32(*pid);
                 e.str(package);
                 e.str(component);
@@ -695,7 +973,12 @@ impl Message {
                 e.str(iface);
             }
             ServiceRegistered { handle } => e.u32(*handle),
-            BinderTransact { handle, code, flags, data } => {
+            BinderTransact {
+                handle,
+                code,
+                flags,
+                data,
+            } => {
                 e.u32(*handle);
                 e.u32(*code);
                 e.u32(*flags);
@@ -705,12 +988,22 @@ impl Message {
                 e.i32(*status);
                 e.bytes(data);
             }
-            CreateSurface { width, height, title } => {
+            CreateSurface {
+                width,
+                height,
+                title,
+            } => {
                 e.u32(*width);
                 e.u32(*height);
                 e.str(title);
             }
-            SurfaceCreated { surface_id, shm_name, stride, size, format } => {
+            SurfaceCreated {
+                surface_id,
+                shm_name,
+                stride,
+                size,
+                format,
+            } => {
                 e.u32(*surface_id);
                 e.str(shm_name);
                 e.u32(*stride);
@@ -718,7 +1011,14 @@ impl Message {
                 e.u32(*format);
             }
             PresentFrame { surface_id } => e.u32(*surface_id),
-            CreateSubsurface { parent_pid, x, y, width, height, native_window } => {
+            CreateSubsurface {
+                parent_pid,
+                x,
+                y,
+                width,
+                height,
+                native_window,
+            } => {
                 e.i32(*parent_pid);
                 e.i32(*x);
                 e.i32(*y);
@@ -727,42 +1027,99 @@ impl Message {
                 e.u64(*native_window);
             }
             SubsurfaceCreated { surface_id } => e.u32(*surface_id),
-            RegisterWindowLayer { native_window, root_id, window_type, visible }
-            | WindowLayer { native_window, root_id, window_type, visible } => {
+            RegisterWindowLayer {
+                native_window,
+                root_id,
+                window_type,
+                visible,
+            }
+            | WindowLayer {
+                native_window,
+                root_id,
+                window_type,
+                visible,
+            } => {
                 e.u64(*native_window);
                 e.u64(*root_id);
                 e.i32(*window_type);
                 e.u8(u8::from(*visible));
             }
-            ResolveWindowLayer { native_window } => e.u64(*native_window),
+            ResolveWindowLayer {
+                native_window,
+                presenter_serial,
+            } => {
+                e.u64(*native_window);
+                e.u64(*presenter_serial);
+            }
             SetSubsurfacePosition { surface_id, x, y } => {
                 e.u32(*surface_id);
                 e.i32(*x);
                 e.i32(*y);
             }
             DestroySurface { surface_id } => e.u32(*surface_id),
-            SetSurfaceOptions { surface_id, fps_meter } => { e.u32(*surface_id); e.u8(u8::from(*fps_meter)); }
-            SurfaceGeometry { surface_id, width, height, display_width, display_height } => {
+            ReleaseSurfaceBuffers { surface_id } => e.u32(*surface_id),
+            SetSurfaceStatus { surface_id, status } => {
+                e.u32(*surface_id);
+                e.str(status);
+            }
+            SetSurfaceOptions {
+                surface_id,
+                fps_meter,
+            } => {
+                e.u32(*surface_id);
+                e.u8(u8::from(*fps_meter));
+            }
+            SurfaceGeometry {
+                surface_id,
+                width,
+                height,
+                display_width,
+                display_height,
+            } => {
                 e.u32(*surface_id);
                 e.u32(*width);
                 e.u32(*height);
                 e.u32(*display_width);
                 e.u32(*display_height);
             }
-            SetWindowState { surface_id, state } => { e.u32(*surface_id); e.u32(*state); }
-            PresentShm { surface_id, width, height, stride, format, native_window, crop } => {
+            SetWindowState { surface_id, state } => {
+                e.u32(*surface_id);
+                e.u32(*state);
+            }
+            PresentShm {
+                surface_id,
+                width,
+                height,
+                stride,
+                format,
+                native_window,
+                alloc_id,
+                presenter_serial,
+                crop,
+            } => {
                 e.u32(*surface_id);
                 e.u32(*width);
                 e.u32(*height);
                 e.u32(*stride);
                 e.u32(*format);
                 e.u64(*native_window);
+                e.u32(*alloc_id);
+                e.u64(*presenter_serial);
                 e.i32(crop.left);
                 e.i32(crop.top);
                 e.i32(crop.right);
                 e.i32(crop.bottom);
             }
-            PresentDmabuf { surface_id, width, height, stride, fourcc, modifier, offset, top_down } => {
+            PresentDmabuf {
+                surface_id,
+                width,
+                height,
+                stride,
+                fourcc,
+                modifier,
+                offset,
+                top_down,
+            } => {
                 e.u32(*surface_id);
                 e.u32(*width);
                 e.u32(*height);
@@ -772,30 +1129,85 @@ impl Message {
                 e.u32(*offset);
                 e.u8(u8::from(*top_down));
             }
-            VideoDecoderOpen { surface_id, codec, device, extra } => {
-                e.u32(*surface_id); e.str(codec); e.str(device); e.bytes(extra);
+            VideoDecoderOpen {
+                surface_id,
+                codec,
+                device,
+                extra,
+            } => {
+                e.u32(*surface_id);
+                e.str(codec);
+                e.str(device);
+                e.bytes(extra);
             }
-            VideoPacket { pts_us, data, end_of_stream } => {
-                e.u64(*pts_us as u64); e.bytes(data); e.u8(u8::from(*end_of_stream));
+            VideoPacket {
+                pts_us,
+                data,
+                end_of_stream,
+            } => {
+                e.u64(*pts_us as u64);
+                e.bytes(data);
+                e.u8(u8::from(*end_of_stream));
             }
-            VideoDecodeStatus { input_accepted, decoded, presented, end_of_stream, blocked, last_pts_us } => {
-                e.u8(u8::from(*input_accepted)); e.u64(*decoded); e.u64(*presented);
-                e.u8(u8::from(*end_of_stream)); e.u8(u8::from(*blocked));
+            VideoDecodeStatus {
+                input_accepted,
+                decoded,
+                presented,
+                end_of_stream,
+                blocked,
+                last_pts_us,
+            } => {
+                e.u8(u8::from(*input_accepted));
+                e.u64(*decoded);
+                e.u64(*presented);
+                e.u8(u8::from(*end_of_stream));
+                e.u8(u8::from(*blocked));
                 e.u8(u8::from(last_pts_us.is_some()));
-                if let Some(pts) = last_pts_us { e.u64(*pts as u64); }
-            }
-            VideoDecoderReady | VideoDecoderFlush | VideoDecoderClose | VideoDecoderPoll => {}
-            VideoHeldOpen { codec, device, extra } => { e.str(codec); e.str(device); e.bytes(extra); }
-            VideoHeldDecode { pts_us, data, end_of_stream } => {
-                e.u64(*pts_us as u64); e.bytes(data); e.u8(u8::from(*end_of_stream));
-            }
-            VideoHeldFrame { accepted, frame, drained } => {
-                e.u8(u8::from(*accepted)); e.u8(u8::from(*drained)); e.u8(u8::from(frame.is_some()));
-                if let Some((id, pts_us, width, height)) = frame {
-                    e.u64(*id); e.u64(*pts_us as u64); e.u32(*width); e.u32(*height);
+                if let Some(pts) = last_pts_us {
+                    e.u64(*pts as u64);
                 }
             }
-            VideoHeldPresent { frame_id, surface_id } => { e.u64(*frame_id); e.u32(*surface_id); }
+            VideoDecoderReady | VideoDecoderFlush | VideoDecoderClose | VideoDecoderPoll => {}
+            VideoHeldOpen {
+                codec,
+                device,
+                extra,
+            } => {
+                e.str(codec);
+                e.str(device);
+                e.bytes(extra);
+            }
+            VideoHeldDecode {
+                pts_us,
+                data,
+                end_of_stream,
+            } => {
+                e.u64(*pts_us as u64);
+                e.bytes(data);
+                e.u8(u8::from(*end_of_stream));
+            }
+            VideoHeldFrame {
+                accepted,
+                frame,
+                drained,
+            } => {
+                e.u8(u8::from(*accepted));
+                e.u8(u8::from(*drained));
+                e.u8(u8::from(frame.is_some()));
+                if let Some((id, pts_us, width, height)) = frame {
+                    e.u64(*id);
+                    e.u64(*pts_us as u64);
+                    e.u32(*width);
+                    e.u32(*height);
+                }
+            }
+            VideoHeldPresent {
+                frame_id,
+                surface_id,
+            } => {
+                e.u64(*frame_id);
+                e.u32(*surface_id);
+            }
             GetProp { name } => e.str(name),
             SetProp { name, value } => {
                 e.str(name);
@@ -828,7 +1240,12 @@ impl Message {
                     e.u32(*handle);
                 }
             }
-            GuestCall { handle, code, data, token } => {
+            GuestCall {
+                handle,
+                code,
+                data,
+                token,
+            } => {
                 e.u32(*handle);
                 e.u32(*code);
                 e.bytes(data);
@@ -839,14 +1256,23 @@ impl Message {
                 e.bytes(data);
             }
             QueryRun { pid } => e.i32(*pid),
-            RunStatus { pid, running, exit_code, signal } => {
+            RunStatus {
+                pid,
+                running,
+                exit_code,
+                signal,
+            } => {
                 e.i32(*pid);
                 e.u8(if *running { 1 } else { 0 });
                 e.i32(*exit_code);
                 e.i32(*signal);
             }
             GetAudioRing => {}
-            AudioRing { rate, channels, size } => {
+            AudioRing {
+                rate,
+                channels,
+                size,
+            } => {
                 e.u32(*rate);
                 e.u16(*channels);
                 e.u32(*size);
@@ -856,17 +1282,28 @@ impl Message {
                 e.u32(*len);
             }
             SubscribeInput { surface_id } => e.u32(*surface_id),
-            SetPointerLock { surface_id, locked } => { e.u32(*surface_id); e.u8(u8::from(*locked)); }
-            SetImeState { surface_id, visible } => { e.u32(*surface_id); e.u8(u8::from(*visible)); }
-            ClipboardSet { surface_id, text } => { e.u32(*surface_id); e.str(text); }
+            SetPointerLock { surface_id, locked } => {
+                e.u32(*surface_id);
+                e.u8(u8::from(*locked));
+            }
+            SetImeState {
+                surface_id,
+                visible,
+            } => {
+                e.u32(*surface_id);
+                e.u8(u8::from(*visible));
+            }
+            ClipboardSet { surface_id, text } => {
+                e.u32(*surface_id);
+                e.str(text);
+            }
             ClipboardGet { surface_id } | ClipboardClear { surface_id } => e.u32(*surface_id),
             ClipboardText { text } => e.str(text),
             InputEvent { surface_id, event } => {
                 e.u32(*surface_id);
                 e.u8(event.tag());
                 match event {
-                    InputKind::PointerEnter { x, y }
-                    | InputKind::PointerMotion { x, y } => {
+                    InputKind::PointerEnter { x, y } | InputKind::PointerMotion { x, y } => {
                         e.f32(*x);
                         e.f32(*y);
                     }
@@ -891,7 +1328,10 @@ impl Message {
                     InputKind::FinishComposing => {}
                     InputKind::ClipboardAction { action } => e.u8(*action),
                     InputKind::WindowVisibility { visible } => e.u8(u8::from(*visible)),
-                    InputKind::Vsync { vsync_time_ns, interval_ns } => {
+                    InputKind::Vsync {
+                        vsync_time_ns,
+                        interval_ns,
+                    } => {
                         e.u64(*vsync_time_ns as u64);
                         e.u64(*interval_ns as u64);
                     }
@@ -906,16 +1346,22 @@ impl Message {
     pub fn from_body(body: &[u8]) -> Result<Message, ProtoError> {
         let mut d = Decoder::new(body);
         let kind = MsgKind::from_u8(d.u8()?)?;
-        use MsgKind as K;
         use Message::*;
+        use MsgKind as K;
         Ok(match kind {
             K::Hello => Hello {
                 version: d.u16()?,
                 role: Role::from_u8(d.u8()?)?,
                 pid: d.i32()?,
             },
-            K::Welcome => Welcome { version: d.u16()?, pid: d.i32()? },
-            K::Error => Error { code: d.i32()?, message: d.str()? },
+            K::Welcome => Welcome {
+                version: d.u16()?,
+                pid: d.i32()?,
+            },
+            K::Error => Error {
+                code: d.i32()?,
+                message: d.str()?,
+            },
             K::Ping => Ping,
             K::Pong => Pong,
             K::RunApk => {
@@ -926,9 +1372,17 @@ impl Message {
                 for _ in 0..n {
                     args.push(d.str()?);
                 }
-                RunApk { path, component, args }
+                RunApk {
+                    path,
+                    component,
+                    args,
+                }
             }
-            K::RunStarted => RunStarted { pid: d.i32()?, package: d.str()?, surface_id: d.u32()? },
+            K::RunStarted => RunStarted {
+                pid: d.i32()?,
+                package: d.str()?,
+                surface_id: d.u32()?,
+            },
             K::RegisterProc => RegisterProc {
                 pid: d.i32()?,
                 package: d.str()?,
@@ -949,9 +1403,19 @@ impl Message {
                 }
                 ProcList { procs }
             }
-            K::AllocShmem => AllocShmem { name: d.str()?, size: d.u64()? },
-            K::ShmemAllocd => ShmemAllocd { name: d.str()?, size: d.u64()?, seam: d.u8()? != 0 },
-            K::RegisterService => RegisterService { name: d.str()?, iface: d.str()? },
+            K::AllocShmem => AllocShmem {
+                name: d.str()?,
+                size: d.u64()?,
+            },
+            K::ShmemAllocd => ShmemAllocd {
+                name: d.str()?,
+                size: d.u64()?,
+                seam: d.u8()? != 0,
+            },
+            K::RegisterService => RegisterService {
+                name: d.str()?,
+                iface: d.str()?,
+            },
             K::ServiceRegistered => ServiceRegistered { handle: d.u32()? },
             K::BinderTransact => BinderTransact {
                 handle: d.u32()?,
@@ -959,8 +1423,15 @@ impl Message {
                 flags: d.u32()?,
                 data: d.bytes()?,
             },
-            K::BinderReply => BinderReply { status: d.i32()?, data: d.bytes()? },
-            K::CreateSurface => CreateSurface { width: d.u32()?, height: d.u32()?, title: d.str()? },
+            K::BinderReply => BinderReply {
+                status: d.i32()?,
+                data: d.bytes()?,
+            },
+            K::CreateSurface => CreateSurface {
+                width: d.u32()?,
+                height: d.u32()?,
+                title: d.str()?,
+            },
             K::SurfaceCreated => SurfaceCreated {
                 surface_id: d.u32()?,
                 shm_name: d.str()?,
@@ -968,7 +1439,9 @@ impl Message {
                 size: d.u64()?,
                 format: d.u32()?,
             },
-            K::PresentFrame => PresentFrame { surface_id: d.u32()? },
+            K::PresentFrame => PresentFrame {
+                surface_id: d.u32()?,
+            },
             K::CreateSubsurface => CreateSubsurface {
                 parent_pid: d.i32()?,
                 x: d.i32()?,
@@ -977,21 +1450,44 @@ impl Message {
                 height: d.u32()?,
                 native_window: d.u64()?,
             },
-            K::SubsurfaceCreated => SubsurfaceCreated { surface_id: d.u32()? },
-            K::RegisterWindowLayer => RegisterWindowLayer {
-                native_window: d.u64()?, root_id: d.u64()?, window_type: d.i32()?, visible: d.u8()? != 0,
+            K::SubsurfaceCreated => SubsurfaceCreated {
+                surface_id: d.u32()?,
             },
-            K::ResolveWindowLayer => ResolveWindowLayer { native_window: d.u64()? },
+            K::RegisterWindowLayer => RegisterWindowLayer {
+                native_window: d.u64()?,
+                root_id: d.u64()?,
+                window_type: d.i32()?,
+                visible: d.u8()? != 0,
+            },
+            K::ResolveWindowLayer => ResolveWindowLayer {
+                native_window: d.u64()?,
+                presenter_serial: d.u64()?,
+            },
             K::WindowLayer => WindowLayer {
-                native_window: d.u64()?, root_id: d.u64()?, window_type: d.i32()?, visible: d.u8()? != 0,
+                native_window: d.u64()?,
+                root_id: d.u64()?,
+                window_type: d.i32()?,
+                visible: d.u8()? != 0,
             },
             K::SetSubsurfacePosition => SetSubsurfacePosition {
                 surface_id: d.u32()?,
                 x: d.i32()?,
                 y: d.i32()?,
             },
-            K::DestroySurface => DestroySurface { surface_id: d.u32()? },
-            K::SetSurfaceOptions => SetSurfaceOptions { surface_id: d.u32()?, fps_meter: d.u8()? != 0 },
+            K::DestroySurface => DestroySurface {
+                surface_id: d.u32()?,
+            },
+            K::ReleaseSurfaceBuffers => ReleaseSurfaceBuffers {
+                surface_id: d.u32()?,
+            },
+            K::SetSurfaceStatus => SetSurfaceStatus {
+                surface_id: d.u32()?,
+                status: d.str()?,
+            },
+            K::SetSurfaceOptions => SetSurfaceOptions {
+                surface_id: d.u32()?,
+                fps_meter: d.u8()? != 0,
+            },
             K::SurfaceGeometry => SurfaceGeometry {
                 surface_id: d.u32()?,
                 width: d.u32()?,
@@ -999,11 +1495,25 @@ impl Message {
                 display_width: d.u32()?,
                 display_height: d.u32()?,
             },
-            K::SetWindowState => SetWindowState { surface_id: d.u32()?, state: d.u32()? },
+            K::SetWindowState => SetWindowState {
+                surface_id: d.u32()?,
+                state: d.u32()?,
+            },
             K::PresentShm => PresentShm {
-                surface_id: d.u32()?, width: d.u32()?, height: d.u32()?,
-                stride: d.u32()?, format: d.u32()?, native_window: d.u64()?,
-                crop: BufferCrop { left: d.i32()?, top: d.i32()?, right: d.i32()?, bottom: d.i32()? },
+                surface_id: d.u32()?,
+                width: d.u32()?,
+                height: d.u32()?,
+                stride: d.u32()?,
+                format: d.u32()?,
+                native_window: d.u64()?,
+                alloc_id: d.u32()?,
+                presenter_serial: d.u64()?,
+                crop: BufferCrop {
+                    left: d.i32()?,
+                    top: d.i32()?,
+                    right: d.i32()?,
+                    bottom: d.i32()?,
+                },
             },
             K::PresentDmabuf => PresentDmabuf {
                 surface_id: d.u32()?,
@@ -1015,27 +1525,65 @@ impl Message {
                 offset: d.u32()?,
                 top_down: d.u8()? != 0,
             },
-            K::VideoDecoderOpen => VideoDecoderOpen { surface_id: d.u32()?, codec: d.str()?, device: d.str()?, extra: d.bytes()?.to_vec() },
+            K::VideoDecoderOpen => VideoDecoderOpen {
+                surface_id: d.u32()?,
+                codec: d.str()?,
+                device: d.str()?,
+                extra: d.bytes()?.to_vec(),
+            },
             K::VideoDecoderReady => VideoDecoderReady,
-            K::VideoPacket => VideoPacket { pts_us: d.u64()? as i64, data: d.bytes()?.to_vec(), end_of_stream: d.u8()? != 0 },
+            K::VideoPacket => VideoPacket {
+                pts_us: d.u64()? as i64,
+                data: d.bytes()?.to_vec(),
+                end_of_stream: d.u8()? != 0,
+            },
             K::VideoDecodeStatus => VideoDecodeStatus {
-                input_accepted: d.u8()? != 0, decoded: d.u64()?, presented: d.u64()?,
-                end_of_stream: d.u8()? != 0, blocked: d.u8()? != 0,
-                last_pts_us: if d.u8()? != 0 { Some(d.u64()? as i64) } else { None },
+                input_accepted: d.u8()? != 0,
+                decoded: d.u64()?,
+                presented: d.u64()?,
+                end_of_stream: d.u8()? != 0,
+                blocked: d.u8()? != 0,
+                last_pts_us: if d.u8()? != 0 {
+                    Some(d.u64()? as i64)
+                } else {
+                    None
+                },
             },
             K::VideoDecoderFlush => VideoDecoderFlush,
             K::VideoDecoderClose => VideoDecoderClose,
             K::VideoDecoderPoll => VideoDecoderPoll,
-            K::VideoHeldOpen => VideoHeldOpen { codec: d.str()?, device: d.str()?, extra: d.bytes()?.to_vec() },
-            K::VideoHeldDecode => VideoHeldDecode { pts_us: d.u64()? as i64, data: d.bytes()?.to_vec(), end_of_stream: d.u8()? != 0 },
+            K::VideoHeldOpen => VideoHeldOpen {
+                codec: d.str()?,
+                device: d.str()?,
+                extra: d.bytes()?.to_vec(),
+            },
+            K::VideoHeldDecode => VideoHeldDecode {
+                pts_us: d.u64()? as i64,
+                data: d.bytes()?.to_vec(),
+                end_of_stream: d.u8()? != 0,
+            },
             K::VideoHeldFrame => {
                 let (accepted, drained) = (d.u8()? != 0, d.u8()? != 0);
-                let frame = if d.u8()? != 0 { Some((d.u64()?, d.u64()? as i64, d.u32()?, d.u32()?)) } else { None };
-                VideoHeldFrame { accepted, frame, drained }
+                let frame = if d.u8()? != 0 {
+                    Some((d.u64()?, d.u64()? as i64, d.u32()?, d.u32()?))
+                } else {
+                    None
+                };
+                VideoHeldFrame {
+                    accepted,
+                    frame,
+                    drained,
+                }
             }
-            K::VideoHeldPresent => VideoHeldPresent { frame_id: d.u64()?, surface_id: d.u32()? },
+            K::VideoHeldPresent => VideoHeldPresent {
+                frame_id: d.u64()?,
+                surface_id: d.u32()?,
+            },
             K::GetProp => GetProp { name: d.str()? },
-            K::SetProp => SetProp { name: d.str()?, value: d.str()? },
+            K::SetProp => SetProp {
+                name: d.str()?,
+                value: d.str()?,
+            },
             K::PropValue => {
                 let name = d.str()?;
                 let value = if d.u8()? == 1 { Some(d.str()?) } else { None };
@@ -1053,7 +1601,10 @@ impl Message {
                 for _ in 0..n {
                     pairs.push((d.str()?, d.str()?));
                 }
-                PropList { pairs, more: d.u8()? != 0 }
+                PropList {
+                    pairs,
+                    more: d.u8()? != 0,
+                }
             }
             K::ServiceList => {
                 let n = d.u32()? as usize;
@@ -1069,7 +1620,10 @@ impl Message {
                 data: d.bytes()?,
                 token: d.u32()?,
             },
-            K::GuestCallReply => GuestCallReply { status: d.i32()?, data: d.bytes()? },
+            K::GuestCallReply => GuestCallReply {
+                status: d.i32()?,
+                data: d.bytes()?,
+            },
             K::QueryRun => QueryRun { pid: d.i32()? },
             K::RunStatus => RunStatus {
                 pid: d.i32()?,
@@ -1083,29 +1637,67 @@ impl Message {
                 channels: d.u16()?,
                 size: d.u32()?,
             },
-            K::AudioWrite => AudioWrite { offset: d.u32()?, len: d.u32()? },
-            K::SubscribeInput => SubscribeInput { surface_id: d.u32()? },
-            K::SetPointerLock => SetPointerLock { surface_id: d.u32()?, locked: d.u8()? != 0 },
-            K::SetImeState => SetImeState { surface_id: d.u32()?, visible: d.u8()? != 0 },
-            K::ClipboardSet => ClipboardSet { surface_id: d.u32()?, text: d.str()? },
-            K::ClipboardGet => ClipboardGet { surface_id: d.u32()? },
-            K::ClipboardClear => ClipboardClear { surface_id: d.u32()? },
+            K::AudioWrite => AudioWrite {
+                offset: d.u32()?,
+                len: d.u32()?,
+            },
+            K::SubscribeInput => SubscribeInput {
+                surface_id: d.u32()?,
+            },
+            K::SetPointerLock => SetPointerLock {
+                surface_id: d.u32()?,
+                locked: d.u8()? != 0,
+            },
+            K::SetImeState => SetImeState {
+                surface_id: d.u32()?,
+                visible: d.u8()? != 0,
+            },
+            K::ClipboardSet => ClipboardSet {
+                surface_id: d.u32()?,
+                text: d.str()?,
+            },
+            K::ClipboardGet => ClipboardGet {
+                surface_id: d.u32()?,
+            },
+            K::ClipboardClear => ClipboardClear {
+                surface_id: d.u32()?,
+            },
             K::ClipboardText => ClipboardText { text: d.str()? },
             K::InputEvent => {
                 let surface_id = d.u32()?;
                 let event = match d.u8()? {
-                    1 => InputKind::PointerEnter { x: d.f32()?, y: d.f32()? },
+                    1 => InputKind::PointerEnter {
+                        x: d.f32()?,
+                        y: d.f32()?,
+                    },
                     2 => InputKind::PointerLeave,
-                    3 => InputKind::PointerMotion { x: d.f32()?, y: d.f32()? },
-                    4 => InputKind::PointerButton { button: d.u32()?, pressed: d.u8()? != 0 },
-                    5 => InputKind::PointerAxis { axis: d.u8()?, value: d.f32()? },
-                    6 => InputKind::Key { keycode: d.u32()?, pressed: d.u8()? != 0 },
-                    7 => InputKind::PointerRelative { dx: d.f32()?, dy: d.f32()? },
+                    3 => InputKind::PointerMotion {
+                        x: d.f32()?,
+                        y: d.f32()?,
+                    },
+                    4 => InputKind::PointerButton {
+                        button: d.u32()?,
+                        pressed: d.u8()? != 0,
+                    },
+                    5 => InputKind::PointerAxis {
+                        axis: d.u8()?,
+                        value: d.f32()?,
+                    },
+                    6 => InputKind::Key {
+                        keycode: d.u32()?,
+                        pressed: d.u8()? != 0,
+                    },
+                    7 => InputKind::PointerRelative {
+                        dx: d.f32()?,
+                        dy: d.f32()?,
+                    },
                     8 => InputKind::CommitText { text: d.str()? },
                     9 => InputKind::PreeditText { text: d.str()? },
                     10 => InputKind::FinishComposing,
                     11 => InputKind::ClipboardAction { action: d.u8()? },
-                    12 => InputKind::WindowVisibility { visible: d.u8()? != 0 },
+                    12 => InputKind::WindowVisibility {
+                        visible: d.u8()? != 0,
+                    },
                     13 => InputKind::Vsync {
                         vsync_time_ns: d.u64()? as i64,
                         interval_ns: d.u64()? as i64,
@@ -1127,7 +1719,9 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(kind: MsgKind) -> Self {
-        let mut e = Encoder { buf: Vec::with_capacity(64) };
+        let mut e = Encoder {
+            buf: Vec::with_capacity(64),
+        };
         e.buf.push(kind as u8);
         e
     }
@@ -1234,8 +1828,11 @@ pub mod abi {
     pub const BINDER_SET_CONTEXT_MGR: Ioctl = 0x4004_6207;
 
     /// Primary kernel binder device nodes, in probe order.
-    pub const BINDER_DEVICES: &[&str] =
-        &["/dev/binderfs/binder", "/dev/binder", "/dev/binderfs/binder0"];
+    pub const BINDER_DEVICES: &[&str] = &[
+        "/dev/binderfs/binder",
+        "/dev/binder",
+        "/dev/binderfs/binder0",
+    ];
 
     /// ashmem ioctls (kept for ABI completeness; the shim maps these to
     /// `memfd_create` + seals instead of the legacy ashmem driver).
@@ -1298,7 +1895,11 @@ pub mod abi {
     ///
     /// Trusted defaults/image ingestion validate the platform separately before
     /// using this guard. Application target-SDK metadata is not platform identity.
-    pub fn validate_platform_property_override(name: &str, value: &str, current: Option<&str>) -> Result<(), String> {
+    pub fn validate_platform_property_override(
+        name: &str,
+        value: &str,
+        current: Option<&str>,
+    ) -> Result<(), String> {
         let mut base = name;
         while let Some(unwrapped) = base.strip_prefix("ro.appcompat_override.") {
             base = unwrapped;
@@ -1347,8 +1948,11 @@ impl std::error::Error for ProtoError {}
 /// must still see the real desktop session. Without it retain the runtime-dir
 /// and per-uid /tmp fallback used by existing installations.
 pub fn default_socket_path() -> std::path::PathBuf {
-    socket_path(std::env::var_os("PENGUDROID_SOCKET").as_deref(),
-        std::env::var_os("XDG_RUNTIME_DIR").as_deref(), uid())
+    socket_path(
+        std::env::var_os("PENGUDROID_SOCKET").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        uid(),
+    )
 }
 
 /// The XKB keymap of the desktop's keyboard, written by the daemon next to its
@@ -1359,7 +1963,11 @@ pub fn keymap_path() -> std::path::PathBuf {
     default_socket_path().with_extension("keymap")
 }
 
-fn socket_path(explicit: Option<&std::ffi::OsStr>, runtime: Option<&std::ffi::OsStr>, uid: u32) -> std::path::PathBuf {
+fn socket_path(
+    explicit: Option<&std::ffi::OsStr>,
+    runtime: Option<&std::ffi::OsStr>,
+    uid: u32,
+) -> std::path::PathBuf {
     if let Some(path) = explicit.filter(|s| !s.is_empty()) {
         return std::path::PathBuf::from(path);
     }
@@ -1394,11 +2002,16 @@ mod tests {
     fn maliit_text_events_roundtrip_without_pointer_packing() {
         for event in [
             InputKind::CommitText { text: "123".into() },
-            InputKind::PreeditText { text: " composing ".into() },
+            InputKind::PreeditText {
+                text: " composing ".into(),
+            },
             InputKind::FinishComposing,
             InputKind::WindowVisibility { visible: true },
         ] {
-            roundtrip(Message::InputEvent { surface_id: 7, event });
+            roundtrip(Message::InputEvent {
+                surface_id: 7,
+                event,
+            });
         }
     }
 
@@ -1425,14 +2038,20 @@ mod tests {
             ("ro.product.cpu.abilist64", "x86_64", "arm64-v8a"),
             ("ro.product.cpu.abilist32", "", "x86"),
         ] {
-            let error = abi::validate_platform_property_override(name, replacement, Some(current)).unwrap_err();
+            let error = abi::validate_platform_property_override(name, replacement, Some(current))
+                .unwrap_err();
             assert!(error.contains(name), "{error}");
             assert!(error.contains("immutable"), "{error}");
             assert!(abi::validate_platform_property_override(name, current, Some(current)).is_ok());
             assert!(abi::validate_platform_property_override(name, current, None).is_err());
-            for prefix in ["ro.appcompat_override.", "ro.appcompat_override.ro.appcompat_override."] {
+            for prefix in [
+                "ro.appcompat_override.",
+                "ro.appcompat_override.ro.appcompat_override.",
+            ] {
                 let alias = format!("{prefix}{name}");
-                assert!(abi::validate_platform_property_override(&alias, replacement, None).is_err());
+                assert!(
+                    abi::validate_platform_property_override(&alias, replacement, None).is_err()
+                );
                 assert!(abi::validate_platform_property_override(&alias, current, None).is_err());
             }
         }
@@ -1454,75 +2073,217 @@ mod tests {
 
     #[test]
     fn hardware_video_commands_preserve_timestamps_configuration_and_status() {
-        roundtrip(Message::VideoDecoderOpen { surface_id: 42, codec: "h264".into(),
-            device: "/dev/dri/renderD128".into(), extra: vec![0, 1, 0, 255] });
+        roundtrip(Message::VideoDecoderOpen {
+            surface_id: 42,
+            codec: "h264".into(),
+            device: "/dev/dri/renderD128".into(),
+            extra: vec![0, 1, 0, 255],
+        });
         roundtrip(Message::VideoDecoderReady);
         for pts_us in [i64::MIN, -123456, 0, i64::MAX] {
-            roundtrip(Message::VideoPacket { pts_us, data: vec![0, 0, 1, 0x65], end_of_stream: false });
-            roundtrip(Message::VideoDecodeStatus { input_accepted: true, decoded: 9, presented: 7,
-                end_of_stream: false, blocked: true, last_pts_us: Some(pts_us) });
+            roundtrip(Message::VideoPacket {
+                pts_us,
+                data: vec![0, 0, 1, 0x65],
+                end_of_stream: false,
+            });
+            roundtrip(Message::VideoDecodeStatus {
+                input_accepted: true,
+                decoded: 9,
+                presented: 7,
+                end_of_stream: false,
+                blocked: true,
+                last_pts_us: Some(pts_us),
+            });
         }
-        roundtrip(Message::VideoPacket { pts_us: 0, data: vec![], end_of_stream: true });
-        roundtrip(Message::VideoDecodeStatus { input_accepted: false, decoded: 0, presented: 0,
-            end_of_stream: true, blocked: false, last_pts_us: None });
+        roundtrip(Message::VideoPacket {
+            pts_us: 0,
+            data: vec![],
+            end_of_stream: true,
+        });
+        roundtrip(Message::VideoDecodeStatus {
+            input_accepted: false,
+            decoded: 0,
+            presented: 0,
+            end_of_stream: true,
+            blocked: false,
+            last_pts_us: None,
+        });
         roundtrip(Message::VideoDecoderFlush);
         roundtrip(Message::VideoDecoderClose);
         roundtrip(Message::VideoDecoderPoll);
-        roundtrip(Message::VideoHeldOpen { codec: "h264".into(), device: "/dev/dri/renderD128".into(), extra: vec![] });
-        roundtrip(Message::VideoHeldDecode { pts_us: -5, data: vec![0, 0, 1, 0x65], end_of_stream: false });
-        roundtrip(Message::VideoHeldDecode { pts_us: 0, data: vec![], end_of_stream: true });
-        roundtrip(Message::VideoHeldFrame { accepted: true, frame: Some((u64::MAX, i64::MIN, 1920, 1080)), drained: false });
-        roundtrip(Message::VideoHeldFrame { accepted: false, frame: None, drained: true });
-        roundtrip(Message::VideoHeldPresent { frame_id: 7, surface_id: 4 });
+        roundtrip(Message::VideoHeldOpen {
+            codec: "h264".into(),
+            device: "/dev/dri/renderD128".into(),
+            extra: vec![],
+        });
+        roundtrip(Message::VideoHeldDecode {
+            pts_us: -5,
+            data: vec![0, 0, 1, 0x65],
+            end_of_stream: false,
+        });
+        roundtrip(Message::VideoHeldDecode {
+            pts_us: 0,
+            data: vec![],
+            end_of_stream: true,
+        });
+        roundtrip(Message::VideoHeldFrame {
+            accepted: true,
+            frame: Some((u64::MAX, i64::MIN, 1920, 1080)),
+            drained: false,
+        });
+        roundtrip(Message::VideoHeldFrame {
+            accepted: false,
+            frame: None,
+            drained: true,
+        });
+        roundtrip(Message::VideoHeldPresent {
+            frame_id: 7,
+            surface_id: 4,
+        });
     }
 
     #[test]
     fn explicit_control_socket_preserves_the_host_runtime_contract() {
         use std::ffi::OsStr;
-        assert_eq!(socket_path(Some(OsStr::new("/tmp/private/daemon.sock")), Some(OsStr::new("/run/user/1000")), 1000),
-            std::path::PathBuf::from("/tmp/private/daemon.sock"));
-        assert_eq!(socket_path(Some(OsStr::new("")), Some(OsStr::new("/run/user/1000")), 1000),
-            std::path::PathBuf::from("/run/user/1000/pengudroid/daemon.sock"));
-        assert_eq!(socket_path(None, None, 1000), std::path::PathBuf::from("/tmp/pengudroid-1000/daemon.sock"));
+        assert_eq!(
+            socket_path(
+                Some(OsStr::new("/tmp/private/daemon.sock")),
+                Some(OsStr::new("/run/user/1000")),
+                1000
+            ),
+            std::path::PathBuf::from("/tmp/private/daemon.sock")
+        );
+        assert_eq!(
+            socket_path(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/run/user/1000")),
+                1000
+            ),
+            std::path::PathBuf::from("/run/user/1000/pengudroid/daemon.sock")
+        );
+        assert_eq!(
+            socket_path(None, None, 1000),
+            std::path::PathBuf::from("/tmp/pengudroid-1000/daemon.sock")
+        );
     }
 
     #[test]
     fn roundtrip_simple() {
         roundtrip(Message::Ping);
         roundtrip(Message::Shutdown);
-        roundtrip(Message::Hello { version: PROTO_VERSION, role: Role::Guest, pid: 4242 });
+        roundtrip(Message::Hello {
+            version: PROTO_VERSION,
+            role: Role::Guest,
+            pid: 4242,
+        });
     }
 
     #[test]
     fn software_frame_crop_roundtrip_and_v2_body_rejection() {
-        for crop in [BufferCrop::full(512, 240), BufferCrop::full(426, 240),
-            BufferCrop { left: 3, top: 5, right: 129, bottom: 117 },
-            BufferCrop { left: i32::MIN, top: -1, right: i32::MAX, bottom: 0 }] {
-            let message = Message::PresentShm { surface_id: 4, width: 512, height: 240,
-                stride: 512, format: 0x3231_5659, native_window: 0x1234, crop };
+        for crop in [
+            BufferCrop::full(512, 240),
+            BufferCrop::full(426, 240),
+            BufferCrop {
+                left: 3,
+                top: 5,
+                right: 129,
+                bottom: 117,
+            },
+            BufferCrop {
+                left: i32::MIN,
+                top: -1,
+                right: i32::MAX,
+                bottom: 0,
+            },
+        ] {
+            let message = Message::PresentShm {
+                surface_id: 4,
+                width: 512,
+                height: 240,
+                stride: 512,
+                format: 0x3231_5659,
+                native_window: 0x1234,
+                alloc_id: 77,
+                presenter_serial: 9,
+                crop,
+            };
             roundtrip(message.clone());
             let frame = message.to_frame();
             // A v2 PresentShm body ended after the original five u32 fields.
-            assert!(matches!(Message::from_body(&frame[4..4 + 1 + 5 * 4]), Err(ProtoError::Truncated)));
-            for missing in 1..=16 {
-                assert!(matches!(Message::from_body(&frame[4..frame.len() - missing]), Err(ProtoError::Truncated)));
+            assert!(matches!(
+                Message::from_body(&frame[4..4 + 1 + 5 * 4]),
+                Err(ProtoError::Truncated)
+            ));
+            for missing in 1..=20 {
+                assert!(matches!(
+                    Message::from_body(&frame[4..frame.len() - missing]),
+                    Err(ProtoError::Truncated)
+                ));
             }
         }
     }
 
     #[test]
     fn software_crop_bounds_are_checked_before_subtraction() {
-        assert_eq!(BufferCrop::full(426, 240).dimensions(512, 240), Ok((426, 240)));
-        assert_eq!(BufferCrop { left: 3, top: 5, right: 129, bottom: 117 }.dimensions(512, 240), Ok((126, 112)));
+        assert_eq!(
+            BufferCrop::full(426, 240).dimensions(512, 240),
+            Ok((426, 240))
+        );
+        assert_eq!(
+            BufferCrop {
+                left: 3,
+                top: 5,
+                right: 129,
+                bottom: 117
+            }
+            .dimensions(512, 240),
+            Ok((126, 112))
+        );
         for crop in [
-            BufferCrop { left: -1, top: 0, right: 4, bottom: 4 },
-            BufferCrop { left: 0, top: -1, right: 4, bottom: 4 },
-            BufferCrop { left: 4, top: 0, right: 4, bottom: 4 },
-            BufferCrop { left: 0, top: 4, right: 4, bottom: 4 },
-            BufferCrop { left: 3, top: 0, right: 2, bottom: 4 },
-            BufferCrop { left: 0, top: 3, right: 4, bottom: 2 },
-            BufferCrop::full(5, 4), BufferCrop::full(4, 5),
-            BufferCrop { left: i32::MIN, top: 0, right: i32::MAX, bottom: 4 },
+            BufferCrop {
+                left: -1,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            BufferCrop {
+                left: 0,
+                top: -1,
+                right: 4,
+                bottom: 4,
+            },
+            BufferCrop {
+                left: 4,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            BufferCrop {
+                left: 0,
+                top: 4,
+                right: 4,
+                bottom: 4,
+            },
+            BufferCrop {
+                left: 3,
+                top: 0,
+                right: 2,
+                bottom: 4,
+            },
+            BufferCrop {
+                left: 0,
+                top: 3,
+                right: 4,
+                bottom: 2,
+            },
+            BufferCrop::full(5, 4),
+            BufferCrop::full(4, 5),
+            BufferCrop {
+                left: i32::MIN,
+                top: 0,
+                right: i32::MAX,
+                bottom: 4,
+            },
             BufferCrop::full(i32::MAX, i32::MAX),
         ] {
             assert!(crop.dimensions(4, 4).is_err(), "accepted {crop:?}");
@@ -1531,19 +2292,52 @@ mod tests {
 
     #[test]
     fn roundtrip_complex() {
-        roundtrip(Message::PresentShm { surface_id: 4, width: 426, height: 240, stride: 852, format: 4,
-            native_window: 0x1234, crop: BufferCrop::full(426, 240) });
-        roundtrip(Message::SetSurfaceOptions { surface_id: 4, fps_meter: true });
-        roundtrip(Message::SetSurfaceOptions { surface_id: 4, fps_meter: false });
-        roundtrip(Message::RegisterWindowLayer {
-            native_window: 0x1234_5678, root_id: 77, window_type: 1000, visible: true,
+        roundtrip(Message::PresentShm {
+            surface_id: 4,
+            width: 426,
+            height: 240,
+            stride: 852,
+            format: 4,
+            native_window: 0x1234,
+            alloc_id: 0,
+            presenter_serial: 0,
+            crop: BufferCrop::full(426, 240),
         });
-        roundtrip(Message::ResolveWindowLayer { native_window: 0x1234_5678 });
+        roundtrip(Message::SetSurfaceOptions {
+            surface_id: 4,
+            fps_meter: true,
+        });
+        roundtrip(Message::SetSurfaceOptions {
+            surface_id: 4,
+            fps_meter: false,
+        });
+        roundtrip(Message::SetSurfaceStatus {
+            surface_id: 4,
+            status: "ART CRASH: SIGSEGV (11)".into(),
+        });
+        roundtrip(Message::RegisterWindowLayer {
+            native_window: 0x1234_5678,
+            root_id: 77,
+            window_type: 1000,
+            visible: true,
+        });
+        roundtrip(Message::ResolveWindowLayer {
+            native_window: 0x1234_5678,
+            presenter_serial: 42,
+        });
         roundtrip(Message::WindowLayer {
-            native_window: 0x1234_5678, root_id: 77, window_type: 1, visible: false,
+            native_window: 0x1234_5678,
+            root_id: 77,
+            window_type: 1,
+            visible: false,
         });
         roundtrip(Message::CreateSubsurface {
-            parent_pid: 42, x: -2, y: 9, width: 640, height: 360, native_window: 0x1234_5678,
+            parent_pid: 42,
+            x: -2,
+            y: 9,
+            width: 640,
+            height: 360,
+            native_window: 0x1234_5678,
         });
         roundtrip(Message::SurfaceGeometry {
             surface_id: 4,
@@ -1553,13 +2347,25 @@ mod tests {
             display_height: 900,
         });
         for state in [0, WINDOW_MAXIMIZED, WINDOW_FULLSCREEN, WINDOW_STATE_KNOWN] {
-            roundtrip(Message::SetWindowState { surface_id: 9, state });
+            roundtrip(Message::SetWindowState {
+                surface_id: 9,
+                state,
+            });
         }
-        roundtrip(Message::SetPointerLock { surface_id: 4, locked: true });
-        roundtrip(Message::SetPointerLock { surface_id: 4, locked: false });
+        roundtrip(Message::SetPointerLock {
+            surface_id: 4,
+            locked: true,
+        });
+        roundtrip(Message::SetPointerLock {
+            surface_id: 4,
+            locked: false,
+        });
         roundtrip(Message::InputEvent {
             surface_id: 4,
-            event: InputKind::PointerRelative { dx: -3.5, dy: 12.25 },
+            event: InputKind::PointerRelative {
+                dx: -3.5,
+                dy: 12.25,
+            },
         });
 
         roundtrip(Message::RunApk {
@@ -1588,7 +2394,10 @@ mod tests {
         roundtrip(Message::ListProps);
         roundtrip(Message::ListServices);
         roundtrip(Message::PropList {
-            pairs: vec![("ro.build.version.sdk".into(), abi::ANDROID_API_LEVEL.to_string())],
+            pairs: vec![(
+                "ro.build.version.sdk".into(),
+                abi::ANDROID_API_LEVEL.to_string(),
+            )],
             more: true,
         });
         roundtrip(Message::ServiceList {
@@ -1596,19 +2405,32 @@ mod tests {
         });
         roundtrip(Message::UnregisterProc { pid: 99 });
         roundtrip(Message::QueryRun { pid: 12 });
-        roundtrip(Message::RunStatus { pid: 12, running: false, exit_code: 0, signal: 9 });
+        roundtrip(Message::RunStatus {
+            pid: 12,
+            running: false,
+            exit_code: 0,
+            signal: 9,
+        });
         roundtrip(Message::GuestCall {
             handle: 3,
             code: 7,
             data: vec![9, 8],
             token: 11,
         });
-        roundtrip(Message::GuestCallReply { status: -38, data: vec![] });
+        roundtrip(Message::GuestCallReply {
+            status: -38,
+            data: vec![],
+        });
     }
 
     #[test]
     fn decode_rejects_truncation() {
-        let frame = Message::RunApk { path: "x".into(), component: None, args: vec![] }.to_frame();
+        let frame = Message::RunApk {
+            path: "x".into(),
+            component: None,
+            args: vec![],
+        }
+        .to_frame();
         assert!(Message::from_body(&frame[4..frame.len() - 2]).is_err());
     }
 

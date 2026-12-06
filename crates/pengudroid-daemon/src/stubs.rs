@@ -19,14 +19,46 @@ use crate::services::{Reply, ServiceKind};
 /// `(name, interface, kind)`.
 pub fn system_services() -> Vec<(&'static str, &'static str, ServiceKind)> {
     vec![
-        ("activity", "android.app.IActivityManager", ServiceKind::ActivityManager),
-        ("package", "android.content.pm.IPackageManager", ServiceKind::PackageManager),
-        ("window", "android.view.IWindowManager", ServiceKind::WindowManager),
-        ("SurfaceFlinger", "android.gui.ISurfaceComposer", ServiceKind::SurfaceComposer),
-        ("media.camera", "android.hardware.ICameraService", ServiceKind::Camera),
-        ("media.audio_flinger", "android.media.IAudioFlinger", ServiceKind::AudioFlinger),
-        ("phone", "com.android.internal.telephony.ITelephony", ServiceKind::Telephony),
-        ("input", "android.hardware.input.IInputFlinger", ServiceKind::InputFlinger),
+        (
+            "activity",
+            "android.app.IActivityManager",
+            ServiceKind::ActivityManager,
+        ),
+        (
+            "package",
+            "android.content.pm.IPackageManager",
+            ServiceKind::PackageManager,
+        ),
+        (
+            "window",
+            "android.view.IWindowManager",
+            ServiceKind::WindowManager,
+        ),
+        (
+            "SurfaceFlinger",
+            "android.gui.ISurfaceComposer",
+            ServiceKind::SurfaceComposer,
+        ),
+        (
+            "media.camera",
+            "android.hardware.ICameraService",
+            ServiceKind::Camera,
+        ),
+        (
+            "media.audio_flinger",
+            "android.media.IAudioFlinger",
+            ServiceKind::AudioFlinger,
+        ),
+        (
+            "phone",
+            "com.android.internal.telephony.ITelephony",
+            ServiceKind::Telephony,
+        ),
+        (
+            "input",
+            "android.hardware.input.IInputFlinger",
+            ServiceKind::InputFlinger,
+        ),
     ]
 }
 
@@ -239,7 +271,9 @@ pub fn surface_composer_transact(code: u32, data: &[u8]) -> Reply {
         }
         SF_CREATE_SURFACE => {
             // Echo back a surface token derived from the request payload.
-            let token = data.iter().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u32));
+            let token = data
+                .iter()
+                .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u32));
             Reply::ok(token.to_le_bytes().to_vec())
         }
         _ => Reply::unsupported(),
@@ -249,7 +283,10 @@ pub fn surface_composer_transact(code: u32, data: &[u8]) -> Reply {
 /// Clamp a reply payload so a peer cannot force unbounded memory use.
 pub fn clamp(reply: Reply) -> Reply {
     if reply.data.len() > MAX_REPLY {
-        Reply { status: reply.status, data: reply.data[..MAX_REPLY].to_vec() }
+        Reply {
+            status: reply.status,
+            data: reply.data[..MAX_REPLY].to_vec(),
+        }
     } else {
         reply
     }
@@ -262,21 +299,36 @@ mod tests {
     #[test]
     fn telephony_radio_is_off() {
         // `isRadioOn` returns a marshalled `boolean` (a 32-bit 0).
-        assert_eq!(telephony_transact(TELEPHONY_IS_RADIO_ON, &[]), bool_reply(false));
+        assert_eq!(
+            telephony_transact(TELEPHONY_IS_RADIO_ON, &[]),
+            bool_reply(false)
+        );
     }
 
     #[test]
     fn telephony_reports_a_no_sim_device() {
-        assert_eq!(telephony_transact(TELEPHONY_GET_CALL_STATE, &[]), i32_reply(0));
-        assert_eq!(telephony_transact(TELEPHONY_HAS_ICC_CARD, &[]), bool_reply(false));
-        assert_eq!(telephony_transact(TELEPHONY_GET_ACTIVE_PHONE_TYPE, &[]), i32_reply(1));
+        assert_eq!(
+            telephony_transact(TELEPHONY_GET_CALL_STATE, &[]),
+            i32_reply(0)
+        );
+        assert_eq!(
+            telephony_transact(TELEPHONY_HAS_ICC_CARD, &[]),
+            bool_reply(false)
+        );
+        assert_eq!(
+            telephony_transact(TELEPHONY_GET_ACTIVE_PHONE_TYPE, &[]),
+            i32_reply(1)
+        );
         // A device id is a `null` string (length -1).
         assert_eq!(
             telephony_transact(TELEPHONY_GET_DEVICE_ID, &[]).data,
             (-1i32).to_le_bytes().to_vec()
         );
         // Cell info is an empty list.
-        assert_eq!(telephony_transact(TELEPHONY_GET_ALL_CELL_INFO, &[]).data, 0i32.to_le_bytes().to_vec());
+        assert_eq!(
+            telephony_transact(TELEPHONY_GET_ALL_CELL_INFO, &[]).data,
+            0i32.to_le_bytes().to_vec()
+        );
     }
 
     #[test]

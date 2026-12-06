@@ -52,7 +52,8 @@ pub fn assembly() -> String {
     for (nr, _) in PATH_CALLS {
         out.push_str(&format!("    cmpq ${nr}, %rdi\n    je .Lpd_path_syscall\n"));
     }
-    out.push_str(r#"
+    out.push_str(
+        r#"
     jmp __pengudroid_glibc_syscall@PLT
 .Lpd_path_syscall:
     // Entry: nr=rdi; a1..a5=rsi,rdx,rcx,r8,r9; a6=8(rsp).
@@ -75,7 +76,8 @@ pub fn assembly() -> String {
 .size syscall, .-syscall
 .symver __pengudroid_glibc_syscall, syscall@GLIBC_2.2.5
 .section .note.GNU-stack,"",@progbits
-"#);
+"#,
+    );
     out
 }
 

@@ -96,7 +96,11 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Policy { Off, Observe, On }
+enum Policy {
+    Off,
+    Observe,
+    On,
+}
 fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| match std::env::var("PENGUDROID_HW_VIDEO").as_deref() {
@@ -116,31 +120,53 @@ fn trace() -> bool {
 
 /// The daemon side of one decoder instance. `blast.rs` reaches it by token,
 /// from another thread, to show a frame on the same connection that decoded it.
-struct Session { conn: Mutex<Connection>, token: u64 }
+struct Session {
+    conn: Mutex<Connection>,
+    token: u64,
+}
 fn sessions() -> &'static Mutex<HashMap<u64, Arc<Session>>> {
     static SESSIONS: OnceLock<Mutex<HashMap<u64, Arc<Session>>>> = OnceLock::new();
     SESSIONS.get_or_init(Default::default)
 }
 impl Session {
     fn open() -> Result<Arc<Session>, String> {
-        let conn = Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
-        conn.set_read_timeout(Some(std::time::Duration::from_secs(10))).map_err(|e| e.to_string())?;
-        let hello = Message::Hello { version: PROTO_VERSION, role: Role::Guest, pid: std::process::id() as i32 };
+        let conn =
+            Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| e.to_string())?;
+        let hello = Message::Hello {
+            version: PROTO_VERSION,
+            role: Role::Guest,
+            pid: std::process::id() as i32,
+        };
         match exchange(&conn, &hello)? {
             Message::Welcome { version, .. } if version == PROTO_VERSION => {}
             reply => return Err(format!("daemon handshake: {reply:?}")),
         }
-        let device = std::env::var("PENGUDROID_VIDEO_DEVICE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
-        match exchange(&conn, &Message::VideoHeldOpen { codec: "h264".into(), device, extra: Vec::new() })? {
+        let device = std::env::var("PENGUDROID_VIDEO_DEVICE")
+            .unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        match exchange(
+            &conn,
+            &Message::VideoHeldOpen {
+                codec: "h264".into(),
+                device,
+                extra: Vec::new(),
+            },
+        )? {
             Message::VideoDecoderReady => {}
             reply => return Err(format!("open: {reply:?}")),
         }
         // Unpredictable enough that stale bytes in a recycled buffer cannot
         // name a live session by accident.
         let token = (std::process::id() as u64) << 40
-            ^ NEXT_TOKEN.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ NEXT_TOKEN
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (&conn as *const Connection as u64).rotate_left(17);
-        let session = Arc::new(Session { conn: Mutex::new(conn), token });
+        let session = Arc::new(Session {
+            conn: Mutex::new(conn),
+            token,
+        });
         sessions().lock().unwrap().insert(token, session.clone());
         Ok(session)
     }
@@ -149,11 +175,26 @@ impl Session {
     }
     /// Send one access unit (or, with no data, EOS / a plain poll) and take the
     /// next decoded frame, if any: `(id, pts)`, then whether the stream drained.
-    fn decode(&self, pts: i64, data: Vec<u8>, end_of_stream: bool) -> Result<(Option<(u64, i64)>, bool), String> {
+    fn decode(
+        &self,
+        pts: i64,
+        data: Vec<u8>,
+        end_of_stream: bool,
+    ) -> Result<(Option<(u64, i64)>, bool), String> {
         let sent = !data.is_empty();
-        match self.request(&Message::VideoHeldDecode { pts_us: pts, data, end_of_stream })? {
-            Message::VideoHeldFrame { accepted, frame, drained } => {
-                if sent && !accepted { return Err("daemon did not accept the access unit".into()); }
+        match self.request(&Message::VideoHeldDecode {
+            pts_us: pts,
+            data,
+            end_of_stream,
+        })? {
+            Message::VideoHeldFrame {
+                accepted,
+                frame,
+                drained,
+            } => {
+                if sent && !accepted {
+                    return Err("daemon did not accept the access unit".into());
+                }
                 Ok((frame.map(|(id, pts, _, _)| (id, pts)), drained))
             }
             reply => Err(format!("decode: {reply:?}")),
@@ -169,13 +210,17 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         // Closing the connection closes the daemon's decoder with it.
-        if trace() { eprintln!("[avc-hw] session {:#x} closed", self.token); }
+        if trace() {
+            eprintln!("[avc-hw] session {:#x} closed", self.token);
+        }
     }
 }
 fn exchange(conn: &Connection, message: &Message) -> Result<Message, String> {
     conn.send_message(message, &[]).map_err(|e| e.to_string())?;
     let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
-    for fd in fds { unsafe { libc::close(fd) }; }
+    for fd in fds {
+        unsafe { libc::close(fd) };
+    }
     match reply {
         Message::Error { message, .. } => Err(message),
         reply => Ok(reply),
@@ -205,14 +250,25 @@ fn instances() -> &'static Mutex<HashMap<usize, Arc<Mutex<Instance>>>> {
     INSTANCES.get_or_init(Default::default)
 }
 fn instance(handle: *mut c_void) -> Arc<Mutex<Instance>> {
-    instances().lock().unwrap().entry(handle as usize).or_default().clone()
+    instances()
+        .lock()
+        .unwrap()
+        .entry(handle as usize)
+        .or_default()
+        .clone()
 }
 
 unsafe fn read_u32(base: *const c_void, offset: usize) -> u32 {
-    (base as *const u8).add(offset).cast::<u32>().read_unaligned()
+    (base as *const u8)
+        .add(offset)
+        .cast::<u32>()
+        .read_unaligned()
 }
 unsafe fn write_u32(base: *mut c_void, offset: usize, value: u32) {
-    (base as *mut u8).add(offset).cast::<u32>().write_unaligned(value)
+    (base as *mut u8)
+        .add(offset)
+        .cast::<u32>()
+        .write_unaligned(value)
 }
 unsafe fn original(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int {
     let entry: ApiFn = std::mem::transmute(ORIGINAL.load(Ordering::Acquire));
@@ -236,29 +292,46 @@ fn nal_units(data: &[u8]) -> Vec<(u8, &[u8])> {
     let mut units = Vec::with_capacity(starts.len());
     for (index, (begin, payload)) in starts.iter().enumerate() {
         let end = starts.get(index + 1).map_or(data.len(), |next| next.0);
-        if *payload < end { units.push((data[*payload] & 0x1f, &data[*begin..end])); }
+        if *payload < end {
+            units.push((data[*payload] & 0x1f, &data[*begin..end]));
+        }
     }
     units
 }
 fn sequence_parameter_set(data: &[u8]) -> Option<&[u8]> {
-    nal_units(data).into_iter().find(|(kind, _)| *kind == 7).map(|(_, bytes)| bytes)
+    nal_units(data)
+        .into_iter()
+        .find(|(kind, _)| *kind == 7)
+        .map(|(_, bytes)| bytes)
 }
 fn has_picture(data: &[u8]) -> bool {
-    nal_units(data).iter().any(|(kind, _)| matches!(kind, 1 | 5))
+    nal_units(data)
+        .iter()
+        .any(|(kind, _)| matches!(kind, 1 | 5))
 }
 
 /// Start an answer libavc did not write: everything zero but the caller's size.
 unsafe fn clear_output(op: *mut c_void) -> bool {
     let size = read_u32(op, 0) as usize;
-    if !(OP_MIN_SIZE..=4096).contains(&size) { return false; }
+    if !(OP_MIN_SIZE..=4096).contains(&size) {
+        return false;
+    }
     std::ptr::write_bytes((op as *mut u8).add(4), 0, size - 4);
     write_u32(op, OP_REORDER_DEPTH, u32::MAX); // -1: no new output delay
     true
 }
 /// Name a held frame in the luma plane of the caller's output block.
 unsafe fn tag_output(ip: *const c_void, token: u64, frame: u64) -> bool {
-    let luma = (ip as *const u8).add(IP_BUF0).cast::<*mut u8>().read_unaligned();
-    if read_u32(ip, IP_NUM_BUFS) == 0 || luma.is_null() || (read_u32(ip, IP_MIN_SIZE0) as usize) < TAG_SIZE { return false; }
+    let luma = (ip as *const u8)
+        .add(IP_BUF0)
+        .cast::<*mut u8>()
+        .read_unaligned();
+    if read_u32(ip, IP_NUM_BUFS) == 0
+        || luma.is_null()
+        || (read_u32(ip, IP_MIN_SIZE0) as usize) < TAG_SIZE
+    {
+        return false;
+    }
     let mut tag = [0u8; TAG_SIZE];
     tag[..16].copy_from_slice(&TAG_MAGIC);
     tag[16..24].copy_from_slice(&token.to_le_bytes());
@@ -268,7 +341,9 @@ unsafe fn tag_output(ip: *const c_void, token: u64, frame: u64) -> bool {
 }
 
 unsafe extern "C" fn hook(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int {
-    if handle.is_null() || ip.is_null() || op.is_null() { return original(handle, ip, op); }
+    if handle.is_null() || ip.is_null() || op.is_null() {
+        return original(handle, ip, op);
+    }
     match read_u32(ip, IP_CMD) {
         CMD_DECODE => decode(handle, ip, op),
         CMD_CTL => {
@@ -284,7 +359,9 @@ unsafe extern "C" fn hook(handle: *mut c_void, ip: *mut c_void, op: *mut c_void)
                         state.last_sps.clear();
                         state.sent = 0;
                         if let Some(session) = &state.session {
-                            if let Err(error) = session.flush() { eprintln!("[avc-hw] reset: {error}"); }
+                            if let Err(error) = session.flush() {
+                                eprintln!("[avc-hw] reset: {error}");
+                            }
                         }
                     }
                     // Flush mode itself needs no bookkeeping: its decode calls
@@ -311,17 +388,29 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
     let state = instance(handle);
     let mut state = state.lock().unwrap();
     let length = read_u32(ip, IP_NUM_BYTES) as usize;
-    let stream = (ip as *const u8).add(IP_STREAM).cast::<*const u8>().read_unaligned();
-    let data: &[u8] = if stream.is_null() || length == 0 { &[] } else { std::slice::from_raw_parts(stream, length) };
+    let stream = (ip as *const u8)
+        .add(IP_STREAM)
+        .cast::<*const u8>()
+        .read_unaligned();
+    let data: &[u8] = if stream.is_null() || length == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(stream, length)
+    };
 
     if state.software || state.header_mode || policy() != Policy::On {
         let status = original(handle, ip, op);
         if policy() == Policy::Observe && state.observed < 24 {
             state.observed += 1;
             let words: Vec<String> = (0..read_u32(op, 0).min(192) as usize / 4)
-                .map(|index| format!("{:x}", read_u32(op, index * 4))).collect();
-            eprintln!("[avc-hw] observe: header={} ts={} bytes={length} -> status={status} op=[{}]",
-                state.header_mode, read_u32(ip, IP_TS), words.join(" "));
+                .map(|index| format!("{:x}", read_u32(op, index * 4)))
+                .collect();
+            eprintln!(
+                "[avc-hw] observe: header={} ts={} bytes={length} -> status={status} op=[{}]",
+                state.header_mode,
+                read_u32(ip, IP_TS),
+                words.join(" ")
+            );
         }
         if state.header_mode && !state.software {
             // Remember what libavc took as headers: the hardware decoder needs
@@ -329,11 +418,16 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
             let consumed = (read_u32(op, OP_CONSUMED) as usize).min(data.len());
             state.remember_parameter_sets(&data[..consumed]);
             let (width, height) = (read_u32(op, OP_PIC_WD), read_u32(op, OP_PIC_HT));
-            if width > 0 && height > 0 { state.width = width; state.height = height; }
+            if width > 0 && height > 0 {
+                state.width = width;
+                state.height = height;
+            }
         }
         return status;
     }
-    if data.is_empty() { return drain(&mut state, handle, ip, op); }
+    if data.is_empty() {
+        return drain(&mut state, handle, ip, op);
+    }
 
     if !has_picture(data) {
         // Parameter sets or SEI on their own: libavc parses them (it still
@@ -341,15 +435,21 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
         // next slice.
         let status = original(handle, ip, op);
         state.remember_parameter_sets(data);
-        if read_u32(op, OP_CONSUMED) == 0 { write_u32(op, OP_CONSUMED, length as u32); }
+        if read_u32(op, OP_CONSUMED) == 0 {
+            write_u32(op, OP_CONSUMED, length as u32);
+        }
         return status;
     }
     // A different SPS in a running stream: have the component drain, reset and
     // decode the header again, exactly as it does for libavc's own report.
     if let Some(sps) = sequence_parameter_set(data) {
         if state.sent > 0 && !state.last_sps.is_empty() && state.last_sps != sps {
-            if trace() { eprintln!("[avc-hw] sequence parameter set changed; reporting IVD_RES_CHANGED"); }
-            if !clear_output(op) { return original(handle, ip, op); }
+            if trace() {
+                eprintln!("[avc-hw] sequence parameter set changed; reporting IVD_RES_CHANGED");
+            }
+            if !clear_output(op) {
+                return original(handle, ip, op);
+            }
             write_u32(op, OP_ERROR, ERROR_RES_CHANGED);
             return 0;
         }
@@ -357,7 +457,12 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
     if state.session.is_none() {
         match Session::open() {
             Ok(session) => {
-                if trace() { eprintln!("[avc-hw] hardware decoder session {:#x} opened", session.token); }
+                if trace() {
+                    eprintln!(
+                        "[avc-hw] hardware decoder session {:#x} opened",
+                        session.token
+                    );
+                }
                 state.session = Some(session);
             }
             Err(error) => {
@@ -383,15 +488,22 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
         }
         Err(error) => {
             eprintln!("[avc-hw] hardware decode failed: {error}");
-            if clear_output(op) { write_u32(op, OP_ERROR, ERROR_FATAL); }
+            if clear_output(op) {
+                write_u32(op, OP_ERROR, ERROR_FATAL);
+            }
             return 1; // IV_FAIL
         }
     };
-    if let Some(sps) = sequence_parameter_set(data) { state.last_sps = sps.to_vec(); }
+    if let Some(sps) = sequence_parameter_set(data) {
+        state.last_sps = sps.to_vec();
+    }
     state.sent += 1;
     state.pictures += 1;
     if !clear_output(op) {
-        eprintln!("[avc-hw] unexpected decode output structure size {}", read_u32(op, 0));
+        eprintln!(
+            "[avc-hw] unexpected decode output structure size {}",
+            read_u32(op, 0)
+        );
         return 1;
     }
     write_u32(op, OP_CONSUMED, length as u32);
@@ -405,7 +517,10 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
         }
     }
     if trace() && (state.pictures <= 3 || state.pictures % 120 == 0) {
-        eprintln!("[avc-hw] {} access units decoded on the GPU ({}x{})", state.pictures, state.width, state.height);
+        eprintln!(
+            "[avc-hw] {} access units decoded on the GPU ({}x{})",
+            state.pictures, state.width, state.height
+        );
     }
     0
 }
@@ -413,8 +528,15 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
 /// A decode call without input: flush mode. Hand back what the hardware decoder
 /// still holds, one frame per call; when it has nothing left, let libavc answer
 /// so that it leaves its own flush mode too.
-unsafe fn drain(state: &mut Instance, handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int {
-    let Some(session) = state.session.clone() else { return original(handle, ip, op) };
+unsafe fn drain(
+    state: &mut Instance,
+    handle: *mut c_void,
+    ip: *mut c_void,
+    op: *mut c_void,
+) -> c_int {
+    let Some(session) = state.session.clone() else {
+        return original(handle, ip, op);
+    };
     if state.sent > 0 {
         match session.decode(0, Vec::new(), true) {
             Ok((Some((id, pts)), _)) => {
@@ -430,7 +552,9 @@ unsafe fn drain(state: &mut Instance, handle: *mut c_void, ip: *mut c_void, op: 
             Err(error) => eprintln!("[avc-hw] drain: {error}"),
         }
         // Drained: make the decoder accept input again.
-        if let Err(error) = session.flush() { eprintln!("[avc-hw] flush: {error}"); }
+        if let Err(error) = session.flush() {
+            eprintln!("[avc-hw] flush: {error}");
+        }
         state.sent = 0;
     }
     original(handle, ip, op)
@@ -439,10 +563,16 @@ unsafe fn drain(state: &mut Instance, handle: *mut c_void, ip: *mut c_void, op: 
 impl Instance {
     fn remember_parameter_sets(&mut self, data: &[u8]) {
         for (kind, bytes) in nal_units(data) {
-            if !matches!(kind, 7 | 8) { continue; }
-            if kind == 7 { self.last_sps = bytes.to_vec(); }
+            if !matches!(kind, 7 | 8) {
+                continue;
+            }
+            if kind == 7 {
+                self.last_sps = bytes.to_vec();
+            }
             // A stream that repeats its parameter sets must not grow this.
-            if self.prefix.len() + bytes.len() <= 64 * 1024 { self.prefix.extend_from_slice(bytes); }
+            if self.prefix.len() + bytes.len() <= 64 * 1024 {
+                self.prefix.extend_from_slice(bytes);
+            }
         }
     }
 }
@@ -450,30 +580,50 @@ impl Instance {
 /// If `fd` is an output block that names a held hardware frame, show that frame
 /// on `surface_id` and return how it went. `None`: an ordinary pixel buffer.
 pub fn present_tagged(fd: c_int, surface_id: u32) -> Option<Result<(), String>> {
-    if ORIGINAL.load(Ordering::Acquire) == 0 { return None; }
+    if ORIGINAL.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let mut tag = [0u8; TAG_SIZE];
     let read = unsafe { libc::pread(fd, tag.as_mut_ptr().cast(), TAG_SIZE, 0) };
-    if read != TAG_SIZE as isize || tag[..16] != TAG_MAGIC { return None; }
+    if read != TAG_SIZE as isize || tag[..16] != TAG_MAGIC {
+        return None;
+    }
     let token = u64::from_le_bytes(tag[16..24].try_into().unwrap());
     let frame_id = u64::from_le_bytes(tag[24..32].try_into().unwrap());
     let Some(session) = sessions().lock().unwrap().get(&token).cloned() else {
         return Some(Err("the decoder that produced this frame is closed".into()));
     };
-    Some(match session.request(&Message::VideoHeldPresent { frame_id, surface_id }) {
-        Ok(Message::Ack) => Ok(()),
-        Ok(reply) => Err(format!("present: {reply:?}")),
-        Err(error) => Err(error),
-    })
+    Some(
+        match session.request(&Message::VideoHeldPresent {
+            frame_id,
+            surface_id,
+        }) {
+            Ok(Message::Ack) => Ok(()),
+            Ok(reply) => Err(format!("present: {reply:?}")),
+            Err(error) => Err(error),
+        },
+    )
 }
 
-struct Located { base: usize, build_id: Option<[u8; 16]> }
-unsafe extern "C" fn find_build_id(info: *mut libc::dl_phdr_info, _size: usize, data: *mut c_void) -> c_int {
+struct Located {
+    base: usize,
+    build_id: Option<[u8; 16]>,
+}
+unsafe extern "C" fn find_build_id(
+    info: *mut libc::dl_phdr_info,
+    _size: usize,
+    data: *mut c_void,
+) -> c_int {
     let located = &mut *(data as *mut Located);
     let info = &*info;
-    if info.dlpi_addr as usize != located.base { return 0; }
+    if info.dlpi_addr as usize != located.base {
+        return 0;
+    }
     for index in 0..info.dlpi_phnum as usize {
         let header = &*info.dlpi_phdr.add(index);
-        if header.p_type != libc::PT_NOTE { continue; }
+        if header.p_type != libc::PT_NOTE {
+            continue;
+        }
         let mut cursor = (located.base + header.p_vaddr as usize) as *const u8;
         let end = cursor.add(header.p_memsz as usize);
         // Elf64_Nhdr: namesz, descsz, type; name and desc padded to 4 bytes.
@@ -483,8 +633,14 @@ unsafe extern "C" fn find_build_id(info: *mut libc::dl_phdr_info, _size: usize, 
             let kind = cursor.add(8).cast::<u32>().read_unaligned();
             let name = cursor.add(12);
             let desc = name.add((name_size + 3) & !3);
-            if desc.add(desc_size) > end { break; }
-            if kind == 3 && name_size == 4 && std::slice::from_raw_parts(name, 4) == b"GNU\0" && desc_size == 16 {
+            if desc.add(desc_size) > end {
+                break;
+            }
+            if kind == 3
+                && name_size == 4
+                && std::slice::from_raw_parts(name, 4) == b"GNU\0"
+                && desc_size == 16
+            {
                 let mut id = [0u8; 16];
                 std::ptr::copy_nonoverlapping(desc, id.as_mut_ptr(), 16);
                 located.build_id = Some(id);
@@ -501,7 +657,9 @@ unsafe extern "C" fn find_build_id(info: *mut libc::dl_phdr_info, _size: usize, 
 pub unsafe fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if policy() == Policy::Off { return; }
+        if policy() == Policy::Off {
+            return;
+        }
         if let Err(reason) = try_install() {
             eprintln!("[avc-hw] hardware H.264 not hooked: {reason}");
         } else if trace() {
@@ -510,19 +668,32 @@ pub unsafe fn install() {
     });
 }
 unsafe fn try_install() -> Result<(), String> {
-    let library = libc::dlopen(b"libcodec2_soft_avcdec.so\0".as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_GLOBAL);
-    if library.is_null() { return Err("libcodec2_soft_avcdec.so is not loadable".into()); }
+    let library = libc::dlopen(
+        b"libcodec2_soft_avcdec.so\0".as_ptr() as *const c_char,
+        libc::RTLD_NOW | libc::RTLD_GLOBAL,
+    );
+    if library.is_null() {
+        return Err("libcodec2_soft_avcdec.so is not loadable".into());
+    }
     let factory = libc::dlsym(library, b"CreateCodec2Factory\0".as_ptr() as *const c_char);
     let mut info: libc::Dl_info = std::mem::zeroed();
     if factory.is_null() || libc::dladdr(factory, &mut info) == 0 || info.dli_fbase.is_null() {
         return Err("cannot locate the component library in memory".into());
     }
     let base = info.dli_fbase as usize;
-    let mut located = Located { base, build_id: None };
+    let mut located = Located {
+        base,
+        build_id: None,
+    };
     libc::dl_iterate_phdr(Some(find_build_id), (&mut located as *mut Located).cast());
     match located.build_id {
         Some(id) if id == BUILD_ID => {}
-        Some(id) => return Err(format!("unknown build {}", id.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+        Some(id) => {
+            return Err(format!(
+                "unknown build {}",
+                id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ))
+        }
         None => return Err("the library has no GNU build id".into()),
     }
     let entry = (base + API_OFFSET) as *mut u8;
@@ -537,9 +708,17 @@ unsafe fn try_install() -> Result<(), String> {
     }
     // Trampoline: the prologue, then an absolute jump to the instruction after it.
     let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-    let trampoline = libc::mmap(std::ptr::null_mut(), page, libc::PROT_READ | libc::PROT_WRITE,
-        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
-    if trampoline == libc::MAP_FAILED { return Err("cannot allocate the trampoline".into()); }
+    let trampoline = libc::mmap(
+        std::ptr::null_mut(),
+        page,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if trampoline == libc::MAP_FAILED {
+        return Err("cannot allocate the trampoline".into());
+    }
     let code = trampoline as *mut u8;
     std::ptr::copy_nonoverlapping(PROLOGUE.as_ptr(), code, PROLOGUE.len());
     write_absolute_jump(code.add(PROLOGUE.len()), entry as usize + PROLOGUE.len());
@@ -550,14 +729,23 @@ unsafe fn try_install() -> Result<(), String> {
     // Patch the entry: 14 bytes of jump, one of padding, replacing 15 of prologue.
     let first = entry as usize & !(page - 1);
     let span = ((entry as usize + PROLOGUE.len() + page - 1) & !(page - 1)) - first;
-    if libc::mprotect(first as *mut c_void, span, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) != 0 {
+    if libc::mprotect(
+        first as *mut c_void,
+        span,
+        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+    ) != 0
+    {
         libc::munmap(trampoline, page);
         return Err("cannot make the decoder entry writable".into());
     }
     ORIGINAL.store(trampoline as usize, Ordering::Release);
     write_absolute_jump(entry, hook as *const () as usize);
     *entry.add(14) = 0x90;
-    libc::mprotect(first as *mut c_void, span, libc::PROT_READ | libc::PROT_EXEC);
+    libc::mprotect(
+        first as *mut c_void,
+        span,
+        libc::PROT_READ | libc::PROT_EXEC,
+    );
     Ok(())
 }
 /// `jmp *0(%rip)` followed by the 64-bit target: 14 bytes, no register used.
@@ -573,9 +761,14 @@ mod tests {
 
     #[test]
     fn nal_units_are_split_on_three_and_four_byte_start_codes() {
-        let stream = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9];
+        let stream = [
+            0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9,
+        ];
         let units = nal_units(&stream);
-        assert_eq!(units.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), [7, 8, 5]);
+        assert_eq!(
+            units.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            [7, 8, 5]
+        );
         assert_eq!(units[0].1, &stream[0..7]);
         assert_eq!(units[1].1, &stream[7..12]);
         assert_eq!(units[2].1, &stream[12..]);
@@ -588,11 +781,15 @@ mod tests {
     #[test]
     fn parameter_sets_are_kept_for_the_hardware_decoder_but_bounded() {
         let mut state = Instance::default();
-        let headers = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x06, 5];
+        let headers = [
+            0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x06, 5,
+        ];
         state.remember_parameter_sets(&headers);
         assert_eq!(state.prefix, &headers[..12], "SEI is not a parameter set");
         assert_eq!(state.last_sps, &headers[..6]);
-        for _ in 0..20_000 { state.remember_parameter_sets(&headers); }
+        for _ in 0..20_000 {
+            state.remember_parameter_sets(&headers);
+        }
         assert!(state.prefix.len() <= 64 * 1024);
     }
 

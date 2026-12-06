@@ -27,18 +27,18 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-#[path = "src/vlog.rs"]
-mod vlog;
-#[path = "src/pathshim.rs"]
-mod pathshim;
 #[path = "src/jump.rs"]
 mod jump;
 #[path = "src/jump_aarch64.rs"]
 mod jump_aarch64;
 #[path = "src/jump_arm.rs"]
 mod jump_arm;
+#[path = "src/pathshim.rs"]
+mod pathshim;
 #[path = "src/syscall_paths.rs"]
 mod syscall_paths;
+#[path = "src/vlog.rs"]
+mod vlog;
 
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
@@ -78,7 +78,10 @@ fn bionic_pthread_symbols() -> &'static [&'static str] {
 }
 
 fn host_pthread_symbols() -> &'static [&'static str] {
-    if !matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("aarch64") | Ok("arm")) {
+    if !matches!(
+        std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        Ok("aarch64") | Ok("arm")
+    ) {
         return &[];
     }
     &[
@@ -136,7 +139,10 @@ fn compile_jump_shim(out_dir: &PathBuf) {
         .arg(&object)
         .status()
         .expect("a working compiler is required for the Bionic jump boundary");
-    assert!(status.success(), "failed to compile the Bionic jump boundary");
+    assert!(
+        status.success(),
+        "failed to compile the Bionic jump boundary"
+    );
     println!("cargo:rustc-cdylib-link-arg={}", object.display());
     for sym in jump_symbols().iter().chain(host_pthread_symbols()) {
         println!("cargo:rustc-cdylib-link-arg=-Wl,--undefined={sym}");
@@ -148,40 +154,112 @@ fn compile_math_shim(out_dir: &PathBuf) {
         return;
     }
     const UNARY_DOUBLE: &[&str] = &[
-        "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
-        "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "log", "log2", "log10",
-        "log1p", "sqrt", "cbrt", "floor", "ceil", "trunc", "round", "nearbyint",
-        "rint", "fabs",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "tanh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "exp",
+        "exp2",
+        "expm1",
+        "log",
+        "log2",
+        "log10",
+        "log1p",
+        "sqrt",
+        "cbrt",
+        "floor",
+        "ceil",
+        "trunc",
+        "round",
+        "nearbyint",
+        "rint",
+        "fabs",
     ];
     const BINARY_DOUBLE: &[&str] = &[
-        "pow", "atan2", "fmod", "hypot", "remainder", "fdim", "fmin", "fmax", "copysign",
+        "pow",
+        "atan2",
+        "fmod",
+        "hypot",
+        "remainder",
+        "fdim",
+        "fmin",
+        "fmax",
+        "copysign",
     ];
     const UNARY_FLOAT: &[&str] = &[
-        "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "sinhf", "coshf", "tanhf",
-        "asinhf", "acoshf", "atanhf", "expf", "exp2f", "expm1f", "logf", "log2f", "log10f",
-        "log1pf", "sqrtf", "cbrtf", "floorf", "ceilf", "truncf", "roundf", "nearbyintf",
-        "rintf", "fabsf",
+        "sinf",
+        "cosf",
+        "tanf",
+        "asinf",
+        "acosf",
+        "atanf",
+        "sinhf",
+        "coshf",
+        "tanhf",
+        "asinhf",
+        "acoshf",
+        "atanhf",
+        "expf",
+        "exp2f",
+        "expm1f",
+        "logf",
+        "log2f",
+        "log10f",
+        "log1pf",
+        "sqrtf",
+        "cbrtf",
+        "floorf",
+        "ceilf",
+        "truncf",
+        "roundf",
+        "nearbyintf",
+        "rintf",
+        "fabsf",
     ];
     const BINARY_FLOAT: &[&str] = &[
-        "powf", "atan2f", "fmodf", "hypotf", "remainderf", "fdimf", "fminf", "fmaxf", "copysignf",
+        "powf",
+        "atan2f",
+        "fmodf",
+        "hypotf",
+        "remainderf",
+        "fdimf",
+        "fminf",
+        "fmaxf",
+        "copysignf",
     ];
 
-    let mut assembly = String::from(".syntax unified\n.arch armv7-a\n.fpu vfpv3-d16\n.arm\n.text\n");
-    let mut rust = String::from(
-        "static MATH_NAMES: &[&str] = &[\n",
-    );
+    let mut assembly =
+        String::from(".syntax unified\n.arch armv7-a\n.fpu vfpv3-d16\n.arm\n.text\n");
+    let mut rust = String::from("static MATH_NAMES: &[&str] = &[\n");
     let mut index = 0usize;
     for (names, kind) in [
-        (UNARY_DOUBLE, 0u8), (BINARY_DOUBLE, 1u8),
-        (UNARY_FLOAT, 2u8), (BINARY_FLOAT, 3u8),
+        (UNARY_DOUBLE, 0u8),
+        (BINARY_DOUBLE, 1u8),
+        (UNARY_FLOAT, 2u8),
+        (BINARY_FLOAT, 3u8),
     ] {
         for name in names {
             writeln!(rust, "    \"{name}\",").unwrap();
             let internal = format!("__pengudroid_math_{name}");
-            writeln!(assembly, ".globl {internal}\n.type {internal}, %function\n{internal}:").unwrap();
-            assembly.push_str("    sub sp, sp, #24\n    stmia sp, {r0-r3}\n    str lr, [sp, #16]\n");
+            writeln!(
+                assembly,
+                ".globl {internal}\n.type {internal}, %function\n{internal}:"
+            )
+            .unwrap();
+            assembly
+                .push_str("    sub sp, sp, #24\n    stmia sp, {r0-r3}\n    str lr, [sp, #16]\n");
             writeln!(assembly, "    movw r0, #{index}").unwrap();
-            assembly.push_str("    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n");
+            assembly.push_str(
+                "    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n",
+            );
             match kind {
                 0 => assembly.push_str("    vldr d0, [sp, #0]\n"),
                 1 => assembly.push_str("    vldr d0, [sp, #0]\n    vldr d1, [sp, #8]\n"),
@@ -204,18 +282,26 @@ fn compile_math_shim(out_dir: &PathBuf) {
     for (name, kind) in [("sincos", 4u8), ("sincosf", 5u8)] {
         writeln!(rust, "    \"{name}\",").unwrap();
         let internal = format!("__pengudroid_math_{name}");
-        writeln!(assembly, ".globl {internal}\n.type {internal}, %function\n{internal}:").unwrap();
+        writeln!(
+            assembly,
+            ".globl {internal}\n.type {internal}, %function\n{internal}:"
+        )
+        .unwrap();
         assembly.push_str("    sub sp, sp, #24\n    stmia sp, {r0-r3}\n    str lr, [sp, #16]\n");
         writeln!(assembly, "    movw r0, #{index}").unwrap();
-        assembly.push_str("    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n");
+        assembly.push_str(
+            "    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n",
+        );
         if kind == 4 {
             // softfp sincos(double x, double *sin, double *cos):
             // x=r0:r1, sin=r2, cos=r3 -> hard-float x=d0, sin=r0, cos=r1.
-            assembly.push_str("    vldr d0, [sp, #0]\n    ldr r0, [sp, #8]\n    ldr r1, [sp, #12]\n");
+            assembly
+                .push_str("    vldr d0, [sp, #0]\n    ldr r0, [sp, #8]\n    ldr r1, [sp, #12]\n");
         } else {
             // softfp sincosf(float x, float *sin, float *cos):
             // x=r0, sin=r1, cos=r2 -> hard-float x=s0, sin=r0, cos=r1.
-            assembly.push_str("    vldr s0, [sp, #0]\n    ldr r0, [sp, #4]\n    ldr r1, [sp, #8]\n");
+            assembly
+                .push_str("    vldr s0, [sp, #0]\n    ldr r0, [sp, #4]\n    ldr r1, [sp, #8]\n");
         }
         assembly.push_str("    blx r12\n    mov r0, #0\n    b 2f\n1:\n    mov r0, #0\n    mov r1, #0\n2:\n    ldr lr, [sp, #16]\n    add sp, sp, #24\n    bx lr\n");
         writeln!(assembly, ".size {internal}, .-{internal}").unwrap();
@@ -224,15 +310,24 @@ fn compile_math_shim(out_dir: &PathBuf) {
     }
 
     for (name, kind) in [
-        ("strtod", 6u8), ("strtof", 7u8), ("atof", 6u8),
-        ("strtod_l", 6u8), ("strtof_l", 7u8),
+        ("strtod", 6u8),
+        ("strtof", 7u8),
+        ("atof", 6u8),
+        ("strtod_l", 6u8),
+        ("strtof_l", 7u8),
     ] {
         writeln!(rust, "    \"{name}\",").unwrap();
         let internal = format!("__pengudroid_math_{name}");
-        writeln!(assembly, ".globl {internal}\n.type {internal}, %function\n{internal}:").unwrap();
+        writeln!(
+            assembly,
+            ".globl {internal}\n.type {internal}, %function\n{internal}:"
+        )
+        .unwrap();
         assembly.push_str("    sub sp, sp, #24\n    stmia sp, {r0-r3}\n    str lr, [sp, #16]\n");
         writeln!(assembly, "    movw r0, #{index}").unwrap();
-        assembly.push_str("    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n");
+        assembly.push_str(
+            "    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n",
+        );
         // Pointer arguments already use the same registers. Restore them after
         // the lookup call; only the floating point return register differs
         // between softfp Bionic and hard-float glibc: d0 -> r0:r1 for double,
@@ -275,13 +370,19 @@ unsafe extern \"C\" fn __pengudroid_math_lookup(index: usize) -> *mut c_void {
     std::fs::write(out_dir.join("math_arm.rs"), rust).expect("write ARM math lookup");
     let status = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()))
         .args(["-c", "-O2", "-fPIC", "-x", "assembler-with-cpp"])
-        .arg(&source).arg("-o").arg(&object).status()
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .status()
         .expect("working compiler for ARM math boundary");
     assert!(status.success(), "failed to compile ARM math boundary");
     let map = out_dir.join("math_arm.map");
     std::fs::write(&map, "LIBM { global: __pengudroid_math_*; };\n").unwrap();
     println!("cargo:rustc-cdylib-link-arg={}", object.display());
-    println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={}", map.display());
+    println!(
+        "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
+        map.display()
+    );
 }
 
 fn syscall_path_symbols() -> &'static [&'static str] {
@@ -303,7 +404,11 @@ fn compile_syscall_paths(out_dir: &PathBuf) {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     for (name, language, source) in [
         ("syscall_paths_c", "c", syscall_paths::source()),
-        ("syscall_paths_asm", "assembler-with-cpp", syscall_paths::assembly()),
+        (
+            "syscall_paths_asm",
+            "assembler-with-cpp",
+            syscall_paths::assembly(),
+        ),
     ] {
         let source_path = out_dir.join(format!("{name}.src"));
         let object = out_dir.join(format!("{name}.o"));
@@ -334,10 +439,7 @@ fn compile_c_shims(out_dir: &PathBuf) {
     std::fs::create_dir_all(&dir).expect("create C build dir");
     let a_path = dir.join("libpengudroid_cshims.a");
 
-    let units: [(&str, String); 2] = [
-        ("vlog", vlog::source()),
-        ("pathshim", pathshim::source()),
-    ];
+    let units: [(&str, String); 2] = [("vlog", vlog::source()), ("pathshim", pathshim::source())];
 
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let mut objects = Vec::new();
@@ -424,24 +526,73 @@ fn write_version_script(out_dir: &PathBuf) {
     // stands in for several of those libraries, so it has to satisfy all of
     // them; missing one makes `dlopen` fail with "version `X' not found".
     const NODES: &[&str] = &[
-        "LIBC_N", "LIBC_O", "LIBC_OMR1", "LIBC_P", "LIBC_Q", "LIBC_R", "LIBC_S",
-        "LIBM", "LD", "LIBLOG", "LIBLOG_L", "LIBLOG_M", "LIBLOG_O", "LIBLOG_Q",
-        "LIBLOG_R", "LIBDL_ANDROID", "LIBANDROID", "LIBANDROIDICU_EXTERNAL_1",
-        "LIBAAUDIO", "LIBADBCONNECTION_CLIENT_1", "LIBADB_PAIRING_AUTH",
-        "LIBADB_PAIRING_CONNECTION", "LIBADB_PAIRING_SERVER", "LIBANDROIDIO_1",
-        "LIBARTPALETTE_1", "LIBBINDER", "LIBBINDER_NDK", "LIBBINDER_NDK30",
-        "LIBBINDER_NDK31", "LIBBINDER_NDK33", "LIBBINDER_NDK_PLATFORM",
-        "LIBCGROUPRC", "LIBCGROUPRC_30", "LIBEGL", "LIBFT2", "LIBGLESV1_CM",
-        "LIBGLESV2", "LIBHWUI", "LIBHWUI_PLATFORM", "LIBICU_31", "LIBICU_T",
-        "LIBJNIGRAPHICS", "LIBMEDIAMETRICS_1", "LIBMEDIANDK", "LIBMEMUNREACHABLE",
-        "LIBNATIVEDISPLAY", "LIBNATIVEDISPLAY_PLATFORM", "LIBNATIVEHELPER_S",
-        "LIBNATIVELOADER_1", "LIBNATIVEWINDOW", "LIBNATIVEWINDOW_PLATFORM",
-        "LIBNEURALNETWORKS_PACKAGE_INFO", "LIBSELINUX_R", "LIBSTATSPULL",
-        "LIBSTATSSOCKET", "LIBSYNC", "LIBVNDKSUPPORT", "HEAPPROFD_API_S",
-        "ZLIB_1.2.0", "ZLIB_1.2.2", "ZLIB_NDK",
+        "LIBC_N",
+        "LIBC_O",
+        "LIBC_OMR1",
+        "LIBC_P",
+        "LIBC_Q",
+        "LIBC_R",
+        "LIBC_S",
+        "LIBM",
+        "LD",
+        "LIBLOG",
+        "LIBLOG_L",
+        "LIBLOG_M",
+        "LIBLOG_O",
+        "LIBLOG_Q",
+        "LIBLOG_R",
+        "LIBDL_ANDROID",
+        "LIBANDROID",
+        "LIBANDROIDICU_EXTERNAL_1",
+        "LIBAAUDIO",
+        "LIBADBCONNECTION_CLIENT_1",
+        "LIBADB_PAIRING_AUTH",
+        "LIBADB_PAIRING_CONNECTION",
+        "LIBADB_PAIRING_SERVER",
+        "LIBANDROIDIO_1",
+        "LIBARTPALETTE_1",
+        "LIBBINDER",
+        "LIBBINDER_NDK",
+        "LIBBINDER_NDK30",
+        "LIBBINDER_NDK31",
+        "LIBBINDER_NDK33",
+        "LIBBINDER_NDK_PLATFORM",
+        "LIBCGROUPRC",
+        "LIBCGROUPRC_30",
+        "LIBEGL",
+        "LIBFT2",
+        "LIBGLESV1_CM",
+        "LIBGLESV2",
+        "LIBHWUI",
+        "LIBHWUI_PLATFORM",
+        "LIBICU_31",
+        "LIBICU_T",
+        "LIBJNIGRAPHICS",
+        "LIBMEDIAMETRICS_1",
+        "LIBMEDIANDK",
+        "LIBMEMUNREACHABLE",
+        "LIBNATIVEDISPLAY",
+        "LIBNATIVEDISPLAY_PLATFORM",
+        "LIBNATIVEHELPER_S",
+        "LIBNATIVELOADER_1",
+        "LIBNATIVEWINDOW",
+        "LIBNATIVEWINDOW_PLATFORM",
+        "LIBNEURALNETWORKS_PACKAGE_INFO",
+        "LIBSELINUX_R",
+        "LIBSTATSPULL",
+        "LIBSTATSSOCKET",
+        "LIBSYNC",
+        "LIBVNDKSUPPORT",
+        "HEAPPROFD_API_S",
+        "ZLIB_1.2.0",
+        "ZLIB_1.2.2",
+        "ZLIB_NDK",
         // Host DSOs retain these versions. Their pthread entry points are
         // direct glibc aliases; unversioned Android calls use the Bionic shim.
-        "GLIBC_2.4", "GLIBC_2.17", "GLIBC_2.30", "GLIBC_2.34",
+        "GLIBC_2.4",
+        "GLIBC_2.17",
+        "GLIBC_2.30",
+        "GLIBC_2.34",
     ];
     let mut script = String::new();
     for node in NODES {

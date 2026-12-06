@@ -9,6 +9,7 @@
 //! the rest of the CLI works with [`ApkInfo`].
 
 use miniz_oxide::inflate::decompress_to_vec;
+use std::path::PathBuf;
 
 /// A `<meta-data>` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,8 +331,7 @@ fn read_central_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(out)
 }
 
-/// Extract (and, for DEFLATE entries, inflate) a single entry's bytes.
-fn extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
+fn entry_data_start(data: &[u8], entry: &ZipEntry) -> Result<usize, String> {
     let l = entry.local_offset;
     if le_u32(data, l)? != 0x0403_4b50 {
         return Err(format!("bad local header signature for `{}`", entry.name));
@@ -340,7 +340,12 @@ fn extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
     // from the central directory's, so read them from here.
     let name_len = le_u16(data, l + 26)? as usize;
     let extra_len = le_u16(data, l + 28)? as usize;
-    let data_start = l + 30 + name_len + extra_len;
+    Ok(l + 30 + name_len + extra_len)
+}
+
+/// Extract (and, for DEFLATE entries, inflate) a single entry's bytes.
+fn extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
+    let data_start = entry_data_start(data, entry)?;
     let data_end = data_start + entry.compressed_size;
     let compressed = data
         .get(data_start..data_end)
@@ -352,6 +357,172 @@ fn extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("inflate failed for `{}`: {e:?}", entry.name)),
         m => Err(format!("unsupported compression method {m} for `{}`", entry.name)),
     }
+}
+
+static RUNTIME_DEX_CLASSPATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The unpacked DEX path used only for code loading. ApplicationInfo and all
+/// signature verification continue to reference the original APK.
+pub fn runtime_dex_class_path() -> Option<&'static str> {
+    RUNTIME_DEX_CLASSPATH.get().map(String::as_str)
+}
+
+fn dex_source_stamp(path: &str) -> Result<String, String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|error| format!("cannot stat {}: {error}", canonical.display()))?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Ok(format!("{}:{}:{}", canonical.display(), metadata.len(), modified))
+}
+
+/// Materialise DEX as ordinary files when ART could not mmap their ZIP payloads
+/// directly. The APK is never modified. A source path/size/mtime manifest keeps
+/// the app-scoped cache coherent across upgrades without hashing the APK on
+/// every launch. Any failure returns to the original APK class path.
+pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<String>, String> {
+    if classpath.is_empty() {
+        return Ok(None);
+    }
+    let Some(prefix) = std::env::var_os("PENGUDROID_PREFIX") else {
+        return Ok(None);
+    };
+    let root = PathBuf::from(prefix)
+        .join("code_cache")
+        .join("pengudroid-dex-v2");
+    let manifest = classpath
+        .iter()
+        .map(|path| dex_source_stamp(path))
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n");
+    let manifest_path = root.join("sources-v2");
+    let paths_path = root.join("classpath-v2");
+    if std::fs::read_to_string(&manifest_path).ok().as_deref() == Some(manifest.as_str()) {
+        if let Ok(cached) = std::fs::read_to_string(&paths_path) {
+            let paths: Vec<&str> = cached.split(':').filter(|path| !path.is_empty()).collect();
+            if !paths.is_empty()
+                && paths.iter().all(|path| {
+                    std::fs::metadata(path)
+                        .map(|metadata| {
+                            metadata.is_dir() || (metadata.is_file() && metadata.len() >= 112)
+                        })
+                        .unwrap_or(false)
+                })
+            {
+                let _ = RUNTIME_DEX_CLASSPATH.set(cached.clone());
+                println!(
+                    "dex-cache: using cached DEX/resources ({} class-path entries); original APK is unchanged",
+                    paths.len()
+                );
+                return Ok(Some(cached));
+            }
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let mut sources = Vec::new();
+    let mut needs_unpack = false;
+    for path in classpath {
+        let data = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+        let entries = read_central_directory(&data)?;
+        for entry in entries.iter().filter(|entry| entry.name.ends_with(".dex")) {
+            if entry.method != 0 || entry_data_start(&data, entry)? % 4 != 0 {
+                needs_unpack = true;
+            }
+        }
+        sources.push((data, entries));
+    }
+    if !needs_unpack {
+        return Ok(None);
+    }
+
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let staging = root.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| format!("cannot create {}: {error}", staging.display()))?;
+    let mut outputs = Vec::<String>::new();
+    let mut resource_outputs = Vec::<String>::new();
+    let mut dex_count = 0usize;
+    for (source_index, (data, entries)) in sources.iter().enumerate() {
+        for entry in entries.iter().filter(|entry| entry.name.ends_with(".dex")) {
+            let name = entry.name.replace('/', "_");
+            let output = staging.join(format!("{source_index:03}-{name}"));
+            let bytes = extract_entry(data, entry)?;
+            std::fs::write(&output, &bytes)
+                .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+            let mut permissions = std::fs::metadata(&output)
+                .map_err(|error| error.to_string())?
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&output, permissions)
+                .map_err(|error| error.to_string())?;
+            outputs.push(output.display().to_string());
+            dex_count += 1;
+        }
+        // DexPathList explicitly supports directories for resource lookup.
+        // Preserve every non-DEX entry's relative path so getResource() and
+        // getResourceAsStream() keep working without the original APK on the
+        // class path. AssetManager/sourceDir still use the original as well.
+        let resource_root = staging.join(format!("resources-{source_index:03}"));
+        let mut has_resources = false;
+        for entry in entries.iter().filter(|entry| !entry.name.ends_with(".dex")) {
+            if entry.name.is_empty() || entry.name.ends_with('/') {
+                continue;
+            }
+            let relative = std::path::Path::new(&entry.name);
+            if relative.is_absolute()
+                || !relative.components().all(|component| {
+                    matches!(component, std::path::Component::Normal(_))
+                })
+            {
+                return Err(format!("unsafe resource path in APK: {}", entry.name));
+            }
+            let output = resource_root.join(relative);
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let bytes = extract_entry(data, entry)?;
+            std::fs::write(&output, &bytes).map_err(|error| error.to_string())?;
+            has_resources = true;
+        }
+        if has_resources {
+            resource_outputs.push(resource_root.display().to_string());
+        }
+    }
+    outputs.extend(resource_outputs);
+    if dex_count == 0 {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Ok(None);
+    }
+    let cached_classpath = outputs.join(":");
+    std::fs::write(staging.join("sources-v2"), &manifest)
+        .map_err(|error| error.to_string())?;
+    std::fs::write(staging.join("classpath-v2"), &cached_classpath)
+        .map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::rename(&staging, &root).map_err(|error| error.to_string())?;
+    // The staging path and final path have the same parent and basename prefix;
+    // classpath entries must name their final stable locations.
+    let cached_classpath = cached_classpath.replace(
+        &format!("{}/", staging.display()),
+        &format!("{}/", root.display()),
+    );
+    std::fs::write(&paths_path, &cached_classpath).map_err(|error| error.to_string())?;
+    let _ = RUNTIME_DEX_CLASSPATH.set(cached_classpath.clone());
+    println!(
+        "dex-cache: unpacked {} DEX file(s) plus resources in {} ms; original APK is unchanged",
+        dex_count,
+        started.elapsed().as_millis()
+    );
+    Ok(Some(cached_classpath))
 }
 
 /// Extract the raw `AndroidManifest.xml` bytes from an APK.
@@ -471,32 +642,92 @@ pub fn extract_prefix(path: &str, prefix: &str, dest: &std::path::Path) -> Resul
     Ok(written)
 }
 
-/// Whether `class_name` is defined by any `classes*.dex` in the APK at `path`.
-///
-/// `art-test` uses this to drop manifest components the APK does not actually
-/// ship. Roblox declares a `<provider>` for a GMA feature split that the
-/// `3arch` bundle omits, and `ActivityThread.installContentProviders` treats the
-/// resulting `ClassNotFoundException` as fatal for the whole bind — so the app
-/// never got past `handleBindApplication`.
-///
-/// A dex class's type descriptor (`Lpkg/Name;`) lives in the string pool, so a
-/// byte search finds every class the APK defines.
-pub fn contains_class(path: &str, class_name: &str) -> bool {
-    let Ok(data) = std::fs::read(path) else {
-        return false;
-    };
-    let Ok(entries) = read_central_directory(&data) else {
-        return false;
-    };
-    let needle = format!("L{};", class_name.replace('.', "/"));
-    let needle = needle.as_bytes();
-    for entry in entries.iter().filter(|e| e.name.ends_with(".dex")) {
-        let Ok(bytes) = extract_entry(&data, entry) else { continue };
-        if bytes.windows(needle.len()).any(|w| w == needle) {
-            return true;
+/// Definitions from every `classes*.dex` in one or more APKs. Building this
+/// index once avoids re-reading and re-scanning the whole APK for every
+/// manifest provider. Unlike a byte search, `class_defs` proves that the class
+/// is defined here rather than merely referenced by another class.
+#[derive(Default)]
+pub struct DexClassIndex {
+    descriptors: std::collections::HashSet<String>,
+}
+
+impl DexClassIndex {
+    pub fn extend_from_apk(&mut self, path: &str) -> Result<(), String> {
+        let data = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+        let entries = read_central_directory(&data)?;
+        for entry in entries.iter().filter(|entry| entry.name.ends_with(".dex")) {
+            let bytes = extract_entry(&data, entry)?;
+            self.extend_from_dex_bytes(&bytes);
+        }
+        Ok(())
+    }
+
+    pub fn extend_from_dex_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        self.extend_from_dex_bytes(&bytes);
+        Ok(())
+    }
+
+    pub fn extend_from_dex_bytes(&mut self, bytes: &[u8]) {
+        if let Some(descriptors) = dex_class_descriptors(bytes) {
+            self.descriptors.extend(descriptors);
         }
     }
-    false
+
+    pub fn contains(&self, class_name: &str) -> bool {
+        self.descriptors
+            .contains(&format!("L{};", class_name.replace('.', "/")))
+    }
+
+    pub fn len(&self) -> usize {
+        self.descriptors.len()
+    }
+}
+
+/// Decode definitions through DEX `class_def -> type_id -> string_id` links.
+/// Offsets and indices are checked before every access; a malformed optional
+/// DEX behaves like the old scanner and contributes no definitions.
+fn dex_class_descriptors(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.len() < 112 || bytes.get(0..4)? != b"dex\n" {
+        return None;
+    }
+    let string_ids_size = le_u32(bytes, 0x38).ok()? as usize;
+    let string_ids_off = le_u32(bytes, 0x3c).ok()? as usize;
+    let type_ids_size = le_u32(bytes, 0x40).ok()? as usize;
+    let type_ids_off = le_u32(bytes, 0x44).ok()? as usize;
+    let class_defs_size = le_u32(bytes, 0x60).ok()? as usize;
+    let class_defs_off = le_u32(bytes, 0x64).ok()? as usize;
+    let mut descriptors = Vec::new();
+    for index in 0..class_defs_size {
+        let class_def = bytes.get(class_defs_off + index * 32..class_defs_off + (index + 1) * 32)?;
+        let class_index = le_u32(class_def, 0).ok()? as usize;
+        if class_index >= type_ids_size {
+            return None;
+        }
+        let descriptor_index =
+            le_u32(bytes, type_ids_off + class_index * 4).ok()? as usize;
+        if descriptor_index >= string_ids_size {
+            return None;
+        }
+        let string_offset =
+            le_u32(bytes, string_ids_off + descriptor_index * 4).ok()? as usize;
+        // string_data_item begins with a ULEB128 UTF-16 length. Descriptors
+        // themselves are ASCII and end at the following NUL byte.
+        let mut start = string_offset;
+        for _ in 0..5 {
+            let byte = *bytes.get(start)?;
+            start += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let tail = bytes.get(start..)?;
+        let end = tail.iter().position(|byte| *byte == 0)?;
+        let descriptor = std::str::from_utf8(&tail[..end]).ok()?;
+        descriptors.push(descriptor.to_string());
+    }
+    Some(descriptors)
 }
 
 // ---------------------------------------------------------------------------
@@ -1465,6 +1696,41 @@ mod tests {
     fn rejects_malformed_input() {
         assert!(parse_axml(&[0, 1, 2, 3]).is_err());
         assert!(extract_manifest("/nonexistent/pengudroid.apk").is_err());
+    }
+
+    #[test]
+    fn dex_class_index_reads_actual_definitions_from_the_apk() {
+        let descriptor = b"Lcom/example/DemoProvider;";
+        let class_defs_off = 160usize;
+        let mut dex = vec![0u8; class_defs_off + 32];
+        dex[0..8].copy_from_slice(b"dex\n035\0");
+        let mut set = |offset: usize, value: u32| {
+            dex[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        set(0x38, 1); // string_ids_size
+        set(0x3c, 112); // string_ids_off
+        set(0x40, 1); // type_ids_size
+        set(0x44, 116); // type_ids_off
+        set(0x60, 1); // class_defs_size
+        set(0x64, class_defs_off as u32);
+        set(112, 120); // string_ids[0] -> string_data_item
+        set(116, 0); // type_ids[0] -> string_ids[0]
+        dex[120] = descriptor.len() as u8;
+        dex[121..121 + descriptor.len()].copy_from_slice(descriptor);
+        // class_def.class_idx at class_defs_off is already zero.
+
+        let path = std::env::temp_dir().join(format!(
+            "pengudroid-dex-index-{}.apk",
+            std::process::id()
+        ));
+        std::fs::write(&path, make_zip("classes.dex", &dex)).unwrap();
+        let mut index = DexClassIndex::default();
+        index.extend_from_apk(path.to_str().unwrap()).unwrap();
+        assert_eq!(index.len(), 1);
+        assert!(index.contains("com.example.DemoProvider"));
+        assert!(!index.contains("com.example.ReferencedOnly"));
+        assert!(dex_class_descriptors(b"not a DEX").is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

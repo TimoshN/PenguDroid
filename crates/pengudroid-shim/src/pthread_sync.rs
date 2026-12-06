@@ -8,12 +8,26 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use super::dlsym_next;
 
 #[repr(C, align(8))]
-struct HostMutex(libc::pthread_mutex_t);
+struct HostMutex(
+    libc::pthread_mutex_t,
+    std::sync::atomic::AtomicU32,
+    std::sync::atomic::AtomicU32,
+);
+
+const MUTEX_CUSTOM: u32 = 0;
+const MUTEX_HOST: u32 = 1;
+const MUTEX_COND_TRANSITION: u32 = 2;
+
+fn bionic_normal_mutex_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("PENGUDROID_BIONIC_NORMAL_MUTEX").is_some());
+    *ENABLED
+}
 
 #[cfg(target_pointer_width = "64")]
 const BIONIC_ATTR_SIZE: usize = 56;
@@ -44,8 +58,10 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
         type AttrInit = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
         type SetState = unsafe extern "C" fn(*mut libc::pthread_attr_t, c_int) -> c_int;
         type SetSize = unsafe extern "C" fn(*mut libc::pthread_attr_t, usize) -> c_int;
-        type SetParam = unsafe extern "C" fn(*mut libc::pthread_attr_t, *const libc::sched_param) -> c_int;
-        type SetStack = unsafe extern "C" fn(*mut libc::pthread_attr_t, *mut c_void, usize) -> c_int;
+        type SetParam =
+            unsafe extern "C" fn(*mut libc::pthread_attr_t, *const libc::sched_param) -> c_int;
+        type SetStack =
+            unsafe extern "C" fn(*mut libc::pthread_attr_t, *mut c_void, usize) -> c_int;
         let init = dlsym_next::<AttrInit>(b"pthread_attr_init\0")?;
         let set_detach = dlsym_next::<SetState>(b"pthread_attr_setdetachstate\0")?;
         let set_guard = dlsym_next::<SetSize>(b"pthread_attr_setguardsize\0")?;
@@ -53,7 +69,9 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
         let set_param = dlsym_next::<SetParam>(b"pthread_attr_setschedparam\0")?;
         let set_stack = dlsym_next::<SetStack>(b"pthread_attr_setstack\0")?;
         let set_stack_size = dlsym_next::<SetSize>(b"pthread_attr_setstacksize\0")?;
-        if init(&mut host) != 0 { return None; }
+        if init(&mut host) != 0 {
+            return None;
+        }
         let guest = &*(guest as *const GuestAttr);
         let detached = if guest.flags & 1 != 0 {
             libc::PTHREAD_CREATE_DETACHED
@@ -63,15 +81,20 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
         if set_detach(&mut host, detached) != 0
             || set_guard(&mut host, guest.guard_size) != 0
             || set_policy(&mut host, guest.sched_policy) != 0
-            || set_param(&mut host, &libc::sched_param { sched_priority: guest.sched_priority }) != 0
+            || set_param(
+                &mut host,
+                &libc::sched_param {
+                    sched_priority: guest.sched_priority,
+                },
+            ) != 0
         {
             return None;
         }
         if !guest.stack_base.is_null() && guest.stack_size != 0 {
-            if set_stack(&mut host, guest.stack_base, guest.stack_size) != 0 { return None; }
-        } else if guest.stack_size >= 16384
-            && set_stack_size(&mut host, guest.stack_size) != 0
-        {
+            if set_stack(&mut host, guest.stack_base, guest.stack_size) != 0 {
+                return None;
+            }
+        } else if guest.stack_size >= 16384 && set_stack_size(&mut host, guest.stack_size) != 0 {
             return None;
         }
     }
@@ -89,8 +112,10 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
         type AttrInit = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
         type SetState = unsafe extern "C" fn(*mut libc::pthread_attr_t, c_int) -> c_int;
         type SetSize = unsafe extern "C" fn(*mut libc::pthread_attr_t, usize) -> c_int;
-        type SetParam = unsafe extern "C" fn(*mut libc::pthread_attr_t, *const libc::sched_param) -> c_int;
-        type SetStack = unsafe extern "C" fn(*mut libc::pthread_attr_t, *mut c_void, usize) -> c_int;
+        type SetParam =
+            unsafe extern "C" fn(*mut libc::pthread_attr_t, *const libc::sched_param) -> c_int;
+        type SetStack =
+            unsafe extern "C" fn(*mut libc::pthread_attr_t, *mut c_void, usize) -> c_int;
         let init = dlsym_next::<AttrInit>(b"pthread_attr_init\0")?;
         let set_detach = dlsym_next::<SetState>(b"pthread_attr_setdetachstate\0")?;
         let set_guard = dlsym_next::<SetSize>(b"pthread_attr_setguardsize\0")?;
@@ -98,7 +123,9 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
         let set_param = dlsym_next::<SetParam>(b"pthread_attr_setschedparam\0")?;
         let set_stack = dlsym_next::<SetStack>(b"pthread_attr_setstack\0")?;
         let set_stack_size = dlsym_next::<SetSize>(b"pthread_attr_setstacksize\0")?;
-        if init(&mut host) != 0 { return None; }
+        if init(&mut host) != 0 {
+            return None;
+        }
         let guest = &*(guest as *const GuestAttr);
         let detached = if guest.flags & 1 != 0 {
             libc::PTHREAD_CREATE_DETACHED
@@ -110,7 +137,9 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
             || set_policy(&mut host, guest.sched_policy) != 0
             || set_param(
                 &mut host,
-                &libc::sched_param { sched_priority: guest.sched_priority },
+                &libc::sched_param {
+                    sched_priority: guest.sched_priority,
+                },
             ) != 0
         {
             return None;
@@ -119,9 +148,7 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
             if set_stack(&mut host, guest.stack_base, guest.stack_size) != 0 {
                 return None;
             }
-        } else if guest.stack_size >= 16384
-            && set_stack_size(&mut host, guest.stack_size) != 0
-        {
+        } else if guest.stack_size >= 16384 && set_stack_size(&mut host, guest.stack_size) != 0 {
             return None;
         }
     }
@@ -204,7 +231,8 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_create(
     let host = host_attr(attr);
     real(
         thread,
-        host.as_ref().map_or(std::ptr::null(), |attr| attr as *const libc::pthread_attr_t),
+        host.as_ref()
+            .map_or(std::ptr::null(), |attr| attr as *const libc::pthread_attr_t),
         start,
         arg,
     )
@@ -212,6 +240,451 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_create(
 
 static HOST_MUTEXES: LazyLock<Mutex<BTreeMap<usize, Box<HostMutex>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[cfg(target_arch = "aarch64")]
+static ORIGINAL_INDICATOR_DESTRUCTOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn traced_indicator_destructor(value: *mut c_void) {
+    eprintln!(
+        "[tls-life] indicator destructor value={value:p} tid={}",
+        unsafe { libc::gettid() }
+    );
+    let original = ORIGINAL_INDICATOR_DESTRUCTOR.load(std::sync::atomic::Ordering::Acquire);
+    if original != 0 {
+        let destructor: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(original) };
+        unsafe { destructor(value) };
+    }
+}
+
+/// Install only a diagnostic destructor wrapper while the caller still owns
+/// g_destructors_lock. g_destructors starts 44 bytes after the mutex (40-byte
+/// object plus 4-byte alignment); index 3 is another 24 bytes into the array.
+#[cfg(target_arch = "aarch64")]
+fn trace_indicator_destructor(guest: *mut c_void) {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("PENGUDROID_TRACE_BORINGSSL_TLS").is_some());
+    if !*ENABLED || TRACED_BORINGSSL_GUEST.load(std::sync::atomic::Ordering::Acquire) != guest as usize {
+        return;
+    }
+    unsafe {
+        let slot = (guest as usize + 68) as *mut usize;
+        let original = std::ptr::read_volatile(slot);
+        if original != 0 && original != traced_indicator_destructor as usize {
+            ORIGINAL_INDICATOR_DESTRUCTOR.store(original, std::sync::atomic::Ordering::Release);
+            std::ptr::write_volatile(slot, traced_indicator_destructor as usize);
+            eprintln!("[tls-life] hooked indicator destructor original={original:#x}");
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+static MAIN_TLS_ARRAY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static MAIN_TLS_INDICATOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+fn start_main_tls_watcher() {
+    static START: OnceLock<()> = OnceLock::new();
+    START.get_or_init(|| {
+        std::thread::spawn(|| {
+            let protect_at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut protected = false;
+            loop {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if !protected && std::time::Instant::now() >= protect_at {
+                let shadow = MAIN_TLS_SHADOW.load(std::sync::atomic::Ordering::Acquire);
+                if shadow != 0 {
+                    unsafe { libc::mprotect(shadow as *mut c_void, 4096, libc::PROT_READ) };
+                    protected = true;
+                    eprintln!("[tls-life] MAIN shadow read-only at {shadow:#x}");
+                }
+            }
+            let array = MAIN_TLS_ARRAY.load(std::sync::atomic::Ordering::Acquire);
+            if array == 0 { continue; }
+            let current = unsafe { std::ptr::read_volatile((array + 24) as *const usize) };
+            let previous = MAIN_TLS_INDICATOR.load(std::sync::atomic::Ordering::Acquire);
+            if current == previous { continue; }
+            eprintln!(
+                "[tls-life] MAIN indicator changed array={array:#x} old={previous:#x} new={current:#x}"
+            );
+            if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+                for line in maps.lines() {
+                    let Some(range) = line.split_whitespace().next() else { continue; };
+                    let Some((start, end)) = range.split_once('-') else { continue; };
+                    let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    ) else { continue; };
+                    if (array >= start && array < end) || (current >= start && current < end) {
+                        eprintln!("[tls-life] mapping {line}");
+                    }
+                }
+            }
+            MAIN_TLS_INDICATOR.store(current, std::sync::atomic::Ordering::Release);
+            let self_tid = unsafe { libc::gettid() };
+            if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+                for task in tasks.flatten() {
+                    let Ok(tid) = task.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                        continue;
+                    };
+                    if tid != self_tid {
+                        let comm = std::fs::read_to_string(task.path().join("comm"))
+                            .unwrap_or_else(|_| "<unknown>".into());
+                        eprintln!("[tls-life] dump tid={tid} comm={}", comm.trim());
+                        unsafe { super::__pengudroid_dump_native_thread(tid) };
+                    }
+                }
+            }
+        }
+        });
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+static MAIN_TLS_SHADOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+fn shadow_main_tls_array(key: c_int, pointers: *mut usize) -> *mut usize {
+    use std::sync::atomic::Ordering;
+    let existing = MAIN_TLS_SHADOW.load(Ordering::Acquire);
+    if existing != 0 { return existing as *mut usize; }
+    type SetSpecific = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
+    static NEXT: OnceLock<Option<SetSpecific>> = OnceLock::new();
+    let Some(set) = *NEXT.get_or_init(|| unsafe { dlsym_next(b"pthread_setspecific\0") }) else {
+        return pointers;
+    };
+    unsafe {
+        let shadow = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        ) as *mut usize;
+        if shadow == libc::MAP_FAILED as *mut usize { return pointers; }
+        std::ptr::copy_nonoverlapping(pointers, shadow, 5);
+        if set(key, shadow as *mut c_void) != 0 { return pointers; }
+        MAIN_TLS_SHADOW.store(shadow as usize, Ordering::Release);
+        eprintln!("[tls-life] shadow main array old={pointers:p} new={shadow:p}");
+        shadow
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn trace_indicator_value(guest: *mut c_void) {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("PENGUDROID_TRACE_BORINGSSL_TLS").is_some());
+    if !*ENABLED || TRACED_BORINGSSL_GUEST.load(std::sync::atomic::Ordering::Acquire) != guest as usize {
+        return;
+    }
+    type GetSpecific = unsafe extern "C" fn(c_int) -> *mut c_void;
+    static NEXT: OnceLock<Option<GetSpecific>> = OnceLock::new();
+    let Some(get) = *NEXT.get_or_init(|| unsafe { dlsym_next(b"pthread_getspecific\0") }) else {
+        return;
+    };
+    unsafe {
+        let key = std::ptr::read_volatile((guest as usize - 4) as *const c_int);
+        let mut pointers = get(key) as *mut usize;
+        if !pointers.is_null() && libc::gettid() == 35 {
+            pointers = shadow_main_tls_array(key, pointers);
+        }
+        if !pointers.is_null() {
+            let indicator = std::ptr::read_volatile(pointers.add(3));
+            if indicator != 0 {
+                let tid = libc::gettid();
+                if tid == 35 {
+                    MAIN_TLS_ARRAY.store(pointers as usize, std::sync::atomic::Ordering::Release);
+                    MAIN_TLS_INDICATOR.store(indicator, std::sync::atomic::Ordering::Release);
+                    start_main_tls_watcher();
+                }
+                eprintln!(
+                    "[tls-life] value tid={} array={pointers:p} indicator={indicator:#x}",
+                    tid
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+fn host_futex_trylock(state: &std::sync::atomic::AtomicU32) -> c_int {
+    use std::sync::atomic::Ordering;
+    state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .map(|_| 0).unwrap_or(libc::EBUSY)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+fn host_futex_lock(state: &std::sync::atomic::AtomicU32) -> c_int {
+    use std::sync::atomic::Ordering;
+    if state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        return 0;
+    }
+    loop {
+        if state.swap(2, Ordering::Acquire) == 0 { return 0; }
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                state as *const std::sync::atomic::AtomicU32 as *const u32,
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                2u32,
+                std::ptr::null::<libc::timespec>(),
+                std::ptr::null::<u32>(),
+                0u32,
+            );
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+fn host_futex_timedlock(
+    state: &std::sync::atomic::AtomicU32,
+    clock: libc::clockid_t,
+    timeout: *const libc::timespec,
+) -> c_int {
+    use std::sync::atomic::Ordering;
+    if timeout.is_null() { return host_futex_lock(state); }
+    if state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        return 0;
+    }
+    loop {
+        if state.swap(2, Ordering::Acquire) == 0 { return 0; }
+        let absolute = unsafe { &*timeout };
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        if unsafe { libc::clock_gettime(clock, &mut now) } != 0 {
+            return unsafe { *libc::__errno_location() };
+        }
+        let mut seconds = absolute.tv_sec - now.tv_sec;
+        let mut nanos = absolute.tv_nsec - now.tv_nsec;
+        if nanos < 0 {
+            seconds -= 1;
+            nanos += 1_000_000_000;
+        }
+        if seconds < 0 || (seconds == 0 && nanos <= 0) {
+            return libc::ETIMEDOUT;
+        }
+        let relative = libc::timespec { tv_sec: seconds, tv_nsec: nanos };
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                state as *const std::sync::atomic::AtomicU32 as *const u32,
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                2u32,
+                &relative,
+                std::ptr::null::<u32>(),
+                0u32,
+            )
+        };
+        if result == -1 && unsafe { *libc::__errno_location() } == libc::ETIMEDOUT {
+            return libc::ETIMEDOUT;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+fn host_futex_unlock(state: &std::sync::atomic::AtomicU32) -> c_int {
+    use std::sync::atomic::Ordering;
+    if state.swap(0, Ordering::Release) == 2 {
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                state as *const std::sync::atomic::AtomicU32 as *const u32,
+                libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                1u32,
+                std::ptr::null::<libc::timespec>(),
+                std::ptr::null::<u32>(),
+                0u32,
+            );
+        }
+    }
+    0
+}
+
+fn wait_for_cond_transition(mode: &std::sync::atomic::AtomicU32) {
+    while mode.load(std::sync::atomic::Ordering::Acquire) == MUTEX_COND_TRANSITION {
+        std::hint::spin_loop();
+    }
+}
+
+unsafe fn lock_with_mode(
+    real: unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int,
+    host: *mut libc::pthread_mutex_t,
+    state: &std::sync::atomic::AtomicU32,
+    mode: &std::sync::atomic::AtomicU32,
+) -> c_int {
+    use std::sync::atomic::Ordering;
+    if mode.load(Ordering::Acquire) == MUTEX_CUSTOM {
+        let result = host_futex_lock(state);
+        if result != 0 { return result; }
+        if mode.load(Ordering::Acquire) == MUTEX_CUSTOM { return 0; }
+        host_futex_unlock(state);
+    }
+    wait_for_cond_transition(mode);
+    unsafe { real(host) }
+}
+
+unsafe fn trylock_with_mode(
+    real: unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int,
+    host: *mut libc::pthread_mutex_t,
+    state: &std::sync::atomic::AtomicU32,
+    mode: &std::sync::atomic::AtomicU32,
+) -> c_int {
+    use std::sync::atomic::Ordering;
+    if mode.load(Ordering::Acquire) == MUTEX_CUSTOM {
+        let result = host_futex_trylock(state);
+        if result != 0 { return result; }
+        if mode.load(Ordering::Acquire) == MUTEX_CUSTOM { return 0; }
+        host_futex_unlock(state);
+    }
+    wait_for_cond_transition(mode);
+    unsafe { real(host) }
+}
+
+unsafe fn prepare_cond_mutex_parts(
+    host: *mut libc::pthread_mutex_t,
+    state: &std::sync::atomic::AtomicU32,
+    mode: &std::sync::atomic::AtomicU32,
+) -> c_int {
+    use std::sync::atomic::Ordering;
+    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
+    if mode
+        .compare_exchange(MUTEX_CUSTOM, MUTEX_COND_TRANSITION, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_lock\0") }) else {
+            mode.store(MUTEX_CUSTOM, Ordering::Release);
+            return libc::ENOSYS;
+        };
+        let result = unsafe { real(host) };
+        if result != 0 {
+            mode.store(MUTEX_CUSTOM, Ordering::Release);
+            return result;
+        }
+        host_futex_unlock(state);
+        mode.store(MUTEX_HOST, Ordering::Release);
+    }
+    wait_for_cond_transition(mode);
+    0
+}
+
+unsafe fn prepare_cond_mutex(mutex: *mut c_void) -> *mut libc::pthread_mutex_t {
+    let (host, state, mode) = host_mutex_parts(mutex, true);
+    if host.is_null() { return host; }
+    let result = unsafe { prepare_cond_mutex_parts(host, &*state, &*mode) };
+    if result == 0 { host } else { std::ptr::null_mut() }
+}
+
+#[cfg(target_arch = "aarch64")]
+static TRACED_MUTEX_OWNERS: LazyLock<Mutex<BTreeMap<usize, libc::pid_t>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[cfg(target_arch = "aarch64")]
+static TRACED_BORINGSSL_GUEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_arch = "aarch64")]
+fn sync_instance() -> usize {
+    &HOST_MUTEXES as *const _ as usize
+}
+
+#[cfg(target_arch = "aarch64")]
+fn trace_boringssl_mapping(guest: *mut c_void, host: *mut libc::pthread_mutex_t) {
+    use std::sync::atomic::Ordering;
+    if (!trace_mutex_owners() && std::env::var_os("PENGUDROID_TRACE_BORINGSSL_TLS").is_none())
+        || TRACED_BORINGSSL_GUEST.load(Ordering::Relaxed) != 0
+        || guest.is_null()
+    {
+        return;
+    }
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(guest, &mut info) } == 0 || info.dli_fname.is_null() {
+        return;
+    }
+    let file = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+    if (file == "libcrypto.so" || file.ends_with("/libcrypto.so"))
+        && (guest as usize).wrapping_sub(info.dli_fbase as usize) == 0x1adadc
+    {
+        TRACED_BORINGSSL_GUEST.store(guest as usize, Ordering::Release);
+        eprintln!(
+            "[sync-owner] instance={:#x} map guest={guest:p} host={host:p}",
+            sync_instance()
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn trace_mutex_owners() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("PENGUDROID_TRACE_BT").is_some());
+    *ENABLED
+}
+
+#[cfg(target_arch = "aarch64")]
+fn traced_mutex_lock_acquired(guest: *mut c_void, result: c_int) {
+    if result == 0 && trace_mutex_owners() {
+        if TRACED_BORINGSSL_GUEST.load(std::sync::atomic::Ordering::Acquire) == guest as usize {
+            eprintln!(
+                "[sync-owner] instance={:#x} acquire guest={guest:p} tid={}",
+                sync_instance(),
+                unsafe { libc::gettid() }
+            );
+        }
+        TRACED_MUTEX_OWNERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(guest as usize, unsafe { libc::gettid() });
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn traced_mutex_unlocking(guest: *mut c_void) {
+    if trace_mutex_owners() {
+        if TRACED_BORINGSSL_GUEST.load(std::sync::atomic::Ordering::Acquire) == guest as usize {
+            eprintln!(
+                "[sync-owner] instance={:#x} release guest={guest:p} tid={}",
+                sync_instance(),
+                unsafe { libc::gettid() }
+            );
+        }
+        TRACED_MUTEX_OWNERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(guest as usize));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn traced_mutex_lock_enter(guest: *mut c_void, host: *mut libc::pthread_mutex_t) {
+    if trace_mutex_owners()
+        && TRACED_BORINGSSL_GUEST.load(std::sync::atomic::Ordering::Acquire) == guest as usize
+    {
+        let state = unsafe { std::ptr::read_volatile(host as *const i32) };
+        eprintln!(
+            "[sync-owner] instance={:#x} lock-enter guest={guest:p} tid={} state={state}",
+            sync_instance(),
+            unsafe { libc::gettid() }
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn traced_mutex_unlock_result(guest: *mut c_void, result: c_int, real: usize, host: *mut libc::pthread_mutex_t) {
+    if trace_mutex_owners()
+        && TRACED_BORINGSSL_GUEST.load(std::sync::atomic::Ordering::Acquire) == guest as usize
+    {
+        let state = unsafe { std::ptr::read_volatile(host as *const i32) };
+        eprintln!(
+            "[sync-owner] instance={:#x} unlock-return guest={guest:p} tid={} result={result} real={real:#x} post_state={state}",
+            sync_instance(),
+            unsafe { libc::gettid() }
+        );
+    }
+}
 
 fn lock() -> std::sync::MutexGuard<'static, BTreeMap<usize, Box<HostMutex>>> {
     HOST_MUTEXES
@@ -278,38 +751,58 @@ fn make_host(guest_attr: *const c_void) -> Option<Box<HostMutex>> {
             *libc::__errno_location() = result;
             return None;
         }
+        let kind = if guest_attr.is_null() { 0 } else { *(guest_attr as *const c_int) };
+        host.2 = std::sync::atomic::AtomicU32::new(if kind == 0 && bionic_normal_mutex_enabled() {
+            MUTEX_CUSTOM
+        } else {
+            MUTEX_HOST
+        });
         Some(host)
     }
 }
 
-/// Return the host mutex. `create` supports Bionic static initializers, which
-/// never pass through pthread_mutex_init and are lazily given a default host
-/// mutex on their first lock/condition wait.
-fn host_mutex(guest: *mut c_void, create: bool) -> *mut libc::pthread_mutex_t {
-    if guest.is_null() {
-        return std::ptr::null_mut();
-    }
+type HostMutexParts = (
+    *mut libc::pthread_mutex_t,
+    *mut std::sync::atomic::AtomicU32,
+    *mut std::sync::atomic::AtomicU32,
+);
+
+/// Return the host mutex and its optional Bionic state/mode. `create`
+/// supports Bionic static initializers, which never pass through init.
+fn host_mutex_parts(guest: *mut c_void, create: bool) -> HostMutexParts {
+    let null = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    if guest.is_null() { return null; }
     let mut map = lock();
     if let Some(host) = map.get_mut(&(guest as usize)) {
-        return &mut host.0;
+        return (&mut host.0, &mut host.1, &mut host.2);
     }
-    if !create {
-        return std::ptr::null_mut();
-    }
-    // Bionic static initializers encode NORMAL/RECURSIVE/ERRORCHECK in bits
-    // 14..15 of the first word. Preserve that kind: treating every static
-    // mutex as NORMAL can deadlock a framework recursive-mutex path.
+    if !create { return null; }
     let kind = unsafe { (*(guest as *const i32) >> 14) & 3 };
     let Some(mut host) = make_host(&kind as *const c_int as *const c_void) else {
-        return std::ptr::null_mut();
+        return null;
     };
     let pointer = &mut host.0 as *mut libc::pthread_mutex_t;
+    let state = &mut host.1 as *mut std::sync::atomic::AtomicU32;
+    let mode = &mut host.2 as *mut std::sync::atomic::AtomicU32;
     map.insert(guest as usize, host);
-    pointer
+    #[cfg(target_arch = "aarch64")]
+    trace_boringssl_mapping(guest, pointer);
+    (pointer, state, mode)
+}
+
+fn host_mutex(guest: *mut c_void, create: bool) -> *mut libc::pthread_mutex_t {
+    host_mutex_parts(guest, create).0
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_init(guest: *mut c_void, attr: *const c_void) -> c_int {
+pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_init(
+    guest: *mut c_void,
+    attr: *const c_void,
+) -> c_int {
     if guest.is_null() {
         return invalid();
     }
@@ -333,18 +826,93 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_destroy(guest: *mut c
     unsafe { real(&mut host.0) }
 }
 
+/// Development-only watchdog aid: return the glibc owner TID for BoringSSL's
+/// static destructor mutex and print its raw host state. No guest bytes are
+/// read or written. The symbol lookup uses the already-loaded library.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn dump_boringssl_destructors_mutex_owner() -> Option<libc::pid_t> {
+    unsafe {
+        let name = b"libcrypto.so\0";
+        let handle = libc::dlopen(
+            name.as_ptr() as *const libc::c_char,
+            libc::RTLD_NOW | libc::RTLD_NOLOAD,
+        );
+        if handle.is_null() { return None; }
+        let symbol = libc::dlsym(handle, b"RAND_bytes\0".as_ptr() as *const libc::c_char);
+        if symbol.is_null() { return None; }
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(symbol, &mut info) == 0 || info.dli_fbase.is_null() {
+            return None;
+        }
+        let guest = (info.dli_fbase as usize + 0x1adadc) as *mut c_void;
+        for (name, offset) in [("lock", 0x1ab3d0usize), ("unlock", 0x1ab3d8usize)] {
+            let target = std::ptr::read_volatile((info.dli_fbase as usize + offset) as *const usize);
+            let mut target_info: libc::Dl_info = std::mem::zeroed();
+            let resolved = if libc::dladdr(target as *const c_void, &mut target_info) != 0 {
+                let file = if target_info.dli_fname.is_null() {
+                    "<unknown>".into()
+                } else {
+                    std::ffi::CStr::from_ptr(target_info.dli_fname).to_string_lossy()
+                };
+                let symbol = if target_info.dli_sname.is_null() {
+                    "<unknown>".into()
+                } else {
+                    std::ffi::CStr::from_ptr(target_info.dli_sname).to_string_lossy()
+                };
+                format!("{file} {symbol}+{:#x}", target.wrapping_sub(target_info.dli_saddr as usize))
+            } else {
+                "<unresolved>".into()
+            };
+            eprintln!("[sync] libcrypto {name} GOT={target:#x} -> {resolved}");
+        }
+        let host = host_mutex(guest, false);
+        if host.is_null() {
+            eprintln!("[sync] BoringSSL destructor mutex guest={guest:p} has no host mapping");
+            return None;
+        }
+        let words = host as *const i32;
+        let state = std::ptr::read_volatile(words);
+        let count = std::ptr::read_volatile(words.add(1));
+        let owner = std::ptr::read_volatile(words.add(2));
+        let nusers = std::ptr::read_volatile(words.add(3));
+        let kind = std::ptr::read_volatile(words.add(4));
+        let spins = std::ptr::read_volatile(words.add(5));
+        let tracked_owner = TRACED_MUTEX_OWNERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(guest as usize))
+            .copied();
+        let single_threaded = dlsym_next::<*mut u8>(b"__libc_single_threaded\0")
+            .map(|flag| (flag, std::ptr::read_volatile(flag)));
+        eprintln!(
+            "[sync] instance={:#x} BoringSSL destructor mutex guest={guest:p} host={host:p} state={state} count={count} owner={owner} tracked_owner={tracked_owner:?} nusers={nusers} kind={kind} spins={spins} single_threaded={single_threaded:?}",
+            sync_instance()
+        );
+        tracked_owner.or((owner > 0).then_some(owner))
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn dump_boringssl_destructors_mutex_owner() -> Option<libc::pid_t> {
+    None
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_lock(guest: *mut c_void) -> c_int {
     type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_lock\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(guest, true);
+    let (host, state, mode) = host_mutex_parts(guest, true);
     if host.is_null() {
         invalid()
     } else {
         trace_render_thread("mutex lock enter", guest);
-        let result = unsafe { real(host) };
+        #[cfg(target_arch = "aarch64")]
+        traced_mutex_lock_enter(guest, host);
+        let result = unsafe { lock_with_mode(real, host, &*state, &*mode) };
+        #[cfg(target_arch = "aarch64")]
+        traced_mutex_lock_acquired(guest, result);
         trace_render_thread("mutex lock return", guest);
         result
     }
@@ -356,11 +924,14 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_trylock(guest: *mut c
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_trylock\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(guest, true);
+    let (host, state, mode) = host_mutex_parts(guest, true);
     if host.is_null() {
         invalid()
     } else {
-        unsafe { real(host) }
+        let result = unsafe { trylock_with_mode(real, host, &*state, &*mode) };
+        #[cfg(target_arch = "aarch64")]
+        traced_mutex_lock_acquired(guest, result);
+        result
     }
 }
 
@@ -370,12 +941,25 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_unlock(guest: *mut c_
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_unlock\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(guest, false);
+    let (host, state, mode) = host_mutex_parts(guest, false);
     if host.is_null() {
         invalid()
     } else {
         trace_render_thread("mutex unlock", guest);
-        unsafe { real(host) }
+        #[cfg(target_arch = "aarch64")]
+        trace_indicator_destructor(guest);
+        #[cfg(target_arch = "aarch64")]
+        traced_mutex_unlocking(guest);
+        let result = if unsafe { &*mode }.load(std::sync::atomic::Ordering::Acquire) == MUTEX_CUSTOM {
+            host_futex_unlock(unsafe { &*state })
+        } else {
+            unsafe { real(host) }
+        };
+        #[cfg(target_arch = "aarch64")]
+        trace_indicator_value(guest);
+        #[cfg(target_arch = "aarch64")]
+        traced_mutex_unlock_result(guest, result, real as usize, host);
+        result
     }
 }
 
@@ -388,10 +972,19 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_timedlock\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(guest, true);
+    let (host, state, mode) = host_mutex_parts(guest, true);
     if host.is_null() {
         invalid()
     } else {
+        let state = unsafe { &*state };
+        let mode = unsafe { &*mode };
+        if mode.load(std::sync::atomic::Ordering::Acquire) == MUTEX_CUSTOM {
+            let result = host_futex_timedlock(state, libc::CLOCK_REALTIME, timeout);
+            if result != 0 { return result; }
+            if mode.load(std::sync::atomic::Ordering::Acquire) == MUTEX_CUSTOM { return 0; }
+            host_futex_unlock(state);
+        }
+        wait_for_cond_transition(mode);
         unsafe { real(host, timeout) }
     }
 }
@@ -410,10 +1003,19 @@ pub unsafe extern "C" fn pthread_mutex_clocklock(
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_clocklock\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(guest, true);
+    let (host, state, mode) = host_mutex_parts(guest, true);
     if host.is_null() {
         invalid()
     } else {
+        let state = unsafe { &*state };
+        let mode = unsafe { &*mode };
+        if mode.load(std::sync::atomic::Ordering::Acquire) == MUTEX_CUSTOM {
+            let result = host_futex_timedlock(state, clock, timeout);
+            if result != 0 { return result; }
+            if mode.load(std::sync::atomic::Ordering::Acquire) == MUTEX_CUSTOM { return 0; }
+            host_futex_unlock(state);
+        }
+        wait_for_cond_transition(mode);
         unsafe { real(host, clock, timeout) }
     }
 }
@@ -433,7 +1035,9 @@ static HOST_CONDS: LazyLock<Mutex<BTreeMap<usize, Box<HostCond>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn cond_lock() -> std::sync::MutexGuard<'static, BTreeMap<usize, Box<HostCond>>> {
-    HOST_CONDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    HOST_CONDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn host_cond(guest: *mut c_void, create: bool) -> *mut libc::pthread_cond_t {
@@ -468,7 +1072,11 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_init(
     if guest.is_null() {
         return invalid();
     }
-    if host_cond(guest, true).is_null() { invalid() } else { 0 }
+    if host_cond(guest, true).is_null() {
+        invalid()
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
@@ -491,7 +1099,11 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_signal(guest: *mut c_v
         return libc::ENOSYS;
     };
     let host = host_cond(guest, true);
-    if host.is_null() { invalid() } else { unsafe { real(host) } }
+    if host.is_null() {
+        invalid()
+    } else {
+        unsafe { real(host) }
+    }
 }
 
 #[no_mangle]
@@ -501,16 +1113,23 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_broadcast(guest: *mut 
         return libc::ENOSYS;
     };
     let host = host_cond(guest, true);
-    if host.is_null() { invalid() } else { unsafe { real(host) } }
+    if host.is_null() {
+        invalid()
+    } else {
+        unsafe { real(host) }
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_int {
+pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_wait(
+    cond: *mut c_void,
+    mutex: *mut c_void,
+) -> c_int {
     type Real = unsafe extern "C" fn(*mut c_void, *mut libc::pthread_mutex_t) -> c_int;
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_wait\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(mutex, true);
+    let host = unsafe { prepare_cond_mutex(mutex) };
     let host_cond = host_cond(cond, true);
     if host.is_null() || host_cond.is_null() {
         invalid()
@@ -539,7 +1158,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_timedwait(
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_timedwait\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(mutex, true);
+    let host = unsafe { prepare_cond_mutex(mutex) };
     let host_cond = host_cond(cond, true);
     if host.is_null() || host_cond.is_null() {
         invalid()
@@ -567,7 +1186,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_clockwait(
     let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_clockwait\0") }) else {
         return libc::ENOSYS;
     };
-    let host = host_mutex(mutex, true);
+    let host = unsafe { prepare_cond_mutex(mutex) };
     let host_cond = host_cond(cond, true);
     if host.is_null() || host_cond.is_null() {
         invalid()
@@ -585,7 +1204,9 @@ pub unsafe extern "C" fn pthread_cond_timedwait_monotonic_np(
     mutex: *mut c_void,
     timeout: *const libc::timespec,
 ) -> c_int {
-    unsafe { __pengudroid_bionic_pthread_cond_clockwait(cond, mutex, libc::CLOCK_MONOTONIC, timeout) }
+    unsafe {
+        __pengudroid_bionic_pthread_cond_clockwait(cond, mutex, libc::CLOCK_MONOTONIC, timeout)
+    }
 }
 
 // Host Mesa/GLVND/LLVM are loaded into the same process, but their pthread
@@ -608,13 +1229,25 @@ macro_rules! host_mutex_one_arg {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_mutex_one_arg!(__pengudroid_host_pthread_mutex_lock, b"pthread_mutex_lock\0");
+host_mutex_one_arg!(
+    __pengudroid_host_pthread_mutex_lock,
+    b"pthread_mutex_lock\0"
+);
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_mutex_one_arg!(__pengudroid_host_pthread_mutex_unlock, b"pthread_mutex_unlock\0");
+host_mutex_one_arg!(
+    __pengudroid_host_pthread_mutex_unlock,
+    b"pthread_mutex_unlock\0"
+);
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_mutex_one_arg!(__pengudroid_host_pthread_mutex_trylock, b"pthread_mutex_trylock\0");
+host_mutex_one_arg!(
+    __pengudroid_host_pthread_mutex_trylock,
+    b"pthread_mutex_trylock\0"
+);
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_mutex_one_arg!(__pengudroid_host_pthread_mutex_destroy, b"pthread_mutex_destroy\0");
+host_mutex_one_arg!(
+    __pengudroid_host_pthread_mutex_destroy,
+    b"pthread_mutex_destroy\0"
+);
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
@@ -622,14 +1255,15 @@ unsafe extern "C" fn __pengudroid_host_pthread_mutex_init(
     mutex: *mut c_void,
     attr: *const c_void,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(
-        *mut libc::pthread_mutex_t,
-        *const libc::pthread_mutexattr_t,
-    ) -> c_int;
+    type Real =
+        unsafe extern "C" fn(*mut libc::pthread_mutex_t, *const libc::pthread_mutexattr_t) -> c_int;
     let Some(real) = dlsym_next::<Real>(b"pthread_mutex_init\0") else {
         return libc::ENOSYS;
     };
-    real(mutex as *mut libc::pthread_mutex_t, attr as *const libc::pthread_mutexattr_t)
+    real(
+        mutex as *mut libc::pthread_mutex_t,
+        attr as *const libc::pthread_mutexattr_t,
+    )
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -673,11 +1307,20 @@ macro_rules! host_cond_one_arg {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_cond_one_arg!(__pengudroid_host_pthread_cond_signal, b"pthread_cond_signal\0");
+host_cond_one_arg!(
+    __pengudroid_host_pthread_cond_signal,
+    b"pthread_cond_signal\0"
+);
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_cond_one_arg!(__pengudroid_host_pthread_cond_broadcast, b"pthread_cond_broadcast\0");
+host_cond_one_arg!(
+    __pengudroid_host_pthread_cond_broadcast,
+    b"pthread_cond_broadcast\0"
+);
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_cond_one_arg!(__pengudroid_host_pthread_cond_destroy, b"pthread_cond_destroy\0");
+host_cond_one_arg!(
+    __pengudroid_host_pthread_cond_destroy,
+    b"pthread_cond_destroy\0"
+);
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
@@ -749,7 +1392,8 @@ unsafe extern "C" fn __pengudroid_host_pthread_create(
 }
 
 #[cfg(target_arch = "aarch64")]
-std::arch::global_asm!(r#"
+std::arch::global_asm!(
+    r#"
     .symver __pengudroid_bionic_pthread_mutex_lock, pthread_mutex_lock@@LIBC
     .symver __pengudroid_bionic_pthread_mutex_unlock, pthread_mutex_unlock@@LIBC
     .symver __pengudroid_bionic_pthread_mutex_trylock, pthread_mutex_trylock@@LIBC
@@ -783,13 +1427,15 @@ std::arch::global_asm!(r#"
     .symver __pengudroid_host_pthread_attr_destroy, pthread_attr_destroy@GLIBC_2.17
     .symver __pengudroid_host_pthread_create, pthread_create@GLIBC_2.17
     .symver __pengudroid_host_pthread_create, pthread_create@GLIBC_2.34
-"#);
+"#
+);
 
 // ARM32 host libraries use GLIBC_2.4 as their baseline pthread symbol
 // version. Android references remain unversioned after de-bionic and use the
 // plain Rust exports below; host DSOs bind these explicit glibc aliases.
 #[cfg(target_arch = "arm")]
-std::arch::global_asm!(r#"
+std::arch::global_asm!(
+    r#"
     .symver __pengudroid_host_pthread_mutex_lock, pthread_mutex_lock@GLIBC_2.4
     .symver __pengudroid_host_pthread_mutex_unlock, pthread_mutex_unlock@GLIBC_2.4
     .symver __pengudroid_host_pthread_mutex_trylock, pthread_mutex_trylock@GLIBC_2.4
@@ -807,7 +1453,8 @@ std::arch::global_asm!(r#"
     .symver __pengudroid_host_pthread_attr_destroy, pthread_attr_destroy@GLIBC_2.4
     .symver __pengudroid_host_pthread_create, pthread_create@GLIBC_2.4
     .symver __pengudroid_host_pthread_create, pthread_create@GLIBC_2.34
-"#);
+"#
+);
 
 // Keep the original unversioned exports on x86_64, where Digitalis enters
 // the shim through its bridge rather than through an AArch64 LIBC lookup.
@@ -822,18 +1469,27 @@ macro_rules! bionic_one_arg_alias {
     };
 }
 bionic_one_arg_alias!(pthread_attr_init, __pengudroid_bionic_pthread_attr_init);
-bionic_one_arg_alias!(pthread_attr_destroy, __pengudroid_bionic_pthread_attr_destroy);
+bionic_one_arg_alias!(
+    pthread_attr_destroy,
+    __pengudroid_bionic_pthread_attr_destroy
+);
 bionic_one_arg_alias!(pthread_mutex_lock, __pengudroid_bionic_pthread_mutex_lock);
-bionic_one_arg_alias!(pthread_mutex_trylock, __pengudroid_bionic_pthread_mutex_trylock);
-bionic_one_arg_alias!(pthread_mutex_unlock, __pengudroid_bionic_pthread_mutex_unlock);
-bionic_one_arg_alias!(pthread_mutex_destroy, __pengudroid_bionic_pthread_mutex_destroy);
+bionic_one_arg_alias!(
+    pthread_mutex_trylock,
+    __pengudroid_bionic_pthread_mutex_trylock
+);
+bionic_one_arg_alias!(
+    pthread_mutex_unlock,
+    __pengudroid_bionic_pthread_mutex_unlock
+);
+bionic_one_arg_alias!(
+    pthread_mutex_destroy,
+    __pengudroid_bionic_pthread_mutex_destroy
+);
 
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[cfg_attr(not(target_arch = "aarch64"), no_mangle)]
-pub unsafe extern "C" fn pthread_mutex_init(
-    pointer: *mut c_void,
-    attr: *const c_void,
-) -> c_int {
+pub unsafe extern "C" fn pthread_mutex_init(pointer: *mut c_void, attr: *const c_void) -> c_int {
     __pengudroid_bionic_pthread_mutex_init(pointer, attr)
 }
 
@@ -863,10 +1519,7 @@ pub unsafe extern "C" fn pthread_cond_broadcast(cond: *mut c_void) -> c_int {
 
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[cfg_attr(not(target_arch = "aarch64"), no_mangle)]
-pub unsafe extern "C" fn pthread_cond_wait(
-    cond: *mut c_void,
-    mutex: *mut c_void,
-) -> c_int {
+pub unsafe extern "C" fn pthread_cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_int {
     __pengudroid_bionic_pthread_cond_wait(cond, mutex)
 }
 
@@ -958,6 +1611,51 @@ mod tests {
         }
         assert_eq!(guest.bytes, [0; 40]);
         assert_eq!(guest.canary, [0x5a; 16]);
+    }
+
+    #[test]
+    fn custom_normal_mutex_and_cond_transition_exclude_threads() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        let state = AtomicU32::new(0);
+        let mode = AtomicU32::new(MUTEX_CUSTOM);
+        let mut host: libc::pthread_mutex_t = unsafe { std::mem::zeroed() };
+        let mut cond: libc::pthread_cond_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            assert_eq!(libc::pthread_mutex_init(&mut host, std::ptr::null()), 0);
+            assert_eq!(libc::pthread_cond_init(&mut cond, std::ptr::null()), 0);
+        }
+        assert_eq!(host_futex_lock(&state), 0);
+        let host_ptr = &mut host as *mut libc::pthread_mutex_t as usize;
+        let state_ptr = &state as *const AtomicU32 as usize;
+        let mode_ptr = &mode as *const AtomicU32 as usize;
+        let entered = AtomicUsize::new(0);
+        let entered_ptr = &entered as *const AtomicUsize as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || unsafe {
+                let host = host_ptr as *mut libc::pthread_mutex_t;
+                let state = &*(state_ptr as *const AtomicU32);
+                let mode = &*(mode_ptr as *const AtomicU32);
+                assert_eq!(lock_with_mode(libc::pthread_mutex_lock, host, state, mode), 0);
+                (*(entered_ptr as *const AtomicUsize)).store(1, Ordering::Release);
+                assert_eq!(libc::pthread_mutex_unlock(host), 0);
+            });
+            unsafe {
+                assert_eq!(prepare_cond_mutex_parts(&mut host, &state, &mode), 0);
+                assert_eq!(mode.load(Ordering::Acquire), MUTEX_HOST);
+                let mut timeout: libc::timespec = std::mem::zeroed();
+                assert_eq!(libc::clock_gettime(libc::CLOCK_REALTIME, &mut timeout), 0);
+                timeout.tv_nsec += 200_000_000;
+                if timeout.tv_nsec >= 1_000_000_000 {
+                    timeout.tv_sec += 1;
+                    timeout.tv_nsec -= 1_000_000_000;
+                }
+                let wait_result = libc::pthread_cond_timedwait(&mut cond, &mut host, &timeout);
+                assert!(wait_result == 0 || wait_result == libc::ETIMEDOUT);
+                assert_eq!(libc::pthread_mutex_unlock(&mut host), 0);
+            }
+        });
+        assert_eq!(entered.load(Ordering::Acquire), 1);
+        assert_eq!(state.load(Ordering::Acquire), 0);
     }
 
     #[test]

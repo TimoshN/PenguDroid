@@ -69,7 +69,8 @@ fn data_root() -> Option<&'static [u8]> {
         let value = std::env::var_os("ANDROID_DATA")?;
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(value.as_os_str());
         (bytes.starts_with(b"/") && bytes != b"/").then(|| bytes.to_vec())
-    }).as_deref()
+    })
+    .as_deref()
 }
 
 fn arm64_root() -> Option<&'static [u8]> {
@@ -78,7 +79,8 @@ fn arm64_root() -> Option<&'static [u8]> {
         let value = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT")?;
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(value.as_os_str());
         (bytes.starts_with(b"/") && bytes != b"/").then(|| bytes.to_vec())
-    }).as_deref()
+    })
+    .as_deref()
 }
 
 fn under(path: &[u8], prefix: &[u8]) -> bool {
@@ -89,10 +91,15 @@ fn under(path: &[u8], prefix: &[u8]) -> bool {
 /// the optional Berberis directories too, so a stale host overlay cannot win
 /// Digitalis's alternative-location probe over the selected guest runtime.
 fn arm64_runtime_path(path: &[u8]) -> bool {
-    path == b"/system/etc/ld.config.arm64.txt" || [
-        b"/system/bin/arm64".as_slice(), b"/system/lib64/arm64",
-        b"/system/bin/berberis", b"/system/lib64/berberis",
-    ].iter().any(|prefix| under(path, prefix))
+    path == b"/system/etc/ld.config.arm64.txt"
+        || [
+            b"/system/bin/arm64".as_slice(),
+            b"/system/lib64/arm64",
+            b"/system/bin/berberis",
+            b"/system/lib64/berberis",
+        ]
+        .iter()
+        .any(|prefix| under(path, prefix))
 }
 
 /// Whether `path` names something inside the virtual Android root.
@@ -117,7 +124,8 @@ pub fn map_with_root(root: &[u8], path: &[u8]) -> Option<Vec<u8>> {
     // Expanded APEX/partition trees live below system/ in the GSI. Direct
     // mapping replaces the root-level symlinks that RPM validation forbids.
     let nested = ["/apex", "/product", "/system_ext"]
-        .iter().any(|mount| under(path, mount.as_bytes()));
+        .iter()
+        .any(|mount| under(path, mount.as_bytes()));
     let mut out = Vec::with_capacity(root.len() + path.len() + 7);
     out.extend_from_slice(root);
     if nested {
@@ -149,8 +157,38 @@ fn map_data_with_root(data: &[u8], path: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// PSB compatibility: hide host/root-management artifacts from every path
+/// entry point, including Java File.exists, `which`, and native RootBeer.
+/// Mapping to a guaranteed-missing proc path preserves normal ENOENT handling.
+fn psb_hidden_artifact_with_enabled(enabled: bool, path: &[u8]) -> bool {
+    if !enabled || !path.starts_with(b"/") {
+        return false;
+    }
+    let basename = path.rsplit(|byte| *byte == b'/').next().unwrap_or(path);
+    [
+        b"su".as_slice(),
+        b"magisk",
+        b"busybox",
+        b"Superuser.apk",
+        b"myhappy.apk",
+    ]
+    .contains(&basename)
+}
+
+fn psb_hidden_artifact(path: &[u8]) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var_os("PENGUDROID_PSB_ROOT_COMPAT").is_some()
+            && std::env::var_os("PENGUDROID_PSB_ROOT_ENV_DISABLE").is_none()
+    });
+    psb_hidden_artifact_with_enabled(enabled, path)
+}
+
 /// Map `path` into the selected runtime root, or leave host paths untouched.
 pub fn map_bytes(path: &[u8]) -> Option<Vec<u8>> {
+    if psb_hidden_artifact(path) {
+        return Some(b"/proc/self/.pengudroid-hidden-root-artifact".to_vec());
+    }
     if let Some(mapped) = data_root().and_then(|data| map_data_with_root(data, path)) {
         return Some(mapped);
     }
@@ -418,7 +456,9 @@ fn virtual_arm64_path<'a>(root: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
 
 fn virtual_runtime_path(path: &[u8]) -> Option<&[u8]> {
     let arm64 = arm64_root()?;
-    if let Some(path) = virtual_arm64_path(arm64, path) { return Some(path); }
+    if let Some(path) = virtual_arm64_path(arm64, path) {
+        return Some(path);
+    }
     // The config reader canonicalizes dir.system=/system as well as the
     // executable. Both must remain in the same virtual coordinate space.
     let path = path.strip_prefix(root()?)?;
@@ -429,14 +469,24 @@ fn virtual_runtime_path(path: &[u8]) -> Option<&[u8]> {
 /// host bundle prefix here makes `/system` fail to match `dir.system`, which
 /// otherwise silently selects the host x86_64 library fallback.
 unsafe fn with_link_output(
-    buf: *mut c_char, size: usize, mut read: impl FnMut(*mut c_char, usize) -> isize,
+    buf: *mut c_char,
+    size: usize,
+    mut read: impl FnMut(*mut c_char, usize) -> isize,
 ) -> isize {
-    if arm64_root().is_none() { return read(buf, size); }
-    if buf.is_null() || size == 0 { return read(buf, size); }
+    if arm64_root().is_none() {
+        return read(buf, size);
+    }
+    if buf.is_null() || size == 0 {
+        return read(buf, size);
+    }
     let mut link = [0u8; 4096 + 64];
     let len = read(link.as_mut_ptr().cast(), link.len());
-    if len < 0 { return len; }
-    if len as usize == link.len() { return read(buf, size); }
+    if len < 0 {
+        return len;
+    }
+    if len as usize == link.len() {
+        return read(buf, size);
+    }
     let path = &link[..len as usize];
     let path = virtual_runtime_path(path).unwrap_or(path);
     let count = size.min(path.len());
@@ -446,13 +496,11 @@ unsafe fn with_link_output(
 
 /// `readlink(path, buf, size)`.
 #[no_mangle]
-pub unsafe extern "C" fn readlink(
-    path: *const c_char,
-    buf: *mut c_char,
-    size: usize,
-) -> isize {
+pub unsafe extern "C" fn readlink(path: *const c_char, buf: *mut c_char, size: usize) -> isize {
     match next::<ReadlinkFn>(b"readlink\0") {
-        Some(f) => with_path(path, |p| with_link_output(buf, size, |out, size| f(p, out, size))),
+        Some(f) => with_path(path, |p| {
+            with_link_output(buf, size, |out, size| f(p, out, size))
+        }),
         None => -1,
     }
 }
@@ -466,7 +514,9 @@ pub unsafe extern "C" fn readlinkat(
     size: usize,
 ) -> isize {
     match next::<ReadlinkAtFn>(b"readlinkat\0") {
-        Some(f) => with_path(path, |p| with_link_output(buf, size, |out, size| f(dirfd, p, out, size))),
+        Some(f) => with_path(path, |p| {
+            with_link_output(buf, size, |out, size| f(dirfd, p, out, size))
+        }),
         None => -1,
     }
 }
@@ -498,29 +548,53 @@ type FstatFs64Fn = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
 #[cfg(target_arch = "arm")]
 unsafe fn statvfs32_path(path: *const c_char, buf: *mut c_void, wide: bool) -> c_int {
     if wide {
-        let Some(f) = next::<StatVfsFn>(b"statvfs64\0") else { return -1 };
+        let Some(f) = next::<StatVfsFn>(b"statvfs64\0") else {
+            return -1;
+        };
         let mut host: libc::statvfs64 = std::mem::zeroed();
         let rc = with_path(path, |p| f(p, (&mut host as *mut libc::statvfs64).cast()));
         if rc == 0 {
-            write_statvfs32(buf, [
-                host.f_bsize as u64, host.f_frsize as u64, host.f_blocks,
-                host.f_bfree, host.f_bavail, host.f_files, host.f_ffree,
-                host.f_favail, host.f_fsid as u64, host.f_flag as u64,
-                host.f_namemax as u64,
-            ]);
+            write_statvfs32(
+                buf,
+                [
+                    host.f_bsize as u64,
+                    host.f_frsize as u64,
+                    host.f_blocks,
+                    host.f_bfree,
+                    host.f_bavail,
+                    host.f_files,
+                    host.f_ffree,
+                    host.f_favail,
+                    host.f_fsid as u64,
+                    host.f_flag as u64,
+                    host.f_namemax as u64,
+                ],
+            );
         }
         rc
     } else {
-        let Some(f) = next::<StatVfsFn>(b"statvfs\0") else { return -1 };
+        let Some(f) = next::<StatVfsFn>(b"statvfs\0") else {
+            return -1;
+        };
         let mut host: libc::statvfs = std::mem::zeroed();
         let rc = with_path(path, |p| f(p, (&mut host as *mut libc::statvfs).cast()));
         if rc == 0 {
-            write_statvfs32(buf, [
-                host.f_bsize as u64, host.f_frsize as u64, host.f_blocks as u64,
-                host.f_bfree as u64, host.f_bavail as u64, host.f_files as u64,
-                host.f_ffree as u64, host.f_favail as u64, host.f_fsid as u64,
-                host.f_flag as u64, host.f_namemax as u64,
-            ]);
+            write_statvfs32(
+                buf,
+                [
+                    host.f_bsize as u64,
+                    host.f_frsize as u64,
+                    host.f_blocks as u64,
+                    host.f_bfree as u64,
+                    host.f_bavail as u64,
+                    host.f_files as u64,
+                    host.f_ffree as u64,
+                    host.f_favail as u64,
+                    host.f_fsid as u64,
+                    host.f_flag as u64,
+                    host.f_namemax as u64,
+                ],
+            );
         }
         rc
     }
@@ -529,29 +603,53 @@ unsafe fn statvfs32_path(path: *const c_char, buf: *mut c_void, wide: bool) -> c
 #[cfg(target_arch = "arm")]
 unsafe fn statvfs32_fd(fd: c_int, buf: *mut c_void, wide: bool) -> c_int {
     if wide {
-        let Some(f) = next::<FstatVfsFn>(b"fstatvfs64\0") else { return -1 };
+        let Some(f) = next::<FstatVfsFn>(b"fstatvfs64\0") else {
+            return -1;
+        };
         let mut host: libc::statvfs64 = std::mem::zeroed();
         let rc = f(fd, (&mut host as *mut libc::statvfs64).cast());
         if rc == 0 {
-            write_statvfs32(buf, [
-                host.f_bsize as u64, host.f_frsize as u64, host.f_blocks,
-                host.f_bfree, host.f_bavail, host.f_files, host.f_ffree,
-                host.f_favail, host.f_fsid as u64, host.f_flag as u64,
-                host.f_namemax as u64,
-            ]);
+            write_statvfs32(
+                buf,
+                [
+                    host.f_bsize as u64,
+                    host.f_frsize as u64,
+                    host.f_blocks,
+                    host.f_bfree,
+                    host.f_bavail,
+                    host.f_files,
+                    host.f_ffree,
+                    host.f_favail,
+                    host.f_fsid as u64,
+                    host.f_flag as u64,
+                    host.f_namemax as u64,
+                ],
+            );
         }
         rc
     } else {
-        let Some(f) = next::<FstatVfsFn>(b"fstatvfs\0") else { return -1 };
+        let Some(f) = next::<FstatVfsFn>(b"fstatvfs\0") else {
+            return -1;
+        };
         let mut host: libc::statvfs = std::mem::zeroed();
         let rc = f(fd, (&mut host as *mut libc::statvfs).cast());
         if rc == 0 {
-            write_statvfs32(buf, [
-                host.f_bsize as u64, host.f_frsize as u64, host.f_blocks as u64,
-                host.f_bfree as u64, host.f_bavail as u64, host.f_files as u64,
-                host.f_ffree as u64, host.f_favail as u64, host.f_fsid as u64,
-                host.f_flag as u64, host.f_namemax as u64,
-            ]);
+            write_statvfs32(
+                buf,
+                [
+                    host.f_bsize as u64,
+                    host.f_frsize as u64,
+                    host.f_blocks as u64,
+                    host.f_bfree as u64,
+                    host.f_bavail as u64,
+                    host.f_files as u64,
+                    host.f_ffree as u64,
+                    host.f_favail as u64,
+                    host.f_fsid as u64,
+                    host.f_flag as u64,
+                    host.f_namemax as u64,
+                ],
+            );
         }
         rc
     }
@@ -562,12 +660,16 @@ unsafe fn write_statfs32(buf: *mut c_void, host: &libc::statfs64) {
     // Bionic uses the kernel's packed ARM statfs64 layout: 84 bytes. Rust's
     // host type may have a larger aligned tail, so copy every field explicitly.
     let out = buf.cast::<u8>();
-    macro_rules! u32at { ($off:expr, $value:expr) => {
-        out.add($off).cast::<u32>().write_unaligned($value as u32)
-    } }
-    macro_rules! u64at { ($off:expr, $value:expr) => {
-        out.add($off).cast::<u64>().write_unaligned($value)
-    } }
+    macro_rules! u32at {
+        ($off:expr, $value:expr) => {
+            out.add($off).cast::<u32>().write_unaligned($value as u32)
+        };
+    }
+    macro_rules! u64at {
+        ($off:expr, $value:expr) => {
+            out.add($off).cast::<u64>().write_unaligned($value)
+        };
+    }
     u32at!(0, host.f_type);
     u32at!(4, host.f_bsize);
     u64at!(8, host.f_blocks);
@@ -575,7 +677,11 @@ unsafe fn write_statfs32(buf: *mut c_void, host: &libc::statfs64) {
     u64at!(24, host.f_bavail);
     u64at!(32, host.f_files);
     u64at!(40, host.f_ffree);
-    std::ptr::copy_nonoverlapping((&host.f_fsid as *const libc::fsid_t).cast::<u8>(), out.add(48), 8);
+    std::ptr::copy_nonoverlapping(
+        (&host.f_fsid as *const libc::fsid_t).cast::<u8>(),
+        out.add(48),
+        8,
+    );
     u32at!(56, host.f_namelen);
     u32at!(60, host.f_frsize);
     u32at!(64, host.f_flags);
@@ -586,19 +692,27 @@ unsafe fn write_statfs32(buf: *mut c_void, host: &libc::statfs64) {
 
 #[cfg(target_arch = "arm")]
 unsafe fn statfs32_path(path: *const c_char, buf: *mut c_void) -> c_int {
-    let Some(f) = next::<StatFs64Fn>(b"statfs64\0") else { return -1 };
+    let Some(f) = next::<StatFs64Fn>(b"statfs64\0") else {
+        return -1;
+    };
     let mut host: libc::statfs64 = std::mem::zeroed();
     let rc = with_path(path, |p| f(p, (&mut host as *mut libc::statfs64).cast()));
-    if rc == 0 { write_statfs32(buf, &host); }
+    if rc == 0 {
+        write_statfs32(buf, &host);
+    }
     rc
 }
 
 #[cfg(target_arch = "arm")]
 unsafe fn statfs32_fd(fd: c_int, buf: *mut c_void) -> c_int {
-    let Some(f) = next::<FstatFs64Fn>(b"fstatfs64\0") else { return -1 };
+    let Some(f) = next::<FstatFs64Fn>(b"fstatfs64\0") else {
+        return -1;
+    };
     let mut host: libc::statfs64 = std::mem::zeroed();
     let rc = f(fd, (&mut host as *mut libc::statfs64).cast());
-    if rc == 0 { write_statfs32(buf, &host); }
+    if rc == 0 {
+        write_statfs32(buf, &host);
+    }
     rc
 }
 
@@ -611,7 +725,9 @@ unsafe fn statfs32_fd(fd: c_int, buf: *mut c_void) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statvfs32_path(path, buf, false) }
+    {
+        statvfs32_path(path, buf, false)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         match next::<StatVfsFn>(b"statvfs\0") {
@@ -625,7 +741,9 @@ pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int
 #[no_mangle]
 pub unsafe extern "C" fn fstatvfs(fd: c_int, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statvfs32_fd(fd, buf, false) }
+    {
+        statvfs32_fd(fd, buf, false)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         type Real = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
@@ -640,7 +758,9 @@ pub unsafe extern "C" fn fstatvfs(fd: c_int, buf: *mut c_void) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn statvfs64(path: *const c_char, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statvfs32_path(path, buf, true) }
+    {
+        statvfs32_path(path, buf, true)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         match next::<StatVfsFn>(b"statvfs64\0") {
@@ -654,7 +774,9 @@ pub unsafe extern "C" fn statvfs64(path: *const c_char, buf: *mut c_void) -> c_i
 #[no_mangle]
 pub unsafe extern "C" fn fstatvfs64(fd: c_int, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statvfs32_fd(fd, buf, true) }
+    {
+        statvfs32_fd(fd, buf, true)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         type Real = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
@@ -669,7 +791,9 @@ pub unsafe extern "C" fn fstatvfs64(fd: c_int, buf: *mut c_void) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn statfs(path: *const c_char, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statfs32_path(path, buf) }
+    {
+        statfs32_path(path, buf)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         match next::<StatVfsFn>(b"statfs\0") {
@@ -683,7 +807,9 @@ pub unsafe extern "C" fn statfs(path: *const c_char, buf: *mut c_void) -> c_int 
 #[no_mangle]
 pub unsafe extern "C" fn fstatfs(fd: c_int, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statfs32_fd(fd, buf) }
+    {
+        statfs32_fd(fd, buf)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         type Real = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
@@ -698,7 +824,9 @@ pub unsafe extern "C" fn fstatfs(fd: c_int, buf: *mut c_void) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn statfs64(path: *const c_char, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statfs32_path(path, buf) }
+    {
+        statfs32_path(path, buf)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         match next::<StatVfsFn>(b"statfs64\0") {
@@ -712,7 +840,9 @@ pub unsafe extern "C" fn statfs64(path: *const c_char, buf: *mut c_void) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn fstatfs64(fd: c_int, buf: *mut c_void) -> c_int {
     #[cfg(target_arch = "arm")]
-    { statfs32_fd(fd, buf) }
+    {
+        statfs32_fd(fd, buf)
+    }
     #[cfg(not(target_arch = "arm"))]
     {
         type Real = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
@@ -764,25 +894,52 @@ pub unsafe extern "C" fn freopen(
 }
 
 /// `realpath(path, resolved)`.
+///
+/// `resolved == NULL` asks libc to allocate the result. Only the default
+/// `realpath@@GLIBC_2.3` does that: `dlsym(RTLD_NEXT, "realpath")` can land on
+/// glibc's compat `realpath@GLIBC_2.2.5` (Ubuntu 22.04's glibc 2.35 serves it
+/// first), which rejects NULL with EINVAL. That failed every
+/// `std::fs::canonicalize` in the ART helper before it loaded libart. Supply a
+/// buffer on that path and hand back a `malloc`ed copy, which callers free.
 #[no_mangle]
 pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
-    match next::<RealpathFn>(b"realpath\0") {
-        Some(f) => with_path(path, |p| {
-            let out = f(p, resolved);
-            if !out.is_null() {
-                {
-                    let host = CStr::from_ptr(out).to_bytes();
-                    if let Some(virtual_path) = virtual_runtime_path(host) {
-                        let len = virtual_path.len();
-                        std::ptr::copy(virtual_path.as_ptr(), out.cast(), len);
-                        *out.add(len) = 0;
-                    }
-                }
-            }
-            out
-        }),
-        None => std::ptr::null_mut(),
+    let Some(f) = next::<RealpathFn>(b"realpath\0") else {
+        return std::ptr::null_mut();
+    };
+    if !resolved.is_null() {
+        return realpath_through(f, path, resolved);
     }
+    let mut buffer = [0 as c_char; libc::PATH_MAX as usize];
+    if realpath_through(f, path, buffer.as_mut_ptr()).is_null() {
+        return std::ptr::null_mut();
+    }
+    let len = libc::strlen(buffer.as_ptr());
+    let out = libc::malloc(len + 1).cast::<c_char>();
+    if !out.is_null() {
+        std::ptr::copy_nonoverlapping(buffer.as_ptr(), out, len + 1);
+    }
+    out
+}
+
+/// The next `realpath` through the rootfs mapping, with a result inside the
+/// runtime root rewritten into its virtual guest path.
+unsafe fn realpath_through(
+    f: RealpathFn,
+    path: *const c_char,
+    resolved: *mut c_char,
+) -> *mut c_char {
+    let out = with_path(path, |p| f(p, resolved));
+    if !out.is_null() {
+        let host = CStr::from_ptr(out).to_bytes();
+        if let Some(virtual_path) = virtual_runtime_path(host) {
+            // The virtual path is the host path minus its root prefix, so it
+            // always fits where the host path was.
+            let len = virtual_path.len();
+            std::ptr::copy(virtual_path.as_ptr(), out.cast(), len);
+            *out.add(len) = 0;
+        }
+    }
+    out
 }
 
 /// `__open_2(path, flags)` — the `_FORTIFY_SOURCE` form without a mode.
@@ -852,7 +1009,10 @@ mod tests {
 
     #[test]
     fn maps_the_bare_mount_point() {
-        assert_eq!(map_with_root(ROOT, b"/system").unwrap(), b"/opt/android/system");
+        assert_eq!(
+            map_with_root(ROOT, b"/system").unwrap(),
+            b"/opt/android/system"
+        );
     }
 
     #[test]
@@ -865,7 +1025,10 @@ mod tests {
             b"system/framework",
             b"",
         ] {
-            assert!(map_with_root(ROOT, path).is_none(), "{path:?} must not be rewritten");
+            assert!(
+                map_with_root(ROOT, path).is_none(),
+                "{path:?} must not be rewritten"
+            );
         }
     }
 
@@ -883,29 +1046,56 @@ mod tests {
     fn arm64_overlay_does_not_replace_host_framework_or_libc() {
         for path in [
             b"/system/bin/arm64/linker64".as_slice(),
-            b"/system/lib64/arm64/libc.so", b"/system/lib64/arm64/bootstrap/libdl.so",
-            b"/system/etc/ld.config.arm64.txt", b"/system/bin/berberis",
+            b"/system/lib64/arm64/libc.so",
+            b"/system/lib64/arm64/bootstrap/libdl.so",
+            b"/system/etc/ld.config.arm64.txt",
+            b"/system/bin/berberis",
             b"/system/lib64/berberis/arm64/libc.so",
         ] {
             let expected = [b"/opt/guest".as_slice(), path].concat();
-            assert_eq!(map_with_roots(Some(ROOT), Some(b"/opt/guest"), path), Some(expected));
+            assert_eq!(
+                map_with_roots(Some(ROOT), Some(b"/opt/guest"), path),
+                Some(expected)
+            );
         }
         for path in [
-            b"/system/lib64/libc.so".as_slice(), b"/system/bin/linker64",
-            b"/system/framework/framework.jar", b"/apex/com.android.art/lib64/libart.so",
-            b"/system/bin/arm64-other", b"/system/lib64/arm640/libc.so",
+            b"/system/lib64/libc.so".as_slice(),
+            b"/system/bin/linker64",
+            b"/system/framework/framework.jar",
+            b"/apex/com.android.art/lib64/libart.so",
+            b"/system/bin/arm64-other",
+            b"/system/lib64/arm640/libc.so",
             b"/system/etc/ld.config.arm64.txt.bak",
         ] {
-            assert_eq!(map_with_roots(Some(ROOT), Some(b"/opt/guest"), path), map_with_root(ROOT, path));
+            assert_eq!(
+                map_with_roots(Some(ROOT), Some(b"/opt/guest"), path),
+                map_with_root(ROOT, path)
+            );
         }
-        assert!(map_with_roots(Some(ROOT), Some(b"/opt/guest"), b"/opt/guest/system/lib64/arm64/libc.so").is_none());
+        assert!(map_with_roots(
+            Some(ROOT),
+            Some(b"/opt/guest"),
+            b"/opt/guest/system/lib64/arm64/libc.so"
+        )
+        .is_none());
     }
 
     #[test]
     fn only_arm64_bundle_realpaths_become_virtual_again() {
-        assert_eq!(virtual_arm64_path(b"/opt/guest", b"/opt/guest/system/bin/arm64/app_process64"), Some(b"/system/bin/arm64/app_process64".as_slice()));
-        assert_eq!(virtual_arm64_path(b"/opt/guest", b"/opt/guest/system/lib64/arm64/libc.so"), Some(b"/system/lib64/arm64/libc.so".as_slice()));
-        for path in [b"/opt/guest/system/lib64/libc.so".as_slice(), b"/opt/guest-other/system/bin/arm64/linker64", b"/usr/bin/bash", b"/opt/guest"] {
+        assert_eq!(
+            virtual_arm64_path(b"/opt/guest", b"/opt/guest/system/bin/arm64/app_process64"),
+            Some(b"/system/bin/arm64/app_process64".as_slice())
+        );
+        assert_eq!(
+            virtual_arm64_path(b"/opt/guest", b"/opt/guest/system/lib64/arm64/libc.so"),
+            Some(b"/system/lib64/arm64/libc.so".as_slice())
+        );
+        for path in [
+            b"/opt/guest/system/lib64/libc.so".as_slice(),
+            b"/opt/guest-other/system/bin/arm64/linker64",
+            b"/usr/bin/bash",
+            b"/opt/guest",
+        ] {
             assert!(virtual_arm64_path(b"/opt/guest", path).is_none());
         }
     }
@@ -913,8 +1103,14 @@ mod tests {
     #[test]
     fn arm64_overlay_is_optional_and_never_falls_back_for_missing_files() {
         let path = b"/system/lib64/arm64/does-not-exist.so";
-        assert_eq!(map_with_roots(Some(ROOT), None, path), map_with_root(ROOT, path));
-        assert_eq!(map_with_roots(None, Some(b"/opt/guest"), path), Some(b"/opt/guest/system/lib64/arm64/does-not-exist.so".to_vec()));
+        assert_eq!(
+            map_with_roots(Some(ROOT), None, path),
+            map_with_root(ROOT, path)
+        );
+        assert_eq!(
+            map_with_roots(None, Some(b"/opt/guest"), path),
+            Some(b"/opt/guest/system/lib64/arm64/does-not-exist.so".to_vec())
+        );
         assert!(map_with_roots(None, Some(b"/opt/guest"), b"/system/lib64/libart.so").is_none());
     }
 
@@ -922,5 +1118,26 @@ mod tests {
     fn an_unset_or_root_root_disables_mapping() {
         assert!(map_with_root(b"", b"/system/x").is_none());
         assert!(map_with_root(b"/", b"/system/x").is_none());
+    }
+
+    #[test]
+    fn psb_artifact_filter_is_exact_and_opt_in() {
+        for path in [
+            b"/bin/su".as_slice(),
+            b"/usr/local/bin/magisk",
+            b"/system/xbin/busybox",
+            b"/system/app/Superuser.apk",
+        ] {
+            assert!(psb_hidden_artifact_with_enabled(true, path));
+            assert!(!psb_hidden_artifact_with_enabled(false, path));
+        }
+        for path in [
+            b"/bin/sudo".as_slice(),
+            b"/data/app/magisk.apk",
+            b"relative/su",
+            b"/bin/sh",
+        ] {
+            assert!(!psb_hidden_artifact_with_enabled(true, path));
+        }
     }
 }

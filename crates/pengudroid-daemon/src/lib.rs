@@ -20,23 +20,23 @@
 pub mod ashmem;
 pub mod audio;
 pub mod binder;
+mod entry;
 pub mod graphics;
 #[cfg(feature = "wayland")]
 pub mod ime;
+mod lifecycle;
 pub mod log;
 pub mod parcel;
 pub mod props;
 pub mod qt_extended_surface;
 pub mod server;
-pub mod wlegl;
+pub mod services;
+mod software;
+pub mod stubs;
 #[cfg(feature = "wayland")]
 mod window;
-pub mod services;
-pub mod stubs;
-mod software;
-mod lifecycle;
-mod entry;
+pub mod wlegl;
 
-pub use server::Daemon;
 pub use entry::real_main;
+pub use server::Daemon;
 pub mod egl;

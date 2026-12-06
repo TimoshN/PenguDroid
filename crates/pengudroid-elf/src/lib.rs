@@ -1152,7 +1152,10 @@ mod tests {
         elf[46..48].copy_from_slice(&40u16.to_le_bytes());
         elf[48..50].copy_from_slice(&1u16.to_le_bytes());
         let out = strip_android_versions(&elf).unwrap();
-        assert_eq!(u32::from_le_bytes(out[36..40].try_into().unwrap()), 0x0500_0400);
+        assert_eq!(
+            u32::from_le_bytes(out[36..40].try_into().unwrap()),
+            0x0500_0400
+        );
     }
 
     #[test]

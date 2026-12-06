@@ -138,23 +138,23 @@ impl GamepadButton {
 
     pub fn android_keycode(self) -> i32 {
         match self {
-            Self::South => 96,      // KEYCODE_BUTTON_A
-            Self::East => 97,       // KEYCODE_BUTTON_B
-            Self::North => 99,      // KEYCODE_BUTTON_X
-            Self::West => 100,      // KEYCODE_BUTTON_Y
-            Self::Tl => 102,        // KEYCODE_BUTTON_L1
-            Self::Tr => 103,        // KEYCODE_BUTTON_R1
-            Self::Tl2 => 104,       // KEYCODE_BUTTON_L2
-            Self::Tr2 => 105,       // KEYCODE_BUTTON_R2
-            Self::Select => 109,    // KEYCODE_BUTTON_SELECT
-            Self::Start => 108,     // KEYCODE_BUTTON_START
-            Self::Mode => 110,      // KEYCODE_BUTTON_MODE
-            Self::Thumbl => 106,    // KEYCODE_BUTTON_THUMBL
-            Self::Thumbr => 107,    // KEYCODE_BUTTON_THUMBR
-            Self::DpadUp => 19,     // KEYCODE_DPAD_UP
-            Self::DpadDown => 20,   // KEYCODE_DPAD_DOWN
-            Self::DpadLeft => 21,   // KEYCODE_DPAD_LEFT
-            Self::DpadRight => 22,  // KEYCODE_DPAD_RIGHT
+            Self::South => 96,     // KEYCODE_BUTTON_A
+            Self::East => 97,      // KEYCODE_BUTTON_B
+            Self::North => 99,     // KEYCODE_BUTTON_X
+            Self::West => 100,     // KEYCODE_BUTTON_Y
+            Self::Tl => 102,       // KEYCODE_BUTTON_L1
+            Self::Tr => 103,       // KEYCODE_BUTTON_R1
+            Self::Tl2 => 104,      // KEYCODE_BUTTON_L2
+            Self::Tr2 => 105,      // KEYCODE_BUTTON_R2
+            Self::Select => 109,   // KEYCODE_BUTTON_SELECT
+            Self::Start => 108,    // KEYCODE_BUTTON_START
+            Self::Mode => 110,     // KEYCODE_BUTTON_MODE
+            Self::Thumbl => 106,   // KEYCODE_BUTTON_THUMBL
+            Self::Thumbr => 107,   // KEYCODE_BUTTON_THUMBR
+            Self::DpadUp => 19,    // KEYCODE_DPAD_UP
+            Self::DpadDown => 20,  // KEYCODE_DPAD_DOWN
+            Self::DpadLeft => 21,  // KEYCODE_DPAD_LEFT
+            Self::DpadRight => 22, // KEYCODE_DPAD_RIGHT
         }
     }
 }
@@ -244,8 +244,8 @@ impl Keymap {
             };
             let code = keycode(key.trim())
                 .ok_or_else(|| format!("line {}: unknown key `{}`", index + 1, key.trim()))?;
-            let action = parse_action(rest.trim())
-                .map_err(|e| format!("line {}: {e}", index + 1))?;
+            let action =
+                parse_action(rest.trim()).map_err(|e| format!("line {}: {e}", index + 1))?;
             bindings.push(Binding { code, action });
         }
         Ok(Keymap { bindings })
@@ -270,7 +270,10 @@ impl Keymap {
     }
 
     pub fn action_for(&self, code: u16) -> Option<&Action> {
-        self.bindings.iter().find(|b| b.code == code).map(|b| &b.action)
+        self.bindings
+            .iter()
+            .find(|b| b.code == code)
+            .map(|b| &b.action)
     }
 }
 
@@ -281,7 +284,9 @@ fn parse_action(text: &str) -> Result<Action, String> {
     match kind {
         "pad" => {
             let [btn] = words.as_slice() else {
-                return Err("pad needs button name (e.g. a, b, x, y, lb, rb, lt, rt, start, back)".into());
+                return Err(
+                    "pad needs button name (e.g. a, b, x, y, lb, rb, lt, rt, start, back)".into(),
+                );
             };
             let btn = GamepadButton::parse(btn)
                 .ok_or_else(|| format!("unknown gamepad button `{btn}`"))?;
@@ -312,7 +317,9 @@ fn parse_action(text: &str) -> Result<Action, String> {
             let sensitivity = match words.as_slice() {
                 [] => 1.5,
                 [val] => {
-                    let s = val.parse::<f32>().map_err(|_| format!("`{val}` is not a number"))?;
+                    let s = val
+                        .parse::<f32>()
+                        .map_err(|_| format!("`{val}` is not a number"))?;
                     if !s.is_finite() || !(0.05..=20.0).contains(&s) {
                         return Err("mouselook sensitivity must be between 0.05 and 20".into());
                     }
@@ -326,8 +333,7 @@ fn parse_action(text: &str) -> Result<Action, String> {
             let [target] = words.as_slice() else {
                 return Err("key needs target key name (e.g. SPACE, W, MOUSE_LEFT)".into());
             };
-            let code = keycode(target)
-                .ok_or_else(|| format!("unknown target key `{target}`"))?;
+            let code = keycode(target).ok_or_else(|| format!("unknown target key `{target}`"))?;
             Ok(Action::Key(code))
         }
         other => Err(format!("unknown action `{other}`")),
@@ -581,7 +587,9 @@ pub fn keymap_path(package: &str) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("pengudroid").join("keymaps").join(format!("{package}.keymap"))
+    base.join("pengudroid")
+        .join("keymaps")
+        .join(format!("{package}.keymap"))
 }
 
 /// Load a package's keymap, or an empty one when there is no file yet.
@@ -637,7 +645,10 @@ PAD_A = key SPACE
         assert_eq!(map.action_for(57), Some(&Action::Pad(GamepadButton::South)));
         assert_eq!(map.action_for(103), Some(&Action::Dpad(Dir::Up)));
         assert_eq!(map.action_for(23), Some(&Action::RightStick(Dir::Up)));
-        assert_eq!(map.action_for(56), Some(&Action::MouseLook { sensitivity: 2.0 }));
+        assert_eq!(
+            map.action_for(56),
+            Some(&Action::MouseLook { sensitivity: 2.0 })
+        );
         assert_eq!(map.action_for(0x130), Some(&Action::Key(57)));
     }
 
@@ -666,7 +677,10 @@ PAD_A = key SPACE
     #[test]
     fn mouselook_defaults_to_1_5_sensitivity() {
         let map = Keymap::parse("LEFTALT = mouselook\n").expect("parse");
-        assert_eq!(map.action_for(56), Some(&Action::MouseLook { sensitivity: 1.5 }));
+        assert_eq!(
+            map.action_for(56),
+            Some(&Action::MouseLook { sensitivity: 1.5 })
+        );
         assert_eq!(map.render(), "LEFTALT = mouselook 1.5\n");
     }
 
@@ -681,7 +695,17 @@ PAD_A = key SPACE
             }
             assert_eq!(keycode(&name), Some(code), "{name}");
         }
-        for name in ["MINUS", "GRAVE", "CAPSLOCK", "RIGHTSHIFT", "MOUSE_MIDDLE", "SLASH", "PAD_A", "PAD_RT", "PAD_UP"] {
+        for name in [
+            "MINUS",
+            "GRAVE",
+            "CAPSLOCK",
+            "RIGHTSHIFT",
+            "MOUSE_MIDDLE",
+            "SLASH",
+            "PAD_A",
+            "PAD_RT",
+            "PAD_UP",
+        ] {
             let code = keycode(name).expect(name);
             assert_eq!(keyname(code), name);
         }
@@ -689,7 +713,16 @@ PAD_A = key SPACE
 
     #[test]
     fn key_names_round_trip() {
-        for name in ["W", "A", "SPACE", "LEFTSHIFT", "F12", "UP", "PAD_A", "PAD_START"] {
+        for name in [
+            "W",
+            "A",
+            "SPACE",
+            "LEFTSHIFT",
+            "F12",
+            "UP",
+            "PAD_A",
+            "PAD_START",
+        ] {
             let code = keycode(name).expect(name);
             assert_eq!(keyname(code), name);
         }

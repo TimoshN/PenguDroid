@@ -70,7 +70,6 @@ fn surface_h_dp() -> i32 {
     geometry().height_dp()
 }
 
-
 /// `Configuration.ORIENTATION_*` for a surface of this size.
 const fn configuration_orientation(width: i32, height: i32) -> i32 {
     const ORIENTATION_PORTRAIT: i32 = 1;
@@ -171,20 +170,17 @@ fn new_instance(env: &JniEnv, class_name: &str) -> Option<(JClass, JObject)> {
 fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
     let (class, info) = new_instance(env, "android/content/pm/ApplicationInfo")?;
 
-    let set_str = |field: &str, value: &str| {
-        match env.field_id(class, field, "Ljava/lang/String;") {
-            Some(id) => {
-                let s = env.new_string(value);
-                env.set_object_field(info, id, s);
-            }
-            None => eprintln!("apphost: ApplicationInfo.{field} not found"),
+    let set_str = |field: &str, value: &str| match env.field_id(class, field, "Ljava/lang/String;")
+    {
+        Some(id) => {
+            let s = env.new_string(value);
+            env.set_object_field(info, id, s);
         }
+        None => eprintln!("apphost: ApplicationInfo.{field} not found"),
     };
-    let set_int = |field: &str, value: i32| {
-        match env.field_id(class, field, "I") {
-            Some(id) => env.set_int_field(info, id, value),
-            None => eprintln!("apphost: ApplicationInfo.{field} not found"),
-        }
+    let set_int = |field: &str, value: i32| match env.field_id(class, field, "I") {
+        Some(id) => env.set_int_field(info, id, value),
+        None => eprintln!("apphost: ApplicationInfo.{field} not found"),
     };
 
     set_str("packageName", spec.package);
@@ -198,7 +194,11 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
     // this, every class that lives in a split is "not found" even though the file
     // is right there.
     if !spec.splits.is_empty() {
-        let joined: Vec<String> = spec.splits.iter().map(|p| p.display().to_string()).collect();
+        let joined: Vec<String> = spec
+            .splits
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         let text = joined.join(":");
         match env.field_id(class, "splitSourceDirs", "[Ljava/lang/String;") {
             Some(id) => match env.string_array(&joined) {
@@ -231,7 +231,10 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
         "credentialProtectedDataDir",
         &spec.data_dir.display().to_string(),
     );
-    set_str("nativeLibraryDir", &spec.native_lib_dir.display().to_string());
+    set_str(
+        "nativeLibraryDir",
+        &spec.native_lib_dir.display().to_string(),
+    );
     set_str("primaryCpuAbi", spec.native_abi);
     set_int("targetSdkVersion", spec.target_sdk);
     set_int("minSdkVersion", spec.min_sdk);
@@ -269,7 +272,8 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
         // while `android:resource` ids stay raw. Resolve value references
         // through the APK's own resources.arsc here; provider meta-data is
         // built separately and keeps its ids.
-        let arsc = crate::apk::extract_named(&spec.apk.display().to_string(), "resources.arsc").ok();
+        let arsc =
+            crate::apk::extract_named(&spec.apk.display().to_string(), "resources.arsc").ok();
         let resolved: Vec<(String, crate::apk::MetaValue)> = spec
             .application_meta
             .iter()
@@ -301,7 +305,11 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
             None => eprintln!("apphost: ApplicationInfo.dataDir is null after the write"),
         }
     }
-    for field in ["deviceProtectedDataDir", "credentialProtectedDataDir", "sourceDir"] {
+    for field in [
+        "deviceProtectedDataDir",
+        "credentialProtectedDataDir",
+        "sourceDir",
+    ] {
         if let Some(id) = env.field_id(class, field, "Ljava/lang/String;") {
             let back = env.object_field(info, id);
             match env.get_string(back) {
@@ -335,11 +343,9 @@ fn new_configuration(env: &JniEnv) -> Option<JObject> {
         // and `ConfigurationCompat.getLocales(...)` NPEs when that one's locale
         // list is null (NewPipe's `Localization.getAppLocale`).
         if let Some(list_class) = env.find_class("android/os/LocaleList") {
-            if let Some(m) = env.static_method_id(
-                list_class,
-                "setDefault",
-                "(Landroid/os/LocaleList;)V",
-            ) {
+            if let Some(m) =
+                env.static_method_id(list_class, "setDefault", "(Landroid/os/LocaleList;)V")
+            {
                 env.call_static_void(list_class, m, &[JValue { l: loc }]);
             }
         }
@@ -360,28 +366,50 @@ fn new_configuration(env: &JniEnv) -> Option<JObject> {
     // `setToDefaults()` leaves this ORIENTATION_UNDEFINED. Resources pick
     // `layout-land`/`-port` from it, and engines read it to decide which way up
     // to render, so it has to follow the surface like the dp fields do.
-    set_int("orientation", configuration_orientation(surface_w(), surface_h()));
+    set_int(
+        "orientation",
+        configuration_orientation(surface_w(), surface_h()),
+    );
     // WindowLayout.computeFrames uses Configuration.windowConfiguration bounds
     // for local relayout, not DisplayInfo or screenWidthDp. Empty bounds made a
     // later relayoutAsync collapse a previously valid activity window to 0x0.
     // Build the real window-manager configuration before Resources copies it.
     let window_class = env.find_class("android/app/WindowConfiguration")?;
-    let field = env.field_id(class, "windowConfiguration", "Landroid/app/WindowConfiguration;")?;
+    let field = env.field_id(
+        class,
+        "windowConfiguration",
+        "Landroid/app/WindowConfiguration;",
+    )?;
     let window = env.object_field(config, field);
-    if window.is_null() { return None; }
+    if window.is_null() {
+        return None;
+    }
     let rect_class = env.find_class("android/graphics/Rect")?;
     let ctor = env.method_id(rect_class, "<init>", "(IIII)V")?;
-    let coords = [JValue { i: 0 }, JValue { i: 0 }, JValue { i: surface_w() }, JValue { i: surface_h() }];
+    let coords = [
+        JValue { i: 0 },
+        JValue { i: 0 },
+        JValue { i: surface_w() },
+        JValue { i: surface_h() },
+    ];
     let bounds = env.new_object(rect_class, ctor, &coords)?;
-    if bounds.is_null() { return None; }
+    if bounds.is_null() {
+        return None;
+    }
     let set_bounds = env.method_id(window_class, "setBounds", "(Landroid/graphics/Rect;)V")?;
-    if !env.call_void(window, set_bounds, &[JValue { l: bounds }]) { return None; }
+    if !env.call_void(window, set_bounds, &[JValue { l: bounds }]) {
+        return None;
+    }
     for name in ["setAppBounds", "setMaxBounds"] {
         let set = env.method_id(window_class, name, "(IIII)V")?;
-        if !env.call_void(window, set, &coords) { return None; }
+        if !env.call_void(window, set, &coords) {
+            return None;
+        }
     }
     let mode = env.method_id(window_class, "setWindowingMode", "(I)V")?;
-    if !env.call_void(window, mode, &[JValue { i: 1 }]) { return None; } // FULLSCREEN
+    if !env.call_void(window, mode, &[JValue { i: 1 }]) {
+        return None;
+    } // FULLSCREEN
     Some(config)
 }
 
@@ -465,11 +493,7 @@ fn fix_app_configuration(env: &JniEnv, data: JObject) {
     } else {
         eprintln!("apphost: cannot build a LocaleList");
     }
-    if let Some(get_locales) = env.method_id(
-        cfg_class,
-        "getLocales",
-        "()Landroid/os/LocaleList;",
-    ) {
+    if let Some(get_locales) = env.method_id(cfg_class, "getLocales", "()Landroid/os/LocaleList;") {
         let locales = env.call_object(cfg, get_locales, &[]);
         match locales {
             Some(l) if !l.is_null() => println!("apphost: app Resources locales = ok"),
@@ -482,31 +506,25 @@ fn fix_app_configuration(env: &JniEnv, data: JObject) {
     // `ResourcesManager` builds every new `Resources` from its process-wide
     // configuration, and `Resources.getSystem()` exposes that same instance.
     // Patching it directly is the only way to reach the copy the activity gets.
-    if let Some(get_system) = env.static_method_id(
-        res_class,
-        "getSystem",
-        "()Landroid/content/res/Resources;",
-    ) {
+    if let Some(get_system) =
+        env.static_method_id(res_class, "getSystem", "()Landroid/content/res/Resources;")
+    {
         if let Some(sys) = env.call_static_object(res_class, get_system, &[]) {
             if let Some(sys_cfg) = env.call_object(sys, get_cfg, &[]) {
                 if !sys_cfg.is_null() {
                     if let Some(loc) = locale_list(env) {
-                        if let Some(m) = env.method_id(
-                            cfg_class,
-                            "setLocales",
-                            "(Landroid/os/LocaleList;)V",
-                        ) {
+                        if let Some(m) =
+                            env.method_id(cfg_class, "setLocales", "(Landroid/os/LocaleList;)V")
+                        {
                             env.call_void(sys_cfg, m, &[JValue { l: loc }]);
                         }
                     }
                     if let Some(id) = env.field_id(cfg_class, "densityDpi", "I") {
                         env.set_int_field(sys_cfg, id, density_dpi());
                     }
-                    if let Some(get_locales) = env.method_id(
-                        cfg_class,
-                        "getLocales",
-                        "()Landroid/os/LocaleList;",
-                    ) {
+                    if let Some(get_locales) =
+                        env.method_id(cfg_class, "getLocales", "()Landroid/os/LocaleList;")
+                    {
                         let l = env.call_object(sys_cfg, get_locales, &[]);
                         match l {
                             Some(v) if !v.is_null() => println!("apphost: system locales = ok"),
@@ -525,11 +543,7 @@ fn fix_app_configuration(env: &JniEnv, data: JObject) {
         // `applyConfigurationToResources` is an *instance* method returning
         // boolean; the singleton comes from `ResourcesManager.getInstance()`.
         if let (Some(get_instance), Some(apply)) = (
-            env.static_method_id(
-                rm_class,
-                "getInstance",
-                "()Landroid/app/ResourcesManager;",
-            ),
+            env.static_method_id(rm_class, "getInstance", "()Landroid/app/ResourcesManager;"),
             env.method_id(
                 rm_class,
                 "applyConfigurationToResources",
@@ -538,7 +552,10 @@ fn fix_app_configuration(env: &JniEnv, data: JObject) {
         ) {
             if let Some(rm) = env.call_static_object(rm_class, get_instance, &[]) {
                 let compat = system_compat_info(env).unwrap_or(std::ptr::null_mut());
-                if env.call_boolean(rm, apply, &[JValue { l: cfg }, JValue { l: compat }]).is_some() {
+                if env
+                    .call_boolean(rm, apply, &[JValue { l: cfg }, JValue { l: compat }])
+                    .is_some()
+                {
                     println!("apphost: applied the configuration to ResourcesManager");
                 } else {
                     eprintln!("apphost: applyConfigurationToResources threw");
@@ -552,11 +569,9 @@ fn fix_app_configuration(env: &JniEnv, data: JObject) {
                 ) {
                     let res_cfg = env.object_field(rm, f);
                     if !res_cfg.is_null() {
-                        if let Some(get_locales) = env.method_id(
-                            cfg_class,
-                            "getLocales",
-                            "()Landroid/os/LocaleList;",
-                        ) {
+                        if let Some(get_locales) =
+                            env.method_id(cfg_class, "getLocales", "()Landroid/os/LocaleList;")
+                        {
                             let l = env.call_object(res_cfg, get_locales, &[]);
                             match l {
                                 Some(v) if !v.is_null() => {
@@ -566,11 +581,9 @@ fn fix_app_configuration(env: &JniEnv, data: JObject) {
                             }
                         }
                         if let Some(loc) = locale_list(env) {
-                            if let Some(m) = env.method_id(
-                                cfg_class,
-                                "setLocales",
-                                "(Landroid/os/LocaleList;)V",
-                            ) {
+                            if let Some(m) =
+                                env.method_id(cfg_class, "setLocales", "(Landroid/os/LocaleList;)V")
+                            {
                                 env.call_void(res_cfg, m, &[JValue { l: loc }]);
                             }
                         }
@@ -607,8 +620,12 @@ pub fn font_map_size(env: &JniEnv) {
         eprintln!("--fontmap: getSystemFontMap threw");
         return;
     };
-    let Some(map_class) = env.find_class("java/util/Map") else { return };
-    let Some(size) = env.method_id(map_class, "size", "()I") else { return };
+    let Some(map_class) = env.find_class("java/util/Map") else {
+        return;
+    };
+    let Some(size) = env.method_id(map_class, "size", "()I") else {
+        return;
+    };
     let n = env.call_static_object(map, size, &[]);
     let _ = n;
     let f: unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> i32 =
@@ -617,7 +634,9 @@ pub fn font_map_size(env: &JniEnv) {
     println!("--fontmap: {count} families");
 }
 
-fn call_int_method(env: &JniEnv) -> unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> i32 {
+fn call_int_method(
+    env: &JniEnv,
+) -> unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> i32 {
     // JNINativeInterface slot 51 = CallIntMethodA (49 is the varargs variant).
     unsafe {
         let table = *(env.0 as *const *const *const c_void);
@@ -653,7 +672,9 @@ pub fn font_parse_debug(env: &JniEnv) {
         eprintln!("fontparse: android.util.Xml not found");
         return;
     };
-    let Some(new_parser) = env.static_method_id(xml, "newPullParser", "()Lorg/xmlpull/v1/XmlPullParser;") else {
+    let Some(new_parser) =
+        env.static_method_id(xml, "newPullParser", "()Lorg/xmlpull/v1/XmlPullParser;")
+    else {
         eprintln!("fontparse: Xml.newPullParser missing");
         return;
     };
@@ -670,7 +691,9 @@ pub fn font_parse_debug(env: &JniEnv) {
     };
 
     // setInput(InputStream, String)
-    let Some(file_class) = env.find_class("java/io/FileInputStream") else { return };
+    let Some(file_class) = env.find_class("java/io/FileInputStream") else {
+        return;
+    };
     let Some(file_ctor) = env.method_id(file_class, "<init>", "(Ljava/lang/String;)V") else {
         return;
     };
@@ -687,17 +710,32 @@ pub fn font_parse_debug(env: &JniEnv) {
         eprintln!("fontparse: setInput missing");
         return;
     };
-    if !env.call_void(parser, set_input, &[JValue { l: stream }, JValue { l: std::ptr::null_mut() }]) {
+    if !env.call_void(
+        parser,
+        set_input,
+        &[
+            JValue { l: stream },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+        ],
+    ) {
         eprintln!("fontparse: setInput threw");
         return;
     }
 
-    let Some(next_tag) = env.method_id(parser_class, "nextTag", "()I") else { return };
-    let Some(next) = env.method_id(parser_class, "next", "()I") else { return };
+    let Some(next_tag) = env.method_id(parser_class, "nextTag", "()I") else {
+        return;
+    };
+    let Some(next) = env.method_id(parser_class, "next", "()I") else {
+        return;
+    };
     let Some(get_name) = env.method_id(parser_class, "getName", "()Ljava/lang/String;") else {
         return;
     };
-    let Some(get_event) = env.method_id(parser_class, "getEventType", "()I") else { return };
+    let Some(get_event) = env.method_id(parser_class, "getEventType", "()I") else {
+        return;
+    };
     let Some(get_text) = env.method_id(parser_class, "getText", "()Ljava/lang/String;") else {
         return;
     };
@@ -708,7 +746,9 @@ pub fn font_parse_debug(env: &JniEnv) {
         eprintln!("fontparse: nextTag threw");
         return;
     }
-    let root = env.call_object(parser, get_name, &[]).and_then(|n| env.get_string(n));
+    let root = env
+        .call_object(parser, get_name, &[])
+        .and_then(|n| env.get_string(n));
     println!("fontparse: nextTag -> event {event}, root {root:?}");
 
     let mut families = 0;
@@ -724,7 +764,9 @@ pub fn font_parse_debug(env: &JniEnv) {
         match ev {
             1 => break, // END_DOCUMENT
             2 => {
-                let name = env.call_object(parser, get_name, &[]).and_then(|n| env.get_string(n));
+                let name = env
+                    .call_object(parser, get_name, &[])
+                    .and_then(|n| env.get_string(n));
                 match name.as_deref() {
                     Some("family") => families += 1,
                     Some("font") => fonts += 1,
@@ -734,7 +776,9 @@ pub fn font_parse_debug(env: &JniEnv) {
             4 => {
                 texts += 1;
                 if first_text.is_none() {
-                    first_text = env.call_object(parser, get_text, &[]).and_then(|t| env.get_string(t));
+                    first_text = env
+                        .call_object(parser, get_text, &[])
+                        .and_then(|t| env.get_string(t));
                 }
             }
             _ => {}
@@ -746,18 +790,27 @@ pub fn font_parse_debug(env: &JniEnv) {
     let _ = get_event;
 
     // Does `File.isFile()` agree with the shell?
-    let Some(file) = env.find_class("java/io/File") else { return };
-    let Some(ctor) = env.method_id(file, "<init>", "(Ljava/lang/String;)V") else { return };
-    let Some(is_file) = env.method_id(file, "isFile", "()Z") else { return };
-    let Some(exists) = env.method_id(file, "exists", "()Z") else { return };
-    let bool_call: unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> u8 =
-        unsafe {
-            let table = *(env.0 as *const *const *const c_void);
-            std::mem::transmute(*table.add(39)) // CallBooleanMethodA
-        };
+    let Some(file) = env.find_class("java/io/File") else {
+        return;
+    };
+    let Some(ctor) = env.method_id(file, "<init>", "(Ljava/lang/String;)V") else {
+        return;
+    };
+    let Some(is_file) = env.method_id(file, "isFile", "()Z") else {
+        return;
+    };
+    let Some(exists) = env.method_id(file, "exists", "()Z") else {
+        return;
+    };
+    let bool_call: unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> u8 = unsafe {
+        let table = *(env.0 as *const *const *const c_void);
+        std::mem::transmute(*table.add(39)) // CallBooleanMethodA
+    };
     for p in ["/system/fonts/Roboto-Regular.ttf", "/system/etc/fonts.xml"] {
         let s = env.new_string(p);
-        let Some(f) = env.new_object(file, ctor, &[JValue { l: s }]) else { continue };
+        let Some(f) = env.new_object(file, ctor, &[JValue { l: s }]) else {
+            continue;
+        };
         let e = unsafe { bool_call(env.0, f, exists, std::ptr::null()) };
         let r = unsafe { bool_call(env.0, f, is_file, std::ptr::null()) };
         println!("fontparse: {p} exists={e} isFile={r}");
@@ -791,7 +844,12 @@ pub fn font_debug(env: &JniEnv) {
         return;
     }
     let families = env
-        .method_id(env.find_class("android/text/FontConfig").unwrap_or(std::ptr::null_mut()), "getFontFamilies", "()Ljava/util/List;")
+        .method_id(
+            env.find_class("android/text/FontConfig")
+                .unwrap_or(std::ptr::null_mut()),
+            "getFontFamilies",
+            "()Ljava/util/List;",
+        )
         .and_then(|m| env.call_object(config, m, &[]));
     match families {
         Some(list) => println!("fontdebug: config families = {:?}", list_size(env, list)),
@@ -813,7 +871,9 @@ pub fn font_debug(env: &JniEnv) {
     }
 
     // The single most informative step: can a Font be built from a real file?
-    let Some(file_class) = env.find_class("java/io/File") else { return };
+    let Some(file_class) = env.find_class("java/io/File") else {
+        return;
+    };
     let Some(file_ctor) = env.method_id(file_class, "<init>", "(Ljava/lang/String;)V") else {
         return;
     };
@@ -834,11 +894,8 @@ pub fn font_debug(env: &JniEnv) {
         eprintln!("fontdebug: Font$Builder ctor threw");
         return;
     };
-    let Some(build_font) = env.method_id(
-        font_builder,
-        "build",
-        "()Landroid/graphics/fonts/Font;",
-    ) else {
+    let Some(build_font) = env.method_id(font_builder, "build", "()Landroid/graphics/fonts/Font;")
+    else {
         eprintln!("fontdebug: Font$Builder.build missing");
         return;
     };
@@ -855,6 +912,77 @@ pub fn font_debug(env: &JniEnv) {
 /// input pump can read the keymap for this package without threading a
 /// parameter through the JNI setup.
 static APP_PACKAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static WEBVIEW_STUB_TOAST_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MEMORY_GC_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MEMORY_GC_DEFAULT_THRESHOLD_MIB: u64 = 512;
+const MEMORY_GC_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const MEMORY_GC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn parse_smaps_rollup_pss(input: &str) -> Option<u64> {
+    input
+        .lines()
+        .find_map(|line| line.strip_prefix("Pss:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+fn process_pss_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/smaps_rollup")
+        .ok()
+        .and_then(|smaps| parse_smaps_rollup_pss(&smaps))
+}
+
+fn memory_gc_threshold_bytes() -> Option<u64> {
+    let mib = std::env::var("PENGUDROID_GC_MEMORY_MIB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(MEMORY_GC_DEFAULT_THRESHOLD_MIB);
+    (mib != 0).then(|| mib.checked_mul(1024 * 1024)).flatten()
+}
+
+fn webview_stub_enabled() -> bool {
+    APP_PACKAGE
+        .get()
+        .is_some_and(|package| package == "ru.oneme.app")
+        && std::env::var_os("PENGUDROID_WEBVIEW_REAL").is_none()
+}
+
+fn show_toast(env: &JniEnv, message: &str) {
+    let _ = (|| -> Option<()> {
+        let globals = env.find_class("android/app/AppGlobals")?;
+        let get_app = env.static_method_id(
+            globals,
+            "getInitialApplication",
+            "()Landroid/app/Application;",
+        )?;
+        let app = env.call_static_object(globals, get_app, &[])?;
+        let toast_class = env.find_class("android/widget/Toast")?;
+        let make_text = env.static_method_id(
+            toast_class,
+            "makeText",
+            "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;",
+        )?;
+        let text = env.new_string(message);
+        let toast = env.call_static_object(
+            toast_class,
+            make_text,
+            &[JValue { l: app }, JValue { l: text }, JValue { i: 0 }],
+        )?;
+        let show = env.method_id(toast_class, "show", "()V")?;
+        env.call_void(toast, show, &[]);
+        Some(())
+    })();
+}
+
+fn show_webview_stub_toast(env: &JniEnv) {
+    if WEBVIEW_STUB_TOAST_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        show_toast(env, "WebView недоступен в этой сборке");
+    }
+}
 
 /// API 37's ApplicationThread.bindApplication initializes this before posting
 /// AppBindData. We call handleBindApplication directly, so reproduce that step.
@@ -875,7 +1003,9 @@ fn install_system_features_cache(env: &JniEnv) -> Option<()> {
     require_android17(env)?;
     let class = env.find_class("android/content/pm/SystemFeaturesCache")?;
     let has = env.static_method_id(class, "hasInstance", "()Z")?;
-    if env.call_static_boolean(class, has, &[])? { return Some(()); }
+    if env.call_static_boolean(class, has, &[])? {
+        return Some(());
+    }
     let (list_class, list) = new_instance(env, "java/util/ArrayList")?;
     let add = env.method_id(list_class, "add", "(Ljava/lang/Object;)Z")?;
     // Describe implemented virtual input/audio, screen modes, and Vulkan WSI.
@@ -897,24 +1027,46 @@ fn install_system_features_cache(env: &JniEnv) -> Option<()> {
                 env.set_int_field(feature, ver_field, version);
             }
         }
-        if env.call_boolean(list, add, &[JValue { l: feature }])? != true { return None; }
+        if env.call_boolean(list, add, &[JValue { l: feature }])? != true {
+            return None;
+        }
     }
     let ctor = env.method_id(class, "<init>", "(Ljava/util/Collection;)V")?;
     let cache = env.new_object(class, ctor, &[JValue { l: list }])?;
-    let install = env.static_method_id(class, "setInstance", "(Landroid/content/pm/SystemFeaturesCache;)V")?;
-    if !env.call_static_void(class, install, &[JValue { l: cache }]) { return None; }
+    let install = env.static_method_id(
+        class,
+        "setInstance",
+        "(Landroid/content/pm/SystemFeaturesCache;)V",
+    )?;
+    if !env.call_static_void(class, install, &[JValue { l: cache }]) {
+        return None;
+    }
     // Normal bindApplication receives this descriptor from system_server.
     // Our hosted bootstrap creates the real native mapping locally for now.
     let shared_class = env.find_class("com/android/internal/os/ApplicationSharedMemory")?;
-    let create = env.static_method_id(shared_class, "create", "()Lcom/android/internal/os/ApplicationSharedMemory;")?;
+    let create = env.static_method_id(
+        shared_class,
+        "create",
+        "()Lcom/android/internal/os/ApplicationSharedMemory;",
+    )?;
     let shared = env.call_static_object(shared_class, create, &[])?;
-    if shared.is_null() { return None; }
+    if shared.is_null() {
+        return None;
+    }
     let versions = env.method_id(class, "getSdkFeatureVersions", "()[I")?;
     let versions = env.call_object(cache, versions, &[])?;
     let write = env.method_id(shared_class, "writeSystemFeaturesCache", "([I)V")?;
-    if !env.call_void(shared, write, &[JValue { l: versions }]) { return None; }
-    let set_shared = env.static_method_id(shared_class, "setInstance", "(Lcom/android/internal/os/ApplicationSharedMemory;)V")?;
-    if !env.call_static_void(shared_class, set_shared, &[JValue { l: shared }]) { return None; }
+    if !env.call_void(shared, write, &[JValue { l: versions }]) {
+        return None;
+    }
+    let set_shared = env.static_method_id(
+        shared_class,
+        "setInstance",
+        "(Lcom/android/internal/os/ApplicationSharedMemory;)V",
+    )?;
+    if !env.call_static_void(shared_class, set_shared, &[JValue { l: shared }]) {
+        return None;
+    }
     println!("features: installed hosted system feature cache and native shared memory");
     Some(())
 }
@@ -927,18 +1079,32 @@ pub fn probe_platform_state(env: &JniEnv) -> bool {
         install_media_session_transactions(env)?;
         install_user_thermal_transactions(env)?;
         let class = env.find_class("android/content/pm/SystemFeaturesCache")?;
-        let get = env.static_method_id(class, "getInstance", "()Landroid/content/pm/SystemFeaturesCache;")?;
+        let get = env.static_method_id(
+            class,
+            "getInstance",
+            "()Landroid/content/pm/SystemFeaturesCache;",
+        )?;
         let cache = env.call_static_object(class, get, &[])?;
         let get_versions = env.method_id(class, "getSdkFeatureVersions", "()[I")?;
         let expected = env.call_object(cache, get_versions, &[])?;
         let shared_class = env.find_class("com/android/internal/os/ApplicationSharedMemory")?;
-        let get_shared = env.static_method_id(shared_class, "getInstance", "()Lcom/android/internal/os/ApplicationSharedMemory;")?;
+        let get_shared = env.static_method_id(
+            shared_class,
+            "getInstance",
+            "()Lcom/android/internal/os/ApplicationSharedMemory;",
+        )?;
         let shared = env.call_static_object(shared_class, get_shared, &[])?;
         let read = env.method_id(shared_class, "readSystemFeaturesCache", "()[I")?;
         let actual = env.call_object(shared, read, &[])?;
         let arrays = env.find_class("java/util/Arrays")?;
         let equals = env.static_method_id(arrays, "equals", "([I[I)Z")?;
-        if !env.call_static_boolean(arrays, equals, &[JValue { l: expected }, JValue { l: actual }])? { return None; }
+        if !env.call_static_boolean(
+            arrays,
+            equals,
+            &[JValue { l: expected }, JValue { l: actual }],
+        )? {
+            return None;
+        }
         println!("platform: feature cache native shared-memory roundtrip passed");
         Some(())
     };
@@ -967,9 +1133,8 @@ fn configure_protolog(env: &JniEnv) -> bool {
     if controller.is_null() {
         return false;
     }
-    let Some(controller_class) = env.find_class(
-        "com/android/internal/protolog/ProtoLogController",
-    ) else {
+    let Some(controller_class) = env.find_class("com/android/internal/protolog/ProtoLogController")
+    else {
         return false;
     };
     let Some(instance_field) = env.field_id(
@@ -982,10 +1147,9 @@ fn configure_protolog(env: &JniEnv) -> bool {
     if !env.object_field(controller, instance_field).is_null() {
         return true;
     }
-    let Some((_, logcat)) = new_instance(
-        env,
-        "com/android/internal/protolog/LogcatOnlyProtoLogImpl",
-    ) else {
+    let Some((_, logcat)) =
+        new_instance(env, "com/android/internal/protolog/LogcatOnlyProtoLogImpl")
+    else {
         return false;
     };
     env.set_object_field(controller, instance_field, logcat);
@@ -996,9 +1160,12 @@ fn configure_protolog(env: &JniEnv) -> bool {
 /// Bind the app into `thread`, the object returned by
 /// `ActivityThread.currentActivityThread()`.
 pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bool {
+    crate::launcher::report_launch_stage("19/25 CONFIGURING ANDROID SERVICES...");
     let _ = APP_PACKAGE.set(spec.package.to_string());
     if install_hosted_package(env, spec.package).is_none()
-        || install_hosted_activities(spec.activities.iter().map(|entry| entry.name.as_str())).is_none() {
+        || install_hosted_activities(spec.activities.iter().map(|entry| entry.name.as_str()))
+            .is_none()
+    {
         eprintln!("apphost: cannot publish the hosted package to the binder broker");
         return false;
     }
@@ -1024,7 +1191,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: hosted Play Billing replies unavailable; billing binds will stall");
     }
     if install_vending_query_reply(env).is_none() {
-        eprintln!("apphost: vending queryIntentServices reply unavailable; the billing probe will stall");
+        eprintln!(
+            "apphost: vending queryIntentServices reply unavailable; the billing probe will stall"
+        );
     }
     if install_audio_focus_transactions(env).is_none() {
         eprintln!("apphost: cannot resolve framework audio focus transactions");
@@ -1061,7 +1230,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot initialize the framework system feature cache");
         return false;
     }
-    let Some((bind_class, data)) = new_instance(env, "android/app/ActivityThread$AppBindData") else {
+    crate::launcher::report_launch_stage("20/25 BUILDING APPLICATION INFO...");
+    let Some((bind_class, data)) = new_instance(env, "android/app/ActivityThread$AppBindData")
+    else {
         eprintln!("apphost: cannot allocate AppBindData");
         return false;
     };
@@ -1115,10 +1286,11 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
 
     let process_name = env.new_string(spec.package);
 
-    let mut set_obj = |field: &str, sig: &str, value: JObject| match env.field_id(bind_class, field, sig) {
-        Some(id) => env.set_object_field(data, id, value),
-        None => eprintln!("apphost: AppBindData has no field {field}"),
-    };
+    let mut set_obj =
+        |field: &str, sig: &str, value: JObject| match env.field_id(bind_class, field, sig) {
+            Some(id) => env.set_object_field(data, id, value),
+            None => eprintln!("apphost: AppBindData has no field {field}"),
+        };
     set_obj("processName", "Ljava/lang/String;", process_name);
     set_obj("appInfo", "Landroid/content/pm/ApplicationInfo;", app_info);
     set_obj("config", "Landroid/content/res/Configuration;", config);
@@ -1149,18 +1321,32 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     // Respect the image's default compat policy for this APK, rather than
     // implicitly enabling all optional platform changes with an empty list.
     let disabled = match std::env::var_os("PENGUDROID_ROOT") {
-        Some(root) => match crate::compat::disabled_changes(std::path::Path::new(&root), spec.target_sdk.max(0) as u32) {
+        Some(root) => match crate::compat::disabled_changes(
+            std::path::Path::new(&root),
+            spec.target_sdk.max(0) as u32,
+        ) {
             Ok(changes) => changes,
-            Err(e) => { eprintln!("apphost: platform compat policy: {e}"); return false; }
+            Err(e) => {
+                eprintln!("apphost: platform compat policy: {e}");
+                return false;
+            }
         },
         None => Vec::new(),
     };
     if let Some(id) = env.field_id(bind_class, "disabledCompatChanges", "[J") {
-        let Some(array) = env.new_long_array(disabled.len() as i32) else { return false; };
-        if !env.set_long_array_region(array, &disabled) { return false; }
+        let Some(array) = env.new_long_array(disabled.len() as i32) else {
+            return false;
+        };
+        if !env.set_long_array_region(array, &disabled) {
+            return false;
+        }
         env.set_object_field(data, id, array);
     }
-    println!("compat: {} changes disabled for APK targetSdk {}", disabled.len(), spec.target_sdk);
+    println!(
+        "compat: {} changes disabled for APK targetSdk {}",
+        disabled.len(),
+        spec.target_sdk
+    );
 
     let Some(thread_class) = env.find_class("android/app/ActivityThread") else {
         return false;
@@ -1171,6 +1357,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     // (`mCoreSettings.getString(Settings.System.TIME_12_24)`). An empty Bundle
     // is exactly what the framework treats as "no overrides".
     ensure_core_settings(env, thread_class, thread);
+    crate::launcher::report_launch_stage("21/25 CREATING APK CLASS LOADER...");
     // Create the `LoadedApk` and give it a working class loader *before* the
     // bind: `handleBindApplication` instantiates the Application through it, so
     // the app's own class has to be reachable by then. `getPackageInfoNoCheck`
@@ -1184,7 +1371,11 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         ) {
             match env.call_object(thread, get_info, &[JValue { l: app_info }, JValue { l: compat }]) {
                 Some(apk) if !apk.is_null() => {
-                    install_class_loader_on(env, apk, spec.apk, spec.native_lib_dir);
+                    if !install_class_loader_on(
+                        env, apk, spec.apk, spec.native_lib_dir, spec.package, spec.version_name,
+                    ) {
+                        return false;
+                    }
                 }
                 Some(_) => eprintln!("apphost: getPackageInfoNoCheck returned null"),
                 None => eprintln!("apphost: getPackageInfoNoCheck threw"),
@@ -1214,11 +1405,26 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             eprintln!("keystore-smoke: FAILED");
         }
     }
-    println!("apphost: calling handleBindApplication for {}", spec.package);
+    crate::launcher::report_launch_stage("22/25 BINDING APPLICATION AND PROVIDERS...");
+    println!(
+        "apphost: calling handleBindApplication for {} (Application={}, providers={})",
+        spec.package,
+        spec.app_class.unwrap_or("android.app.Application"),
+        spec.providers.len()
+    );
+    let bind_started = std::time::Instant::now();
+    let bind_trace = crate::bind_trace::BindTrace::start(env, bind_started, spec.providers);
     let ok = env.call_void(thread, handle, &[JValue { l: data }]);
+    if let Some(trace) = bind_trace {
+        trace.finish();
+    }
     if ok {
-        println!("apphost: handleBindApplication returned normally");
-        if std::env::var_os("PENGUDROID_WEBVIEW").is_some() && webview::prepare(env, spec).is_none() {
+        println!(
+            "apphost: handleBindApplication returned normally in {} ms",
+            bind_started.elapsed().as_millis()
+        );
+        if std::env::var_os("PENGUDROID_WEBVIEW").is_some() && webview::prepare(env, spec).is_none()
+        {
             eprintln!("webview: experimental provider setup or page probe failed");
         }
         if let Some(compat) = compat {
@@ -1230,6 +1436,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         report_display_metrics(env);
         fix_app_configuration(env, data);
         report_application(env, thread);
+        crate::psb_compat::diagnose(env, thread, spec.package);
         if let Ok(name) = std::env::var("PENGUDROID_LOAD_LIB") {
             probe_load_library(env, &name);
         }
@@ -1262,10 +1469,15 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
 /// missing instead of guessing from the absence of a log line.
 fn surface_video_dimensions(env: &JniEnv, view: JObject) -> (i32, i32) {
     let configured = |name: &str| {
-        std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok())
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
             .filter(|v| *v > 0)
     };
-    if let (Some(w), Some(h)) = (configured("PENGUDROID_VIDEO_W"), configured("PENGUDROID_VIDEO_H")) {
+    if let (Some(w), Some(h)) = (
+        configured("PENGUDROID_VIDEO_W"),
+        configured("PENGUDROID_VIDEO_H"),
+    ) {
         return (w, h);
     }
 
@@ -1274,12 +1486,22 @@ fn surface_video_dimensions(env: &JniEnv, view: JObject) -> (i32, i32) {
     // startup this can still be 0x0, so retain the documented portrait default.
     let root_size = (|| -> Option<(i32, i32)> {
         let view_class = env.find_class("android/view/View")?;
-        let get_root = env.method_id(view_class, "getViewRootImpl", "()Landroid/view/ViewRootImpl;")?;
+        let get_root = env.method_id(
+            view_class,
+            "getViewRootImpl",
+            "()Landroid/view/ViewRootImpl;",
+        )?;
         let root = env.call_object(view, get_root, &[])?;
-        if root.is_null() { return None; }
+        if root.is_null() {
+            return None;
+        }
         let class = env.find_class("android/view/ViewRootImpl")?;
-        let width = env.field_id(class, "mWidth", "I").map(|f| env.int_field(root, f))?;
-        let height = env.field_id(class, "mHeight", "I").map(|f| env.int_field(root, f))?;
+        let width = env
+            .field_id(class, "mWidth", "I")
+            .map(|f| env.int_field(root, f))?;
+        let height = env
+            .field_id(class, "mHeight", "I")
+            .map(|f| env.int_field(root, f))?;
         (width > 0 && height > 0).then_some((width, height))
     })();
     let (container_w, container_h) = root_size.unwrap_or(surface_size());
@@ -1288,8 +1510,12 @@ fn surface_video_dimensions(env: &JniEnv, view: JObject) -> (i32, i32) {
     } else {
         (container_w, container_w.saturating_mul(9) / 16)
     };
-    if let Some(configured_w) = configured("PENGUDROID_VIDEO_W") { w = configured_w; }
-    if let Some(configured_h) = configured("PENGUDROID_VIDEO_H") { h = configured_h; }
+    if let Some(configured_w) = configured("PENGUDROID_VIDEO_W") {
+        w = configured_w;
+    }
+    if let Some(configured_h) = configured("PENGUDROID_VIDEO_H") {
+        h = configured_h;
+    }
     (w.max(1), h.max(1))
 }
 
@@ -1297,7 +1523,10 @@ fn surface_video_dimensions(env: &JniEnv, view: JObject) -> (i32, i32) {
 /// lines with. Probe output and relayout traces come from one process, so this
 /// is what makes "which came first" answerable from a log.
 fn monotonic_ms() -> u128 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid `timespec`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000
@@ -1413,17 +1642,13 @@ fn trace_surface_views(env: &JniEnv) {
         return;
     };
 
-    fn walk(
-        env: &JniEnv,
-        view: JObject,
-        depth: usize,
-        get_class: JMethodId,
-        get_name: JMethodId,
-    ) {
+    fn walk(env: &JniEnv, view: JObject, depth: usize, get_class: JMethodId, get_name: JMethodId) {
         if view.is_null() || depth > 24 {
             return;
         }
-        let class = env.call_object(view, get_class, &[]).unwrap_or(std::ptr::null_mut());
+        let class = env
+            .call_object(view, get_class, &[])
+            .unwrap_or(std::ptr::null_mut());
         if class.is_null() {
             return;
         }
@@ -1449,7 +1674,11 @@ fn trace_surface_views(env: &JniEnv) {
                 env.long_field(obj, f)
             };
             let queue = env
-                .field_id(class, "mBlastBufferQueue", "Landroid/graphics/BLASTBufferQueue;")
+                .field_id(
+                    class,
+                    "mBlastBufferQueue",
+                    "Landroid/graphics/BLASTBufferQueue;",
+                )
                 .map(|id| env.object_field(view, id))
                 .unwrap_or(std::ptr::null_mut());
             let queue_native = if queue.is_null() {
@@ -1557,7 +1786,8 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
     let Some(get_name) = env.method_id(class_class, "getName", "()Ljava/lang/String;") else {
         return;
     };
-    let Some(is_instance) = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z") else {
+    let Some(is_instance) = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z")
+    else {
         return;
     };
     let Some(view_group) = env.find_class("android/view/ViewGroup") else {
@@ -1600,7 +1830,9 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
             .unwrap_or_default();
         // The object's own `Class` is a valid `jclass`, so no class lookup is
         // needed (and `FindClass` would not see app classes anyway).
-        let class = env.call_object(view, get_class, &[]).unwrap_or(std::ptr::null_mut());
+        let class = env
+            .call_object(view, get_class, &[])
+            .unwrap_or(std::ptr::null_mut());
         if verbose {
             println!("views: {:width$}{name}", "", width = depth * 2);
         }
@@ -1642,7 +1874,9 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
         // the same thing), and a `SurfaceView` that measures 0 is only
         // explainable by looking at its parents.
         {
-            let view_class = env.find_class("android/view/View").unwrap_or(std::ptr::null_mut());
+            let view_class = env
+                .find_class("android/view/View")
+                .unwrap_or(std::ptr::null_mut());
             let read = |method: &str, sig: &str| -> i32 {
                 if view_class.is_null() {
                     return -1;
@@ -1659,7 +1893,11 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
             let mut id_name = String::new();
             if id > 0 {
                 let resources = env
-                    .method_id(view_class, "getResources", "()Landroid/content/res/Resources;")
+                    .method_id(
+                        view_class,
+                        "getResources",
+                        "()Landroid/content/res/Resources;",
+                    )
                     .and_then(|m| env.call_object(view, m, &[]))
                     .filter(|r| !r.is_null());
                 if let (Some(resources), Some(res_class)) =
@@ -1711,7 +1949,11 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                 read("getVisibility", "()I"),
                 lp_w,
                 lp_h,
-                if id > 0 { format!(" id={id:#x}{id_name}") } else { String::new() },
+                if id > 0 {
+                    format!(" id={id:#x}{id_name}")
+                } else {
+                    String::new()
+                },
             );
             if id_name.contains("oneme_bottom_sheet_popup")
                 || id_name.contains("oneme_country_container")
@@ -1836,9 +2078,7 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                             let rect = env.object_field(vri, f);
                             if !rect.is_null() {
                                 if let Some(rect_class) = env.find_class("android/graphics/Rect") {
-                                    if let Some(set) =
-                                        env.method_id(rect_class, "set", "(IIII)V")
-                                    {
+                                    if let Some(set) = env.method_id(rect_class, "set", "(IIII)V") {
                                         env.call_void(
                                             rect,
                                             set,
@@ -1905,7 +2145,19 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                 println!("views: {:width$}child {i}/{count}", "", width = depth * 2);
             }
             if let Some(child) = env.call_object(view, get_child, &[JValue { i }]) {
-                walk(env, child, depth + 1, get_class, get_name, child_count, get_child, is_instance, view_group, done, verbose);
+                walk(
+                    env,
+                    child,
+                    depth + 1,
+                    get_class,
+                    get_name,
+                    child_count,
+                    get_child,
+                    is_instance,
+                    view_group,
+                    done,
+                    verbose,
+                );
             }
         }
     }
@@ -1923,7 +2175,19 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
         if let Some(root) = env.call_object(roots, get_m, &[JValue { i }]) {
             dump_root_state(env, root, i);
             let mut done = false;
-            walk(env, root, 0, get_class, get_name, child_count, get_child, is_instance, view_group, &mut done, verbose);
+            walk(
+                env,
+                root,
+                0,
+                get_class,
+                get_name,
+                child_count,
+                get_child,
+                is_instance,
+                view_group,
+                &mut done,
+                verbose,
+            );
             if done {
                 break;
             }
@@ -1942,7 +2206,11 @@ fn dump_root_state(env: &JniEnv, root: JObject, index: i32) {
     let Some(view_class) = env.find_class("android/view/View") else {
         return;
     };
-    let Some(get_vri) = env.method_id(view_class, "getViewRootImpl", "()Landroid/view/ViewRootImpl;") else {
+    let Some(get_vri) = env.method_id(
+        view_class,
+        "getViewRootImpl",
+        "()Landroid/view/ViewRootImpl;",
+    ) else {
         return;
     };
     let Some(vri) = env.call_object(root, get_vri, &[]).filter(|v| !v.is_null()) else {
@@ -2011,7 +2279,11 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
         return false;
     };
     let (Some(get_instance), Some(roots_field)) = (
-        env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+        env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        ),
         env.field_id(wmg_class, "mViews", "Ljava/util/ArrayList;"),
     ) else {
         return false;
@@ -2055,7 +2327,11 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
     };
     let (Some(get_text), Some(global_rect)) = (
         env.method_id(text_view, "getText", "()Ljava/lang/CharSequence;"),
-        env.method_id(view_class, "getGlobalVisibleRect", "(Landroid/graphics/Rect;)Z"),
+        env.method_id(
+            view_class,
+            "getGlobalVisibleRect",
+            "(Landroid/graphics/Rect;)Z",
+        ),
     ) else {
         return false;
     };
@@ -2093,7 +2369,9 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
             return None;
         }
         env.describe_exception();
-        let class = env.call_object(view, get_class, &[]).unwrap_or(std::ptr::null_mut());
+        let class = env
+            .call_object(view, get_class, &[])
+            .unwrap_or(std::ptr::null_mut());
         if class.is_null() {
             return None;
         }
@@ -2104,7 +2382,8 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
                 .and_then(|t| {
                     let tc = env.call_object(t, get_class, &[])?;
                     let to_string = env.method_id(tc, "toString", "()Ljava/lang/String;")?;
-                    env.call_object(t, to_string, &[]).and_then(|s| env.get_string(s))
+                    env.call_object(t, to_string, &[])
+                        .and_then(|s| env.get_string(s))
                 })
                 .unwrap_or_default();
             if text.contains(needle) {
@@ -2135,8 +2414,20 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
         for i in 0..count {
             if let Some(child) = env.call_object(view, get_child, &[JValue { i }]) {
                 if let Some(found) = find(
-                    env, child, needle, depth + 1, text_view, view_group, view_class, get_class,
-                    get_name, is_instance, get_text, global_rect, rect_class, rect_ctor,
+                    env,
+                    child,
+                    needle,
+                    depth + 1,
+                    text_view,
+                    view_group,
+                    view_class,
+                    get_class,
+                    get_name,
+                    is_instance,
+                    get_text,
+                    global_rect,
+                    rect_class,
+                    rect_ctor,
                 ) {
                     return Some(found);
                 }
@@ -2151,8 +2442,20 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
             continue;
         };
         if let Some((left, top, right, bottom)) = find(
-            env, root, needle, 0, text_view, view_group, view_class, get_class, get_name,
-            is_instance, get_text, global_rect, rect_class, rect_ctor,
+            env,
+            root,
+            needle,
+            0,
+            text_view,
+            view_group,
+            view_class,
+            get_class,
+            get_name,
+            is_instance,
+            get_text,
+            global_rect,
+            rect_class,
+            rect_ctor,
         ) {
             let x = (left + right) as f32 / 2.0;
             let y = (top + bottom) as f32 / 2.0;
@@ -2161,8 +2464,8 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
             std::thread::sleep(std::time::Duration::from_millis(80));
             inject(1, x, y, now); // ACTION_UP
             println!(
-                "apphost: click-text {:?} at {x},{y} (rect {left},{top}-{right},{bottom})"
-                , needle
+                "apphost: click-text {:?} at {x},{y} (rect {left},{top}-{right},{bottom})",
+                needle
             );
             return true;
         }
@@ -2239,7 +2542,12 @@ struct FollowResize {
 
 impl FollowResize {
     fn new() -> Self {
-        FollowResize { client: None, surface_id: None, applied: None, failures: 0 }
+        FollowResize {
+            client: None,
+            surface_id: None,
+            applied: None,
+            failures: 0,
+        }
     }
 
     fn poll(&mut self, env: &JniEnv) {
@@ -2249,7 +2557,9 @@ impl FollowResize {
         self.surface_id = ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
             .iter()
             .find_map(|key| std::env::var(key).ok().and_then(|v| v.parse().ok()));
-        let Some(surface_id) = self.surface_id else { return };
+        let Some(surface_id) = self.surface_id else {
+            return;
+        };
         if self.client.is_none() {
             self.client = crate::client::Client::connect()
                 .and_then(|c| {
@@ -2321,7 +2631,11 @@ fn window_roots(env: &JniEnv) -> Vec<JObject> {
         return roots;
     };
     let (Some(get_instance), Some(views_field)) = (
-        env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+        env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        ),
         env.field_id(wmg_class, "mViews", "Ljava/util/ArrayList;"),
     ) else {
         return roots;
@@ -2345,8 +2659,11 @@ fn window_roots(env: &JniEnv) -> Vec<JObject> {
     let Some(view_class) = env.find_class("android/view/View") else {
         return roots;
     };
-    let Some(get_root) = env.method_id(view_class, "getViewRootImpl", "()Landroid/view/ViewRootImpl;")
-    else {
+    let Some(get_root) = env.method_id(
+        view_class,
+        "getViewRootImpl",
+        "()Landroid/view/ViewRootImpl;",
+    ) else {
         return roots;
     };
     let count = env.call_int(views, size_m, &[]).unwrap_or(0);
@@ -2403,7 +2720,11 @@ fn pump_resized(env: &JniEnv, seen: &mut std::collections::HashMap<usize, (i32, 
         return;
     };
     let (Some(get_instance), Some(views_field)) = (
-        env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+        env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        ),
         env.field_id(wmg_class, "mViews", "Ljava/util/ArrayList;"),
     ) else {
         return;
@@ -2427,8 +2748,11 @@ fn pump_resized(env: &JniEnv, seen: &mut std::collections::HashMap<usize, (i32, 
     let Some(view_class) = env.find_class("android/view/View") else {
         return;
     };
-    let Some(get_root) = env.method_id(view_class, "getViewRootImpl", "()Landroid/view/ViewRootImpl;")
-    else {
+    let Some(get_root) = env.method_id(
+        view_class,
+        "getViewRootImpl",
+        "()Landroid/view/ViewRootImpl;",
+    ) else {
         return;
     };
     let Some(vri_class) = env.find_class("android/view/ViewRootImpl") else {
@@ -2459,10 +2783,7 @@ fn pump_resized(env: &JniEnv, seen: &mut std::collections::HashMap<usize, (i32, 
         // every 250 ms. Cap it so a window that refuses to take the frame does
         // not spin forever.
         // `-1` so the first sight of a window always counts as a change.
-        let (previous, nudges) = seen
-            .get(&(index as usize))
-            .copied()
-            .unwrap_or((-1, 0));
+        let (previous, nudges) = seen.get(&(index as usize)).copied().unwrap_or((-1, 0));
         if previous == seq || nudges >= MAX_NUDGES {
             continue;
         }
@@ -2516,7 +2837,11 @@ fn trace_roots(env: &JniEnv) {
         return;
     };
     let (Some(get_instance), Some(roots_field)) = (
-        env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+        env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        ),
         // `mViews` holds the decor views (one per window); `mRoots` holds the
         // `ViewRootImpl`s. The state lives on the `ViewRootImpl`, and the decor
         // view reaches it through `getViewRootImpl()`.
@@ -2545,9 +2870,8 @@ fn trace_roots(env: &JniEnv) {
     // frame" apart from "a different window replaced it".
     let identity = {
         let system = env.find_class("java/lang/System");
-        let method = system.and_then(|c| {
-            env.static_method_id(c, "identityHashCode", "(Ljava/lang/Object;)I")
-        });
+        let method = system
+            .and_then(|c| env.static_method_id(c, "identityHashCode", "(Ljava/lang/Object;)I"));
         match (system, method) {
             (Some(class), Some(method)) => env
                 .call_object(roots, get_m, &[JValue { i: 0 }])
@@ -2670,7 +2994,11 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
     let run = || -> Option<()> {
         let trace = std::env::var_os("PENGUDROID_TRACE_AUDIO37").is_some();
         macro_rules! stage {
-            ($name:expr) => { if trace { eprintln!("audio37: {}", $name); } };
+            ($name:expr) => {
+                if trace {
+                    eprintln!("audio37: {}", $name);
+                }
+            };
         }
         stage!("local frame");
         let _frame = env.local_frame(64)?;
@@ -2692,9 +3020,17 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         // as a sample rate. Both must answer a plausible hosted value.
         stage!("AudioTrack.getMinBufferSize");
         let min_size = env.static_method_id(track_class, "getMinBufferSize", "(III)I")?;
-        let minimum = env.call_static_int(track_class, min_size, &[
-            JValue { i: RATE }, JValue { i: CHANNEL_OUT_STEREO }, JValue { i: PCM_16BIT },
-        ])?;
+        let minimum = env.call_static_int(
+            track_class,
+            min_size,
+            &[
+                JValue { i: RATE },
+                JValue {
+                    i: CHANNEL_OUT_STEREO,
+                },
+                JValue { i: PCM_16BIT },
+            ],
+        )?;
         if minimum <= 0 || minimum % 4 != 0 {
             eprintln!("audio: getMinBufferSize = {minimum}");
             return None;
@@ -2709,15 +3045,21 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         let (attributes_class, attributes_builder) =
             new_instance(env, "android/media/AudioAttributes$Builder")?;
         stage!("AudioAttributes.Builder");
-        for (method, value) in [("setUsage", USAGE_MEDIA), ("setContentType", CONTENT_TYPE_MUSIC)] {
+        for (method, value) in [
+            ("setUsage", USAGE_MEDIA),
+            ("setContentType", CONTENT_TYPE_MUSIC),
+        ] {
             let id = env.method_id(
-                attributes_class, method,
+                attributes_class,
+                method,
                 "(I)Landroid/media/AudioAttributes$Builder;",
             )?;
             env.call_object(attributes_builder, id, &[JValue { i: value }]);
         }
         let build_attributes = env.method_id(
-            attributes_class, "build", "()Landroid/media/AudioAttributes;",
+            attributes_class,
+            "build",
+            "()Landroid/media/AudioAttributes;",
         )?;
         let attributes = env.call_object(attributes_builder, build_attributes, &[])?;
         if attributes.is_null() {
@@ -2725,7 +3067,8 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
             return None;
         }
 
-        let (format_class, format_builder) = new_instance(env, "android/media/AudioFormat$Builder")?;
+        let (format_class, format_builder) =
+            new_instance(env, "android/media/AudioFormat$Builder")?;
         stage!("AudioFormat.Builder");
         for (method, value) in [
             ("setEncoding", PCM_16BIT),
@@ -2733,7 +3076,9 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
             ("setChannelMask", CHANNEL_OUT_STEREO),
         ] {
             let id = env.method_id(
-                format_class, method, "(I)Landroid/media/AudioFormat$Builder;",
+                format_class,
+                method,
+                "(I)Landroid/media/AudioFormat$Builder;",
             )?;
             env.call_object(format_builder, id, &[JValue { i: value }]);
         }
@@ -2754,7 +3099,9 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         let thread_class = env.find_class("android/app/ActivityThread")?;
         stage!("ActivityThread.currentActivityThread");
         let current = env.static_method_id(
-            thread_class, "currentActivityThread", "()Landroid/app/ActivityThread;",
+            thread_class,
+            "currentActivityThread",
+            "()Landroid/app/ActivityThread;",
         )?;
         let mut thread = env.call_static_object(thread_class, current, &[])?;
         if thread.is_null() {
@@ -2771,7 +3118,9 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         // Android 17 moved `ContextImpl` to `android.app`; the JNI signature has
         // to match the runtime class exactly.
         let system_context = env.method_id(
-            thread_class, "getSystemContext", "()Landroid/app/ContextImpl;",
+            thread_class,
+            "getSystemContext",
+            "()Landroid/app/ContextImpl;",
         )?;
         stage!("ActivityThread.getSystemContext");
         let context = env.call_object(thread, system_context, &[])?;
@@ -2781,26 +3130,36 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
             return None;
         }
         for (method, signature, argument) in [
-            ("setContext",
-             "(Landroid/content/Context;)Landroid/media/AudioTrack$Builder;",
-             JValue { l: context }),
-            ("setAudioAttributes",
-             "(Landroid/media/AudioAttributes;)Landroid/media/AudioTrack$Builder;",
-             JValue { l: attributes }),
-            ("setAudioFormat",
-             "(Landroid/media/AudioFormat;)Landroid/media/AudioTrack$Builder;",
-             JValue { l: format }),
+            (
+                "setContext",
+                "(Landroid/content/Context;)Landroid/media/AudioTrack$Builder;",
+                JValue { l: context },
+            ),
+            (
+                "setAudioAttributes",
+                "(Landroid/media/AudioAttributes;)Landroid/media/AudioTrack$Builder;",
+                JValue { l: attributes },
+            ),
+            (
+                "setAudioFormat",
+                "(Landroid/media/AudioFormat;)Landroid/media/AudioTrack$Builder;",
+                JValue { l: format },
+            ),
         ] {
             let id = env.method_id(builder_class, method, signature)?;
             stage!(method);
             env.call_object(builder, id, &[argument]);
         }
         let set_buffer = env.method_id(
-            builder_class, "setBufferSizeInBytes", "(I)Landroid/media/AudioTrack$Builder;",
+            builder_class,
+            "setBufferSizeInBytes",
+            "(I)Landroid/media/AudioTrack$Builder;",
         )?;
         env.call_object(builder, set_buffer, &[JValue { i: minimum * 2 }]);
         let set_mode = env.method_id(
-            builder_class, "setTransferMode", "(I)Landroid/media/AudioTrack$Builder;",
+            builder_class,
+            "setTransferMode",
+            "(I)Landroid/media/AudioTrack$Builder;",
         )?;
         env.call_object(builder, set_mode, &[JValue { i: MODE_STREAM }]);
         let build = env.method_id(builder_class, "build", "()Landroid/media/AudioTrack;")?;
@@ -2843,8 +3202,15 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         let array = env.new_byte_array(pcm.len() as i32)?;
         env.set_byte_array_region(array, 0, &pcm);
         let accepted = env.call_int(
-            track, write,
-            &[JValue { l: array }, JValue { i: 0 }, JValue { i: pcm.len() as i32 }],
+            track,
+            write,
+            &[
+                JValue { l: array },
+                JValue { i: 0 },
+                JValue {
+                    i: pcm.len() as i32,
+                },
+            ],
         )?;
         let before = env.call_int(track, head, &[])?;
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -2888,11 +3254,7 @@ fn probe_audio_track(env: &JniEnv) {
     let mono = 0x4i32; // AudioFormat.CHANNEL_OUT_MONO
     let pcm16 = 2i32; // AudioFormat.ENCODING_PCM_16BIT
     let buffer_bytes = rate * 2; // one second of mono s16
-    let Some(ctor) = env.method_id(
-        track_class,
-        "<init>",
-        "(IIIIII)V",
-    ) else {
+    let Some(ctor) = env.method_id(track_class, "<init>", "(IIIIII)V") else {
         eprintln!("audio: AudioTrack(int,int,int,int,int,int) constructor missing");
         return;
     };
@@ -2948,7 +3310,13 @@ fn probe_audio_track(env: &JniEnv) {
     let written = env.call_int(
         track,
         write,
-        &[JValue { l: array }, JValue { i: 0 }, JValue { i: pcm.len() as i32 }],
+        &[
+            JValue { l: array },
+            JValue { i: 0 },
+            JValue {
+                i: pcm.len() as i32,
+            },
+        ],
     );
     println!("audio: write() accepted {written:?} of {} bytes", pcm.len());
     let first = env.call_int(track, position, &[]).unwrap_or(-1);
@@ -2986,18 +3354,31 @@ pub fn probe_media_codec_list(env: &JniEnv) -> bool {
             let regular = env.call_static_int(class, count, &[])?;
             let list = env.new_object(class, ctor, &[JValue { i: kind }])?;
             let array = env.call_object(list, infos, &[])?;
-            if array.is_null() { return None; }
+            if array.is_null() {
+                return None;
+            }
             let total = env.array_length(array);
-            if regular < 0 || total < regular { return None; }
+            if regular < 0 || total < regular {
+                return None;
+            }
             let result = (regular, total);
-            if previous.is_some_and(|old| old != result) { return None; }
+            if previous.is_some_and(|old| old != result) {
+                return None;
+            }
             previous = Some(result);
         }
         let (regular, total) = previous?;
-        println!("media: API-37 codec enumeration repeated 16 times: regular={regular}, all={total}");
+        println!(
+            "media: API-37 codec enumeration repeated 16 times: regular={regular}, all={total}"
+        );
         Some(())
     };
-    if run().is_some() { true } else { env.describe_exception(); false }
+    if run().is_some() {
+        true
+    } else {
+        env.describe_exception();
+        false
+    }
 }
 
 /// `PENGUDROID_PROBE_MEDIA=1`: ask the framework how many codecs it sees.
@@ -3038,7 +3419,8 @@ fn probe_media_codecs(env: &JniEnv) {
                 let Some(info_class) = env.find_class("android/media/MediaCodecInfo") else {
                     return;
                 };
-                let Some(get_name) = env.method_id(info_class, "getName", "()Ljava/lang/String;") else {
+                let Some(get_name) = env.method_id(info_class, "getName", "()Ljava/lang/String;")
+                else {
                     return;
                 };
                 for i in 0..len.min(8) {
@@ -3046,7 +3428,10 @@ fn probe_media_codecs(env: &JniEnv) {
                     if item.is_null() {
                         continue;
                     }
-                    if let Some(name) = env.call_object(item, get_name, &[]).and_then(|n| env.get_string(n)) {
+                    if let Some(name) = env
+                        .call_object(item, get_name, &[])
+                        .and_then(|n| env.get_string(n))
+                    {
                         println!("media:   codec {i}: {name}");
                     }
                 }
@@ -3147,13 +3532,19 @@ fn probe_codec_configure(env: &JniEnv, codec: JObject) {
             &[
                 JValue { l: format },
                 JValue { l: surface },
-                JValue { l: std::ptr::null_mut() },
+                JValue {
+                    l: std::ptr::null_mut(),
+                },
                 JValue { i: 0 },
             ],
         );
         println!(
             "media: MediaCodec.configure = {ok} ({} mode)",
-            if reader.is_some() { "surface" } else { "bytebuffer" }
+            if reader.is_some() {
+                "surface"
+            } else {
+                "bytebuffer"
+            }
         );
         if let Some(start) = env.method_id(mc_class, "start", "()V") {
             let ok = env.call_void(codec, start, &[]);
@@ -3167,7 +3558,12 @@ fn probe_codec_configure(env: &JniEnv, codec: JObject) {
 }
 
 /// Build an `ImageReader` in `ImageFormat.YUV_420_888` and its `Surface`.
-fn make_image_reader(env: &JniEnv, width: i32, height: i32, max_images: i32) -> Option<(JObject, JObject)> {
+fn make_image_reader(
+    env: &JniEnv,
+    width: i32,
+    height: i32,
+    max_images: i32,
+) -> Option<(JObject, JObject)> {
     let Some(reader_class) = env.find_class("android/media/ImageReader") else {
         eprintln!("media: ImageReader class not found");
         return None;
@@ -3194,14 +3590,17 @@ fn make_image_reader(env: &JniEnv, width: i32, height: i32, max_images: i32) -> 
         &[
             JValue { i: width },
             JValue { i: height },
-            JValue { i: PIXEL_FORMAT_RGB_565 },
+            JValue {
+                i: PIXEL_FORMAT_RGB_565,
+            },
             JValue { i: max_images },
         ],
     ) else {
         eprintln!("media: ImageReader.newInstance threw");
         return None;
     };
-    let Some(get_surface) = env.method_id(reader_class, "getSurface", "()Landroid/view/Surface;") else {
+    let Some(get_surface) = env.method_id(reader_class, "getSurface", "()Landroid/view/Surface;")
+    else {
         eprintln!("media: ImageReader.getSurface missing");
         return None;
     };
@@ -3262,7 +3661,9 @@ fn probe_codec_decode(
         &[
             JValue { i: idx },
             JValue { i: 0 },
-            JValue { i: data.len() as i32 },
+            JValue {
+                i: data.len() as i32,
+            },
             JValue { j: 0 },
             JValue { i: 0 },
         ],
@@ -3272,22 +3673,22 @@ fn probe_codec_decode(
     // Signal end of stream so the decoder drains whatever it is holding,
     // unless PENGUDROID_NO_EOS asks for a plain steady-state dequeue.
     if std::env::var_os("PENGUDROID_NO_EOS").is_none() {
-    if let Some(idx) = env.call_int(codec, deq_in, &[JValue { j: 1_000_000 }]) {
-        if idx >= 0 {
-            let queued = env.call_void(
-                codec,
-                queue,
-                &[
-                    JValue { i: idx },
-                    JValue { i: 0 },
-                    JValue { i: 0 },
-                    JValue { j: 0 },
-                    JValue { i: 4 }, // BUFFER_FLAG_END_OF_STREAM
-                ],
-            );
-            println!("media: queueInputBuffer(EOS) = {queued}");
+        if let Some(idx) = env.call_int(codec, deq_in, &[JValue { j: 1_000_000 }]) {
+            if idx >= 0 {
+                let queued = env.call_void(
+                    codec,
+                    queue,
+                    &[
+                        JValue { i: idx },
+                        JValue { i: 0 },
+                        JValue { i: 0 },
+                        JValue { j: 0 },
+                        JValue { i: 4 }, // BUFFER_FLAG_END_OF_STREAM
+                    ],
+                );
+                println!("media: queueInputBuffer(EOS) = {queued}");
+            }
         }
-    }
     }
 
     let Some(info_class) = env.find_class("android/media/MediaCodec$BufferInfo") else {
@@ -3313,15 +3714,23 @@ fn probe_codec_decode(
         return;
     };
     for round in 0..6 {
-        let out = env.call_int(codec, deq_out, &[JValue { l: info }, JValue { j: 5_000_000 }]);
+        let out = env.call_int(
+            codec,
+            deq_out,
+            &[JValue { l: info }, JValue { j: 5_000_000 }],
+        );
         let size = env.int_field(info, size_field);
         let flags = env.int_field(info, flags_field);
         println!("media: dequeueOutputBuffer[{round}] = {out:?} size={size} flags={flags}");
         if out == Some(-2) {
             // INFO_OUTPUT_FORMAT_CHANGED: the decoder accepted the stream.
-            if let Some(get_fmt) = env.method_id(mc_class, "getOutputFormat", "()Landroid/media/MediaFormat;") {
+            if let Some(get_fmt) =
+                env.method_id(mc_class, "getOutputFormat", "()Landroid/media/MediaFormat;")
+            {
                 if let Some(fmt) = env.call_object(codec, get_fmt, &[]) {
-                    if let Some(get_int) = env.method_id(fmt_class, "getInteger", "(Ljava/lang/String;)I") {
+                    if let Some(get_int) =
+                        env.method_id(fmt_class, "getInteger", "(Ljava/lang/String;)I")
+                    {
                         for key in ["width", "height"] {
                             let k = env.new_string(key);
                             if let Some(v) = env.call_int(fmt, get_int, &[JValue { l: k }]) {
@@ -3342,11 +3751,7 @@ fn probe_codec_decode(
                 // planes back through `ImageReader`. That is what proves the
                 // decoder really rendered into the surface's BufferQueue.
                 if let Some(release) = env.method_id(mc_class, "releaseOutputBuffer", "(IZ)V") {
-                    env.call_void(
-                        codec,
-                        release,
-                        &[JValue { i: index }, JValue { i: 1 }],
-                    );
+                    env.call_void(codec, release, &[JValue { i: index }, JValue { i: 1 }]);
                 }
                 report_surface_image(env, reader, index);
             } else {
@@ -3365,7 +3770,11 @@ fn report_surface_image(env: &JniEnv, reader: JObject, index: i32) {
     let Some(reader_class) = env.find_class("android/media/ImageReader") else {
         return;
     };
-    let Some(acquire) = env.method_id(reader_class, "acquireLatestImage", "()Landroid/media/Image;") else {
+    let Some(acquire) = env.method_id(
+        reader_class,
+        "acquireLatestImage",
+        "()Landroid/media/Image;",
+    ) else {
         eprintln!("media: acquireLatestImage missing");
         return;
     };
@@ -3444,7 +3853,8 @@ fn report_surface_image(env: &JniEnv, reader: JObject, index: i32) {
     }
     println!(
         "media: surface[{index}] {width}x{height} planes={} | {}",
-        env.array_length(planes.unwrap_or(std::ptr::null_mut())).max(0),
+        env.array_length(planes.unwrap_or(std::ptr::null_mut()))
+            .max(0),
         plane_stats.join(" | ")
     );
     if let Some(close) = env.method_id(image_class, "close", "()V") {
@@ -3458,7 +3868,8 @@ fn report_surface_image(env: &JniEnv, reader: JObject, index: i32) {
 /// buffer of the right length came back, whereas the statistics prove the
 /// decoder wrote pixels into it (the generated stream is a known gradient).
 fn report_output_bytes(env: &JniEnv, mc_class: JClass, codec: JObject, round: i32, size: i32) {
-    let Some(get_out) = env.method_id(mc_class, "getOutputBuffer", "(I)Ljava/nio/ByteBuffer;") else {
+    let Some(get_out) = env.method_id(mc_class, "getOutputBuffer", "(I)Ljava/nio/ByteBuffer;")
+    else {
         eprintln!("media: getOutputBuffer missing");
         return;
     };
@@ -3481,7 +3892,11 @@ fn report_output_bytes(env: &JniEnv, mc_class: JClass, codec: JObject, round: i3
     println!(
         "media: frame[{round}] {} bytes, mean={:.1}, min={} max={}, distinct(first 4K)={}",
         len,
-        if len > 0 { sum as f64 / len as f64 } else { 0.0 },
+        if len > 0 {
+            sum as f64 / len as f64
+        } else {
+            0.0
+        },
         bytes.iter().copied().min().unwrap_or(0),
         bytes.iter().copied().max().unwrap_or(0),
         distinct.len()
@@ -3499,7 +3914,9 @@ fn report_display_metrics(env: &JniEnv) {
         eprintln!("metrics: Resources not found");
         return;
     };
-    let Some(get_system) = env.static_method_id(res_class, "getSystem", "()Landroid/content/res/Resources;") else {
+    let Some(get_system) =
+        env.static_method_id(res_class, "getSystem", "()Landroid/content/res/Resources;")
+    else {
         eprintln!("metrics: Resources.getSystem missing");
         return;
     };
@@ -3507,7 +3924,11 @@ fn report_display_metrics(env: &JniEnv) {
         eprintln!("metrics: Resources.getSystem threw");
         return;
     };
-    let Some(get_metrics) = env.method_id(res_class, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;") else {
+    let Some(get_metrics) = env.method_id(
+        res_class,
+        "getDisplayMetrics",
+        "()Landroid/util/DisplayMetrics;",
+    ) else {
         eprintln!("metrics: getDisplayMetrics missing");
         return;
     };
@@ -3525,11 +3946,16 @@ fn report_display_metrics(env: &JniEnv) {
     };
     for field in ["density", "scaledDensity"] {
         if let Some(id) = env.field_id(metrics_class, field, "F") {
-            println!("apphost: DisplayMetrics.{field} = {}", env.get_float_field(metrics, id));
+            println!(
+                "apphost: DisplayMetrics.{field} = {}",
+                env.get_float_field(metrics, id)
+            );
         }
     }
     if let Some(id) = env.field_id(metrics_class, "densityDpi", "I") {
-        println!("apphost: DisplayMetrics.densityDpi = {}", unsafe { get_int(env.0, metrics, id) });
+        println!("apphost: DisplayMetrics.densityDpi = {}", unsafe {
+            get_int(env.0, metrics, id)
+        });
     }
 }
 
@@ -3542,7 +3968,11 @@ fn report_application(env: &JniEnv, thread: JObject) {
     let Some(thread_class) = env.find_class("android/app/ActivityThread") else {
         return;
     };
-    let Some(field) = env.field_id(thread_class, "mInitialApplication", "Landroid/app/Application;") else {
+    let Some(field) = env.field_id(
+        thread_class,
+        "mInitialApplication",
+        "Landroid/app/Application;",
+    ) else {
         eprintln!("app: ActivityThread.mInitialApplication not found");
         return;
     };
@@ -3566,7 +3996,10 @@ fn report_application(env: &JniEnv, thread: JObject) {
     let Some(get_name) = env.method_id(class_class, "getName", "()Ljava/lang/String;") else {
         return;
     };
-    if let Some(name) = env.call_object(cls, get_name, &[]).and_then(|n| env.get_string(n)) {
+    if let Some(name) = env
+        .call_object(cls, get_name, &[])
+        .and_then(|n| env.get_string(n))
+    {
         println!("app: mInitialApplication = {name}");
     }
 }
@@ -3580,7 +4013,8 @@ fn probe_load_library(env: &JniEnv, name: &str) {
     let Some(system_class) = env.find_class("java/lang/System") else {
         return;
     };
-    let Some(load) = env.static_method_id(system_class, "loadLibrary", "(Ljava/lang/String;)V") else {
+    let Some(load) = env.static_method_id(system_class, "loadLibrary", "(Ljava/lang/String;)V")
+    else {
         eprintln!("loadlib: System.loadLibrary missing");
         return;
     };
@@ -3619,6 +4053,7 @@ pub fn prepare_main_thread(env: &JniEnv) -> bool {
     }
     println!("apphost: prepared the main Looper");
 
+    crate::launcher::report_launch_stage("13/25 ATTACHING ACTIVITY THREAD...");
     let Some(thread_class) = env.find_class("android/app/ActivityThread") else {
         return false;
     };
@@ -3647,23 +4082,30 @@ pub fn prepare_main_thread(env: &JniEnv) -> bool {
         eprintln!("apphost: ActivityThread.attach threw");
         return false;
     }
+    crate::launcher::report_launch_stage("14/25 PUBLISHING MAIN HANDLER...");
     // ActivityThread.main publishes this after attach, not in attach itself.
     // SharedPreferences' background notifications post through this static;
     // without it a successful commit throws before the app can finish startup.
-    let Some(main_handler_field) = env.static_field_id(
-        thread_class, "sMainThreadHandler", "Landroid/os/Handler;",
-    ) else {
+    let Some(main_handler_field) =
+        env.static_field_id(thread_class, "sMainThreadHandler", "Landroid/os/Handler;")
+    else {
         eprintln!("apphost: Android 17 ActivityThread.sMainThreadHandler missing");
         return false;
     };
     let main_handler = env.static_object_field(thread_class, main_handler_field);
-    if !env.exception_check() { return false; }
+    if !env.exception_check() {
+        return false;
+    }
     if main_handler.is_null() {
-        let Some(get_handler) = env.method_id(thread_class, "getHandler", "()Landroid/os/Handler;") else {
+        let Some(get_handler) = env.method_id(thread_class, "getHandler", "()Landroid/os/Handler;")
+        else {
             eprintln!("apphost: Android 17 ActivityThread.getHandler missing");
             return false;
         };
-        let Some(handler) = env.call_object(thread, get_handler, &[]).filter(|handler| !handler.is_null()) else {
+        let Some(handler) = env
+            .call_object(thread, get_handler, &[])
+            .filter(|handler| !handler.is_null())
+        else {
             eprintln!("apphost: ActivityThread.getHandler returned no main handler");
             return false;
         };
@@ -3691,11 +4133,13 @@ pub fn loop_forever(env: &JniEnv) {
     // the queue is idle. API 37's `loopOnce(Looper,long,int)` dispatches exactly
     // one message (it is the body of `loop()`), which leaves control here
     // between messages.
-    let Some(once) = env.static_method_id(looper_class, "loopOnce", "(Landroid/os/Looper;JI)Z") else {
+    let Some(once) = env.static_method_id(looper_class, "loopOnce", "(Landroid/os/Looper;JI)Z")
+    else {
         eprintln!("apphost: Android 17 Looper.loopOnce is missing; refusing to fake a main loop");
         return;
     };
-    let Some(my_looper) = env.static_method_id(looper_class, "myLooper", "()Landroid/os/Looper;") else {
+    let Some(my_looper) = env.static_method_id(looper_class, "myLooper", "()Landroid/os/Looper;")
+    else {
         return;
     };
     let Some(main) = env.call_static_object(looper_class, my_looper, &[]) else {
@@ -3715,7 +4159,8 @@ pub fn loop_forever(env: &JniEnv) {
     let Some(binder_class) = env.find_class("android/os/Binder") else {
         return;
     };
-    let Some(clear_identity) = env.static_method_id(binder_class, "clearCallingIdentity", "()J") else {
+    let Some(clear_identity) = env.static_method_id(binder_class, "clearCallingIdentity", "()J")
+    else {
         return;
     };
     let _ = env.call_static_long(binder_class, clear_identity, &[]);
@@ -3730,8 +4175,13 @@ pub fn loop_forever(env: &JniEnv) {
     };
     spawn_dconf_statusbar_listener();
     let mut scratch = vec![0u8; ACTIVITY_REQUEST_SCRATCH];
+    let mut consecutive_looper_exceptions = 0u32;
     loop {
         drain_activity_requests(env, &mut scratch);
+        show_webview_stub_toast(env);
+        if MEMORY_GC_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            request_art_gc_and_heap_trim(env, "memory threshold");
+        }
         webview::probe_tick(env);
         attach_new_windows(env);
         register_window_layers(env);
@@ -3746,11 +4196,21 @@ pub fn loop_forever(env: &JniEnv) {
                 JValue { i: -1 }, // no slow-dispatch threshold override
             ],
         ) {
-            Some(true) => {}
+            Some(true) => {
+                consecutive_looper_exceptions = 0;
+            }
             Some(false) => break,
             None => {
-                eprintln!("apphost: Looper.loopOnce threw");
-                break;
+                consecutive_looper_exceptions += 1;
+                eprintln!("apphost: Looper.loopOnce threw ({consecutive_looper_exceptions}/4)");
+                // A popup can remove a View between hover hit-testing and
+                // dispatch, producing a transient Matrix/RenderNode NPE. The
+                // JNI wrapper has already described and cleared it; keep the
+                // main loop alive for the next input/frame. A persistent Java
+                // failure still terminates after four consecutive exceptions.
+                if consecutive_looper_exceptions >= 4 {
+                    break;
+                }
             }
         }
     }
@@ -3778,30 +4238,75 @@ impl ActivityHostWaker {
         let stopping = stop.clone();
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
-            let Some(env) = attach_current_thread(vm as *mut c_void) else { return; };
-            let run = || -> Option<()> {
+            let Some(env) = attach_current_thread(vm as *mut c_void) else {
+                return;
+            };
+            let mut next_memory_check = std::time::Instant::now() + MEMORY_GC_CHECK_INTERVAL;
+            let mut last_memory_request: Option<std::time::Instant> = None;
+            let mut run = || -> Option<()> {
                 let _frame = env.local_frame(16)?;
                 let looper = env.find_class("android/os/Looper")?;
                 let get = env.static_method_id(looper, "getMainLooper", "()Landroid/os/Looper;")?;
                 let main = env.call_static_object(looper, get, &[])?;
-                if main.is_null() { return None; }
+                if main.is_null() {
+                    return None;
+                }
                 let class = env.find_class("android/os/Handler")?;
-                let create = env.static_method_id(class, "createAsync", "(Landroid/os/Looper;)Landroid/os/Handler;")?;
+                let create = env.static_method_id(
+                    class,
+                    "createAsync",
+                    "(Landroid/os/Looper;)Landroid/os/Handler;",
+                )?;
                 let handler = env.call_static_object(class, create, &[JValue { l: main }])?;
-                if handler.is_null() { return None; }
+                if handler.is_null() {
+                    return None;
+                }
                 let send = env.method_id(class, "sendEmptyMessage", "(I)Z")?;
                 ready.send(()).ok()?;
                 while !stopping.load(std::sync::atomic::Ordering::Acquire) {
+                    let now = std::time::Instant::now();
+                    if now >= next_memory_check {
+                        next_memory_check = now + MEMORY_GC_CHECK_INTERVAL;
+                        let cooldown_elapsed = last_memory_request.is_none_or(|requested| {
+                            now.duration_since(requested) >= MEMORY_GC_COOLDOWN
+                        });
+                        if cooldown_elapsed {
+                            if let (Some(limit), Some(pss)) =
+                                (memory_gc_threshold_bytes(), process_pss_bytes())
+                            {
+                                if pss >= limit {
+                                    MEMORY_GC_PENDING
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    last_memory_request = Some(now);
+                                    println!(
+                                        "apphost: ART PSS {} MiB >= {} MiB; requesting memory-pressure GC",
+                                        pss / (1024 * 1024),
+                                        limit / (1024 * 1024),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let activity = unsafe { pending() };
-                    let ime = !IME_TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    let ime = !IME_TEXT_EVENTS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
                         || STATUSBAR_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || IME_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || STATUSBAR_LAYOUT_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || CLIPBOARD_SMOKE_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || NETWORK_SMOKE_PENDING.load(std::sync::atomic::Ordering::Acquire)
+                        || WEBVIEW_STUB_TOAST_PENDING.load(std::sync::atomic::Ordering::Acquire)
+                        || MEMORY_GC_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || OUTSIDE_FOCUS_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || !EDITOR_FOCUS_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).is_none();
-                    if (activity || ime) && env.call_boolean(handler, send, &[JValue { i: 0 }]) != Some(true) {
+                        || !EDITOR_FOCUS_REQUEST
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_none();
+                    if (activity || ime)
+                        && env.call_boolean(handler, send, &[JValue { i: 0 }]) != Some(true)
+                    {
                         eprintln!("apphost: main Handler rejected activity/IME wakeup");
                         return None;
                     }
@@ -3813,12 +4318,19 @@ impl ActivityHostWaker {
             // All local refs (including the Handler) were popped before detach.
             unsafe {
                 let table = *(vm as *const *const *const c_void);
-                let detach: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(*table.add(5));
+                let detach: unsafe extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*table.add(5));
                 detach(vm as *mut c_void);
             }
         });
-        let mut waker = Self { stop, worker: Some(worker) };
-        if started.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+        let mut waker = Self {
+            stop,
+            worker: Some(worker),
+        };
+        if started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err()
+        {
             waker.stop.store(true, std::sync::atomic::Ordering::Release);
             return None;
         }
@@ -3829,7 +4341,9 @@ impl ActivityHostWaker {
 impl Drop for ActivityHostWaker {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -3865,8 +4379,11 @@ fn parse_activity_request(bytes: &[u8]) -> Option<ActivityRequestRecord> {
     let cls_start = pkg_start.checked_add(pkg_len)?;
     let parcel_start = cls_start.checked_add(cls_len)?;
     let end = parcel_start.checked_add(parcel_len)?;
-    if end != bytes.len() || op > 1 || (op == 0 && (intent_offset == 0 || intent_offset >= parcel_len))
-        || (op == 1 && (token == 0 || parcel_len != 0 || pkg_len != 0 || cls_len != 0)) {
+    if end != bytes.len()
+        || op > 1
+        || (op == 0 && (intent_offset == 0 || intent_offset >= parcel_len))
+        || (op == 1 && (token == 0 || parcel_len != 0 || pkg_len != 0 || cls_len != 0))
+    {
         return None;
     }
     Some(ActivityRequestRecord {
@@ -3900,19 +4417,20 @@ fn unmarshall_activity_intent(env: &JniEnv, bytes_in: &[u8], offset: usize) -> O
         &[
             JValue { l: bytes },
             JValue { i: offset as i32 },
-            JValue { i: (bytes_in.len() - offset) as i32 },
+            JValue {
+                i: (bytes_in.len() - offset) as i32,
+            },
         ],
     ) {
         return None;
     }
     let reset = env.method_id(parcel_class, "setDataPosition", "(I)V")?;
-    if !env.call_void(parcel, reset, &[JValue { i: 0 }]) { return None; }
+    if !env.call_void(parcel, reset, &[JValue { i: 0 }]) {
+        return None;
+    }
     let intent_class = env.find_class("android/content/Intent")?;
-    let creator_field = env.static_field_id(
-        intent_class,
-        "CREATOR",
-        "Landroid/os/Parcelable$Creator;",
-    )?;
+    let creator_field =
+        env.static_field_id(intent_class, "CREATOR", "Landroid/os/Parcelable$Creator;")?;
     let creator = env.static_object_field(intent_class, creator_field);
     if creator.is_null() {
         eprintln!("apphost: Intent.CREATOR is null");
@@ -3932,7 +4450,9 @@ fn unmarshall_activity_intent(env: &JniEnv, bytes_in: &[u8], offset: usize) -> O
 }
 
 fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool {
-    let Some(_frame) = env.local_frame(64) else { return false; };
+    let Some(_frame) = env.local_frame(64) else {
+        return false;
+    };
     let intent = match unmarshall_activity_intent(env, &request.parcel, request.intent_offset) {
         Some(intent) => intent,
         None => {
@@ -3981,6 +4501,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
         &request.class,
         entry.theme,
         intent,
+        false,
     ) else {
         // The transition failed after the previous activity was paused; put it
         // back in front rather than leaving the app with no resumed activity.
@@ -4002,7 +4523,9 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
 }
 
 fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
-    let Some(_frame) = env.local_frame(32) else { return false; };
+    let Some(_frame) = env.local_frame(32) else {
+        return false;
+    };
     let mut guard = HOSTED_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = guard.as_mut() else {
         return false;
@@ -4020,7 +4543,9 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
     }
     destroy_activity(env, thread, thread_class, record.record as JObject);
     drop(ActivityTokenRegistration {
-        id: record.token, env: *env, parcel: record.token_parcel as JObject,
+        id: record.token,
+        env: *env,
+        parcel: record.token_parcel as JObject,
     });
     env.delete_global_ref(record.record as JObject);
     if was_top {
@@ -4264,7 +4789,10 @@ impl ServiceHost {
                     println!("service: answering com.android.vending bind with the hosted billing binder");
                     self.connect_dispatchers(&request, binder);
                 }
-                _ => eprintln!("service: hosted billing binder unavailable for {}", request.class),
+                _ => eprintln!(
+                    "service: hosted billing binder unavailable for {}",
+                    request.class
+                ),
             }
             return;
         }
@@ -4301,7 +4829,10 @@ impl ServiceHost {
                 // `onCreate` it is not allowed to block on anything here, and the
                 // binder it returns is needed *now* to call `connected`. NewPipe's
                 // `onBind` only inspects the action and returns a field.
-                let binder = match self.env.call_object(service, on_bind, &[JValue { l: intent }]) {
+                let binder = match self
+                    .env
+                    .call_object(service, on_bind, &[JValue { l: intent }])
+                {
                     Some(b) => b,
                     None => {
                         eprintln!("service: {}.onBind threw", request.class);
@@ -4357,9 +4888,7 @@ impl ServiceHost {
         if parcel.is_null() {
             return None;
         }
-        let unmarshall = self
-            .env
-            .method_id(parcel_class, "unmarshall", "([BII)V")?;
+        let unmarshall = self.env.method_id(parcel_class, "unmarshall", "([BII)V")?;
         let bytes = self.env.new_byte_array(request.parcel.len() as i32)?;
         self.env.set_byte_array_region(bytes, 0, &request.parcel);
         let offset = intent_offset as i32;
@@ -4367,7 +4896,11 @@ impl ServiceHost {
         if !self.env.call_void(
             parcel,
             unmarshall,
-            &[JValue { l: bytes }, JValue { i: offset }, JValue { i: length }],
+            &[
+                JValue { l: bytes },
+                JValue { i: offset },
+                JValue { i: length },
+            ],
         ) {
             return None;
         }
@@ -4375,11 +4908,9 @@ impl ServiceHost {
             self.env.call_void(parcel, reset, &[JValue { i: 0 }]);
         }
         let intent_class = self.env.find_class("android/content/Intent")?;
-        let creator_field = self.env.static_field_id(
-            intent_class,
-            "CREATOR",
-            "Landroid/os/Parcelable$Creator;",
-        )?;
+        let creator_field =
+            self.env
+                .static_field_id(intent_class, "CREATOR", "Landroid/os/Parcelable$Creator;")?;
         let creator = self.env.static_object_field(intent_class, creator_field);
         if creator.is_null() {
             eprintln!("service: Intent.CREATOR is null");
@@ -4391,18 +4922,27 @@ impl ServiceHost {
             "createFromParcel",
             "(Landroid/os/Parcel;)Ljava/lang/Object;",
         )?;
-        let intent = self.env.call_object(creator, create, &[JValue { l: parcel }])?;
+        let intent = self
+            .env
+            .call_object(creator, create, &[JValue { l: parcel }])?;
         if intent.is_null() {
             return None;
         }
-        if let Some(to_string) = self.env.method_id(intent_class, "toString", "()Ljava/lang/String;") {
+        if let Some(to_string) =
+            self.env
+                .method_id(intent_class, "toString", "()Ljava/lang/String;")
+        {
             if let Some(text) = self
                 .env
                 .call_object(intent, to_string, &[])
                 .and_then(|s| self.env.get_string(s))
             {
                 let shown: String = text.chars().take(400).collect();
-                println!("service: {} intent = {}", request.class, shown.replace('\n', " "));
+                println!(
+                    "service: {} intent = {}",
+                    request.class,
+                    shown.replace('\n', " ")
+                );
             }
         }
         Some(intent)
@@ -4425,8 +4965,15 @@ impl ServiceHost {
         // A token only has to be a stable `IBinder`; `handleCreateService` uses it
         // as the key in `ActivityThread.mServices`.
         let token = new_instance(&self.env, "android/os/Binder").map(|(_, b)| b)?;
-        let (data_class, data) = new_instance(&self.env, "android/app/ActivityThread$CreateServiceData")?;
-        self.set_field(data_class, data, "info", "Landroid/content/pm/ServiceInfo;", info);
+        let (data_class, data) =
+            new_instance(&self.env, "android/app/ActivityThread$CreateServiceData")?;
+        self.set_field(
+            data_class,
+            data,
+            "info",
+            "Landroid/content/pm/ServiceInfo;",
+            info,
+        );
         self.set_field(
             data_class,
             data,
@@ -4435,7 +4982,13 @@ impl ServiceHost {
             self.compat,
         );
         self.set_field(data_class, data, "token", "Landroid/os/IBinder;", token);
-        self.set_field(data_class, data, "intent", "Landroid/content/Intent;", intent);
+        self.set_field(
+            data_class,
+            data,
+            "intent",
+            "Landroid/content/Intent;",
+            intent,
+        );
 
         println!("service: creating {}", request.class);
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -4449,8 +5002,7 @@ impl ServiceHost {
             if let Some(service) = self.service_for_token(token) {
                 if !service.is_null() {
                     println!("service: created {}", request.class);
-                    self.created
-                        .push((request.class.clone(), service, token));
+                    self.created.push((request.class.clone(), service, token));
                     return Some((service, token));
                 }
             }
@@ -4479,7 +5031,8 @@ impl ServiceHost {
     /// `ActivityThread$H.SERVICE_ARGS`: run `Service.onStartCommand` on the main
     /// thread with the intent the app asked for.
     fn post_service_args(&self, token: JObject, intent: JObject) -> bool {
-        let Some((data_class, data)) = new_instance(&self.env, "android/app/ActivityThread$ServiceArgsData")
+        let Some((data_class, data)) =
+            new_instance(&self.env, "android/app/ActivityThread$ServiceArgsData")
         else {
             eprintln!("service: ActivityThread$ServiceArgsData not found");
             return false;
@@ -4502,11 +5055,10 @@ impl ServiceHost {
             eprintln!("service: ActivityThread$H not found");
             return false;
         };
-        let Some(handler_field) = self.env.field_id(
-            self.thread_class,
-            "mH",
-            "Landroid/app/ActivityThread$H;",
-        ) else {
+        let Some(handler_field) =
+            self.env
+                .field_id(self.thread_class, "mH", "Landroid/app/ActivityThread$H;")
+        else {
             eprintln!("service: ActivityThread.mH not found");
             return false;
         };
@@ -4541,7 +5093,11 @@ impl ServiceHost {
         let Some(message) = self.env.call_static_object(
             message_class,
             obtain,
-            &[JValue { l: handler }, JValue { i: what }, JValue { l: data }],
+            &[
+                JValue { l: handler },
+                JValue { i: what },
+                JValue { l: data },
+            ],
         ) else {
             eprintln!("service: Message.obtain threw");
             return false;
@@ -4609,9 +5165,9 @@ impl ServiceHost {
         )?;
         let package = self.env.new_string(&request.package);
         let name = self.env.new_string(&request.class);
-        let out = self
-            .env
-            .call_object(intent, set, &[JValue { l: package }, JValue { l: name }])?;
+        let out =
+            self.env
+                .call_object(intent, set, &[JValue { l: package }, JValue { l: name }])?;
         if out.is_null() {
             return None;
         }
@@ -4624,16 +5180,25 @@ impl ServiceHost {
     /// hosted handle.
     fn service_manager_binder(&self, name: &str) -> Option<JObject> {
         let sm = self.env.find_class("android/os/ServiceManager")?;
-        let get = self
-            .env
-            .static_method_id(sm, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;")?;
-        self.env
-            .call_static_object(sm, get, &[JValue { l: self.env.new_string(name) }])
+        let get = self.env.static_method_id(
+            sm,
+            "getService",
+            "(Ljava/lang/String;)Landroid/os/IBinder;",
+        )?;
+        self.env.call_static_object(
+            sm,
+            get,
+            &[JValue {
+                l: self.env.new_string(name),
+            }],
+        )
     }
 
     fn component_name(&self, request: &ServiceRequest) -> Option<JObject> {
         let class = self.env.find_class("android/content/ComponentName")?;
-        let ctor = self.env.method_id(class, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")?;
+        let ctor =
+            self.env
+                .method_id(class, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V")?;
         let package = self.env.new_string(&request.package);
         let name = self.env.new_string(&request.class);
         self.env
@@ -4641,11 +5206,9 @@ impl ServiceHost {
     }
 
     fn service_for_token(&self, token: JObject) -> Option<JObject> {
-        let field = self.env.field_id(
-            self.thread_class,
-            "mServices",
-            "Landroid/util/ArrayMap;",
-        )?;
+        let field = self
+            .env
+            .field_id(self.thread_class, "mServices", "Landroid/util/ArrayMap;")?;
         let map = self.env.object_field(self.thread, field);
         if map.is_null() {
             return None;
@@ -4672,7 +5235,10 @@ impl ServiceHost {
         let Some(apk_class) = self.env.find_class("android/app/LoadedApk") else {
             return;
         };
-        let Some(field) = self.env.field_id(apk_class, "mServices", "Landroid/util/ArrayMap;") else {
+        let Some(field) = self
+            .env
+            .field_id(apk_class, "mServices", "Landroid/util/ArrayMap;")
+        else {
             eprintln!("service: LoadedApk.mServices not found");
             return;
         };
@@ -4686,11 +5252,15 @@ impl ServiceHost {
         };
         let (Some(size_m), Some(value_at)) = (
             self.env.method_id(map_class, "size", "()I"),
-            self.env.method_id(map_class, "valueAt", "(I)Ljava/lang/Object;"),
+            self.env
+                .method_id(map_class, "valueAt", "(I)Ljava/lang/Object;"),
         ) else {
             return;
         };
-        let Some(dispatcher_class) = self.env.find_class("android/app/LoadedApk$ServiceDispatcher") else {
+        let Some(dispatcher_class) = self
+            .env
+            .find_class("android/app/LoadedApk$ServiceDispatcher")
+        else {
             eprintln!("service: LoadedApk$ServiceDispatcher not found");
             return;
         };
@@ -4721,9 +5291,7 @@ impl ServiceHost {
             }
             let bindings = self.env.call_int(inner, size_m, &[]).unwrap_or(0);
             for j in 0..bindings {
-                let Some(dispatcher) = self
-                    .env
-                    .call_object(inner, value_at, &[JValue { i: j }])
+                let Some(dispatcher) = self.env.call_object(inner, value_at, &[JValue { i: j }])
                 else {
                     continue;
                 };
@@ -4736,7 +5304,9 @@ impl ServiceHost {
                     &[
                         JValue { l: component },
                         JValue { l: binder },
-                        JValue { l: std::ptr::null_mut() },
+                        JValue {
+                            l: std::ptr::null_mut(),
+                        },
                         JValue { z: 0 },
                     ],
                 ) {
@@ -4818,30 +5388,57 @@ fn spawn_service_host(env: &JniEnv) {
 /// existing ViewRoot without creating a new BLASTBufferQueue, so revisit the
 /// SurfaceView constraints only when the root geometry actually changes.
 fn refresh_surface_views_after_resize(env: &JniEnv, previous: &mut Option<Vec<(i32, i32)>>) {
-    let Some(wmg_class) = env.find_class("android/view/WindowManagerGlobal") else { return };
+    let Some(wmg_class) = env.find_class("android/view/WindowManagerGlobal") else {
+        return;
+    };
     let (Some(get_instance), Some(roots_field)) = (
-        env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+        env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        ),
         env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;"),
-    ) else { return };
-    let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else { return };
+    ) else {
+        return;
+    };
+    let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
+        return;
+    };
     let roots = env.object_field(wmg, roots_field);
-    if roots.is_null() { return; }
-    let Some(list_class) = env.find_class("java/util/ArrayList") else { return };
+    if roots.is_null() {
+        return;
+    }
+    let Some(list_class) = env.find_class("java/util/ArrayList") else {
+        return;
+    };
     let (Some(size_method), Some(get_method)) = (
         env.method_id(list_class, "size", "()I"),
         env.method_id(list_class, "get", "(I)Ljava/lang/Object;"),
-    ) else { return; };
-    let Some(root_class) = env.find_class("android/view/ViewRootImpl") else { return };
+    ) else {
+        return;
+    };
+    let Some(root_class) = env.find_class("android/view/ViewRootImpl") else {
+        return;
+    };
     let (Some(width_field), Some(height_field)) = (
         env.field_id(root_class, "mWidth", "I"),
         env.field_id(root_class, "mHeight", "I"),
-    ) else { return; };
+    ) else {
+        return;
+    };
     let count = env.call_int(roots, size_method, &[]).unwrap_or(0).max(0);
     let mut sizes = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let Some(root) = env.call_object(roots, get_method, &[JValue { i: index }]) else { continue };
-        if root.is_null() { continue; }
-        sizes.push((env.int_field(root, width_field), env.int_field(root, height_field)));
+        let Some(root) = env.call_object(roots, get_method, &[JValue { i: index }]) else {
+            continue;
+        };
+        if root.is_null() {
+            continue;
+        }
+        sizes.push((
+            env.int_field(root, width_field),
+            env.int_field(root, height_field),
+        ));
     }
     let changed = previous.as_ref().is_some_and(|old| old != &sizes);
     *previous = Some(sizes);
@@ -4878,7 +5475,8 @@ fn spawn_input_pump(env: &JniEnv) {
             )
         };
         type Wait = unsafe extern "C" fn(u32);
-        let wait: Option<Wait> = (!wait_sym.is_null()).then(|| unsafe { std::mem::transmute(wait_sym) });
+        let wait: Option<Wait> =
+            (!wait_sym.is_null()).then(|| unsafe { std::mem::transmute(wait_sym) });
         let Some(env) = attach_current_thread(vm) else {
             eprintln!("apphost: input pump: cannot attach the thread");
             return;
@@ -4898,7 +5496,11 @@ fn spawn_input_pump(env: &JniEnv) {
             return;
         };
         let (Some(get_instance), Some(roots_field)) = (
-            env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+            env.static_method_id(
+                wmg_class,
+                "getInstance",
+                "()Landroid/view/WindowManagerGlobal;",
+            ),
             env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;"),
         ) else {
             return;
@@ -4912,19 +5514,20 @@ fn spawn_input_pump(env: &JniEnv) {
         ) else {
             return;
         };
-        let Some(obtain) = env.static_method_id(
-            motion_class,
-            "obtain",
-            "(JJIFFI)Landroid/view/MotionEvent;",
-        ) else {
+        let Some(obtain) =
+            env.static_method_id(motion_class, "obtain", "(JJIFFI)Landroid/view/MotionEvent;")
+        else {
             eprintln!("apphost: input pump: MotionEvent.obtain not found");
             return;
         };
         let Some(uptime) = env.static_method_id(clock_class, "uptimeMillis", "()J") else {
             return;
         };
-        let Some(dispatch) = env.method_id(root_class, "dispatchInputEvent", "(Landroid/view/InputEvent;)V")
-        else {
+        let Some(dispatch) = env.method_id(
+            root_class,
+            "dispatchInputEvent",
+            "(Landroid/view/InputEvent;)V",
+        ) else {
             eprintln!("apphost: input pump: dispatchInputEvent not found");
             return;
         };
@@ -4938,7 +5541,9 @@ fn spawn_input_pump(env: &JniEnv) {
         let Some(key_ctor) = env.method_id(key_class, "<init>", "(JJIIIIIIII)V") else {
             return;
         };
-        let Some(view_class) = env.find_class("android/view/View") else { return; };
+        let Some(view_class) = env.find_class("android/view/View") else {
+            return;
+        };
         let (m_view, find_focus, text_editor) = (
             env.field_id(root_class, "mView", "Landroid/view/View;"),
             env.method_id(view_class, "findFocus", "()Landroid/view/View;"),
@@ -4970,19 +5575,38 @@ fn spawn_input_pump(env: &JniEnv) {
         };
         let ime_visible = std::cell::Cell::new(false);
         let mut inset_root = 0usize;
+        let identity_system = env.find_class("java/lang/System");
+        let identity_hash = identity_system.and_then(|class| {
+            env.static_method_id(class, "identityHashCode", "(Ljava/lang/Object;)I")
+        });
+        // Returning from a popup selects the same application ViewRoot again.
+        // Do not dispatch an unchanged status-bar inset a second time: that
+        // restarts HWUI/root layout and visibly moves the UI by one status bar.
+        // Keep a bounded history so short-lived popup roots cannot grow it.
+        let mut applied_inset_roots = std::collections::VecDeque::<(u32, i32)>::new();
         let mut clipboard_smoke_root = 0usize;
         let mut network_smoke_root = 0usize;
         let mut update_ime_focus = || {
             let Some(set_ime) = set_ime else { return };
             let (Some(m_view), Some(find_focus), Some(text_editor)) =
                 (m_view, find_focus, text_editor)
-            else { return };
-            let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else { return };
+            else {
+                return;
+            };
+            let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
+                return;
+            };
             let roots = env.object_field(wmg, roots_field);
-            if roots.is_null() { return; }
-            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else { return };
+            if roots.is_null() {
+                return;
+            }
+            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
+                return;
+            };
             let view = env.object_field(root, m_view);
-            if view.is_null() { return; }
+            if view.is_null() {
+                return;
+            }
             if std::env::var_os("PENGUDROID_TEST_CLIPBOARD").is_some()
                 && clipboard_smoke_root != root as usize
             {
@@ -4995,22 +5619,55 @@ fn spawn_input_pump(env: &JniEnv) {
                 network_smoke_root = root as usize;
                 NETWORK_SMOKE_PENDING.store(true, std::sync::atomic::Ordering::Release);
             }
-            let same_inset_root = inset_root != 0
-                && env.is_same_object(inset_root as JObject, root);
+            let same_inset_root =
+                inset_root != 0 && env.is_same_object(inset_root as JObject, root);
             if !same_inset_root {
                 if inset_root != 0 {
                     env.delete_global_ref(inset_root as JObject);
                 }
-                let Some(global) = env.new_global_ref(root) else { return };
+                let Some(global) = env.new_global_ref(root) else {
+                    return;
+                };
                 inset_root = global as usize;
-                STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                let root_id = identity_system
+                    .zip(identity_hash)
+                    .and_then(|(class, method)| {
+                        env.call_static_int(class, method, &[JValue { l: root }])
+                    })
+                    .unwrap_or(0) as u32;
+                let height = current_statusbar_height();
+                if applied_inset_roots
+                    .iter()
+                    .find(|(id, _)| *id == root_id)
+                    .is_none_or(|(_, applied)| *applied != height)
+                {
+                    STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(entry) = applied_inset_roots
+                        .iter_mut()
+                        .find(|(id, _)| *id == root_id)
+                    {
+                        entry.1 = height;
+                    } else {
+                        applied_inset_roots.push_back((root_id, height));
+                        if applied_inset_roots.len() > 16 {
+                            applied_inset_roots.pop_front();
+                        }
+                    }
+                } else {
+                    println!(
+                        "apphost: safe-area root={root_id} top={height}px unchanged; skipping duplicate dispatch"
+                    );
+                }
             }
             let focused = env.call_object(view, find_focus, &[]);
             let accepts = focused.is_some_and(|focused| {
                 !focused.is_null()
                     && env.call_boolean(focused, text_editor, &[]).unwrap_or(false)
+                    && soft_input_allowed(&env, view_class, focused).unwrap_or(false)
             });
-            if accepts == ime_visible.get() { return; }
+            if accepts == ime_visible.get() {
+                return;
+            }
             if unsafe { set_ime(i32::from(accepts)) } == 1 {
                 ime_visible.set(accepts);
                 IME_PANEL_VISIBLE.store(accepts, std::sync::atomic::Ordering::Release);
@@ -5032,7 +5689,8 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut keyboard = crate::keyboard::Keyboard::default();
         // Bound keys pressed while a text field had focus: their releases
         // must reach the field too, not the keymap.
-        let mut typed_past_keymap: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut typed_past_keymap: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
         let down_time = 0i64;
         let mut pressed = false;
         let mut last = (0.0f32, 0.0f32);
@@ -5051,7 +5709,9 @@ fn spawn_input_pump(env: &JniEnv) {
             if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                 println!("input: synthetic action={action} at {x:.0},{y:.0} -> {count} root(s)");
             }
-            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else { return; };
+            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
+                return;
+            };
             let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
             let event = if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE) {
                 multi_touch.as_ref().and_then(|multi| {
@@ -5146,7 +5806,10 @@ fn spawn_input_pump(env: &JniEnv) {
         // as compositor keys. With no window there is no other way to type.
         if let Ok(spec) = std::env::var("PENGUDROID_SYNTH_KEYS") {
             let inject = unsafe {
-                libc::dlsym(libc::RTLD_DEFAULT, b"pengudroid_input_inject_key\0".as_ptr() as *const libc::c_char)
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"pengudroid_input_inject_key\0".as_ptr() as *const libc::c_char,
+                )
             };
             if !inject.is_null() {
                 let inject: extern "C" fn(u32, i32) = unsafe { std::mem::transmute(inject) };
@@ -5158,11 +5821,14 @@ fn spawn_input_pump(env: &JniEnv) {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
                     for item in codes {
-                        if let Some(ms) = item.strip_prefix('+').and_then(|m| m.parse::<u64>().ok()) {
+                        if let Some(ms) = item.strip_prefix('+').and_then(|m| m.parse::<u64>().ok())
+                        {
                             std::thread::sleep(std::time::Duration::from_millis(ms));
                             continue;
                         }
-                        let Ok(code) = item.parse::<u32>() else { continue };
+                        let Ok(code) = item.parse::<u32>() else {
+                            continue;
+                        };
                         inject(code, 1);
                         std::thread::sleep(std::time::Duration::from_millis(40));
                         inject(code, 0);
@@ -5184,7 +5850,9 @@ fn spawn_input_pump(env: &JniEnv) {
                     Some((c, d)) => (c, d.trim().parse::<u64>().unwrap_or(8000)),
                     None => (item, 8000),
                 };
-                let mut parts = coords.split(',').filter_map(|p| p.trim().parse::<f32>().ok());
+                let mut parts = coords
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f32>().ok());
                 if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
                     taps.push((x, y, delay));
                 }
@@ -5228,9 +5896,7 @@ fn spawn_input_pump(env: &JniEnv) {
             // 0 wide, never gets `mHaveFrame`, and the video layer is never
             // created. Only the dump is gated, by `PENGUDROID_PROBE_VIEWS`.
             let verbose_views = std::env::var_os("PENGUDROID_PROBE_VIEWS").is_some();
-            if true
-                || std::env::var_os("PENGUDROID_FORCE_SURFACE").is_some()
-            {
+            if true || std::env::var_os("PENGUDROID_FORCE_SURFACE").is_some() {
                 // A playing stream can die within a few seconds, so the wait is
                 // adjustable: 12 s is right for a static screen, 2–3 s is what a
                 // live player leaves you.
@@ -5260,7 +5926,9 @@ fn spawn_input_pump(env: &JniEnv) {
         // Touch is never synthesized from keys anymore; touch is routed natively
         // through the Linux kernel input subsystem for all applications.
         let keymap = APP_PACKAGE.get().and_then(|package| {
-            if std::env::var_os("PENGUDROID_KEYMAPPER").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            if std::env::var_os("PENGUDROID_KEYMAPPER").as_deref()
+                == Some(std::ffi::OsStr::new("0"))
+            {
                 println!("input: Xbox 360 keymapper disabled for {package}");
                 return None;
             }
@@ -5292,7 +5960,9 @@ fn spawn_input_pump(env: &JniEnv) {
                 );
                 return Some(map);
             }
-            if std::env::var_os("PENGUDROID_KEYMAPPER").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            if std::env::var_os("PENGUDROID_KEYMAPPER").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
                 let map = pengudroid_input::presets::default_xbox_pc_preset();
                 println!(
                     "input: default PC Xbox 360 keymap active for {package} ({} binding(s))",
@@ -5306,8 +5976,29 @@ fn spawn_input_pump(env: &JniEnv) {
         let touch_state = std::cell::RefCell::new(crate::keymap_gesture::TouchState::default());
         let gesture_down = std::cell::Cell::new(0i64);
         let outside_focus_armed = std::cell::Cell::new(false);
+        let webview_stub_touch_active = std::cell::Cell::new(false);
         let deliver_touch_event = |event: crate::keymap_gesture::TouchEvent| {
             use crate::keymap_gesture::TouchEvent;
+            if webview_stub_touch_active.get() {
+                if matches!(event, TouchEvent::Up { .. }) {
+                    webview_stub_touch_active.set(false);
+                }
+                return;
+            }
+            if let TouchEvent::Down { x, y, .. } = event {
+                let (width, height) = (surface_w() as f32, surface_h() as f32);
+                let digital_id_hit = webview_stub_enabled()
+                    && !ime_visible.get()
+                    && !IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+                    && x < width / 4.0
+                    && y > height - 220.0;
+                if digital_id_hit {
+                    webview_stub_touch_active.set(true);
+                    WEBVIEW_STUB_TOAST_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                    println!("webview: Digital ID tap handled by the safe WebView stub");
+                    return;
+                }
+            }
             match event {
                 TouchEvent::Down { x, y, .. } => {
                     let hit = text_focus_hit(&env, x, y);
@@ -5318,14 +6009,20 @@ fn spawn_input_pump(env: &JniEnv) {
                         Some(false) => {
                             // A focused editor does not generate a new focus
                             // transition when the user taps it again. Explicitly
-                            // request show: Maliit also handles its own
-                            // imInitiatedHide/activationLost state in this call.
+                            // request show only when the View allows soft input:
+                            // PSB's PIN editor has its own numeric keypad and
+                            // sets showSoftInputOnFocus=false.
+                            let show = focused_soft_input_allowed(&env).unwrap_or(false);
                             if let Some(set_ime) = set_ime {
-                                if unsafe { set_ime(1) } == 1 {
-                                    ime_visible.set(true);
-                                    IME_PANEL_VISIBLE.store(true, std::sync::atomic::Ordering::Release);
-                                    IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
-                                    println!("apphost: requested IME show for focused editor tap");
+                                if unsafe { set_ime(i32::from(show)) } == 1 {
+                                    ime_visible.set(show);
+                                    IME_PANEL_VISIBLE
+                                        .store(show, std::sync::atomic::Ordering::Release);
+                                    IME_INSET_PENDING
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    println!(
+                                        "apphost: focused editor tap soft-input show={show}"
+                                    );
                                 }
                             }
                             outside_focus_armed.set(false);
@@ -5343,7 +6040,8 @@ fn spawn_input_pump(env: &JniEnv) {
                                 if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                                     println!("input: queued editor requestFocus after hit-test");
                                 }
-                                let mut pending = EDITOR_FOCUS_REQUEST.lock()
+                                let mut pending = EDITOR_FOCUS_REQUEST
+                                    .lock()
                                     .unwrap_or_else(|e| e.into_inner());
                                 if let Some(old) = pending.replace(editor as usize) {
                                     env.delete_global_ref(old as JObject);
@@ -5358,7 +6056,10 @@ fn spawn_input_pump(env: &JniEnv) {
                 _ => {}
             }
             if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
-                println!("input: ts={} touch {event:?} dispatch begin", monotonic_ms());
+                println!(
+                    "input: ts={} touch {event:?} dispatch begin",
+                    monotonic_ms()
+                );
             }
             let Some(multi) = &multi_touch else {
                 match event {
@@ -5402,11 +6103,18 @@ fn spawn_input_pump(env: &JniEnv) {
                 if !env.call_void(root, dispatch, &[JValue { l: event }])
                     && std::env::var_os("PENGUDROID_TRACE_INPUT").is_some()
                 {
-                    eprintln!("input: dispatchInputEvent threw for kernel action={:#x}", frame.action);
+                    eprintln!(
+                        "input: dispatchInputEvent threw for kernel action={:#x}",
+                        frame.action
+                    );
                 }
             }
             if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
-                println!("input: ts={} touch action={} dispatch end", monotonic_ms(), frame.action);
+                println!(
+                    "input: ts={} touch action={} dispatch end",
+                    monotonic_ms(),
+                    frame.action
+                );
             }
         };
 
@@ -5424,18 +6132,27 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut kernel_touch_readers: Vec<(pengudroid_input::KernelTouchReader, bool)> = Vec::new();
         let mut exclude_touch_nodes = Vec::new();
         let mut vtouch_kernel_loopback = false;
-        if let Some(node) = virtual_touch.as_ref().and_then(|vt| vt.node().map(|p| p.to_path_buf())) {
+        if let Some(node) = virtual_touch
+            .as_ref()
+            .and_then(|vt| vt.node().map(|p| p.to_path_buf()))
+        {
             exclude_touch_nodes.push(node.clone());
             if let Ok(reader) = pengudroid_input::KernelTouchReader::open(&node) {
                 kernel_touch_readers.push((reader, true));
                 vtouch_kernel_loopback = true;
-                println!("input: native kernel uinput touch active ({})", node.display());
+                println!(
+                    "input: native kernel uinput touch active ({})",
+                    node.display()
+                );
             }
         }
         if std::env::var_os("PENGUDROID_DISABLE_KERNEL_TOUCH").is_none() {
             for path in pengudroid_input::uinput::touchscreens(&exclude_touch_nodes) {
                 if let Ok(reader) = pengudroid_input::KernelTouchReader::open(&path) {
-                    println!("input: hardware kernel touchscreen active ({})", path.display());
+                    println!(
+                        "input: hardware kernel touchscreen active ({})",
+                        path.display()
+                    );
                     kernel_touch_readers.push((reader, false));
                 }
             }
@@ -5446,7 +6163,9 @@ fn spawn_input_pump(env: &JniEnv) {
         // creates two pointers with different coordinates and makes gestures
         // stutter. Prefer the lossless multitouch kernel stream whenever a real
         // hardware reader exists; elsewhere Wayland remains the fallback.
-        let kernel_touch_primary = kernel_touch_readers.iter().any(|(_, is_virtual)| !*is_virtual);
+        let kernel_touch_primary = kernel_touch_readers
+            .iter()
+            .any(|(_, is_virtual)| !*is_virtual);
         if kernel_touch_primary {
             println!("input: hardware kernel touch is primary; compositor touch deduplicated");
         }
@@ -5454,8 +6173,11 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut kernel_pointer_ids = crate::keymap_gesture::KernelPointerIds::default();
         let mut drain_kernel_touches = || {
             let (sw, sh) = (surface_w().max(1) as f32, surface_h().max(1) as f32);
-            for (reader_index, (reader, _is_virtual)) in kernel_touch_readers.iter_mut().enumerate() {
-                let Ok(events) = reader.drain_coalesced() else { continue };
+            for (reader_index, (reader, _is_virtual)) in kernel_touch_readers.iter_mut().enumerate()
+            {
+                let Ok(events) = reader.drain_coalesced() else {
+                    continue;
+                };
                 for kev in events {
                     let id = match kev.phase {
                         pengudroid_input::KernelTouchPhase::Down => {
@@ -5471,12 +6193,13 @@ fn spawn_input_pump(env: &JniEnv) {
                     // Suppress only gestures which START there; application
                     // gestures beginning above the keyboard keep their move/up
                     // sequence, and an outside tap above the panel can hide IME.
-                    let ime_top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX").ok()
+                    let ime_top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX")
+                        .ok()
                         .and_then(|value| value.trim().parse::<i32>().ok())
                         .unwrap_or_else(|| (surface_h() * 5) / 8);
                     if IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
-                        && std::env::var_os("PENGUDROID_IME_TOUCH_FILTER")
-                            .as_deref() != Some(std::ffi::OsStr::new("0"))
+                        && std::env::var_os("PENGUDROID_IME_TOUCH_FILTER").as_deref()
+                            != Some(std::ffi::OsStr::new("0"))
                         && matches!(kev.phase, pengudroid_input::KernelTouchPhase::Down)
                         && y >= ime_top as f32
                     {
@@ -5508,8 +6231,14 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut virtual_gamepad =
             pengudroid_input::VirtualGamepad::create("Microsoft X-Box 360 pad").ok();
         let mut exclude_pad_nodes = Vec::new();
-        if let Some(node) = virtual_gamepad.as_ref().and_then(|vp| vp.node().map(|p| p.to_path_buf())) {
-            println!("input: native kernel uinput Xbox 360 gamepad ({})", node.display());
+        if let Some(node) = virtual_gamepad
+            .as_ref()
+            .and_then(|vp| vp.node().map(|p| p.to_path_buf()))
+        {
+            println!(
+                "input: native kernel uinput Xbox 360 gamepad ({})",
+                node.display()
+            );
             exclude_pad_nodes.push(node);
         }
         let mut physical_gamepads: Vec<pengudroid_input::GamepadEventReader> =
@@ -5541,119 +6270,153 @@ fn spawn_input_pump(env: &JniEnv) {
             std::collections::HashMap::new();
         let mut sdl_joystick_registered = false;
 
-        let dispatch_android_key = |kb: &mut crate::keyboard::Keyboard, linux_code: u16, is_down: bool| {
-            let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
-            let Some(key) = kb.event(linux_code as u32, is_down, now) else {
-                return;
-            };
-            let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
-                return;
-            };
-            let roots = env.object_field(wmg, roots_field);
-            if roots.is_null() {
-                return;
-            }
-            println!("input: key code={} pressed={} android={} meta={:#x}",
-                linux_code, is_down, key.code, key.meta);
-            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
-                return;
-            };
-            if let Some(event) = env.new_object(key_class, key_ctor, &[
-                JValue { j: key.down_time }, JValue { j: now },
-                JValue { i: key.action }, JValue { i: key.code },
-                JValue { i: key.repeat }, JValue { i: key.meta },
-                JValue { i: -1 },
-                JValue { i: linux_code as i32 }, JValue { i: 0 },
-                JValue { i: SOURCE_KEYBOARD },
-            ]) {
-                if !event.is_null() {
-                    env.call_void(root, dispatch, &[JValue { l: event }]);
-                }
-            }
-            if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
-                trace_key_target(&env, root, root_class);
-            }
-        };
-
-        let mut emit_gamepad_output = |out: crate::keymap_gesture::GamepadOutput,
-                                       kb: &mut crate::keyboard::Keyboard,
-                                       virtual_gamepad: &mut Option<pengudroid_input::VirtualGamepad>,
-                                       pad_down_times: &mut std::collections::HashMap<i32, i64>,
-                                       sdl_joystick_registered: &mut bool| {
-            let has_work = !out.pad_buttons.is_empty() || out.axes_changed || !out.key_events.is_empty();
-            if !has_work {
-                return;
-            }
-            if !*sdl_joystick_registered {
-                *sdl_joystick_registered = true;
-                gamepad_jni.ensure_sdl_joystick(&env);
-            }
-            if let Some(vpad) = virtual_gamepad.as_mut() {
-                let btns: Vec<(u16, bool)> =
-                    out.pad_buttons.iter().map(|&(b, d)| (b.linux_code(), d)).collect();
-                let _ = vpad.emit_state(
-                    &btns,
-                    out.axes.lx,
-                    out.axes.ly,
-                    out.axes.rx,
-                    out.axes.ry,
-                    out.axes.lt,
-                    out.axes.rt,
-                    out.axes.hat_x,
-                    out.axes.hat_y,
-                );
-            }
-            for (target_code, is_down) in out.key_events {
-                dispatch_android_key(kb, target_code, is_down);
-            }
-            let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
-            if let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) {
+        let dispatch_android_key =
+            |kb: &mut crate::keyboard::Keyboard, linux_code: u16, is_down: bool| {
+                let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
+                let Some(key) = kb.event(linux_code as u32, is_down, now) else {
+                    return;
+                };
+                let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
+                    return;
+                };
                 let roots = env.object_field(wmg, roots_field);
-                if !roots.is_null() {
-                    if let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) {
-                        for &(btn, is_down) in &out.pad_buttons {
-                            let acode = btn.android_keycode();
-                            let down_t = if is_down {
-                                *pad_down_times.entry(acode).or_insert(now)
-                            } else {
-                                pad_down_times.remove(&acode).unwrap_or(now)
-                            };
-                            let action = if is_down { ACTION_DOWN } else { ACTION_UP };
-                            if let Some(event) = env.new_object(key_class, key_ctor, &[
-                                JValue { j: down_t }, JValue { j: now },
-                                JValue { i: action }, JValue { i: acode },
-                                JValue { i: 0 }, JValue { i: 0 },
-                                JValue { i: GAMEPAD_DEVICE_ID },
-                                JValue { i: btn.linux_code() as i32 },
-                                JValue { i: 0 },
-                                JValue { i: SOURCE_GAMEPAD },
-                            ]) {
-                                if !event.is_null() {
-                                    env.call_void(root, dispatch, &[JValue { l: event }]);
-                                }
-                            }
-                            gamepad_jni.notify_sdl_button(&env, GAMEPAD_DEVICE_ID, acode, is_down);
-                        }
-                        if out.axes_changed {
-                            if let Some(multi) = &multi_touch {
-                                if let Some(motion) = gamepad_jni.obtain_axes_event(
-                                    &env,
-                                    motion_class,
-                                    multi,
-                                    &out.axes,
-                                    GAMEPAD_DEVICE_ID,
-                                    SOURCE_JOYSTICK,
-                                    now,
+                if roots.is_null() {
+                    return;
+                }
+                println!(
+                    "input: key code={} pressed={} android={} meta={:#x}",
+                    linux_code, is_down, key.code, key.meta
+                );
+                let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
+                    return;
+                };
+                if let Some(event) = env.new_object(
+                    key_class,
+                    key_ctor,
+                    &[
+                        JValue { j: key.down_time },
+                        JValue { j: now },
+                        JValue { i: key.action },
+                        JValue { i: key.code },
+                        JValue { i: key.repeat },
+                        JValue { i: key.meta },
+                        JValue { i: -1 },
+                        JValue {
+                            i: linux_code as i32,
+                        },
+                        JValue { i: 0 },
+                        JValue { i: SOURCE_KEYBOARD },
+                    ],
+                ) {
+                    if !event.is_null() {
+                        env.call_void(root, dispatch, &[JValue { l: event }]);
+                    }
+                }
+                if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
+                    trace_key_target(&env, root, root_class);
+                }
+            };
+
+        let mut emit_gamepad_output =
+            |out: crate::keymap_gesture::GamepadOutput,
+             kb: &mut crate::keyboard::Keyboard,
+             virtual_gamepad: &mut Option<pengudroid_input::VirtualGamepad>,
+             pad_down_times: &mut std::collections::HashMap<i32, i64>,
+             sdl_joystick_registered: &mut bool| {
+                let has_work =
+                    !out.pad_buttons.is_empty() || out.axes_changed || !out.key_events.is_empty();
+                if !has_work {
+                    return;
+                }
+                if !*sdl_joystick_registered {
+                    *sdl_joystick_registered = true;
+                    gamepad_jni.ensure_sdl_joystick(&env);
+                }
+                if let Some(vpad) = virtual_gamepad.as_mut() {
+                    let btns: Vec<(u16, bool)> = out
+                        .pad_buttons
+                        .iter()
+                        .map(|&(b, d)| (b.linux_code(), d))
+                        .collect();
+                    let _ = vpad.emit_state(
+                        &btns,
+                        out.axes.lx,
+                        out.axes.ly,
+                        out.axes.rx,
+                        out.axes.ry,
+                        out.axes.lt,
+                        out.axes.rt,
+                        out.axes.hat_x,
+                        out.axes.hat_y,
+                    );
+                }
+                for (target_code, is_down) in out.key_events {
+                    dispatch_android_key(kb, target_code, is_down);
+                }
+                let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
+                if let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) {
+                    let roots = env.object_field(wmg, roots_field);
+                    if !roots.is_null() {
+                        if let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) {
+                            for &(btn, is_down) in &out.pad_buttons {
+                                let acode = btn.android_keycode();
+                                let down_t = if is_down {
+                                    *pad_down_times.entry(acode).or_insert(now)
+                                } else {
+                                    pad_down_times.remove(&acode).unwrap_or(now)
+                                };
+                                let action = if is_down { ACTION_DOWN } else { ACTION_UP };
+                                if let Some(event) = env.new_object(
+                                    key_class,
+                                    key_ctor,
+                                    &[
+                                        JValue { j: down_t },
+                                        JValue { j: now },
+                                        JValue { i: action },
+                                        JValue { i: acode },
+                                        JValue { i: 0 },
+                                        JValue { i: 0 },
+                                        JValue {
+                                            i: GAMEPAD_DEVICE_ID,
+                                        },
+                                        JValue {
+                                            i: btn.linux_code() as i32,
+                                        },
+                                        JValue { i: 0 },
+                                        JValue { i: SOURCE_GAMEPAD },
+                                    ],
                                 ) {
-                                    env.call_void(root, dispatch, &[JValue { l: motion }]);
+                                    if !event.is_null() {
+                                        env.call_void(root, dispatch, &[JValue { l: event }]);
+                                    }
                                 }
+                                gamepad_jni.notify_sdl_button(
+                                    &env,
+                                    GAMEPAD_DEVICE_ID,
+                                    acode,
+                                    is_down,
+                                );
                             }
-                            gamepad_jni.notify_sdl_axes(&env, GAMEPAD_DEVICE_ID, &out.axes);
+                            if out.axes_changed {
+                                if let Some(multi) = &multi_touch {
+                                    if let Some(motion) = gamepad_jni.obtain_axes_event(
+                                        &env,
+                                        motion_class,
+                                        multi,
+                                        &out.axes,
+                                        GAMEPAD_DEVICE_ID,
+                                        SOURCE_JOYSTICK,
+                                        now,
+                                    ) {
+                                        env.call_void(root, dispatch, &[JValue { l: motion }]);
+                                    }
+                                }
+                                gamepad_jni.notify_sdl_axes(&env, GAMEPAD_DEVICE_ID, &out.axes);
+                            }
                         }
                     }
                 }
-            }
-        };
+            };
 
         let mut last_trace = std::time::Instant::now();
         // `PENGUDROID_TRACE_ROOTS=<ms>`: a timeline of the window roots. The
@@ -5770,7 +6533,9 @@ fn spawn_input_pump(env: &JniEnv) {
                     let mut bytes = vec![0u8; length];
                     let Some(read_text) = read_text else { continue };
                     let read = unsafe { read_text(bytes.as_mut_ptr(), length as u32) };
-                    if read < 0 || read as usize != length { continue; }
+                    if read < 0 || read as usize != length {
+                        continue;
+                    }
                     text = String::from_utf8_lossy(&bytes).into_owned();
                 }
                 let mode = if tag == 10 {
@@ -5782,7 +6547,10 @@ fn spawn_input_pump(env: &JniEnv) {
                 } else {
                     0
                 };
-                IME_TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((text, mode));
+                IME_TEXT_EVENTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((text, mode));
                 continue;
             }
             // Mouse wheel: Wayland's axis value is positive when scrolling down,
@@ -5794,20 +6562,28 @@ fn spawn_input_pump(env: &JniEnv) {
             }
             // Keyboard: `a` is the Linux keycode, `b` is 1 for press.
             if tag == 6 {
-                let typing = keymap.as_ref().is_some_and(|m| m.action_for(a as u16).is_some()) && {
-                    if b != 0.0 {
-                        let roots = env.call_static_object(wmg_class, get_instance, &[])
-                            .map(|wmg| env.object_field(wmg, roots_field))
-                            .filter(|r| !r.is_null());
-                        let editing = roots
-                            .and_then(|roots| keyboard_root(&env, roots, root_class, size_m, get_m))
-                            .is_some_and(|root| focused_text_editor(&env, root, root_class));
-                        if editing { typed_past_keymap.insert(a as u32); }
-                        editing
-                    } else {
-                        typed_past_keymap.remove(&(a as u32))
-                    }
-                };
+                let typing = keymap
+                    .as_ref()
+                    .is_some_and(|m| m.action_for(a as u16).is_some())
+                    && {
+                        if b != 0.0 {
+                            let roots = env
+                                .call_static_object(wmg_class, get_instance, &[])
+                                .map(|wmg| env.object_field(wmg, roots_field))
+                                .filter(|r| !r.is_null());
+                            let editing = roots
+                                .and_then(|roots| {
+                                    keyboard_root(&env, roots, root_class, size_m, get_m)
+                                })
+                                .is_some_and(|root| focused_text_editor(&env, root, root_class));
+                            if editing {
+                                typed_past_keymap.insert(a as u32);
+                            }
+                            editing
+                        } else {
+                            typed_past_keymap.remove(&(a as u32))
+                        }
+                    };
                 if let Some(map) = keymap.as_ref().filter(|_| !typing) {
                     if let Some(action) = map.action_for(a as u16) {
                         let out = gamepad_state.handle_key(action, a as u16, b != 0.0);
@@ -5835,11 +6611,13 @@ fn spawn_input_pump(env: &JniEnv) {
                                         let _ = vt.touch_up(0);
                                     }
                                     if !vtouch_kernel_loopback {
-                                        deliver_touch_event(crate::keymap_gesture::TouchEvent::Up {
-                                            id: crate::keymap_gesture::MOUSE_POINTER,
-                                            x: last.0,
-                                            y: last.1,
-                                        });
+                                        deliver_touch_event(
+                                            crate::keymap_gesture::TouchEvent::Up {
+                                                id: crate::keymap_gesture::MOUSE_POINTER,
+                                                x: last.0,
+                                                y: last.1,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -5871,9 +6649,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 continue;
             }
             // Mapped mouse buttons -> Xbox 360 gamepad button / key.
-            if tag == 4
-                && (a as u32 != 0x110 || pointer_locked || gamepad_state.is_down(0x110))
-            {
+            if tag == 4 && (a as u32 != 0x110 || pointer_locked || gamepad_state.is_down(0x110)) {
                 if let Some(action) = keymap.as_ref().and_then(|m| m.action_for(a as u16)) {
                     let out = gamepad_state.handle_key(action, a as u16, b != 0.0);
                     emit_gamepad_output(
@@ -6053,7 +6829,9 @@ impl MultiTouchJni {
                 JValue { f: 1.0 }, // yPrecision
                 JValue { i: 0 },   // deviceId
                 JValue { i: 0 },   // edgeFlags
-                JValue { i: SOURCE_TOUCHSCREEN },
+                JValue {
+                    i: SOURCE_TOUCHSCREEN,
+                },
                 JValue { i: 0 }, // flags
             ],
         )?;
@@ -6067,7 +6845,10 @@ impl MultiTouchJni {
                 let text = env.call_object(event, to_string, &[])?;
                 env.get_string(text)
             })();
-            println!("input: MotionEvent {}", description.unwrap_or_else(|| "<unavailable>".into()));
+            println!(
+                "input: MotionEvent {}",
+                description.unwrap_or_else(|| "<unavailable>".into())
+            );
         }
         (!event.is_null()).then_some(event)
     }
@@ -6265,16 +7046,16 @@ impl GamepadJni {
         now: i64,
     ) -> Option<JObject> {
         let pairs = [
-            (0, axes.lx),   // AXIS_X
-            (1, axes.ly),   // AXIS_Y
-            (11, axes.rx),  // AXIS_Z (Xbox right stick X)
-            (14, axes.ry),  // AXIS_RZ (Xbox right stick Y)
+            (0, axes.lx),  // AXIS_X
+            (1, axes.ly),  // AXIS_Y
+            (11, axes.rx), // AXIS_Z (Xbox right stick X)
+            (14, axes.ry), // AXIS_RZ (Xbox right stick Y)
             (15, axes.hat_x),
             (16, axes.hat_y),
-            (17, axes.lt),  // AXIS_LTRIGGER
-            (18, axes.rt),  // AXIS_RTRIGGER
-            (22, axes.rt),  // AXIS_GAS
-            (23, axes.lt),  // AXIS_BRAKE
+            (17, axes.lt), // AXIS_LTRIGGER
+            (18, axes.rt), // AXIS_RTRIGGER
+            (22, axes.rt), // AXIS_GAS
+            (23, axes.lt), // AXIS_BRAKE
         ];
         multi.obtain_single_axis(
             env,
@@ -6293,12 +7074,24 @@ impl GamepadJni {
 
     fn notify_sdl_button(&self, env: &JniEnv, device_id: i32, android_code: i32, down: bool) {
         let Some(cls) = self.sdl_mgr else { return };
-        let method = if down { self.sdl_pad_down } else { self.sdl_pad_up };
+        let method = if down {
+            self.sdl_pad_down
+        } else {
+            self.sdl_pad_up
+        };
         if let Some(m) = method {
             if self.pad_returns_bool {
-                let _ = env.call_static_boolean(cls, m, &[JValue { i: device_id }, JValue { i: android_code }]);
+                let _ = env.call_static_boolean(
+                    cls,
+                    m,
+                    &[JValue { i: device_id }, JValue { i: android_code }],
+                );
             } else {
-                let _ = env.call_static_int(cls, m, &[JValue { i: device_id }, JValue { i: android_code }]);
+                let _ = env.call_static_int(
+                    cls,
+                    m,
+                    &[JValue { i: device_id }, JValue { i: android_code }],
+                );
             }
             env.exception_clear();
         }
@@ -6323,7 +7116,11 @@ impl GamepadJni {
                 let _ = env.call_static_void(
                     cls,
                     joy,
-                    &[JValue { i: device_id }, JValue { i: axis_idx }, JValue { f: val }],
+                    &[
+                        JValue { i: device_id },
+                        JValue { i: axis_idx },
+                        JValue { f: val },
+                    ],
                 );
             }
             env.exception_clear();
@@ -6335,13 +7132,61 @@ impl GamepadJni {
                 &[
                     JValue { i: device_id },
                     JValue { i: 0 },
-                    JValue { i: axes.hat_x.round() as i32 },
-                    JValue { i: axes.hat_y.round() as i32 },
+                    JValue {
+                        i: axes.hat_x.round() as i32,
+                    },
+                    JValue {
+                        i: axes.hat_y.round() as i32,
+                    },
                 ],
             );
             env.exception_clear();
         }
     }
+}
+
+/// Whether a focused View permits the system soft keyboard. EditText is a
+/// text editor even when an app deliberately uses its own keypad; Android's
+/// showSoftInputOnFocus contract distinguishes those cases. Non-TextView
+/// editors such as WebView retain the previous allow-by-default behaviour.
+fn soft_input_allowed(env: &JniEnv, view_class: JClass, view: JObject) -> Option<bool> {
+    if view.is_null() {
+        return Some(false);
+    }
+    let is_editor = env.method_id(view_class, "onCheckIsTextEditor", "()Z")?;
+    if env.call_boolean(view, is_editor, &[]) != Some(true) {
+        return Some(false);
+    }
+    let text_view = env.find_class("android/widget/TextView")?;
+    let class_class = env.find_class("java/lang/Class")?;
+    let is_instance = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z")?;
+    if env.call_boolean(text_view, is_instance, &[JValue { l: view }]) != Some(true) {
+        return Some(true);
+    }
+    let Some(show) = env.method_id(text_view, "getShowSoftInputOnFocus", "()Z") else {
+        // Preserve compatibility with a framework that lacks the getter.
+        env.exception_clear();
+        return Some(true);
+    };
+    match env.call_boolean(view, show, &[]) {
+        Some(show) => Some(show),
+        None => {
+            env.exception_clear();
+            Some(true)
+        }
+    }
+}
+
+fn focused_soft_input_allowed(env: &JniEnv) -> Option<bool> {
+    let root = current_keyboard_root(env)?;
+    let root_class = env.find_class("android/view/ViewRootImpl")?;
+    let view_class = env.find_class("android/view/View")?;
+    let view = env.object_field(root, env.field_id(root_class, "mView", "Landroid/view/View;")?);
+    if view.is_null() {
+        return Some(false);
+    }
+    let focused = env.call_object(view, env.method_id(view_class, "findFocus", "()Landroid/view/View;")?, &[])?;
+    soft_input_allowed(env, view_class, focused)
 }
 
 /// Select the top focusable app window and deliver the window-manager focus
@@ -6381,11 +7226,16 @@ fn trace_key_target(env: &JniEnv, root: JObject, root_class: JClass) {
         let view_class = env.find_class("android/view/View")?;
         let find_focus = env.method_id(view_class, "findFocus", "()Landroid/view/View;")?;
         let focus = env.call_object(view, find_focus, &[])?;
-        let title = env.call_object(root, to_string, &[]).and_then(|o| env.get_string(o)).unwrap_or_default();
+        let title = env
+            .call_object(root, to_string, &[])
+            .and_then(|o| env.get_string(o))
+            .unwrap_or_default();
         let focused = if focus.is_null() {
             "<none>".to_string()
         } else {
-            env.call_object(focus, to_string, &[]).and_then(|o| env.get_string(o)).unwrap_or_default()
+            env.call_object(focus, to_string, &[])
+                .and_then(|o| env.get_string(o))
+                .unwrap_or_default()
         };
         let mut text = String::new();
         if !focus.is_null() {
@@ -6395,21 +7245,32 @@ fn trace_key_target(env: &JniEnv, root: JObject, root_class: JClass) {
                 if env.call_boolean(tv, is_instance, &[JValue { l: focus }]) == Some(true) {
                     let get_text = env.method_id(tv, "getText", "()Ljava/lang/CharSequence;")?;
                     if let Some(t) = env.call_object(focus, get_text, &[]) {
-                        text = env.call_object(t, to_string, &[]).and_then(|o| env.get_string(o)).unwrap_or_default();
+                        text = env
+                            .call_object(t, to_string, &[])
+                            .and_then(|o| env.get_string(o))
+                            .unwrap_or_default();
                     }
                 }
             }
         }
-        println!("input: key -> root {title} focus {focused} text {:?}", text.chars().count());
+        println!(
+            "input: key -> root {title} focus {focused} text {:?}",
+            text.chars().count()
+        );
         Some(())
     })();
 }
 
 fn ime_inset_height() -> i32 {
-    if !IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire) { return 0; }
-    let surface_height = std::env::var("PENGUDROID_SURFACE_H").ok()
-        .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(2460);
-    let top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX").ok()
+    if !IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    let surface_height = std::env::var("PENGUDROID_SURFACE_H")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .unwrap_or(2460);
+    let top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX")
+        .ok()
         .and_then(|value| value.trim().parse::<i32>().ok())
         .unwrap_or(surface_height * 5 / 8);
     (surface_height - top).clamp(0, surface_height)
@@ -6417,9 +7278,13 @@ fn ime_inset_height() -> i32 {
 
 fn current_statusbar_height() -> i32 {
     let dynamic = DCONF_STATUSBAR_HEIGHT.load(std::sync::atomic::Ordering::Acquire);
-    if dynamic >= 0 { return dynamic; }
-    std::env::var("PENGUDROID_STATUSBAR_HEIGHT").ok()
-        .and_then(|value| value.trim().parse::<i32>().ok()).unwrap_or(0)
+    if dynamic >= 0 {
+        return dynamic;
+    }
+    std::env::var("PENGUDROID_STATUSBAR_HEIGHT")
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+        .unwrap_or(0)
 }
 
 /// Receive host-recalculated insets from the launcher's dconf listener. Only
@@ -6431,9 +7296,13 @@ fn spawn_dconf_statusbar_listener() {
     {
         return;
     }
-    let Some(fd) = std::env::var("PENGUDROID_DCONF_INSET_FD").ok()
-        .and_then(|value| value.parse::<i32>().ok()).filter(|fd| *fd >= 0)
-    else { return };
+    let Some(fd) = std::env::var("PENGUDROID_DCONF_INSET_FD")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd >= 0)
+    else {
+        return;
+    };
     ONCE.call_once(move || {
         std::thread::spawn(move || {
             use std::io::Read;
@@ -6447,10 +7316,10 @@ fn spawn_dconf_statusbar_listener() {
                     Err(_) => break,
                 }
                 let height = i32::from_le_bytes(bytes);
-                if !(0..=4096).contains(&height) { continue; }
-                let old = DCONF_STATUSBAR_HEIGHT.swap(
-                    height, std::sync::atomic::Ordering::AcqRel,
-                );
+                if !(0..=4096).contains(&height) {
+                    continue;
+                }
+                let old = DCONF_STATUSBAR_HEIGHT.swap(height, std::sync::atomic::Ordering::AcqRel);
                 if old != height {
                     STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
                     println!("apphost: dconf status-bar inset changed {old}px -> {height}px");
@@ -6463,13 +7332,18 @@ fn spawn_dconf_statusbar_listener() {
 /// Apply host safe-area insets to the real Android window. Lipstick draws the
 /// status bar and Maliit overlays the fullscreen gralloc surface, so Android
 /// needs both the status-bar and IME contracts. A zero IME inset removes the
-/// keyboard reservation when Maliit hides.
-fn apply_safe_area_insets(env: &JniEnv, root: JObject, include_status: bool) -> Option<()> {
-    let height = if include_status { current_statusbar_height() } else { 0 };
+/// keyboard reservation when Maliit hides. Every dispatch carries the current
+/// status-bar inset too: constructing an IME-only WindowInsets with top=0
+/// briefly moves edge-to-edge apps under Lipstick before the fallback restores
+/// their margin, which is the visible status-bar jump.
+fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) -> Option<()> {
+    let height = current_statusbar_height();
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let m_view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let view = env.object_field(root, m_view);
-    if view.is_null() { return None; }
+    if view.is_null() {
+        return None;
+    }
     let view_class = env.find_class("android/view/View")?;
     let dispatch = env.method_id(
         view_class,
@@ -6477,16 +7351,28 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, include_status: bool) -> 
         "(Landroid/view/WindowInsets;)Landroid/view/WindowInsets;",
     )?;
     let insets_class = env.find_class("android/graphics/Insets")?;
-    let of = env.static_method_id(
-        insets_class, "of", "(IIII)Landroid/graphics/Insets;",
+    let of = env.static_method_id(insets_class, "of", "(IIII)Landroid/graphics/Insets;")?;
+    let status_insets = env.call_static_object(
+        insets_class,
+        of,
+        &[
+            JValue { i: 0 },
+            JValue { i: height },
+            JValue { i: 0 },
+            JValue { i: 0 },
+        ],
     )?;
-    let status_insets = env.call_static_object(insets_class, of, &[
-        JValue { i: 0 }, JValue { i: height }, JValue { i: 0 }, JValue { i: 0 },
-    ])?;
     let ime_height = ime_inset_height();
-    let ime_insets = env.call_static_object(insets_class, of, &[
-        JValue { i: 0 }, JValue { i: 0 }, JValue { i: 0 }, JValue { i: ime_height },
-    ])?;
+    let ime_insets = env.call_static_object(
+        insets_class,
+        of,
+        &[
+            JValue { i: 0 },
+            JValue { i: 0 },
+            JValue { i: 0 },
+            JValue { i: ime_height },
+        ],
+    )?;
     let types = env.find_class("android/view/WindowInsets$Type")?;
     let status = env.static_method_id(types, "statusBars", "()I")?;
     let status = env.call_static_int(types, status, &[])?;
@@ -6499,28 +7385,39 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, include_status: bool) -> 
         "setInsets",
         "(ILandroid/graphics/Insets;)Landroid/view/WindowInsets$Builder;",
     )?;
-    let builder = if include_status {
-        env.call_object(builder, set, &[
-            JValue { i: status }, JValue { l: status_insets },
-        ])?
-    } else { builder };
-    let builder = env.call_object(builder, set, &[
-        JValue { i: ime }, JValue { l: ime_insets },
-    ])?;
-    let set_visible = env.method_id(
-        builder_class, "setVisible", "(IZ)Landroid/view/WindowInsets$Builder;",
+    let builder = env.call_object(
+        builder,
+        set,
+        &[JValue { i: status }, JValue { l: status_insets }],
     )?;
-    let builder = if include_status {
-        env.call_object(builder, set_visible, &[
-            JValue { i: status }, JValue { z: 1 },
-        ])?
-    } else { builder };
-    let builder = env.call_object(builder, set_visible, &[
-        JValue { i: ime }, JValue { z: u8::from(ime_height > 0) },
-    ])?;
+    let builder = env.call_object(builder, set, &[JValue { i: ime }, JValue { l: ime_insets }])?;
+    let set_visible = env.method_id(
+        builder_class,
+        "setVisible",
+        "(IZ)Landroid/view/WindowInsets$Builder;",
+    )?;
+    let builder = env.call_object(
+        builder,
+        set_visible,
+        &[JValue { i: status }, JValue { z: 1 }],
+    )?;
+    let builder = env.call_object(
+        builder,
+        set_visible,
+        &[
+            JValue { i: ime },
+            JValue {
+                z: u8::from(ime_height > 0),
+            },
+        ],
+    )?;
     let build = env.method_id(builder_class, "build", "()Landroid/view/WindowInsets;")?;
     let window_insets = env.call_object(builder, build, &[])?;
     env.call_object(view, dispatch, &[JValue { l: window_insets }])?;
+    // Keep the window-manager reply in sync with the live dispatch. Future
+    // relayouts and replacement DecorViews then inherit the same persistent
+    // InsetsState instead of starting again with an empty one.
+    update_window_relayout_result(env, false);
 
     println!("apphost: applied safe-area insets top={height}px ime={ime_height}px");
     Some(())
@@ -6536,17 +7433,17 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let m_view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let view = env.object_field(root, m_view);
-    if view.is_null() { return None; }
+    if view.is_null() {
+        return None;
+    }
     let view_class = env.find_class("android/view/View")?;
     let layout_requested = env.method_id(view_class, "isLayoutRequested", "()Z")?;
     let layout_pending = env.call_boolean(view, layout_requested, &[])?;
-    let find_by_id = env.method_id(
-        view_class,
-        "findViewById",
-        "(I)Landroid/view/View;",
-    )?;
+    let find_by_id = env.method_id(view_class, "findViewById", "(I)Landroid/view/View;")?;
     let content = env.call_object(view, find_by_id, &[JValue { i: 0x0102_0002 }])?;
-    if content.is_null() { return Some(()); }
+    if content.is_null() {
+        return Some(());
+    }
     let (_, rect) = new_instance(env, "android/graphics/Rect")?;
     let visible_rect = env.method_id(
         view_class,
@@ -6563,33 +7460,59 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     let root_height = env.call_int(view, get_height, &[])?;
 
     let old_bottom_added = {
-        let mut states = SAFE_AREA_BOTTOM_ADDITIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = states.iter().position(|state| {
-            env.is_same_object(state.content as JObject, content)
-        }) {
+        let mut states = SAFE_AREA_BOTTOM_ADDITIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = states
+            .iter()
+            .position(|state| env.is_same_object(state.content as JObject, content))
+        {
             states[index].added
         } else {
             let global = env.new_global_ref(content)? as usize;
-            states.push(SafeAreaBottomAddition { content: global, added: 0 });
+            states.push(SafeAreaBottomAddition {
+                content: global,
+                added: 0,
+            });
             0
         }
     };
     let old_top_added = {
-        let mut states = SAFE_AREA_TOP_ADDITIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = states.iter().position(|state| {
-            env.is_same_object(state.content as JObject, content)
-        }) {
+        let mut states = SAFE_AREA_TOP_ADDITIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = states
+            .iter()
+            .position(|state| env.is_same_object(state.content as JObject, content))
+        {
             states[index].added
         } else {
             let global = env.new_global_ref(content)? as usize;
-            states.push(SafeAreaTopAddition { content: global, added: 0 });
+            states.push(SafeAreaTopAddition {
+                content: global,
+                added: 0,
+            });
             0
         }
     };
+    // Give the application a traversal to consume WindowInsets itself, but do
+    // not wait forever: PSB's authorized ContentFrameLayout can keep
+    // isLayoutRequested=true after every traversal. In that case the old code
+    // never applied any fallback and its toolbar stayed under Lipstick.
+    let layout_wait_expired = SAFE_AREA_LAYOUT_PENDING_SINCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(250));
     // Hiding Maliit must not leave our old bottom padding behind when an app
     // keeps a layout request pending without performing another traversal.
-    if layout_pending && !(ime_height == 0 && old_bottom_added > 0) {
+    if layout_pending
+        && !layout_wait_expired
+        && !(ime_height == 0 && old_bottom_added > 0)
+    {
         return None;
+    }
+    if layout_pending && layout_wait_expired {
+        println!("apphost: safe-area layout still pending after 250ms; applying fallback");
     }
     // content_top already includes our previous fallback addition. Subtract it
     // to recover the app's own position, then allow both increases and removal
@@ -6597,13 +7520,80 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     let base_top = content_top - old_top_added;
     let new_top_added = (height - base_top.max(0)).max(0);
     let top_delta = new_top_added - old_top_added;
-    let bottom_delta = if ime_height > 0 || old_bottom_added > 0 {
-        let desired_bottom = root_height - ime_height;
-        let measured_delta = desired_bottom - content_bottom;
-        let new_added = (old_bottom_added - measured_delta).max(0);
-        old_bottom_added - new_added
-    } else { 0 };
-    if top_delta == 0 && bottom_delta == 0 { return Some(()); }
+    // Remove our previous bottom margin before deciding whether the app
+    // consumed the IME inset itself. If the content still extends into the
+    // keyboard, reserve the full host panel height through LayoutParams. The
+    // same calculation reverses cleanly on hide: base_bottom returns to the
+    // app's own pre-keyboard position and new_bottom_added becomes zero.
+    let desired_bottom = root_height - ime_height;
+    let base_bottom = content_bottom + old_bottom_added;
+    let new_bottom_added = if base_bottom > desired_bottom {
+        ime_height
+    } else {
+        0
+    };
+    let bottom_delta = new_bottom_added - old_bottom_added;
+    if top_delta == 0 && bottom_delta == 0 {
+        return Some(());
+    }
+
+    // Some edge-to-edge containers ignore content padding altogether: PSB's
+    // authorized toolbar then remains at y=0 underneath Lipstick's status bar.
+    // Move the real content frame with its LayoutParams instead. MATCH_PARENT
+    // shrinks around the new margin in the next traversal; a fixed-height frame
+    // additionally needs its height reduced by the combined vertical delta.
+    // IME uses the very same margin path; independent top padding plus bottom
+    // margin leaves the two host insets fighting over different geometry.
+    let mut insets_in_layout = false;
+    if top_delta != 0 || bottom_delta != 0 {
+        let get_layout_params = env.method_id(
+            view_class,
+            "getLayoutParams",
+            "()Landroid/view/ViewGroup$LayoutParams;",
+        )?;
+        let params = env.call_object(content, get_layout_params, &[])?;
+        if !params.is_null() {
+            let margin_class = env.find_class("android/view/ViewGroup$MarginLayoutParams")?;
+            let class_class = env.find_class("java/lang/Class")?;
+            let is_instance = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z")?;
+            if env.call_boolean(margin_class, is_instance, &[JValue { l: params }]) == Some(true) {
+                let top_margin =
+                    env.int_field(params, env.field_id(margin_class, "topMargin", "I")?);
+                env.set_int_field(
+                    params,
+                    env.field_id(margin_class, "topMargin", "I")?,
+                    (top_margin + top_delta).max(0),
+                );
+                let bottom_margin = env.int_field(
+                    params,
+                    env.field_id(margin_class, "bottomMargin", "I")?,
+                );
+                env.set_int_field(
+                    params,
+                    env.field_id(margin_class, "bottomMargin", "I")?,
+                    (bottom_margin + bottom_delta).max(0),
+                );
+                let params_class = env.find_class("android/view/ViewGroup$LayoutParams")?;
+                let height_field = env.field_id(params_class, "height", "I")?;
+                let requested_height = env.int_field(params, height_field);
+                if requested_height > 0 {
+                    env.set_int_field(
+                        params,
+                        height_field,
+                        (requested_height - top_delta - bottom_delta).max(0),
+                    );
+                }
+                let set_layout_params = env.method_id(
+                    view_class,
+                    "setLayoutParams",
+                    "(Landroid/view/ViewGroup$LayoutParams;)V",
+                )?;
+                if env.call_void(content, set_layout_params, &[JValue { l: params }]) {
+                    insets_in_layout = true;
+                }
+            }
+        }
+    }
 
     let padding_top = env.method_id(view_class, "getPaddingTop", "()I")?;
     let left = env.method_id(view_class, "getPaddingLeft", "()I")?;
@@ -6611,44 +7601,56 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     let bottom = env.method_id(view_class, "getPaddingBottom", "()I")?;
     let set_padding = env.method_id(view_class, "setPadding", "(IIII)V")?;
     let request_layout = env.method_id(view_class, "requestLayout", "()V")?;
+    let padding_top_delta = if insets_in_layout { 0 } else { top_delta };
+    let padding_bottom_delta = if insets_in_layout { 0 } else { bottom_delta };
     let values = [
         env.call_int(view, left, &[])?,
-        (env.call_int(view, padding_top, &[])? + top_delta).max(0),
+        (env.call_int(view, padding_top, &[])? + padding_top_delta).max(0),
         env.call_int(view, right, &[])?,
-        (env.call_int(view, bottom, &[])? + bottom_delta).max(0),
+        (env.call_int(view, bottom, &[])? + padding_bottom_delta).max(0),
     ];
-    env.call_void(view, set_padding, &[
-        JValue { i: values[0] }, JValue { i: values[1] },
-        JValue { i: values[2] }, JValue { i: values[3] },
-    ]);
+    env.call_void(
+        view,
+        set_padding,
+        &[
+            JValue { i: values[0] },
+            JValue { i: values[1] },
+            JValue { i: values[2] },
+            JValue { i: values[3] },
+        ],
+    );
     env.call_void(view, request_layout, &[]);
-    let new_bottom_added = old_bottom_added - bottom_delta;
-    let mut states = SAFE_AREA_BOTTOM_ADDITIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(state) = states.iter_mut().find(|state| {
-        env.is_same_object(state.content as JObject, content)
-    }) {
+    let mut states = SAFE_AREA_BOTTOM_ADDITIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = states
+        .iter_mut()
+        .find(|state| env.is_same_object(state.content as JObject, content))
+    {
         state.added = new_bottom_added;
     }
-    let mut states = SAFE_AREA_TOP_ADDITIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(state) = states.iter_mut().find(|state| {
-        env.is_same_object(state.content as JObject, content)
-    }) {
+    let mut states = SAFE_AREA_TOP_ADDITIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = states
+        .iter_mut()
+        .find(|state| env.is_same_object(state.content as JObject, content))
+    {
         state.added = new_top_added;
     }
     println!(
-        "apphost: reserved missing safe-area space after layout: top {content_top}px -> {}px, bottom {content_bottom}px -> {}px",
-        content_top + top_delta, content_bottom + bottom_delta,
+        "apphost: reserved missing safe-area space after layout: top {content_top}px -> {}px ({}), bottom {content_bottom}px -> {}px",
+        content_top + top_delta,
+        if insets_in_layout { "layout margin" } else { "padding" },
+        content_bottom - bottom_delta,
     );
     Some(())
 }
 
 fn trace_activity_geometry(env: &JniEnv, activity: JObject) -> Option<()> {
     let context = env.find_class("android/content/Context")?;
-    let get_resources = env.method_id(
-        context,
-        "getResources",
-        "()Landroid/content/res/Resources;",
-    )?;
+    let get_resources =
+        env.method_id(context, "getResources", "()Landroid/content/res/Resources;")?;
     let resources = env.call_object(activity, get_resources, &[])?;
     let resources_class = env.find_class("android/content/res/Resources")?;
     let get_config = env.method_id(
@@ -6665,7 +7667,12 @@ fn trace_activity_geometry(env: &JniEnv, activity: JObject) -> Option<()> {
     let metrics = env.call_object(resources, get_metrics, &[])?;
     let config_class = env.find_class("android/content/res/Configuration")?;
     let mut values = Vec::new();
-    for field in ["densityDpi", "screenWidthDp", "screenHeightDp", "smallestScreenWidthDp"] {
+    for field in [
+        "densityDpi",
+        "screenWidthDp",
+        "screenHeightDp",
+        "smallestScreenWidthDp",
+    ] {
         values.push(env.int_field(config, env.field_id(config_class, field, "I")?));
     }
     let metrics_class = env.find_class("android/util/DisplayMetrics")?;
@@ -6680,17 +7687,25 @@ fn trace_activity_geometry(env: &JniEnv, activity: JObject) -> Option<()> {
     let trace_resources = |label: &str, resources: JObject| -> Option<()> {
         let metrics = env.call_object(resources, get_metrics, &[])?;
         let config = env.call_object(resources, get_config, &[])?;
-        let metrics = env.call_object(metrics, to_string, &[]).and_then(|s| env.get_string(s))?;
-        let config = env.call_object(config, to_string, &[]).and_then(|s| env.get_string(s))?;
+        let metrics = env
+            .call_object(metrics, to_string, &[])
+            .and_then(|s| env.get_string(s))?;
+        let config = env
+            .call_object(config, to_string, &[])
+            .and_then(|s| env.get_string(s))?;
         println!("apphost: {label} metrics {metrics}");
         println!("apphost: {label} config {config}");
         Some(())
     };
-    if let Some(system) = env.call_static_object(resources_class, env.static_method_id(
+    if let Some(system) = env.call_static_object(
         resources_class,
-        "getSystem",
-        "()Landroid/content/res/Resources;",
-    )?, &[]) {
+        env.static_method_id(
+            resources_class,
+            "getSystem",
+            "()Landroid/content/res/Resources;",
+        )?,
+        &[],
+    ) {
         let _ = trace_resources("Resources.getSystem", system);
     }
     if let Some(eng) = env.find_class_quiet("eng") {
@@ -6710,11 +7725,15 @@ fn deliver_input_connection_text(env: &JniEnv, root: JObject, text: &str, mode: 
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let m_view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let view = env.object_field(root, m_view);
-    if view.is_null() { return None; }
+    if view.is_null() {
+        return None;
+    }
     let view_class = env.find_class("android/view/View")?;
     let find_focus = env.method_id(view_class, "findFocus", "()Landroid/view/View;")?;
     let focused = env.call_object(view, find_focus, &[])?;
-    if focused.is_null() { return None; }
+    if focused.is_null() {
+        return None;
+    }
     let editor_class = env.find_class("android/view/inputmethod/EditorInfo")?;
     let (_, editor) = new_instance(env, "android/view/inputmethod/EditorInfo")?;
     let create = env.method_id(
@@ -6723,7 +7742,9 @@ fn deliver_input_connection_text(env: &JniEnv, root: JObject, text: &str, mode: 
         "(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",
     )?;
     let connection = env.call_object(focused, create, &[JValue { l: editor }])?;
-    if connection.is_null() { return None; }
+    if connection.is_null() {
+        return None;
+    }
     let connection_class = env.find_class("android/view/inputmethod/InputConnection")?;
     if mode == 2 {
         let finish = env.method_id(connection_class, "finishComposingText", "()Z")?;
@@ -6763,22 +7784,33 @@ fn run_android_network_smoke(env: &JniEnv, root: JObject) -> Option<()> {
         let connected = (|| -> Option<(bool, bool)> {
             let context_class = env.find_class("android/content/Context")?;
             let get_service = env.method_id(
-                context_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+                context_class,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
             )?;
-            let manager = env.call_object(context, get_service, &[
-                JValue { l: env.new_string("connectivity") },
-            ])?;
+            let manager = env.call_object(
+                context,
+                get_service,
+                &[JValue {
+                    l: env.new_string("connectivity"),
+                }],
+            )?;
             let manager_class = env.find_class("android/net/ConnectivityManager")?;
-            let active = env.method_id(manager_class, "getActiveNetwork", "()Landroid/net/Network;")?;
+            let active =
+                env.method_id(manager_class, "getActiveNetwork", "()Landroid/net/Network;")?;
             let network = env.call_object(manager, active, &[])?;
-            if network.is_null() { return None; }
+            if network.is_null() {
+                return None;
+            }
             let get_caps = env.method_id(
                 manager_class,
                 "getNetworkCapabilities",
                 "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;",
             )?;
             let caps = env.call_object(manager, get_caps, &[JValue { l: network }])?;
-            if caps.is_null() { return None; }
+            if caps.is_null() {
+                return None;
+            }
             let caps_class = env.find_class("android/net/NetworkCapabilities")?;
             let has = env.method_id(caps_class, "hasCapability", "(I)Z")?;
             let internet = env.call_boolean(caps, has, &[JValue { i: 12 }])?;
@@ -6795,11 +7827,17 @@ fn run_android_network_smoke(env: &JniEnv, root: JObject) -> Option<()> {
         let dns = (|| -> Option<()> {
             let inet = env.find_class("java/net/InetAddress")?;
             let resolve = env.static_method_id(
-                inet, "getByName", "(Ljava/lang/String;)Ljava/net/InetAddress;",
+                inet,
+                "getByName",
+                "(Ljava/lang/String;)Ljava/net/InetAddress;",
             )?;
-            let address = env.call_static_object(inet, resolve, &[
-                JValue { l: env.new_string("example.com") },
-            ])?;
+            let address = env.call_static_object(
+                inet,
+                resolve,
+                &[JValue {
+                    l: env.new_string("example.com"),
+                }],
+            )?;
             (!address.is_null()).then_some(())
         })();
         if dns.is_some() {
@@ -6811,9 +7849,13 @@ fn run_android_network_smoke(env: &JniEnv, root: JObject) -> Option<()> {
         let https = (|| -> Option<i32> {
             let url_class = env.find_class("java/net/URL")?;
             let url_ctor = env.method_id(url_class, "<init>", "(Ljava/lang/String;)V")?;
-            let url = env.new_object(url_class, url_ctor, &[
-                JValue { l: env.new_string("https://www.google.com/generate_204") },
-            ])?;
+            let url = env.new_object(
+                url_class,
+                url_ctor,
+                &[JValue {
+                    l: env.new_string("https://www.google.com/generate_204"),
+                }],
+            )?;
             let open = env.method_id(url_class, "openConnection", "()Ljava/net/URLConnection;")?;
             let connection = env.call_object(url, open, &[])?;
             let http = env.find_class("java/net/HttpURLConnection")?;
@@ -6854,11 +7896,15 @@ fn run_android_clipboard_smoke(env: &JniEnv, root: JObject) -> Option<()> {
     let context = env.call_object(view, get_context, &[])?;
     let context_class = env.find_class("android/content/Context")?;
     let get_service = env.method_id(
-        context_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+        context_class,
+        "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;",
     )?;
     let name = env.new_string("clipboard");
     let manager = env.call_object(context, get_service, &[JValue { l: name }])?;
-    if manager.is_null() { return None; }
+    if manager.is_null() {
+        return None;
+    }
     let clip_class = env.find_class("android/content/ClipData")?;
     let new_plain = env.static_method_id(
         clip_class,
@@ -6867,14 +7913,34 @@ fn run_android_clipboard_smoke(env: &JniEnv, root: JObject) -> Option<()> {
     )?;
     let label = env.new_string("test");
     let text = env.new_string("123");
-    let clip = env.call_static_object(clip_class, new_plain, &[JValue { l: label }, JValue { l: text }])?;
+    let clip = env.call_static_object(
+        clip_class,
+        new_plain,
+        &[JValue { l: label }, JValue { l: text }],
+    )?;
     let manager_class = env.find_class("android/content/ClipboardManager")?;
-    let set = env.method_id(manager_class, "setPrimaryClip", "(Landroid/content/ClipData;)V")?;
-    if !env.call_void(manager, set, &[JValue { l: clip }]) { return None; }
-    let get = env.method_id(manager_class, "getPrimaryClip", "()Landroid/content/ClipData;")?;
+    let set = env.method_id(
+        manager_class,
+        "setPrimaryClip",
+        "(Landroid/content/ClipData;)V",
+    )?;
+    if !env.call_void(manager, set, &[JValue { l: clip }]) {
+        return None;
+    }
+    let get = env.method_id(
+        manager_class,
+        "getPrimaryClip",
+        "()Landroid/content/ClipData;",
+    )?;
     let returned = env.call_object(manager, get, &[])?;
-    if returned.is_null() { return None; }
-    let get_item = env.method_id(clip_class, "getItemAt", "(I)Landroid/content/ClipData$Item;")?;
+    if returned.is_null() {
+        return None;
+    }
+    let get_item = env.method_id(
+        clip_class,
+        "getItemAt",
+        "(I)Landroid/content/ClipData$Item;",
+    )?;
     let item = env.call_object(returned, get_item, &[JValue { i: 0 }])?;
     let item_class = env.find_class("android/content/ClipData$Item")?;
     let get_text = env.method_id(item_class, "getText", "()Ljava/lang/CharSequence;")?;
@@ -6882,7 +7948,9 @@ fn run_android_clipboard_smoke(env: &JniEnv, root: JObject) -> Option<()> {
     let char_sequence = env.find_class("java/lang/CharSequence")?;
     let to_string = env.method_id(char_sequence, "toString", "()Ljava/lang/String;")?;
     let value = env.call_object(value, to_string, &[])?;
-    if env.get_string(value).as_deref() != Some("123") { return None; }
+    if env.get_string(value).as_deref() != Some("123") {
+        return None;
+    }
     println!("apphost: Android ClipboardManager roundtrip passed");
     Some(())
 }
@@ -6893,48 +7961,71 @@ fn handle_clipboard_action(env: &JniEnv, root: JObject, action: u8) -> Option<()
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let m_view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let view = env.object_field(root, m_view);
-    if view.is_null() { return None; }
+    if view.is_null() {
+        return None;
+    }
     let view_class = env.find_class("android/view/View")?;
     let find_focus = env.method_id(view_class, "findFocus", "()Landroid/view/View;")?;
     let focused = env.call_object(view, find_focus, &[])?;
-    if focused.is_null() { return None; }
+    if focused.is_null() {
+        return None;
+    }
     if action == 2 {
         let get = shim_symbol("pengudroid_clipboard_get_text")?;
         let get: unsafe extern "C" fn(*mut u8, usize) -> i32 = unsafe { std::mem::transmute(get) };
         let length = unsafe { get(std::ptr::null_mut(), 0) };
-        if length < 0 { return None; }
+        if length < 0 {
+            return None;
+        }
         let mut bytes = vec![0u8; length as usize];
         let read = unsafe { get(bytes.as_mut_ptr(), bytes.len()) };
-        if read != length { return None; }
+        if read != length {
+            return None;
+        }
         let text = String::from_utf8(bytes).ok()?;
         return deliver_input_connection_text(env, root, &text, 0);
     }
-    if action > 1 { return None; }
+    if action > 1 {
+        return None;
+    }
     let text_view = env.find_class("android/widget/TextView")?;
     let (get_start, get_end, get_text) = (
         env.method_id(text_view, "getSelectionStart", "()I"),
         env.method_id(text_view, "getSelectionEnd", "()I"),
         env.method_id(text_view, "getText", "()Ljava/lang/CharSequence;"),
     );
-    let (Some(get_start), Some(get_end), Some(get_text)) = (get_start, get_end, get_text)
-    else { return None };
+    let (Some(get_start), Some(get_end), Some(get_text)) = (get_start, get_end, get_text) else {
+        return None;
+    };
     let start = env.call_int(focused, get_start, &[])?;
     let end = env.call_int(focused, get_end, &[])?;
-    if start < 0 || end < 0 || start == end { return None; }
+    if start < 0 || end < 0 || start == end {
+        return None;
+    }
     let text = env.call_object(focused, get_text, &[])?;
-    if text.is_null() { return None; }
+    if text.is_null() {
+        return None;
+    }
     let char_sequence = env.find_class("java/lang/CharSequence")?;
     let sub = env.method_id(char_sequence, "subSequence", "(II)Ljava/lang/CharSequence;")?;
-    let selected = env.call_object(text, sub, &[
-        JValue { i: start.min(end) }, JValue { i: start.max(end) },
-    ])?;
+    let selected = env.call_object(
+        text,
+        sub,
+        &[JValue { i: start.min(end) }, JValue { i: start.max(end) }],
+    )?;
     let to_string = env.method_id(char_sequence, "toString", "()Ljava/lang/String;")?;
     let selected = env.call_object(selected, to_string, &[])?;
     let selected = env.get_string(selected)?;
     let set = shim_symbol("pengudroid_clipboard_set_text")?;
     let set: unsafe extern "C" fn(*const u8, usize) -> i32 = unsafe { std::mem::transmute(set) };
-    if unsafe { set(selected.as_ptr(), selected.len()) } != 1 { return None; }
-    println!("apphost: clipboard {} ({} bytes)", if action == 0 { "copy" } else { "cut" }, selected.len());
+    if unsafe { set(selected.as_ptr(), selected.len()) } != 1 {
+        return None;
+    }
+    println!(
+        "apphost: clipboard {} ({} bytes)",
+        if action == 0 { "copy" } else { "cut" },
+        selected.len()
+    );
     if action == 1 {
         deliver_input_connection_text(env, root, "", 0)?;
     }
@@ -6946,10 +8037,8 @@ fn handle_clipboard_action(env: &JniEnv, root: JObject, action: u8) -> Option<()
 static IME_TEXT_EVENTS: std::sync::Mutex<std::collections::VecDeque<(String, i32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 // Actual Maliit panel visibility is independent from Android editor focus.
-static IME_PANEL_VISIBLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static IME_INSET_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static IME_PANEL_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IME_INSET_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 struct SafeAreaBottomAddition {
     content: usize,
     added: i32,
@@ -6962,20 +8051,20 @@ struct SafeAreaTopAddition {
 }
 static SAFE_AREA_TOP_ADDITIONS: std::sync::Mutex<Vec<SafeAreaTopAddition>> =
     std::sync::Mutex::new(Vec::new());
-static DCONF_STATUSBAR_HEIGHT: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(-1);
+static DCONF_STATUSBAR_HEIGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static STATUSBAR_INSET_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static STATUSBAR_LAYOUT_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static SAFE_AREA_LAYOUT_PENDING_SINCE: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 static CLIPBOARD_SMOKE_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NETWORK_SMOKE_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static OUTSIDE_FOCUS_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static EDITOR_FOCUS_REQUEST: std::sync::Mutex<Option<usize>> =
-    std::sync::Mutex::new(None);
+static EDITOR_FOCUS_REQUEST: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 /// Return true for a DOWN outside the focused editor, false inside it, and
 /// None when there is no focused text editor. This only reads geometry; focus
@@ -6990,19 +8079,27 @@ fn text_editor_at_point(env: &JniEnv, x: f32, y: f32) -> Option<JObject> {
     fn visit(env: &JniEnv, view: JObject, x: i32, y: i32) -> Option<JObject> {
         let view_class = env.find_class("android/view/View")?;
         let visible = env.method_id(view_class, "getVisibility", "()I")?;
-        if env.call_int(view, visible, &[])? != 0 { return None; }
+        if env.call_int(view, visible, &[])? != 0 {
+            return None;
+        }
         let (_, rect) = new_instance(env, "android/graphics/Rect")?;
         let get_rect = env.method_id(
-            view_class, "getGlobalVisibleRect", "(Landroid/graphics/Rect;)Z",
+            view_class,
+            "getGlobalVisibleRect",
+            "(Landroid/graphics/Rect;)Z",
         )?;
-        if !env.call_boolean(view, get_rect, &[JValue { l: rect }])? { return None; }
+        if !env.call_boolean(view, get_rect, &[JValue { l: rect }])? {
+            return None;
+        }
         let rect_class = env.find_class("android/graphics/Rect")?;
         let contains = env.method_id(rect_class, "contains", "(II)Z")?;
         if !env.call_boolean(rect, contains, &[JValue { i: x }, JValue { i: y }])? {
             return None;
         }
         let is_editor = env.method_id(view_class, "onCheckIsTextEditor", "()Z")?;
-        if env.call_boolean(view, is_editor, &[])? { return Some(view); }
+        if env.call_boolean(view, is_editor, &[])? {
+            return Some(view);
+        }
 
         let group_class = env.find_class("android/view/ViewGroup")?;
         let class_class = env.find_class("java/lang/Class")?;
@@ -7011,14 +8108,16 @@ fn text_editor_at_point(env: &JniEnv, x: f32, y: f32) -> Option<JObject> {
             return None;
         }
         let count = env.method_id(group_class, "getChildCount", "()I")?;
-        let child_at = env.method_id(
-            group_class, "getChildAt", "(I)Landroid/view/View;",
-        )?;
+        let child_at = env.method_id(group_class, "getChildAt", "(I)Landroid/view/View;")?;
         let count = env.call_int(view, count, &[])?;
         for index in (0..count).rev() {
             let child = env.call_object(view, child_at, &[JValue { i: index }])?;
-            if child.is_null() { continue; }
-            if let Some(editor) = visit(env, child, x, y) { return Some(editor); }
+            if child.is_null() {
+                continue;
+            }
+            if let Some(editor) = visit(env, child, x, y) {
+                return Some(editor);
+            }
         }
         None
     }
@@ -7028,13 +8127,18 @@ fn text_editor_at_point(env: &JniEnv, x: f32, y: f32) -> Option<JObject> {
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let view = env.object_field(root, view_field);
-    if view.is_null() { return None; }
+    if view.is_null() {
+        return None;
+    }
     let editor = visit(env, view, x.round() as i32, y.round() as i32)?;
     env.new_global_ref(editor)
 }
 
 fn request_editor_focus_on_main(env: &JniEnv) {
-    let editor = EDITOR_FOCUS_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let editor = EDITOR_FOCUS_REQUEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     let Some(editor) = editor else { return };
     let editor = editor as JObject;
     let result = (|| -> Option<()> {
@@ -7044,15 +8148,15 @@ fn request_editor_focus_on_main(env: &JniEnv) {
             eprintln!("apphost: Android editor requestFocus rejected after tap");
             return None;
         }
+        let show = soft_input_allowed(env, view_class, editor).unwrap_or(false);
         if let Some(symbol) = shim_symbol("pengudroid_set_ime_state") {
-            let set_ime: unsafe extern "C" fn(i32) -> i32 =
-                unsafe { std::mem::transmute(symbol) };
-            if unsafe { set_ime(1) } == 1 {
-                IME_PANEL_VISIBLE.store(true, std::sync::atomic::Ordering::Release);
+            let set_ime: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(symbol) };
+            if unsafe { set_ime(i32::from(show)) } == 1 {
+                IME_PANEL_VISIBLE.store(show, std::sync::atomic::Ordering::Release);
                 IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
             }
         }
-        println!("apphost: restored Android editor focus and requested IME show");
+        println!("apphost: restored Android editor focus; soft-input show={show}");
         Some(())
     })();
     env.delete_global_ref(editor);
@@ -7072,39 +8176,66 @@ fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
         env.method_id(view_class, "onCheckIsTextEditor", "()Z")?,
     );
     let view = env.object_field(root, view_field);
-    if view.is_null() { return None; }
+    if view.is_null() {
+        return None;
+    }
     let focused = env.call_object(view, find_focus, &[])?;
     if focused.is_null() || env.call_boolean(focused, is_editor, &[]) != Some(true) {
         return None;
     }
     let (ctor, get_rect, contains) = (
         env.method_id(rect_class, "<init>", "()V")?,
-        env.method_id(view_class, "getGlobalVisibleRect", "(Landroid/graphics/Rect;)Z")?,
+        env.method_id(
+            view_class,
+            "getGlobalVisibleRect",
+            "(Landroid/graphics/Rect;)Z",
+        )?,
         env.method_id(rect_class, "contains", "(II)Z")?,
     );
     let rect = env.new_object(rect_class, ctor, &[])?;
     if env.call_boolean(focused, get_rect, &[JValue { l: rect }]) != Some(true) {
         return None;
     }
-    env.call_boolean(rect, contains, &[
-        JValue { i: x.round() as i32 }, JValue { i: y.round() as i32 },
-    ]).map(|contains| !contains)
+    env.call_boolean(
+        rect,
+        contains,
+        &[
+            JValue {
+                i: x.round() as i32,
+            },
+            JValue {
+                i: y.round() as i32,
+            },
+        ],
+    )
+    .map(|contains| !contains)
 }
 
 fn clear_outside_text_focus_on_main(env: &JniEnv) {
-    let Some(root) = current_keyboard_root(env) else { return };
+    let Some(root) = current_keyboard_root(env) else {
+        return;
+    };
     let (Some(root_class), Some(view_class)) = (
-        env.find_class("android/view/ViewRootImpl"), env.find_class("android/view/View"),
-    ) else { return };
+        env.find_class("android/view/ViewRootImpl"),
+        env.find_class("android/view/View"),
+    ) else {
+        return;
+    };
     let (Some(view_field), Some(find_focus), Some(clear_focus)) = (
         env.field_id(root_class, "mView", "Landroid/view/View;"),
         env.method_id(view_class, "findFocus", "()Landroid/view/View;"),
         env.method_id(view_class, "clearFocus", "()V"),
-    ) else { return };
+    ) else {
+        return;
+    };
     let view = env.object_field(root, view_field);
-    if view.is_null() { return; }
+    if view.is_null() {
+        return;
+    }
     let focused = env.call_object(view, find_focus, &[]);
-    let Some(focused) = focused.filter(|focused| !focused.is_null()) else { return };
+    let Some(focused) = focused.filter(|focused| !focused.is_null()) else {
+        return;
+    };
     env.call_void(focused, clear_focus, &[]);
     if let Some(symbol) = shim_symbol("pengudroid_set_ime_state") {
         let set_ime: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(symbol) };
@@ -7118,16 +8249,28 @@ fn clear_outside_text_focus_on_main(env: &JniEnv) {
 
 fn drain_ime_text_events(env: &JniEnv) {
     loop {
-        let Some((text, mode)) = IME_TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-        else { break };
-        let Some(_frame) = env.local_frame(64) else { break };
-        let Some(root) = current_keyboard_root(env) else { continue };
+        let Some((text, mode)) = IME_TEXT_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        else {
+            break;
+        };
+        let Some(_frame) = env.local_frame(64) else {
+            break;
+        };
+        let Some(root) = current_keyboard_root(env) else {
+            continue;
+        };
         if mode >= 3 {
             let _ = handle_clipboard_action(env, root, (mode - 3) as u8);
             continue;
         }
         if deliver_input_connection_text(env, root, &text, mode).is_some() && mode == 0 {
-            println!("apphost: committed IME text on main thread ({} bytes)", text.len());
+            println!(
+                "apphost: committed IME text on main thread ({} bytes)",
+                text.len()
+            );
         }
     }
 }
@@ -7135,12 +8278,16 @@ fn drain_ime_text_events(env: &JniEnv) {
 fn current_keyboard_root(env: &JniEnv) -> Option<JObject> {
     let wmg_class = env.find_class("android/view/WindowManagerGlobal")?;
     let get_instance = env.static_method_id(
-        wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;",
+        wmg_class,
+        "getInstance",
+        "()Landroid/view/WindowManagerGlobal;",
     )?;
     let wmg = env.call_static_object(wmg_class, get_instance, &[])?;
     let roots_field = env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;")?;
     let roots = env.object_field(wmg, roots_field);
-    if roots.is_null() { return None; }
+    if roots.is_null() {
+        return None;
+    }
     let list_class = env.find_class("java/util/ArrayList")?;
     let size = env.method_id(list_class, "size", "()I")?;
     let get = env.method_id(list_class, "get", "(I)Ljava/lang/Object;")?;
@@ -7157,7 +8304,10 @@ fn apply_deferred_window_updates(env: &JniEnv) {
         && !CLIPBOARD_SMOKE_PENDING.load(Ordering::Acquire)
         && !NETWORK_SMOKE_PENDING.load(Ordering::Acquire)
         && !OUTSIDE_FOCUS_PENDING.load(Ordering::Acquire)
-        && EDITOR_FOCUS_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && EDITOR_FOCUS_REQUEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
     {
         return;
     }
@@ -7165,18 +8315,24 @@ fn apply_deferred_window_updates(env: &JniEnv) {
     if OUTSIDE_FOCUS_PENDING.swap(false, Ordering::AcqRel) {
         clear_outside_text_focus_on_main(env);
     }
-    let Some(root) = current_keyboard_root(env) else { return };
+    let Some(root) = current_keyboard_root(env) else {
+        return;
+    };
     let status_update = STATUSBAR_INSET_PENDING.swap(false, Ordering::AcqRel);
     let ime_update = IME_INSET_PENDING.swap(false, Ordering::AcqRel);
-    if (status_update || ime_update)
-        && apply_safe_area_insets(env, root, status_update).is_some()
-    {
+    if (status_update || ime_update) && apply_safe_area_insets(env, root, status_update).is_some() {
+        *SAFE_AREA_LAYOUT_PENDING_SINCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         STATUSBAR_LAYOUT_PENDING.store(true, Ordering::Release);
     }
     if STATUSBAR_LAYOUT_PENDING.load(Ordering::Acquire)
         && ensure_safe_area_layout_insets(env, root).is_some()
     {
         STATUSBAR_LAYOUT_PENDING.store(false, Ordering::Release);
+        *SAFE_AREA_LAYOUT_PENDING_SINCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
     if CLIPBOARD_SMOKE_PENDING.swap(false, Ordering::AcqRel) {
         let _ = run_android_clipboard_smoke(env, root);
@@ -7186,11 +8342,20 @@ fn apply_deferred_window_updates(env: &JniEnv) {
     }
 }
 
-fn keyboard_root(env: &JniEnv, roots: JObject, root_class: JClass,
-    size: JMethodId, get: JMethodId) -> Option<JObject> {
+fn keyboard_root(
+    env: &JniEnv,
+    roots: JObject,
+    root_class: JClass,
+    size: JMethodId,
+    get: JMethodId,
+) -> Option<JObject> {
     let view_class = env.find_class("android/view/View")?;
     let params_class = env.find_class("android/view/WindowManager$LayoutParams")?;
-    let params_field = env.field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
+    let params_field = env.field_id(
+        root_class,
+        "mWindowAttributes",
+        "Landroid/view/WindowManager$LayoutParams;",
+    )?;
     let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let flags_field = env.field_id(params_class, "flags", "I")?;
     let type_field = env.field_id(params_class, "type", "I")?;
@@ -7204,7 +8369,9 @@ fn keyboard_root(env: &JniEnv, roots: JObject, root_class: JClass,
     let surface_class = env.find_class("android/view/Surface");
     let is_valid = surface_class.and_then(|c| env.method_id(c, "isValid", "()Z"));
     let has_surface = |root: JObject| -> bool {
-        let (Some(field), Some(valid)) = (surface_field, is_valid) else { return true };
+        let (Some(field), Some(valid)) = (surface_field, is_valid) else {
+            return true;
+        };
         let surface = env.object_field(root, field);
         !surface.is_null() && env.call_boolean(surface, valid, &[]) == Some(true)
     };
@@ -7212,16 +8379,27 @@ fn keyboard_root(env: &JniEnv, roots: JObject, root_class: JClass,
     let mut windows = Vec::new();
     let mut target = None;
     for i in 0..count {
-        let Some(root) = env.call_object(roots, get, &[JValue { i }]) else { continue };
-        if root.is_null() { continue; }
+        let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
+            continue;
+        };
+        if root.is_null() {
+            continue;
+        }
         let view = env.object_field(root, view_field);
         let params = env.object_field(root, params_field);
-        if view.is_null() || params.is_null() { continue; }
+        if view.is_null() || params.is_null() {
+            continue;
+        }
         windows.push((root, view));
         let flags = env.int_field(params, flags_field);
         // FLAG_NOT_FOCUSABLE, and hidden roots, cannot take physical keys.
-        if flags & 8 != 0 || env.boolean_field(root, stopped)
-            || env.call_int(view, visibility, &[]) != Some(0) || !has_surface(root) { continue; }
+        if flags & 8 != 0
+            || env.boolean_field(root, stopped)
+            || env.call_int(view, visibility, &[]) != Some(0)
+            || !has_surface(root)
+        {
+            continue;
+        }
         let rank = (env.int_field(params, type_field), i);
         if target.as_ref().map_or(true, |(best, _)| rank > *best) {
             target = Some((rank, root));
@@ -7253,7 +8431,9 @@ fn dump_main_java_stack(env: &JniEnv) {
     let Some(looper_class) = env.find_class("android/os/Looper") else {
         return;
     };
-    let Some(get_main) = env.static_method_id(looper_class, "getMainLooper", "()Landroid/os/Looper;") else {
+    let Some(get_main) =
+        env.static_method_id(looper_class, "getMainLooper", "()Landroid/os/Looper;")
+    else {
         return;
     };
     let Some(looper) = env.call_static_object(looper_class, get_main, &[]) else {
@@ -7274,7 +8454,11 @@ fn dump_main_java_stack(env: &JniEnv) {
     let Some(thread_class) = env.find_class("java/lang/Thread") else {
         return;
     };
-    let Some(get_stack) = env.method_id(thread_class, "getStackTrace", "()[Ljava/lang/StackTraceElement;") else {
+    let Some(get_stack) = env.method_id(
+        thread_class,
+        "getStackTrace",
+        "()[Ljava/lang/StackTraceElement;",
+    ) else {
         return;
     };
     let Some(frames) = env.call_object(thread, get_stack, &[]) else {
@@ -7318,11 +8502,14 @@ fn spawn_draw_monitor(env: &JniEnv) {
         };
         if std::env::var_os("PENGUDROID_TRACE_RENDER_NATIVE").is_some() {
             if let Some(dump) = shim_symbol("__pengudroid_dump_native_thread") {
-                let install: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(dump) };
+                let install: unsafe extern "C" fn(i32) -> i32 =
+                    unsafe { std::mem::transmute(dump) };
                 // ART installs its unexpected-signal handlers during VM startup.
                 // Reinstall our non-fatal probe afterwards, on the monitor
                 // thread, so SIGSTKFLT does not become an ART fatal signal.
-                unsafe { install(0); }
+                unsafe {
+                    install(0);
+                }
             }
         }
         let Some(wmg_class) = env.find_class("android/view/WindowManagerGlobal") else {
@@ -7341,7 +8528,11 @@ fn spawn_draw_monitor(env: &JniEnv) {
             return;
         };
         let (Some(get_instance), Some(roots_field)) = (
-            env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+            env.static_method_id(
+                wmg_class,
+                "getInstance",
+                "()Landroid/view/WindowManagerGlobal;",
+            ),
             env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;"),
         ) else {
             return;
@@ -7355,7 +8546,8 @@ fn spawn_draw_monitor(env: &JniEnv) {
         ) else {
             return;
         };
-        let attach_field = env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;");
+        let attach_field =
+            env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;");
         let drawing_time = env.field_id(attach_class, "mDrawingTime", "J");
         let dirty_field = env.field_id(root_class, "mDirty", "Landroid/graphics/Rect;");
         let is_drawing = env.field_id(root_class, "mIsDrawing", "Z");
@@ -7363,7 +8555,11 @@ fn spawn_draw_monitor(env: &JniEnv) {
         let width_field = env.field_id(root_class, "mWidth", "I");
         let height_field = env.field_id(root_class, "mHeight", "I");
         let surface_field = env.field_id(root_class, "mSurface", "Landroid/view/Surface;");
-        let renderer_field = env.field_id(attach_class, "mThreadedRenderer", "Landroid/view/ThreadedRenderer;");
+        let renderer_field = env.field_id(
+            attach_class,
+            "mThreadedRenderer",
+            "Landroid/view/ThreadedRenderer;",
+        );
         let is_valid = env.method_id(surface_class, "isValid", "()Z");
         let left = env.field_id(rect_class, "left", "I");
         let top = env.field_id(rect_class, "top", "I");
@@ -7392,12 +8588,16 @@ fn spawn_draw_monitor(env: &JniEnv) {
             if root.is_null() {
                 continue;
             }
-            let attach = attach_field.map(|f| env.object_field(root, f)).unwrap_or(std::ptr::null_mut());
+            let attach = attach_field
+                .map(|f| env.object_field(root, f))
+                .unwrap_or(std::ptr::null_mut());
             let time = match (drawing_time, attach.is_null()) {
                 (Some(f), false) => env.long_field(attach, f),
                 _ => -1,
             };
-            let dirty = dirty_field.map(|f| env.object_field(root, f)).unwrap_or(std::ptr::null_mut());
+            let dirty = dirty_field
+                .map(|f| env.object_field(root, f))
+                .unwrap_or(std::ptr::null_mut());
             let dirty_str = if dirty.is_null() {
                 "null".to_string()
             } else {
@@ -7409,12 +8609,16 @@ fn spawn_draw_monitor(env: &JniEnv) {
                     bottom.map(|f| env.int_field(dirty, f)).unwrap_or(0),
                 )
             };
-            let surface = surface_field.map(|f| env.object_field(root, f)).unwrap_or(std::ptr::null_mut());
+            let surface = surface_field
+                .map(|f| env.object_field(root, f))
+                .unwrap_or(std::ptr::null_mut());
             let valid = match (is_valid, surface.is_null()) {
                 (Some(m), false) => env.call_boolean(surface, m, &[]).unwrap_or(false),
                 _ => false,
             };
-            let renderer = renderer_field.map(|f| env.object_field(attach, f)).unwrap_or(std::ptr::null_mut());
+            let renderer = renderer_field
+                .map(|f| env.object_field(attach, f))
+                .unwrap_or(std::ptr::null_mut());
             let line = format!(
                 "tick={tick} drawingTime={time} dirty={dirty_str} isDrawing={:?} first={:?} w={:?} h={:?} surfaceValid={valid} renderer={}",
                 is_drawing.map(|f| env.boolean_field(root, f)),
@@ -7455,55 +8659,85 @@ fn run_android_keystore_smoke(env: &JniEnv) -> Option<()> {
 
     let key_store_class = env.find_class("java/security/KeyStore")?;
     let get_key_store = env.static_method_id(
-        key_store_class, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;",
+        key_store_class,
+        "getInstance",
+        "(Ljava/lang/String;)Ljava/security/KeyStore;",
     )?;
-    let key_store = env.call_static_object(key_store_class, get_key_store, &[JValue { l: provider }])?;
-    let load = env.method_id(key_store_class, "load", "(Ljava/security/KeyStore$LoadStoreParameter;)V")?;
-    if !env.call_void(key_store, load, &[JValue { l: null }]) { return None; }
+    let key_store =
+        env.call_static_object(key_store_class, get_key_store, &[JValue { l: provider }])?;
+    let load = env.method_id(
+        key_store_class,
+        "load",
+        "(Ljava/security/KeyStore$LoadStoreParameter;)V",
+    )?;
+    if !env.call_void(key_store, load, &[JValue { l: null }]) {
+        return None;
+    }
     let delete = env.method_id(key_store_class, "deleteEntry", "(Ljava/lang/String;)V")?;
     let contains = env.method_id(key_store_class, "containsAlias", "(Ljava/lang/String;)Z")?;
     if env.call_boolean(key_store, contains, &[JValue { l: alias_object }]) == Some(true) {
-        if !env.call_void(key_store, delete, &[JValue { l: alias_object }]) { return None; }
+        if !env.call_void(key_store, delete, &[JValue { l: alias_object }]) {
+            return None;
+        }
     }
 
     let builder_class = env.find_class("android/security/keystore/KeyGenParameterSpec$Builder")?;
     let builder_ctor = env.method_id(builder_class, "<init>", "(Ljava/lang/String;I)V")?;
-    let builder = env.new_object(builder_class, builder_ctor, &[
-        JValue { l: alias_object }, JValue { i: 3 }, // ENCRYPT | DECRYPT
-    ])?;
+    let builder = env.new_object(
+        builder_class,
+        builder_ctor,
+        &[
+            JValue { l: alias_object },
+            JValue { i: 3 }, // ENCRYPT | DECRYPT
+        ],
+    )?;
     let string_class = env.find_class("java/lang/String")?;
     let modes = env.new_object_array(1, string_class, gcm)?;
     let paddings = env.new_object_array(1, string_class, no_padding)?;
     let set_modes = env.method_id(
-        builder_class, "setBlockModes",
+        builder_class,
+        "setBlockModes",
         "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
     )?;
     env.call_object(builder, set_modes, &[JValue { l: modes }])?;
     let set_paddings = env.method_id(
-        builder_class, "setEncryptionPaddings",
+        builder_class,
+        "setEncryptionPaddings",
         "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
     )?;
     env.call_object(builder, set_paddings, &[JValue { l: paddings }])?;
     let set_size = env.method_id(
-        builder_class, "setKeySize",
+        builder_class,
+        "setKeySize",
         "(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
     )?;
     env.call_object(builder, set_size, &[JValue { i: 256 }])?;
     let build = env.method_id(
-        builder_class, "build", "()Landroid/security/keystore/KeyGenParameterSpec;",
+        builder_class,
+        "build",
+        "()Landroid/security/keystore/KeyGenParameterSpec;",
     )?;
     let spec = env.call_object(builder, build, &[])?;
 
     let generator_class = env.find_class("javax/crypto/KeyGenerator")?;
     let get_generator = env.static_method_id(
-        generator_class, "getInstance",
+        generator_class,
+        "getInstance",
         "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
     )?;
-    let generator = env.call_static_object(generator_class, get_generator, &[
-        JValue { l: aes }, JValue { l: provider },
-    ])?;
-    let init = env.method_id(generator_class, "init", "(Ljava/security/spec/AlgorithmParameterSpec;)V")?;
-    if !env.call_void(generator, init, &[JValue { l: spec }]) { return None; }
+    let generator = env.call_static_object(
+        generator_class,
+        get_generator,
+        &[JValue { l: aes }, JValue { l: provider }],
+    )?;
+    let init = env.method_id(
+        generator_class,
+        "init",
+        "(Ljava/security/spec/AlgorithmParameterSpec;)V",
+    )?;
+    if !env.call_void(generator, init, &[JValue { l: spec }]) {
+        return None;
+    }
     let generate = env.method_id(generator_class, "generateKey", "()Ljavax/crypto/SecretKey;")?;
     let key = env.call_object(generator, generate, &[])?;
     if env.call_boolean(key_store, contains, &[JValue { l: alias_object }]) != Some(true) {
@@ -7512,16 +8746,23 @@ fn run_android_keystore_smoke(env: &JniEnv) -> Option<()> {
 
     let cipher_class = env.find_class("javax/crypto/Cipher")?;
     let get_cipher = env.static_method_id(
-        cipher_class, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+        cipher_class,
+        "getInstance",
+        "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
     )?;
     let transformation = env.new_string("AES/GCM/NoPadding");
-    let encrypt = env.call_static_object(cipher_class, get_cipher, &[JValue { l: transformation }])?;
+    let encrypt =
+        env.call_static_object(cipher_class, get_cipher, &[JValue { l: transformation }])?;
     let init_key = env.method_id(cipher_class, "init", "(ILjava/security/Key;)V")?;
-    if !env.call_void(encrypt, init_key, &[JValue { i: 1 }, JValue { l: key }]) { return None; }
+    if !env.call_void(encrypt, init_key, &[JValue { i: 1 }, JValue { l: key }]) {
+        return None;
+    }
     let update_aad = env.method_id(cipher_class, "updateAAD", "([B)V")?;
     let aad = env.new_byte_array(8)?;
     env.set_byte_array_region(aad, 0, b"smoke123");
-    if !env.call_void(encrypt, update_aad, &[JValue { l: aad }]) { return None; }
+    if !env.call_void(encrypt, update_aad, &[JValue { l: aad }]) {
+        return None;
+    }
     let do_final = env.method_id(cipher_class, "doFinal", "([B)[B")?;
     let plaintext = env.new_byte_array(3)?;
     env.set_byte_array_region(plaintext, 0, b"123");
@@ -7531,20 +8772,35 @@ fn run_android_keystore_smoke(env: &JniEnv) -> Option<()> {
 
     let gcm_spec_class = env.find_class("javax/crypto/spec/GCMParameterSpec")?;
     let gcm_spec_ctor = env.method_id(gcm_spec_class, "<init>", "(I[B)V")?;
-    let gcm_spec = env.new_object(gcm_spec_class, gcm_spec_ctor, &[
-        JValue { i: 128 }, JValue { l: iv },
-    ])?;
-    let decrypt = env.call_static_object(cipher_class, get_cipher, &[JValue { l: transformation }])?;
-    let init_spec = env.method_id(
-        cipher_class, "init", "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+    let gcm_spec = env.new_object(
+        gcm_spec_class,
+        gcm_spec_ctor,
+        &[JValue { i: 128 }, JValue { l: iv }],
     )?;
-    if !env.call_void(decrypt, init_spec, &[
-        JValue { i: 2 }, JValue { l: key }, JValue { l: gcm_spec },
-    ]) { return None; }
-    if !env.call_void(decrypt, update_aad, &[JValue { l: aad }]) { return None; }
+    let decrypt =
+        env.call_static_object(cipher_class, get_cipher, &[JValue { l: transformation }])?;
+    let init_spec = env.method_id(
+        cipher_class,
+        "init",
+        "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+    )?;
+    if !env.call_void(
+        decrypt,
+        init_spec,
+        &[JValue { i: 2 }, JValue { l: key }, JValue { l: gcm_spec }],
+    ) {
+        return None;
+    }
+    if !env.call_void(decrypt, update_aad, &[JValue { l: aad }]) {
+        return None;
+    }
     let decrypted = env.call_object(decrypt, do_final, &[JValue { l: ciphertext }])?;
-    if env.byte_array_copy(decrypted)? != b"123" { return None; }
-    if !env.call_void(key_store, delete, &[JValue { l: alias_object }]) { return None; }
+    if env.byte_array_copy(decrypted)? != b"123" {
+        return None;
+    }
+    if !env.call_void(key_store, delete, &[JValue { l: alias_object }]) {
+        return None;
+    }
     if env.call_boolean(key_store, contains, &[JValue { l: alias_object }]) != Some(false) {
         return None;
     }
@@ -7558,7 +8814,8 @@ fn install_kill_application_handler(env: &JniEnv) -> Option<()> {
     let logging_class = env.find_class("com/android/internal/os/RuntimeInit$LoggingHandler")?;
     let logging_ctor = env.method_id(logging_class, "<init>", "()V")?;
     let logging = env.new_object(logging_class, logging_ctor, &[])?;
-    let kill_class = env.find_class("com/android/internal/os/RuntimeInit$KillApplicationHandler")?;
+    let kill_class =
+        env.find_class("com/android/internal/os/RuntimeInit$KillApplicationHandler")?;
     let kill_ctor = env.method_id(
         kill_class,
         "<init>",
@@ -7571,14 +8828,16 @@ fn install_kill_application_handler(env: &JniEnv) -> Option<()> {
         "setDefaultUncaughtExceptionHandler",
         "(Ljava/lang/Thread$UncaughtExceptionHandler;)V",
     )?;
-    env.call_static_void(thread, set_default, &[JValue { l: handler }]).then_some(())
+    env.call_static_void(thread, set_default, &[JValue { l: handler }])
+        .then_some(())
 }
 
 fn ensure_looper(env: &JniEnv) {
     let Some(looper_class) = env.find_class("android/os/Looper") else {
         return;
     };
-    let Some(my_looper) = env.static_method_id(looper_class, "myLooper", "()Landroid/os/Looper;") else {
+    let Some(my_looper) = env.static_method_id(looper_class, "myLooper", "()Landroid/os/Looper;")
+    else {
         return;
     };
     if let Some(existing) = env.call_static_object(looper_class, my_looper, &[]) {
@@ -7628,8 +8887,9 @@ struct HostedActivityRecord {
     token_parcel: usize,
 }
 
-static HOSTED_ACTIVITY: std::sync::Mutex<Option<HostedActivityState>> =
-    std::sync::Mutex::new(None);
+static HOSTED_ACTIVITY: std::sync::Mutex<Option<HostedActivityState>> = std::sync::Mutex::new(None);
+static INITIAL_ACTIVITY_STAGE_REPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn loaded_apk_application_info(env: &JniEnv, loaded_apk: JObject) -> JObject {
     let Some(apk_class) = env.find_class("android/app/LoadedApk") else {
@@ -7654,14 +8914,13 @@ fn preload_activity_class(env: &JniEnv, loaded_apk: JObject, activity_name: &str
     let Some(apk_class) = env.find_class("android/app/LoadedApk") else {
         return false;
     };
-    let Some(get_loader) = env.method_id(
-        apk_class,
-        "getClassLoader",
-        "()Ljava/lang/ClassLoader;",
-    ) else {
+    let Some(get_loader) = env.method_id(apk_class, "getClassLoader", "()Ljava/lang/ClassLoader;")
+    else {
         return false;
     };
-    let loader = env.call_object(loaded_apk, get_loader, &[]).unwrap_or(std::ptr::null_mut());
+    let loader = env
+        .call_object(loaded_apk, get_loader, &[])
+        .unwrap_or(std::ptr::null_mut());
     if loader.is_null() {
         eprintln!("apphost: LoadedApk.getClassLoader() is null before Activity launch");
         return false;
@@ -7685,11 +8944,9 @@ fn preload_activity_class(env: &JniEnv, loaded_apk: JObject, activity_name: &str
                 let Some(class_class) = env.find_class("java/lang/Class") else {
                     return false;
                 };
-                let Some(new_instance) = env.method_id(
-                    class_class,
-                    "newInstance",
-                    "()Ljava/lang/Object;",
-                ) else {
+                let Some(new_instance) =
+                    env.method_id(class_class, "newInstance", "()Ljava/lang/Object;")
+                else {
                     return false;
                 };
                 println!("apphost: probing Class.newInstance for {activity_name}");
@@ -7721,6 +8978,15 @@ fn launch_activity(
     spec: &AppSpec<'_>,
     activity_name: &str,
 ) -> bool {
+    let initial_launch =
+        !INITIAL_ACTIVITY_STAGE_REPORTED.swap(true, std::sync::atomic::Ordering::AcqRel);
+    if initial_launch {
+        // Only the initial Activity belongs to runtime bring-up. Later in-app
+        // navigation must never replace an already rendered surface with the
+        // loading placeholder.
+        crate::launcher::report_launch_stage("23/25 LOADING ACTIVITY CLASS...");
+        println!("pengudroid launch activity: {activity_name}");
+    }
     let Some(thread_class) = env.find_class("android/app/ActivityThread") else {
         return false;
     };
@@ -7767,7 +9033,11 @@ fn launch_activity(
     let pkg = env.new_string(spec.package);
     let cls = env.new_string(activity_name);
     if env
-        .call_object(intent, set_class_name, &[JValue { l: pkg }, JValue { l: cls }])
+        .call_object(
+            intent,
+            set_class_name,
+            &[JValue { l: pkg }, JValue { l: cls }],
+        )
         .is_none()
     {
         eprintln!("apphost: Intent.setClassName threw");
@@ -7819,6 +9089,7 @@ fn launch_activity(
         activity_name,
         spec.theme,
         intent,
+        initial_launch,
     ) else {
         return false;
     };
@@ -7854,17 +9125,14 @@ fn launch_activity(
 }
 
 /// Call `Activity.startActivity` for `target` on the resumed activity.
-fn probe_start_activity(
-    env: &JniEnv,
-    record: JObject,
-    package: &str,
-    target: &str,
-) {
+fn probe_start_activity(env: &JniEnv, record: JObject, package: &str, target: &str) {
     let _frame = env.local_frame(16);
-    let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord") else {
+    let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord")
+    else {
         return;
     };
-    let Some(activity_field) = env.field_id(record_class, "activity", "Landroid/app/Activity;") else {
+    let Some(activity_field) = env.field_id(record_class, "activity", "Landroid/app/Activity;")
+    else {
         return;
     };
     let activity = env.object_field(record, activity_field);
@@ -7891,7 +9159,11 @@ fn probe_start_activity(
     let package = env.new_string(package);
     let target = env.new_string(target);
     if env
-        .call_object(intent, set_class_name, &[JValue { l: package }, JValue { l: target }])
+        .call_object(
+            intent,
+            set_class_name,
+            &[JValue { l: package }, JValue { l: target }],
+        )
         .is_none()
     {
         eprintln!("apphost: Intent.setClassName threw in the startActivity probe");
@@ -7900,7 +9172,11 @@ fn probe_start_activity(
     let Some(activity_class) = env.find_class("android/app/Activity") else {
         return;
     };
-    let Some(start) = env.method_id(activity_class, "startActivity", "(Landroid/content/Intent;)V") else {
+    let Some(start) = env.method_id(
+        activity_class,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+    ) else {
         return;
     };
     println!("apphost: startActivity probe calling Activity.startActivity");
@@ -7928,6 +9204,7 @@ fn launch_hosted_activity(
     activity_name: &str,
     theme: Option<u32>,
     intent: JObject,
+    initial_launch: bool,
 ) -> Option<HostedActivityRecord> {
     let _frame = env.local_frame(64)?;
     // ActivityInfo
@@ -7997,13 +9274,21 @@ fn launch_hosted_activity(
                         "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
                     ) {
                         let val = env.new_string(trimmed);
-                        let _ = env.call_object(intent, put_extra, &[JValue { l: key }, JValue { l: val }]);
+                        let _ = env.call_object(
+                            intent,
+                            put_extra,
+                            &[JValue { l: key }, JValue { l: val }],
+                        );
                     }
                 }
             }
         }
     }
-    set("activityInfo", "Landroid/content/pm/ActivityInfo;", activity_info);
+    set(
+        "activityInfo",
+        "Landroid/content/pm/ActivityInfo;",
+        activity_info,
+    );
     set("intent", "Landroid/content/Intent;", intent);
     set("packageInfo", "Landroid/app/LoadedApk;", loaded_apk);
     // A real launch carries the activity token assigned by the task manager.
@@ -8034,20 +9319,21 @@ fn launch_hosted_activity(
                 JValue { l: activity_info },
                 JValue { l: token },
                 JValue { i: 0 },
-                JValue { l: std::ptr::null_mut() },
+                JValue {
+                    l: std::ptr::null_mut(),
+                },
             ],
         );
         match context {
             Some(context) if !context.is_null() => {
                 println!("apphost: createActivityContext probe returned");
-                let Some(get_loader) = env.method_id(
-                    context_class,
-                    "getClassLoader",
-                    "()Ljava/lang/ClassLoader;",
-                ) else {
+                let Some(get_loader) =
+                    env.method_id(context_class, "getClassLoader", "()Ljava/lang/ClassLoader;")
+                else {
                     return None;
                 };
-                let loader = env.call_object(context, get_loader, &[])
+                let loader = env
+                    .call_object(context, get_loader, &[])
                     .unwrap_or(std::ptr::null_mut());
                 if loader.is_null() {
                     eprintln!("apphost: activity context returned a null classloader");
@@ -8065,7 +9351,8 @@ fn launch_hosted_activity(
                     return None;
                 };
                 let instrumentation = env.object_field(thread, instrumentation_field);
-                let Some(instrumentation_class) = env.find_class("android/app/Instrumentation") else {
+                let Some(instrumentation_class) = env.find_class("android/app/Instrumentation")
+                else {
                     return None;
                 };
                 let Some(new_activity) = env.method_id(
@@ -8109,11 +9396,9 @@ fn launch_hosted_activity(
     // `ConfigurationCompat.getLocales(...)` then NPEs.
     if let Some(config) = new_configuration(env) {
         if let Some(cfg_class) = env.find_class("android/content/res/Configuration") {
-            if let Some(get_locales) = env.method_id(
-                cfg_class,
-                "getLocales",
-                "()Landroid/os/LocaleList;",
-            ) {
+            if let Some(get_locales) =
+                env.method_id(cfg_class, "getLocales", "()Landroid/os/LocaleList;")
+            {
                 let locales = env.call_object(config, get_locales, &[]);
                 match locales {
                     Some(l) if !l.is_null() => println!("apphost: overrideConfig locales = ok"),
@@ -8134,13 +9419,24 @@ fn launch_hosted_activity(
         eprintln!("apphost: Android 17 ActivityThread.handleLaunchActivity contract missing");
         return None;
     };
-    let (_, pending) = new_instance(env, "android/app/servertransaction/PendingTransactionActions")?;
-    let args = [JValue { l: record }, JValue { l: pending },
+    let (_, pending) = new_instance(
+        env,
+        "android/app/servertransaction/PendingTransactionActions",
+    )?;
+    let args = [
+        JValue { l: record },
+        JValue { l: pending },
         JValue { i: 0 }, // Context.DEVICE_ID_DEFAULT
-        JValue { l: std::ptr::null_mut() }];
+        JValue {
+            l: std::ptr::null_mut(),
+        },
+    ];
     let direct_perform = std::env::var_os("PENGUDROID_HANDLE_LAUNCH_ACTIVITY").is_none()
         && (cfg!(target_arch = "aarch64")
             || std::env::var_os("PENGUDROID_DIRECT_PERFORM_LAUNCH").is_some());
+    if initial_launch {
+        crate::launcher::report_launch_stage("24/25 CREATING ACTIVITY AND ONCREATE...");
+    }
     let activity = if direct_perform {
         // The full handleLaunchActivity prefix hangs in this ARM64 framework's
         // GraphicsEnvironment.hintActivityLaunch path. performLaunchActivity is
@@ -8175,7 +9471,11 @@ fn launch_hosted_activity(
             return None;
         };
         println!("apphost: calling performLaunchActivity directly for {activity_name}");
-        env.call_object(thread, perform, &[JValue { l: record }, JValue { l: intent }])
+        env.call_object(
+            thread,
+            perform,
+            &[JValue { l: record }, JValue { l: intent }],
+        )
     } else {
         println!("apphost: calling handleLaunchActivity for {activity_name}");
         env.call_object(thread, handle, &args)
@@ -8188,6 +9488,9 @@ fn launch_hosted_activity(
         Some(activity) => {
             println!("apphost: Activity launch returned for {activity_name}");
             let _ = webview::software_views(env, activity);
+            if initial_launch {
+                crate::launcher::report_launch_stage("25/25 STARTING AND RESUMING ACTIVITY...");
+            }
             // The device's TransactionExecutor steps ON_CREATE -> ON_START ->
             // ON_RESUME; deliver the missing START step so activities that gate
             // behavior on `onStart` (SDLActivity's native thread) work.
@@ -8201,6 +9504,9 @@ fn launch_hosted_activity(
             // activity will be visible; drive it explicitly so the decor view is
             // attached and the first traversal reaches `performDraw`.
             force_visible(env, record);
+            if initial_launch {
+                crate::launcher::report_launch_complete();
+            }
             if std::env::var_os("PENGUDROID_TRACE_GEOMETRY").is_some() {
                 trace_activity_geometry(env, activity);
             }
@@ -8208,7 +9514,11 @@ fn launch_hosted_activity(
             let token = registration.id;
             let token_parcel = registration.parcel as usize;
             std::mem::forget(registration); // released when this record is destroyed
-            Some(HostedActivityRecord { record: record as usize, token, token_parcel })
+            Some(HostedActivityRecord {
+                record: record as usize,
+                token,
+                token_parcel,
+            })
         }
         None => {
             eprintln!("apphost: handleLaunchActivity threw for {activity_name}");
@@ -8250,24 +9560,54 @@ fn register_activity_token(env: &JniEnv, token: JObject) -> Option<ActivityToken
     let parcel_class = env.find_class("android/os/Parcel")?;
     let obtain = env.static_method_id(parcel_class, "obtain", "()Landroid/os/Parcel;")?;
     let recycle = env.method_id(parcel_class, "recycle", "()V")?;
-    let write_interface = env.method_id(parcel_class, "writeInterfaceToken", "(Ljava/lang/String;)V")?;
-    let write_binder = env.method_id(parcel_class, "writeStrongBinder", "(Landroid/os/IBinder;)V")?;
+    let write_interface =
+        env.method_id(parcel_class, "writeInterfaceToken", "(Ljava/lang/String;)V")?;
+    let write_binder =
+        env.method_id(parcel_class, "writeStrongBinder", "(Landroid/os/IBinder;)V")?;
     let write_long = env.method_id(parcel_class, "writeLong", "(J)V")?;
     let exception = env.method_id(parcel_class, "readException", "()V")?;
     let manager = env.find_class("android/os/ServiceManager")?;
-    let get = env.static_method_id(manager, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;")?;
-    let broker = env.call_static_object(manager, get, &[JValue { l: env.new_string("pengudroid.activity_host") }])?;
-    if broker.is_null() { return None; }
+    let get = env.static_method_id(
+        manager,
+        "getService",
+        "(Ljava/lang/String;)Landroid/os/IBinder;",
+    )?;
+    let broker = env.call_static_object(
+        manager,
+        get,
+        &[JValue {
+            l: env.new_string("pengudroid.activity_host"),
+        }],
+    )?;
+    if broker.is_null() {
+        return None;
+    }
     let binder_class = env.find_class("android/os/IBinder")?;
-    let transact = env.method_id(binder_class, "transact", "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z")?;
+    let transact = env.method_id(
+        binder_class,
+        "transact",
+        "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z",
+    )?;
     let request = env.call_static_object(parcel_class, obtain, &[])?;
     let reply = env.call_static_object(parcel_class, obtain, &[])?;
-    let admitted = env.call_void(request, write_interface, &[JValue { l: env.new_string("org.pengudroid.IHostedActivity") }])
-        && env.call_void(request, write_binder, &[JValue { l: token }])
+    let admitted = env.call_void(
+        request,
+        write_interface,
+        &[JValue {
+            l: env.new_string("org.pengudroid.IHostedActivity"),
+        }],
+    ) && env.call_void(request, write_binder, &[JValue { l: token }])
         && env.call_void(request, write_long, &[JValue { j: id as i64 }])
-        && env.call_boolean(broker, transact, &[
-            JValue { i: 1 }, JValue { l: request }, JValue { l: reply }, JValue { i: 0 },
-        ]) == Some(true)
+        && env.call_boolean(
+            broker,
+            transact,
+            &[
+                JValue { i: 1 },
+                JValue { l: request },
+                JValue { l: reply },
+                JValue { i: 0 },
+            ],
+        ) == Some(true)
         && env.call_void(reply, exception, &[]);
     env.call_void(reply, recycle, &[]);
     // A Java Binder alone retains its native holder weakly. Keep the original
@@ -8275,7 +9615,11 @@ fn register_activity_token(env: &JniEnv, token: JObject) -> Option<ActivityToken
     // later writeStrongBinder can create a different JavaBBinder/weakref pair.
     if admitted {
         if let Some(parcel) = env.new_global_ref(request) {
-            return Some(ActivityTokenRegistration { id, env: *env, parcel });
+            return Some(ActivityTokenRegistration {
+                id,
+                env: *env,
+                parcel,
+            });
         }
         forget_activity_token(id);
     }
@@ -8299,7 +9643,10 @@ fn pause_activity(
         eprintln!("apphost: Android 17 ActivityThread.handlePauseActivity contract missing");
         return false;
     };
-    let Some((_, pending)) = new_instance(env, "android/app/servertransaction/PendingTransactionActions") else {
+    let Some((_, pending)) = new_instance(
+        env,
+        "android/app/servertransaction/PendingTransactionActions",
+    ) else {
         return false;
     };
     let reason = env.new_string("pengudroid");
@@ -8318,14 +9665,14 @@ fn pause_activity(
 }
 
 /// Start and resume a record that was previously paused and stopped.
-fn resume_existing_activity(
-    env: &JniEnv,
-    thread: JObject,
-    thread_class: JClass,
-    record: JObject,
-) {
-    let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord") else { return; };
-    let Some(stopped) = env.field_id(record_class, "stopped", "Z") else { return; };
+fn resume_existing_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JObject) {
+    let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord")
+    else {
+        return;
+    };
+    let Some(stopped) = env.field_id(record_class, "stopped", "Z") else {
+        return;
+    };
     // A failed launch rolls back from PAUSED, whereas finishing the next
     // activity returns to a STOPPED record. Only the latter needs onRestart /
     // onStart; API 37 deliberately throws when asked to start a paused record.
@@ -8349,7 +9696,10 @@ fn stop_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JO
         eprintln!("apphost: Android 17 ActivityThread.handleStopActivity contract missing");
         return;
     };
-    let Some((_, pending)) = new_instance(env, "android/app/servertransaction/PendingTransactionActions") else {
+    let Some((_, pending)) = new_instance(
+        env,
+        "android/app/servertransaction/PendingTransactionActions",
+    ) else {
         return;
     };
     let reason = env.new_string("pengudroid");
@@ -8404,7 +9754,11 @@ fn destroy_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record:
 /// framework object is mutated in place through JNI, so the very next traversal
 /// measures against the real surface.
 fn client_window_frame(env: &JniEnv, root_class: JClass, root: JObject) -> Option<JObject> {
-    if let Some(field) = env.field_id(root_class, "mClientWindowFrames", "Landroid/window/ClientWindowFrames;") {
+    if let Some(field) = env.field_id(
+        root_class,
+        "mClientWindowFrames",
+        "Landroid/window/ClientWindowFrames;",
+    ) {
         let frames = env.object_field(root, field);
         if !frames.is_null() {
             if let Some(class) = env.find_class("android/window/ClientWindowFrames") {
@@ -8481,7 +9835,9 @@ fn schedule_roots_dump(env: &JniEnv) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
         let vm = vm_addr as *mut c_void;
-        let Some(env) = attach_current_thread(vm) else { return };
+        let Some(env) = attach_current_thread(vm) else {
+            return;
+        };
         let (Some(wmg_class), Some(root_class)) = (
             env.find_class("android/view/WindowManagerGlobal"),
             env.find_class("android/view/ViewRootImpl"),
@@ -8489,19 +9845,27 @@ fn schedule_roots_dump(env: &JniEnv) {
             return;
         };
         let (Some(get_instance), Some(roots_field)) = (
-            env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;"),
+            env.static_method_id(
+                wmg_class,
+                "getInstance",
+                "()Landroid/view/WindowManagerGlobal;",
+            ),
             env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;"),
         ) else {
             return;
         };
-        let Some(list_class) = env.find_class("java/util/ArrayList") else { return };
+        let Some(list_class) = env.find_class("java/util/ArrayList") else {
+            return;
+        };
         let (Some(list_get), Some(list_size)) = (
             env.method_id(list_class, "get", "(I)Ljava/lang/Object;"),
             env.method_id(list_class, "size", "()I"),
         ) else {
             return;
         };
-        let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else { return };
+        let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
+            return;
+        };
         let roots = env.object_field(wmg, roots_field);
         let count = env.call_int(roots, list_size, &[]).unwrap_or(0);
         let int = |name: &str, obj: JObject| -> Option<i32> {
@@ -8509,13 +9873,17 @@ fn schedule_roots_dump(env: &JniEnv) {
             Some(env.int_field(obj, f))
         };
         for i in 0..count {
-            let Some(root) = env.call_object(roots, list_get, &[JValue { i }]) else { continue };
+            let Some(root) = env.call_object(roots, list_get, &[JValue { i }]) else {
+                continue;
+            };
             if root.is_null() {
                 continue;
             }
             let mut frame = String::from("none");
             let rect_source = client_window_frame(&env, root_class, root);
-            if let (Some(rect), Some(rect_class)) = (rect_source, env.find_class("android/graphics/Rect")) {
+            if let (Some(rect), Some(rect_class)) =
+                (rect_source, env.find_class("android/graphics/Rect"))
+            {
                 if let Some(desc) = env.method_id(rect_class, "toString", "()Ljava/lang/String;") {
                     frame = env
                         .call_object(rect, desc, &[])
@@ -8576,7 +9944,9 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
         int("mHeight"),
         int("mViewVisibility"),
     );
-    let Some(attach_field) = env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;") else {
+    let Some(attach_field) =
+        env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;")
+    else {
         return;
     };
     let attach = env.object_field(root, attach_field);
@@ -8587,9 +9957,15 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
     let Some(attach_class) = env.find_class("android/view/View$AttachInfo") else {
         return;
     };
-    for (name, signature) in [("mHardwareAccelerated", "Z"), ("mHardwareAccelerationRequested", "Z")] {
+    for (name, signature) in [
+        ("mHardwareAccelerated", "Z"),
+        ("mHardwareAccelerationRequested", "Z"),
+    ] {
         if let Some(field) = env.field_id(attach_class, name, signature) {
-            println!("apphost: root {index} {name} = {}", env.boolean_field(attach, field));
+            println!(
+                "apphost: root {index} {name} = {}",
+                env.boolean_field(attach, field)
+            );
         }
     }
     if let Some(attributes_field) = env.field_id(
@@ -8600,11 +9976,18 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
         let attributes = env.object_field(root, attributes_field);
         if let Some(attributes_class) = env.find_class("android/view/WindowManager$LayoutParams") {
             if let Some(flags) = env.field_id(attributes_class, "flags", "I") {
-                println!("apphost: root {index} window flags = {:#x}", env.int_field(attributes, flags));
+                println!(
+                    "apphost: root {index} window flags = {:#x}",
+                    env.int_field(attributes, flags)
+                );
             }
         }
     }
-    if let Some(f) = env.field_id(attach_class, "mThreadedRenderer", "Landroid/view/ThreadedRenderer;") {
+    if let Some(f) = env.field_id(
+        attach_class,
+        "mThreadedRenderer",
+        "Landroid/view/ThreadedRenderer;",
+    ) {
         let renderer = env.object_field(attach, f);
         println!(
             "apphost: root {index} mThreadedRenderer = {}",
@@ -8656,7 +10039,11 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
             }
         }
     }
-    let Some(obs_field) = env.field_id(attach_class, "mTreeObserver", "Landroid/view/ViewTreeObserver;") else {
+    let Some(obs_field) = env.field_id(
+        attach_class,
+        "mTreeObserver",
+        "Landroid/view/ViewTreeObserver;",
+    ) else {
         return;
     };
     let observer = env.object_field(attach, obs_field);
@@ -8671,7 +10058,11 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
         ("mOnPreDrawListeners", "preDraw"),
         ("mOnGlobalLayoutListeners", "globalLayout"),
     ] {
-        let Some(f) = env.field_id(obs_class, field_name, "Landroid/view/ViewTreeObserver$CopyOnWriteArray;") else {
+        let Some(f) = env.field_id(
+            obs_class,
+            field_name,
+            "Landroid/view/ViewTreeObserver$CopyOnWriteArray;",
+        ) else {
             continue;
         };
         let array = env.object_field(observer, f);
@@ -8679,7 +10070,8 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
             println!("apphost: root {index} {label} listeners = null");
             continue;
         }
-        let Some(array_class) = env.find_class("android/view/ViewTreeObserver$CopyOnWriteArray") else {
+        let Some(array_class) = env.find_class("android/view/ViewTreeObserver$CopyOnWriteArray")
+        else {
             continue;
         };
         let Some(data_field) = env.field_id(array_class, "mData", "[Ljava/lang/Object;") else {
@@ -8701,7 +10093,11 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
         }
         println!(
             "apphost: root {index} {label} listeners ({len}) = {}",
-            if names.is_empty() { "-".to_string() } else { names.join(", ") }
+            if names.is_empty() {
+                "-".to_string()
+            } else {
+                names.join(", ")
+            }
         );
     }
 }
@@ -8712,10 +10108,12 @@ fn dump_draw_state(env: &JniEnv, root: JObject, index: usize) {
 /// `performDraw`: `isViewVisible()` stays false, so hwui is initialised (it
 /// creates its EGL surface) and then never draws a frame.
 fn force_visible(env: &JniEnv, record: JObject) {
-    let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord") else {
+    let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord")
+    else {
         return;
     };
-    let Some(activity_field) = env.field_id(record_class, "activity", "Landroid/app/Activity;") else {
+    let Some(activity_field) = env.field_id(record_class, "activity", "Landroid/app/Activity;")
+    else {
         return;
     };
     let activity = env.object_field(record, activity_field);
@@ -8725,7 +10123,9 @@ fn force_visible(env: &JniEnv, record: JObject) {
     let Some(activity_class) = env.find_class("android/app/Activity") else {
         return;
     };
-    let Some(decor_field) = env.field_id(activity_class, "mDecor", "Landroid/view/View;") else { return; };
+    let Some(decor_field) = env.field_id(activity_class, "mDecor", "Landroid/view/View;") else {
+        return;
+    };
     if let Some(make_visible) = env.method_id(activity_class, "makeVisible", "()V") {
         if !env.call_void(activity, make_visible, &[]) {
             eprintln!("apphost: Activity.makeVisible threw");
@@ -8778,7 +10178,9 @@ fn force_visible(env: &JniEnv, record: JObject) {
         return;
     };
     let decor = env.object_field(activity, decor_field);
-    let Some(view_field) = env.field_id(root_class, "mView", "Landroid/view/View;") else { return; };
+    let Some(view_field) = env.field_id(root_class, "mView", "Landroid/view/View;") else {
+        return;
+    };
     for index in 0..count {
         let Some(root) = env.call_object(roots, get_m, &[JValue { i: index }]) else {
             continue;
@@ -8786,7 +10188,9 @@ fn force_visible(env: &JniEnv, record: JObject) {
         if root.is_null() {
             continue;
         }
-        if decor.is_null() || !env.is_same_object(env.object_field(root, view_field), decor) { continue; }
+        if decor.is_null() || !env.is_same_object(env.object_field(root, view_field), decor) {
+            continue;
+        }
         surface_window(env, root_class, root, index as usize);
     }
 }
@@ -8807,11 +10211,22 @@ fn attach_new_windows(env: &JniEnv) {
     let _ = (|| -> Option<()> {
         let _frame = env.local_frame(32)?;
         let wmg_class = env.find_class("android/view/WindowManagerGlobal")?;
-        let get_instance = env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;")?;
+        let get_instance = env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        )?;
         let wmg = env.call_static_object(wmg_class, get_instance, &[])?;
-        if wmg.is_null() { return None; }
-        let roots = env.object_field(wmg, env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;")?);
-        if roots.is_null() { return None; }
+        if wmg.is_null() {
+            return None;
+        }
+        let roots = env.object_field(
+            wmg,
+            env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;")?,
+        );
+        if roots.is_null() {
+            return None;
+        }
         let list_class = env.find_class("java/util/ArrayList")?;
         let size = env.method_id(list_class, "size", "()I")?;
         let get = env.method_id(list_class, "get", "(I)Ljava/lang/Object;")?;
@@ -8819,26 +10234,48 @@ fn attach_new_windows(env: &JniEnv) {
         let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
         let added = env.field_id(root_class, "mAdded", "Z")?;
         let stopped = env.field_id(root_class, "mStopped", "Z")?;
-        let sc_field = env.field_id(root_class, "mSurfaceControl", "Landroid/view/SurfaceControl;")?;
+        let sc_field = env.field_id(
+            root_class,
+            "mSurfaceControl",
+            "Landroid/view/SurfaceControl;",
+        )?;
         let sc_class = env.find_class("android/view/SurfaceControl")?;
         let sc_valid = env.method_id(sc_class, "isValid", "()Z")?;
         let view_class = env.find_class("android/view/View")?;
         let visibility = env.method_id(view_class, "getVisibility", "()I")?;
         // An Activity's own window is surfaced when it resumes; only windows
         // of type above TYPE_BASE_APPLICATION (1) are this function's business.
-        let params_field = env.field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
+        let params_field = env.field_id(
+            root_class,
+            "mWindowAttributes",
+            "Landroid/view/WindowManager$LayoutParams;",
+        )?;
         let params_class = env.find_class("android/view/WindowManager$LayoutParams")?;
         let type_field = env.field_id(params_class, "type", "I")?;
         for i in 0..env.call_int(roots, size, &[])? {
-            let Some(root) = env.call_object(roots, get, &[JValue { i }]) else { continue };
-            if root.is_null() || !env.boolean_field(root, added) || env.boolean_field(root, stopped) { continue; }
+            let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
+                continue;
+            };
+            if root.is_null() || !env.boolean_field(root, added) || env.boolean_field(root, stopped)
+            {
+                continue;
+            }
             let view = env.object_field(root, view_field);
-            if view.is_null() || env.call_int(view, visibility, &[]) != Some(0) { continue; }
+            if view.is_null() || env.call_int(view, visibility, &[]) != Some(0) {
+                continue;
+            }
             let params = env.object_field(root, params_field);
-            if params.is_null() || env.int_field(params, type_field) <= 1 { continue; }
+            if params.is_null() || env.int_field(params, type_field) <= 1 {
+                continue;
+            }
             let sc = env.object_field(root, sc_field);
-            if !sc.is_null() && env.call_boolean(sc, sc_valid, &[]) == Some(true) { continue; }
-            println!("apphost: window root {i} (type {}) was added without a surface; attaching one", env.int_field(params, type_field));
+            if !sc.is_null() && env.call_boolean(sc, sc_valid, &[]) == Some(true) {
+                continue;
+            }
+            println!(
+                "apphost: window root {i} (type {}) was added without a surface; attaching one",
+                env.int_field(params, type_field)
+            );
             surface_window(env, root_class, root, i as usize);
         }
         Some(())
@@ -8851,38 +10288,65 @@ fn attach_new_windows(env: &JniEnv) {
 fn register_window_layers(env: &JniEnv) {
     use std::collections::HashMap;
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    static REGISTERED: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, (u64, i32, bool)>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    // The last field is a global Surface reference retained until retirement.
+    // It prevents GC-dependent native buffer lifetime without confusing a
+    // Surface object that copyFrom has already retargeted to a newer queue.
+    // Besides Surface, retain the renderer that owns HWUI's native sp<Surface>.
+    // The last tuple field is HardwareRenderer.mNativeProxy at registration.
+    static REGISTERED: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<u64, (u64, i32, bool, usize, usize, u64)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50)) { return; }
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50)) {
+            return;
+        }
         *last = Some(std::time::Instant::now());
     }
     fn send(message: pengudroid_proto::Message) -> bool {
         static CLIENT: std::sync::OnceLock<std::sync::Mutex<Option<crate::Client>>> =
             std::sync::OnceLock::new();
-        let mut slot = CLIENT.get_or_init(|| std::sync::Mutex::new(None))
-            .lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = CLIENT
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            let Ok(client) = crate::Client::connect() else { return false };
-            if client.handshake(pengudroid_proto::Role::Guest).is_err() { return false; }
+            let Ok(client) = crate::Client::connect() else {
+                return false;
+            };
+            if client.handshake(pengudroid_proto::Role::Guest).is_err() {
+                return false;
+            }
             *slot = Some(client);
         }
         let result = slot.as_ref().unwrap().request(&message);
-        if result.is_err() { *slot = None; }
+        if result.is_err() {
+            *slot = None;
+        }
         result.is_ok()
     }
     let _ = (|| -> Option<()> {
         let _frame = env.local_frame(128)?;
         let wmg_class = env.find_class("android/view/WindowManagerGlobal")?;
-        let get_instance = env.static_method_id(wmg_class, "getInstance", "()Landroid/view/WindowManagerGlobal;")?;
+        let get_instance = env.static_method_id(
+            wmg_class,
+            "getInstance",
+            "()Landroid/view/WindowManagerGlobal;",
+        )?;
         let wmg = env.call_static_object(wmg_class, get_instance, &[])?;
-        let roots = env.object_field(wmg, env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;")?);
+        let roots = env.object_field(
+            wmg,
+            env.field_id(wmg_class, "mRoots", "Ljava/util/ArrayList;")?,
+        );
         let list_class = env.find_class("java/util/ArrayList")?;
         let size = env.method_id(list_class, "size", "()I")?;
         let get = env.method_id(list_class, "get", "(I)Ljava/lang/Object;")?;
         let root_class = env.find_class("android/view/ViewRootImpl")?;
-        let params_field = env.field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
+        let params_field = env.field_id(
+            root_class,
+            "mWindowAttributes",
+            "Landroid/view/WindowManager$LayoutParams;",
+        )?;
         let surface_field = env.field_id(root_class, "mSurface", "Landroid/view/Surface;")?;
         let added = env.field_id(root_class, "mAdded", "Z")?;
         let stopped = env.field_id(root_class, "mStopped", "Z")?;
@@ -8891,54 +10355,223 @@ fn register_window_layers(env: &JniEnv) {
         let type_field = env.field_id(params_class, "type", "I")?;
         let surface_class = env.find_class("android/view/Surface")?;
         let native_field = env.field_id(surface_class, "mNativeObject", "J")?;
+        let surface_release = env.method_id(surface_class, "release", "()V");
+        let attach_field =
+            env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;")?;
+        let attach_class = env.find_class("android/view/View$AttachInfo")?;
+        let renderer_field = env.field_id(
+            attach_class,
+            "mThreadedRenderer",
+            "Landroid/view/ThreadedRenderer;",
+        )?;
+        let hardware_class = env.find_class("android/graphics/HardwareRenderer")?;
+        let native_proxy_field = env.field_id(hardware_class, "mNativeProxy", "J")?;
+        let renderer_destroy = env.method_id(hardware_class, "destroy", "()V");
         let view_class = env.find_class("android/view/View")?;
         let visibility = env.method_id(view_class, "getVisibility", "()I")?;
+        let invalidate = env.method_id(view_class, "invalidate", "()V")?;
         let system = env.find_class("java/lang/System")?;
         let identity = env.static_method_id(system, "identityHashCode", "(Ljava/lang/Object;)I")?;
         let mut current = Vec::new();
         for i in 0..env.call_int(roots, size, &[])? {
-            let Some(root) = env.call_object(roots, get, &[JValue { i }]) else { continue };
-            if root.is_null() { continue; }
+            let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
+                continue;
+            };
+            if root.is_null() {
+                continue;
+            }
             let surface = env.object_field(root, surface_field);
-            if surface.is_null() { continue; }
+            if surface.is_null() {
+                continue;
+            }
             let native = env.long_field(surface, native_field) as u64;
-            if native == 0 { continue; }
+            if native == 0 {
+                continue;
+            }
             let params = env.object_field(root, params_field);
-            if params.is_null() { continue; }
+            if params.is_null() {
+                continue;
+            }
             let window_type = env.int_field(params, type_field);
             let view = env.object_field(root, view_field);
-            let visible = env.boolean_field(root, added) && !env.boolean_field(root, stopped)
-                && !view.is_null() && env.call_int(view, visibility, &[]) == Some(0);
-            let root_id = env.call_static_int(system, identity, &[JValue { l: root }]).unwrap_or(0) as u32 as u64;
-            current.push((native, root_id, window_type, visible));
+            let visible = env.boolean_field(root, added)
+                && !env.boolean_field(root, stopped)
+                && !view.is_null()
+                && env.call_int(view, visibility, &[]) == Some(0);
+            let root_id = env
+                .call_static_int(system, identity, &[JValue { l: root }])
+                .unwrap_or(0) as u32 as u64;
+            let attach = env.object_field(root, attach_field);
+            let renderer = if attach.is_null() {
+                std::ptr::null_mut()
+            } else {
+                env.object_field(attach, renderer_field)
+            };
+            let renderer_proxy = if renderer.is_null() {
+                0
+            } else {
+                env.long_field(renderer, native_proxy_field) as u64
+            };
+            current.push((
+                native,
+                root_id,
+                window_type,
+                visible,
+                surface as usize,
+                renderer as usize,
+                renderer_proxy,
+                view as usize,
+            ));
         }
         let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-        for &(native, root_id, window_type, visible) in &current {
-            if registered.get(&native) == Some(&(root_id, window_type, visible)) { continue; }
+        for &(native, root_id, window_type, visible, surface, renderer, renderer_proxy, view) in
+            &current
+        {
+            if registered.get(&native).is_some_and(|entry| {
+                entry.0 == root_id && entry.1 == window_type && entry.2 == visible
+            }) {
+                continue;
+            }
+            if !registered.contains_key(&native) && visible {
+                let view = view as JObject;
+                if !view.is_null() {
+                    // HWUI can carry dirty regions across replacement
+                    // EGLSurfaces. Its first frame then contains only changed
+                    // counters/images, with unchanged text missing. A new
+                    // native Surface has no valid preserved content, so force
+                    // one complete redraw on the Android main thread.
+                    env.call_void(view, invalidate, &[]);
+                    println!(
+                        "apphost: invalidated full view for new native={native:#x} root={root_id}"
+                    );
+                }
+            }
             if send(pengudroid_proto::Message::RegisterWindowLayer {
-                native_window: native, root_id, window_type, visible,
+                native_window: native,
+                root_id,
+                window_type,
+                visible,
             }) {
                 println!("apphost: layer native={native:#x} root={root_id} type={window_type} visible={visible}");
-                registered.insert(native, (root_id, window_type, visible));
+                let surface_ref = registered
+                    .get(&native)
+                    .map(|entry| entry.3)
+                    .or_else(|| {
+                        env.new_global_ref(surface as JObject)
+                            .map(|reference| reference as usize)
+                    })
+                    .unwrap_or(0);
+                let renderer_ref = registered
+                    .get(&native)
+                    .map(|entry| entry.4)
+                    .or_else(|| {
+                        env.new_global_ref(renderer as JObject)
+                            .map(|reference| reference as usize)
+                    })
+                    .unwrap_or(0);
+                if let Some(old) = registered.insert(
+                    native,
+                    (
+                        root_id,
+                        window_type,
+                        visible,
+                        surface_ref,
+                        renderer_ref,
+                        renderer_proxy,
+                    ),
+                ) {
+                    if old.3 != surface_ref {
+                        env.delete_global_ref(old.3 as JObject);
+                    }
+                    if old.4 != renderer_ref {
+                        env.delete_global_ref(old.4 as JObject);
+                    }
+                }
             }
         }
-        let retired: Vec<_> = registered.keys().copied()
-            .filter(|native| !current.iter().any(|(n, ..)| n == native)).collect();
+        let retired: Vec<_> = registered
+            .keys()
+            .copied()
+            .filter(|native| !current.iter().any(|(n, ..)| n == native))
+            .collect();
+        let mut retired_any = false;
         for native in retired {
-            if let Some((root_id, window_type, _)) = registered.get(&native).copied() {
+            retired_any = true;
+            if let Some((root_id, window_type, _, surface, renderer, renderer_proxy)) =
+                registered.remove(&native)
+            {
                 if send(pengudroid_proto::Message::RegisterWindowLayer {
-                    native_window: native, root_id, window_type, visible: false,
+                    native_window: native,
+                    root_id,
+                    window_type,
+                    visible: false,
                 }) {
                     println!("apphost: layer native={native:#x} root={root_id} retired");
                 }
+                if surface != 0 {
+                    let surface = surface as JObject;
+                    // copyFrom may have retargeted the same Java object. In
+                    // that case it already released our old native pointer and
+                    // release() here would incorrectly kill the new surface.
+                    if env.long_field(surface, native_field) as u64 == native {
+                        if let Some(release) = surface_release {
+                            env.call_void(surface, release, &[]);
+                            println!("apphost: released retired Surface native={native:#x}");
+                        }
+                    }
+                    env.delete_global_ref(surface);
+                }
+                if renderer != 0 {
+                    let renderer = renderer as JObject;
+                    let still_used = current.iter().any(|entry| entry.6 == renderer_proxy);
+                    println!("apphost: retired renderer={renderer:p} proxy={renderer_proxy:#x} still_used={still_used}");
+                    // A ViewRoot can reuse its renderer for a replacement
+                    // surface. Destroy only a native proxy no current layer owns.
+                    if renderer_proxy != 0 && !still_used {
+                        if let Some(destroy) = renderer_destroy {
+                            env.call_void(renderer, destroy, &[]);
+                            println!(
+                                "apphost: destroyed retired renderer proxy={renderer_proxy:#x}"
+                            );
+                        }
+                    }
+                    env.delete_global_ref(renderer);
+                }
             }
-            registered.remove(&native);
+        }
+        let trim_on_root = std::env::var("PENGUDROID_TRIM_ON_ROOT")
+            .map(|value| value.trim() != "0")
+            .unwrap_or(true);
+        if retired_any && trim_on_root {
+            request_art_gc_and_heap_trim(env, "root retirement");
         }
         Some(())
     })();
 }
 
-/// What the window manager does for a window that is added: make it visible,
+fn request_art_gc_and_heap_trim(env: &JniEnv, reason: &str) {
+    // ART's asynchronous heap tasks collect retired Java roots and their
+    // native HWUI owners, then return free heap pages. This is also requested
+    // when process PSS crosses the configured threshold; neither call blocks
+    // the UI thread for a full GC or a synchronous heap trim.
+    let result = (|| -> Option<()> {
+        let runtime_class = env.find_class("dalvik/system/VMRuntime")?;
+        let get_runtime =
+            env.static_method_id(runtime_class, "getRuntime", "()Ldalvik/system/VMRuntime;")?;
+        let runtime = env.call_static_object(runtime_class, get_runtime, &[])?;
+        let request_gc = env.method_id(runtime_class, "requestConcurrentGC", "()V")?;
+        let request_trim = env.method_id(runtime_class, "requestHeapTrim", "()V")?;
+        env.call_void(runtime, request_gc, &[]);
+        env.call_void(runtime, request_trim, &[]);
+        Some(())
+    })();
+    if result.is_some() && env.exception_check() {
+        println!("apphost: requested ART GC and heap trim after {reason}");
+    } else {
+        env.exception_clear();
+        eprintln!("apphost: ART heap trim request failed after {reason}");
+    }
+}
 /// give it a valid surface and a frame, and schedule its first traversal.
 /// Activities get this on resume; dialogs and popups added later get it from
 /// [`attach_new_windows`].
@@ -8971,7 +10604,11 @@ fn surface_window(env: &JniEnv, root_class: JClass, root: JObject, index: usize)
     // framework's own builder - that path goes through
     // `SurfaceComposerClient.createSurface`, which the broker answers - and
     // copy it into `mSurface`.
-    if let Some(sc_field) = env.field_id(root_class, "mSurfaceControl", "Landroid/view/SurfaceControl;") {
+    if let Some(sc_field) = env.field_id(
+        root_class,
+        "mSurfaceControl",
+        "Landroid/view/SurfaceControl;",
+    ) {
         let sc = env.object_field(root, sc_field);
         let valid = if sc.is_null() {
             false
@@ -8988,9 +10625,11 @@ fn surface_window(env: &JniEnv, root_class: JClass, root: JObject, index: usize)
                 // `if (mSurfaceControl.isValid()) { ... } else { destroySurface(); }`,
                 // so fixing only `mSurface` is not enough: the next traversal
                 // releases it again. The control has to be valid too.
-                if let Some(sc_field) =
-                    env.field_id(root_class, "mSurfaceControl", "Landroid/view/SurfaceControl;")
-                {
+                if let Some(sc_field) = env.field_id(
+                    root_class,
+                    "mSurfaceControl",
+                    "Landroid/view/SurfaceControl;",
+                ) {
                     env.set_object_field(root, sc_field, built);
                     println!("apphost: root {index} mSurfaceControl := built");
                 }
@@ -9016,7 +10655,9 @@ fn surface_window(env: &JniEnv, root_class: JClass, root: JObject, index: usize)
                                         env.method_id(surface_class, "isValid", "()Z")
                                     {
                                         let ok = env.call_boolean(surface, is_valid, &[]);
-                                        println!("apphost: root {index} mSurface.isValid() = {ok:?}");
+                                        println!(
+                                            "apphost: root {index} mSurface.isValid() = {ok:?}"
+                                        );
                                     }
                                 } else {
                                     eprintln!("apphost: root {index} mSurface.copyFrom threw");
@@ -9037,7 +10678,9 @@ fn surface_window(env: &JniEnv, root_class: JClass, root: JObject, index: usize)
     // A window added without WindowManager can also retain GONE in AttachInfo
     // even after its View and app are visible; performTraversals then never
     // reaches HWUI and no EGL surface is created at all.
-    if let Some(attach_field) = env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;") {
+    if let Some(attach_field) =
+        env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;")
+    {
         let attach = env.object_field(root, attach_field);
         if !attach.is_null() {
             if let Some(attach_class) = env.find_class("android/view/View$AttachInfo") {
@@ -9162,12 +10805,23 @@ fn start_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: J
         eprintln!("apphost: Android 17 ActivityThread.handleStartActivity contract missing");
         return false;
     };
-    let Some((_, pending)) = new_instance(env, "android/app/servertransaction/PendingTransactionActions") else {
+    let Some((_, pending)) = new_instance(
+        env,
+        "android/app/servertransaction/PendingTransactionActions",
+    ) else {
         return false;
     };
-    let ok = env.call_void(thread, handle, &[
-        JValue { l: record }, JValue { l: pending }, JValue { l: std::ptr::null_mut() },
-    ]);
+    let ok = env.call_void(
+        thread,
+        handle,
+        &[
+            JValue { l: record },
+            JValue { l: pending },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+        ],
+    );
     if !ok {
         eprintln!("apphost: handleStartActivity threw");
     }
@@ -9215,7 +10869,14 @@ fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: 
 /// Activity can be instantiated. `LoadedApk.getClassLoader()` returns
 /// `mClassLoader` when it is non-null, so installing one built from the APK is
 /// enough for `performLaunchActivity`.
-fn install_class_loader_on(env: &JniEnv, loaded_apk: JObject, apk: &Path, native_lib_dir: &Path) -> bool {
+fn install_class_loader_on(
+    env: &JniEnv,
+    loaded_apk: JObject,
+    apk: &Path,
+    native_lib_dir: &Path,
+    package: &str,
+    version_name: Option<&str>,
+) -> bool {
     if loaded_apk.is_null() {
         return false;
     }
@@ -9248,7 +10909,30 @@ fn install_class_loader_on(env: &JniEnv, loaded_apk: JObject, apk: &Path, native
     let Some(parent) = env.call_static_object(cl_class, get_system, &[]) else {
         return false;
     };
-    let path = env.new_string(&apk.display().to_string());
+    let original_class_path = match crate::psb_compat::class_path(apk, package, version_name) {
+        Ok(Some(path)) => path,
+        Ok(None) => apk.display().to_string(),
+        Err(error) => {
+            eprintln!("apphost: {error}");
+            return false;
+        }
+    };
+    let class_path = if let Some(dex_path) = crate::apk::runtime_dex_class_path() {
+        let original = apk.display().to_string();
+        let suffix = format!(":{original}");
+        if original_class_path == original {
+            dex_path.to_string()
+        } else if let Some(overlay) = original_class_path.strip_suffix(&suffix) {
+            // Keep an explicitly requested in-memory compatibility overlay
+            // ahead of the unpacked original classes.
+            format!("{overlay}:{dex_path}")
+        } else {
+            original_class_path.clone()
+        }
+    } else {
+        original_class_path.clone()
+    };
+    let path = env.new_string(&class_path);
     // The library search path matters: `System.loadLibrary` resolves through
     // the class loader's native library directories, and the two-argument
     // constructor leaves them at the system defaults, so the app's own
@@ -9257,7 +10941,11 @@ fn install_class_loader_on(env: &JniEnv, loaded_apk: JObject, apk: &Path, native
     let Some(loader) = env.new_object(
         pcl_class,
         ctor,
-        &[JValue { l: path }, JValue { l: lib_path }, JValue { l: parent }],
+        &[
+            JValue { l: path },
+            JValue { l: lib_path },
+            JValue { l: parent },
+        ],
     ) else {
         eprintln!("apphost: PathClassLoader construction threw");
         return false;
@@ -9281,7 +10969,14 @@ fn install_class_loader_on(env: &JniEnv, loaded_apk: JObject, apk: &Path, native
         } else {
             eprintln!("apphost: LoadedApk.mLibDir not found");
         }
-        println!("apphost: installed a PathClassLoader for {}", apk.display());
+        if crate::apk::runtime_dex_class_path().is_some() {
+            println!(
+                "apphost: installed a PathClassLoader for unpacked DEX; resources and signatures use {}",
+                apk.display()
+            );
+        } else {
+            println!("apphost: installed a PathClassLoader for {}", apk.display());
+        }
     }
     installed
 }
@@ -9320,10 +11015,9 @@ fn report_include_code(
     if let Some(info_field) = env.field_id(bind_class, "info", "Landroid/app/LoadedApk;") {
         let apk = env.object_field(data, info_field);
         if !apk.is_null() {
-            println!(
-                "apphost: bind's LoadedApk.mIncludeCode = {}",
-                unsafe { get_bool(env.0, apk, field) }
-            );
+            println!("apphost: bind's LoadedApk.mIncludeCode = {}", unsafe {
+                get_bool(env.0, apk, field)
+            });
         }
     }
 
@@ -9338,23 +11032,25 @@ fn report_include_code(
         eprintln!("apphost: 2-arg getPackageInfoNoCheck not found");
         return;
     };
-    match env.call_object(thread, get_info, &[JValue { l: app_info }, JValue { l: compat }]) {
+    match env.call_object(
+        thread,
+        get_info,
+        &[JValue { l: app_info }, JValue { l: compat }],
+    ) {
         Some(apk) if !apk.is_null() => {
             println!(
                 "apphost: fresh getPackageInfoNoCheck.mIncludeCode = {}",
                 unsafe { get_bool(env.0, apk, field) }
             );
             if let Some(id) = register_field {
-                println!(
-                    "apphost: fresh mRegisterPackage = {}",
-                    unsafe { get_bool(env.0, apk, id) }
-                );
+                println!("apphost: fresh mRegisterPackage = {}", unsafe {
+                    get_bool(env.0, apk, id)
+                });
             }
             if let Some(id) = security_field {
-                println!(
-                    "apphost: fresh mSecurityViolation = {}",
-                    unsafe { get_bool(env.0, apk, id) }
-                );
+                println!("apphost: fresh mSecurityViolation = {}", unsafe {
+                    get_bool(env.0, apk, id)
+                });
             }
         }
         Some(_) => eprintln!("apphost: getPackageInfoNoCheck returned null"),
@@ -9390,7 +11086,9 @@ fn probe_app_class(env: &JniEnv, data: JObject, name: &str) {
             let table = *(env.0 as *const *const *const c_void);
             std::mem::transmute(*table.add(96)) // GetBooleanField
         };
-        println!("apphost: LoadedApk.mIncludeCode = {}", unsafe { f(env.0, loaded_apk, id) });
+        println!("apphost: LoadedApk.mIncludeCode = {}", unsafe {
+            f(env.0, loaded_apk, id)
+        });
     }
     if let Some(id) = env.field_id(
         apk_class,
@@ -9400,16 +11098,21 @@ fn probe_app_class(env: &JniEnv, data: JObject, name: &str) {
         let ai = env.object_field(loaded_apk, id);
         if !ai.is_null() {
             if let Some(sid) = env.field_id(
-                env.find_class("android/content/pm/ApplicationInfo").unwrap_or(std::ptr::null_mut()),
+                env.find_class("android/content/pm/ApplicationInfo")
+                    .unwrap_or(std::ptr::null_mut()),
                 "sourceDir",
                 "Ljava/lang/String;",
             ) {
                 let s = env.object_field(ai, sid);
-                println!("apphost: LoadedApk.mApplicationInfo.sourceDir = {:?}", env.get_string(s));
+                println!(
+                    "apphost: LoadedApk.mApplicationInfo.sourceDir = {:?}",
+                    env.get_string(s)
+                );
             }
         }
     }
-    let Some(get_loader) = env.method_id(apk_class, "getClassLoader", "()Ljava/lang/ClassLoader;") else {
+    let Some(get_loader) = env.method_id(apk_class, "getClassLoader", "()Ljava/lang/ClassLoader;")
+    else {
         eprintln!("apphost: LoadedApk.getClassLoader missing");
         return;
     };
@@ -9443,7 +11146,9 @@ fn probe_app_class(env: &JniEnv, data: JObject, name: &str) {
     };
     let arg = env.new_string(name);
     match env.call_object(loader, load, &[JValue { l: arg }]) {
-        Some(cls) if cls.is_null() => eprintln!("apphost: app class loader returned null for {name}"),
+        Some(cls) if cls.is_null() => {
+            eprintln!("apphost: app class loader returned null for {name}")
+        }
         Some(_) => println!("apphost: app class loader resolved {name}"),
         None => {
             eprintln!("apphost: app class loader could not load {name}");
@@ -9459,14 +11164,29 @@ pub fn probe_settings(env: &JniEnv) -> bool {
         let _frame = env.local_frame(64)?;
         install_settings_replies(env);
         let (_, empty) = new_instance(env, "android/os/Bundle")?;
-        install_reply(&marshal_object(env, empty, "android/os/Bundle")?,
-            "__pengudroid_binder_set_empty_bundle");
+        install_reply(
+            &marshal_object(env, empty, "android/os/Bundle")?,
+            "__pengudroid_binder_set_empty_bundle",
+        );
         let sm = env.find_class("android/os/ServiceManager")?;
-        let get = env.static_method_id(sm, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;")?;
-        let binder = env.call_static_object(sm, get, &[JValue { l: env.new_string("settings_provider") }])?;
-        if binder.is_null() { return None; }
+        let get =
+            env.static_method_id(sm, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;")?;
+        let binder = env.call_static_object(
+            sm,
+            get,
+            &[JValue {
+                l: env.new_string("settings_provider"),
+            }],
+        )?;
+        if binder.is_null() {
+            return None;
+        }
         let binder_class = env.find_class("android/os/IBinder")?;
-        let transact = env.method_id(binder_class, "transact", "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z")?;
+        let transact = env.method_id(
+            binder_class,
+            "transact",
+            "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z",
+        )?;
         let parcel_class = env.find_class("android/os/Parcel")?;
         let obtain = env.static_method_id(parcel_class, "obtain", "()Landroid/os/Parcel;")?;
         let write = env.method_id(parcel_class, "writeString", "(Ljava/lang/String;)V")?;
@@ -9474,7 +11194,11 @@ pub fn probe_settings(env: &JniEnv) -> bool {
         let read = env.method_id(parcel_class, "readBundle", "()Landroid/os/Bundle;")?;
         let recycle = env.method_id(parcel_class, "recycle", "()V")?;
         let bundle_class = env.find_class("android/os/Bundle")?;
-        let string = env.method_id(bundle_class, "getString", "(Ljava/lang/String;)Ljava/lang/String;")?;
+        let string = env.method_id(
+            bundle_class,
+            "getString",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        )?;
         for (method, key, expected) in [
             ("GET_secure", "android_id", Some("a1b2c3d4e5f60718")),
             ("GET_system", "pengudroid_missing_setting", None),
@@ -9485,19 +11209,59 @@ pub fn probe_settings(env: &JniEnv) -> bool {
             let reply = env.call_static_object(parcel_class, obtain, &[])?;
             // The hosted provider selects the method/key in this parcel; the
             // complete IContentProvider request argument parser is separate work.
-            if !env.call_void(request, write, &[JValue { l: env.new_string(method) }])
-                || !env.call_void(request, write, &[JValue { l: env.new_string(key) }]) { return None; }
-            if env.call_boolean(binder, transact, &[
-                JValue { i: 21 }, JValue { l: request }, JValue { l: reply }, JValue { i: 0 },
-            ])? != true || !env.call_void(reply, exception, &[]) { return None; }
+            if !env.call_void(
+                request,
+                write,
+                &[JValue {
+                    l: env.new_string(method),
+                }],
+            ) || !env.call_void(
+                request,
+                write,
+                &[JValue {
+                    l: env.new_string(key),
+                }],
+            ) {
+                return None;
+            }
+            if env.call_boolean(
+                binder,
+                transact,
+                &[
+                    JValue { i: 21 },
+                    JValue { l: request },
+                    JValue { l: reply },
+                    JValue { i: 0 },
+                ],
+            )? != true
+                || !env.call_void(reply, exception, &[])
+            {
+                return None;
+            }
             let bundle = env.call_object(reply, read, &[])?;
             if method == "LIST_config" {
-                if !bundle.is_null() { return None; }
+                if !bundle.is_null() {
+                    return None;
+                }
             } else {
-                if bundle.is_null() { return None; }
-                let value = env.call_object(bundle, string, &[JValue { l: env.new_string("value") }])?;
-                let actual = if value.is_null() { None } else { Some(env.get_string(value)?) };
-                if actual.as_deref() != expected { return None; }
+                if bundle.is_null() {
+                    return None;
+                }
+                let value = env.call_object(
+                    bundle,
+                    string,
+                    &[JValue {
+                        l: env.new_string("value"),
+                    }],
+                )?;
+                let actual = if value.is_null() {
+                    None
+                } else {
+                    Some(env.get_string(value)?)
+                };
+                if actual.as_deref() != expected {
+                    return None;
+                }
             }
             env.call_void(request, recycle, &[]);
             env.call_void(reply, recycle, &[]);
@@ -9505,26 +11269,52 @@ pub fn probe_settings(env: &JniEnv) -> bool {
         println!("settings: Binder/Parcel scalar value, missing key and unsupported list passed");
         Some(())
     };
-    if run().is_some() { true } else { env.describe_exception(); false }
+    if run().is_some() {
+        true
+    } else {
+        env.describe_exception();
+        false
+    }
 }
 
 fn install_application_transactions(env: &JniEnv) -> Option<()> {
     let _frame = env.local_frame(16)?;
     let mut codes = [0u32; 5];
     for (index, (class, field)) in [
-        ("android/app/IActivityTaskManager$Stub", "TRANSACTION_getActivityClientController"),
-        ("android/app/IActivityManager$Stub", "TRANSACTION_getContentProvider"),
-        ("android/app/IActivityManager$Stub", "TRANSACTION_startService"),
-        ("android/app/IActivityManager$Stub", "TRANSACTION_bindService"),
-        ("android/app/IActivityManager$Stub", "TRANSACTION_bindServiceInstance"),
-    ].into_iter().enumerate() {
+        (
+            "android/app/IActivityTaskManager$Stub",
+            "TRANSACTION_getActivityClientController",
+        ),
+        (
+            "android/app/IActivityManager$Stub",
+            "TRANSACTION_getContentProvider",
+        ),
+        (
+            "android/app/IActivityManager$Stub",
+            "TRANSACTION_startService",
+        ),
+        (
+            "android/app/IActivityManager$Stub",
+            "TRANSACTION_bindService",
+        ),
+        (
+            "android/app/IActivityManager$Stub",
+            "TRANSACTION_bindServiceInstance",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let class = env.find_class(class)?;
         let field = env.static_field_id(class, field, "I")?;
         codes[index] = u32::try_from(env.static_int_field(class, field)).ok()?;
     }
     let setter = shim_symbol("__pengudroid_binder_set_application_transactions")?;
-    let setter: unsafe extern "C" fn(u32, u32, u32, u32, u32) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3], codes[4]) } { return None; }
+    let setter: unsafe extern "C" fn(u32, u32, u32, u32, u32) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3], codes[4]) } {
+        return None;
+    }
 
     // Activity transitions are resolved from the loaded API-37 Stubs too. Both
     // `startActivity` entry points exist: `Context.startActivity` uses the task
@@ -9532,42 +11322,76 @@ fn install_application_transactions(env: &JniEnv) -> Option<()> {
     // the activity manager.
     let mut lifecycle = [0u32; 4];
     for (out, (class, field)) in lifecycle.iter_mut().zip([
-        ("android/app/IActivityTaskManager$Stub", "TRANSACTION_startActivity"),
-        ("android/app/IActivityManager$Stub", "TRANSACTION_startActivity"),
-        ("android/app/IActivityManager$Stub", "TRANSACTION_finishActivity"),
-        ("android/app/IActivityClientController$Stub", "TRANSACTION_finishActivity"),
+        (
+            "android/app/IActivityTaskManager$Stub",
+            "TRANSACTION_startActivity",
+        ),
+        (
+            "android/app/IActivityManager$Stub",
+            "TRANSACTION_startActivity",
+        ),
+        (
+            "android/app/IActivityManager$Stub",
+            "TRANSACTION_finishActivity",
+        ),
+        (
+            "android/app/IActivityClientController$Stub",
+            "TRANSACTION_finishActivity",
+        ),
     ]) {
         let class = env.find_class(class)?;
         let field = env.static_field_id(class, field, "I")?;
         *out = u32::try_from(env.static_int_field(class, field)).ok()?;
     }
     let setter = shim_symbol("__pengudroid_binder_set_activity_lifecycle_transactions")?;
-    let setter: unsafe extern "C" fn(u32, u32, u32, u32) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(lifecycle[0], lifecycle[1], lifecycle[2], lifecycle[3]) } { return None; }
+    let setter: unsafe extern "C" fn(u32, u32, u32, u32) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(lifecycle[0], lifecycle[1], lifecycle[2], lifecycle[3]) } {
+        return None;
+    }
     let activity_manager = env.find_class("android/app/ActivityManager")?;
     let mut results = [0i32; 4];
     for (out, field) in results.iter_mut().zip([
-        "START_SUCCESS", "START_INTENT_NOT_RESOLVED", "START_CLASS_NOT_FOUND", "START_CANCELED",
+        "START_SUCCESS",
+        "START_INTENT_NOT_RESOLVED",
+        "START_CLASS_NOT_FOUND",
+        "START_CANCELED",
     ]) {
-        *out = env.static_int_field(activity_manager, env.static_field_id(activity_manager, field, "I")?);
+        *out = env.static_int_field(
+            activity_manager,
+            env.static_field_id(activity_manager, field, "I")?,
+        );
     }
     let setter = shim_symbol("__pengudroid_binder_set_activity_start_results")?;
-    let setter: unsafe extern "C" fn(*const i32, usize) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(results.as_ptr(), results.len()) } { return None; }
+    let setter: unsafe extern "C" fn(*const i32, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(results.as_ptr(), results.len()) } {
+        return None;
+    }
     println!(
         "binder: framework application transaction codes = {codes:?}, activity lifecycle = {lifecycle:?}"
     );
     // Optional: an app without a FileProvider never asks.
-    let resolve = env.find_class("android/content/pm/IPackageManager$Stub").and_then(|class| {
-        let field = env.static_field_id(class, "TRANSACTION_resolveContentProvider", "I")?;
-        u32::try_from(env.static_int_field(class, field)).ok()
-    });
-    match (resolve, shim_symbol("__pengudroid_binder_set_package_transactions")) {
+    let resolve = env
+        .find_class("android/content/pm/IPackageManager$Stub")
+        .and_then(|class| {
+            let field = env.static_field_id(class, "TRANSACTION_resolveContentProvider", "I")?;
+            u32::try_from(env.static_int_field(class, field)).ok()
+        });
+    match (
+        resolve,
+        shim_symbol("__pengudroid_binder_set_package_transactions"),
+    ) {
         (Some(code), Some(setter)) => {
             let setter: unsafe extern "C" fn(u32) -> bool = unsafe { std::mem::transmute(setter) };
-            if unsafe { setter(code) } { println!("binder: resolveContentProvider = {code}"); }
+            if unsafe { setter(code) } {
+                println!("binder: resolveContentProvider = {code}");
+            }
         }
-        _ => { env.exception_check(); eprintln!("binder: resolveContentProvider code unavailable"); }
+        _ => {
+            env.exception_check();
+            eprintln!("binder: resolveContentProvider code unavailable");
+        }
     }
     Some(())
 }
@@ -9577,16 +11401,24 @@ fn install_application_transactions(env: &JniEnv) -> Option<()> {
 fn install_hosted_package(env: &JniEnv, package: &str) -> Option<()> {
     let _frame = env.local_frame(4)?;
     let setter = shim_symbol("__pengudroid_binder_set_hosted_package")?;
-    let setter: unsafe extern "C" fn(*const u8, usize) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(package.as_ptr(), package.len()) } { return None; }
+    let setter: unsafe extern "C" fn(*const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(package.as_ptr(), package.len()) } {
+        return None;
+    }
     println!("binder: hosted package = {package}");
     Some(())
 }
 
 fn install_hosted_activities<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<()> {
-    let bytes = names.into_iter().collect::<Vec<_>>().join("\0").into_bytes();
+    let bytes = names
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("\0")
+        .into_bytes();
     let setter = shim_symbol("__pengudroid_binder_set_hosted_activities")?;
-    let setter: unsafe extern "C" fn(*const u8, usize) -> bool = unsafe { std::mem::transmute(setter) };
+    let setter: unsafe extern "C" fn(*const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
     unsafe { setter(bytes.as_ptr(), bytes.len()) }.then_some(())
 }
 
@@ -9608,12 +11440,19 @@ fn install_service_manager_abi(env: &JniEnv) -> Option<()> {
     let setter: unsafe extern "C" fn(u32, u32, u32, u32) -> bool =
         unsafe { std::mem::transmute(setter) };
     let codes = [get, check, get2, check2];
-    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3]) } { return None; }
+    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3]) } {
+        return None;
+    }
     println!("binder: framework ServiceManager codes = {codes:?}");
     Some(())
 }
 
-fn install_service_transactions(env: &JniEnv, class: &str, setter: &str, methods: &[&str]) -> Option<()> {
+fn install_service_transactions(
+    env: &JniEnv,
+    class: &str,
+    setter: &str,
+    methods: &[&str],
+) -> Option<()> {
     let _frame = env.local_frame(16)?;
     let stub = env.find_class(class)?;
     let mut codes = Vec::with_capacity(methods.len());
@@ -9622,30 +11461,59 @@ fn install_service_transactions(env: &JniEnv, class: &str, setter: &str, methods
         codes.push(u32::try_from(env.static_int_field(stub, field)).ok()?);
     }
     let setter = shim_symbol(setter)?;
-    let setter: unsafe extern "C" fn(*const u32, usize) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(codes.as_ptr(), codes.len()) } { return None; }
+    let setter: unsafe extern "C" fn(*const u32, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(codes.as_ptr(), codes.len()) } {
+        return None;
+    }
     println!("binder: framework {class} transaction codes = {codes:?}");
     Some(())
 }
 
 fn install_user_thermal_transactions(env: &JniEnv) -> Option<()> {
-    install_service_transactions(env, "android/os/IUserManager$Stub",
-        "__pengudroid_binder_set_user_transactions", &[
-            "isUserUnlocked", "isUserUnlockingOrUnlocked",
-        ])?;
-    install_service_transactions(env, "android/os/IThermalService$Stub",
-        "__pengudroid_binder_set_thermal_transactions", &[
-            "registerThermalEventListener", "registerThermalEventListenerWithType",
-            "unregisterThermalEventListener", "getCurrentTemperatures", "getCurrentTemperaturesWithType",
-            "registerThermalStatusListener", "unregisterThermalStatusListener", "getCurrentThermalStatus",
-            "getCurrentCoolingDevices", "getCurrentCoolingDevicesWithType", "getThermalHeadroom",
-        ])?;
-    install_empty_list_transactions(env, "shortcut", "android/content/pm/IShortcutService$Stub",
-        &["getShortcuts", "getShareTargets"])?;
-    install_empty_list_transactions(env, "jobscheduler", "android/app/job/IJobScheduler$Stub",
-        &["getAllPendingJobsInNamespace", "getAllJobSnapshots"])?;
-    install_fd_transactions(env, "graphicsstats", "android/view/IGraphicsStats$Stub",
-        &["requestBufferForProcess"])
+    install_service_transactions(
+        env,
+        "android/os/IUserManager$Stub",
+        "__pengudroid_binder_set_user_transactions",
+        &["isUserUnlocked", "isUserUnlockingOrUnlocked"],
+    )?;
+    install_service_transactions(
+        env,
+        "android/os/IThermalService$Stub",
+        "__pengudroid_binder_set_thermal_transactions",
+        &[
+            "registerThermalEventListener",
+            "registerThermalEventListenerWithType",
+            "unregisterThermalEventListener",
+            "getCurrentTemperatures",
+            "getCurrentTemperaturesWithType",
+            "registerThermalStatusListener",
+            "unregisterThermalStatusListener",
+            "getCurrentThermalStatus",
+            "getCurrentCoolingDevices",
+            "getCurrentCoolingDevicesWithType",
+            "getThermalHeadroom",
+        ],
+    )?;
+    install_empty_list_transactions(
+        env,
+        "shortcut",
+        "android/content/pm/IShortcutService$Stub",
+        &["getShortcuts", "getShareTargets"],
+    )?;
+    install_empty_list_transactions(
+        env,
+        "jobscheduler",
+        "android/app/job/IJobScheduler$Stub",
+        &["getAllPendingJobsInNamespace", "getAllJobSnapshots"],
+    )?;
+    install_notification_stubs(env)?;
+    install_fd_transactions(
+        env,
+        "graphicsstats",
+        "android/view/IGraphicsStats$Stub",
+        &["requestBufferForProcess"],
+    )
 }
 
 /// Register a service whose listed methods answer a `ParcelFileDescriptor`
@@ -9653,7 +11521,10 @@ fn install_user_thermal_transactions(env: &JniEnv) -> Option<()> {
 /// PFD and the framework NPEs on `ParcelFileDescriptor.getFd()`
 /// (`HardwareRenderer` gfx stats buffer).
 fn install_fd_transactions(
-    env: &JniEnv, service: &str, stub_class: &str, methods: &[&str],
+    env: &JniEnv,
+    service: &str,
+    stub_class: &str,
+    methods: &[&str],
 ) -> Option<()> {
     let _frame = env.local_frame(8)?;
     let stub = env.find_class(stub_class)?;
@@ -9666,8 +11537,44 @@ fn install_fd_transactions(
     let setter: unsafe extern "C" fn(*const std::ffi::c_char, *const u32, usize) -> bool =
         unsafe { std::mem::transmute(setter) };
     let name = std::ffi::CString::new(service).ok()?;
-    if !unsafe { setter(name.as_ptr(), codes.as_ptr(), codes.len()) } { return None; }
+    if !unsafe { setter(name.as_ptr(), codes.as_ptr(), codes.len()) } {
+        return None;
+    }
     println!("binder: fd-reply {service} transaction codes = {codes:?}");
+    Some(())
+}
+
+/// Answer NotificationManager's channel query with an empty, non-null slice.
+/// There is no hosted system notification service, but Android's framework
+/// cache unconditionally calls `ParceledListSlice.getList()` on the result.
+/// A generic status-only Binder reply therefore becomes null and aborts
+/// `MainAuthorizedActivity.onCreate` in PSB. Use the ordinary per-service
+/// reply table so all unrelated notification transactions retain their
+/// existing status-only behaviour.
+fn install_notification_stubs(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(8)?;
+    let stub = env.find_class("android/app/INotificationManager$Stub")?;
+    let field = env.static_field_id(stub, "TRANSACTION_getNotificationChannels", "I")?;
+    let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+    let setter = shim_symbol("__pengudroid_binder_set_reply")?;
+    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    // AIDL typed return: presence=1, then ParceledListSlice.writeToParcel's
+    // empty typed-list count. make_reply has already written the status word.
+    let body = [1u32.to_le_bytes(), 0u32.to_le_bytes()].concat();
+    let service = b"notification";
+    if !unsafe {
+        setter(
+            service.as_ptr(),
+            service.len(),
+            code,
+            body.as_ptr(),
+            body.len(),
+        )
+    } {
+        return None;
+    }
+    println!("apphost: NotificationManager empty channel list installed (transaction {code})");
     Some(())
 }
 
@@ -9675,7 +11582,10 @@ fn install_fd_transactions(
 /// A status-only fallthrough decodes as a null slice and the framework NPEs on
 /// `ParceledListSlice.getList()` (`ShortcutManager`, `JobSchedulerImpl`).
 fn install_empty_list_transactions(
-    env: &JniEnv, service: &str, stub_class: &str, methods: &[&str],
+    env: &JniEnv,
+    service: &str,
+    stub_class: &str,
+    methods: &[&str],
 ) -> Option<()> {
     let _frame = env.local_frame(8)?;
     let stub = env.find_class(stub_class)?;
@@ -9688,7 +11598,9 @@ fn install_empty_list_transactions(
     let setter: unsafe extern "C" fn(*const std::ffi::c_char, *const u32, usize) -> bool =
         unsafe { std::mem::transmute(setter) };
     let name = std::ffi::CString::new(service).ok()?;
-    if !unsafe { setter(name.as_ptr(), codes.as_ptr(), codes.len()) } { return None; }
+    if !unsafe { setter(name.as_ptr(), codes.as_ptr(), codes.len()) } {
+        return None;
+    }
     println!("binder: empty-list {service} transaction codes = {codes:?}");
     Some(())
 }
@@ -9714,8 +11626,9 @@ const BILLING_SERVICE_NAME: &str = "com.android.vending.billing.IInAppBillingSer
 /// what a logged-out, purchase-free account looks like.
 fn install_billing(env: &JniEnv) -> Option<()> {
     let _frame = env.local_frame(64)?;
-    let is_supported_setter: unsafe extern "C" fn(u32) -> bool =
-        unsafe { std::mem::transmute(shim_symbol("__pengudroid_binder_set_billing_is_supported")?) };
+    let is_supported_setter: unsafe extern "C" fn(u32) -> bool = unsafe {
+        std::mem::transmute(shim_symbol("__pengudroid_binder_set_billing_is_supported")?)
+    };
     let int_setter: unsafe extern "C" fn(u32, i32) -> bool =
         unsafe { std::mem::transmute(shim_symbol("__pengudroid_binder_set_billing_int")?) };
     let bundle_setter: unsafe extern "C" fn(u32, *const u8, usize) -> bool =
@@ -9733,7 +11646,11 @@ fn install_billing(env: &JniEnv) -> Option<()> {
     }
     let bundle_class = env.find_class("android/os/Bundle")?;
     let put_int = env.method_id(bundle_class, "putInt", "(Ljava/lang/String;I)V")?;
-    let put_string = env.method_id(bundle_class, "putString", "(Ljava/lang/String;Ljava/lang/String;)V")?;
+    let put_string = env.method_id(
+        bundle_class,
+        "putString",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+    )?;
     let put_string_list = env.method_id(
         bundle_class,
         "putStringArrayList",
@@ -9743,10 +11660,16 @@ fn install_billing(env: &JniEnv) -> Option<()> {
     let _ = list_class;
     let bundle_with = |env: &JniEnv, response_code: i32| -> Option<JObject> {
         let (_, bundle) = new_instance(env, "android/os/Bundle")?;
-        if !env.call_void(bundle, put_int, &[
-            JValue { l: env.new_string("RESPONSE_CODE") },
-            JValue { i: response_code },
-        ]) {
+        if !env.call_void(
+            bundle,
+            put_int,
+            &[
+                JValue {
+                    l: env.new_string("RESPONSE_CODE"),
+                },
+                JValue { i: response_code },
+            ],
+        ) {
             return None;
         }
         Some(bundle)
@@ -9775,10 +11698,16 @@ fn install_billing(env: &JniEnv) -> Option<()> {
     // getSkuDetails(2): OK with an empty details list.
     {
         let bundle = bundle_with(env, 0)?;
-        if !env.call_void(bundle, put_string_list, &[
-            JValue { l: env.new_string("DETAILS_LIST") },
-            JValue { l: empty_list },
-        ]) {
+        if !env.call_void(
+            bundle,
+            put_string_list,
+            &[
+                JValue {
+                    l: env.new_string("DETAILS_LIST"),
+                },
+                JValue { l: empty_list },
+            ],
+        ) {
             return None;
         }
         install(env, 2, bundle)?;
@@ -9796,17 +11725,31 @@ fn install_billing(env: &JniEnv) -> Option<()> {
             "INAPP_PURCHASE_DATA_LIST",
             "INAPP_DATA_SIGNATURE_LIST",
         ] {
-            if !env.call_void(bundle, put_string_list, &[
-                JValue { l: env.new_string(key) },
-                JValue { l: empty_list },
-            ]) {
+            if !env.call_void(
+                bundle,
+                put_string_list,
+                &[
+                    JValue {
+                        l: env.new_string(key),
+                    },
+                    JValue { l: empty_list },
+                ],
+            ) {
                 return None;
             }
         }
-        if !env.call_void(bundle, put_string, &[
-            JValue { l: env.new_string("INAPP_CONTINUATION_TOKEN") },
-            JValue { l: env.new_string("") },
-        ]) {
+        if !env.call_void(
+            bundle,
+            put_string,
+            &[
+                JValue {
+                    l: env.new_string("INAPP_CONTINUATION_TOKEN"),
+                },
+                JValue {
+                    l: env.new_string(""),
+                },
+            ],
+        ) {
             return None;
         }
         Some(bundle)
@@ -9823,7 +11766,9 @@ fn install_billing(env: &JniEnv) -> Option<()> {
     for code in [9u32, 15] {
         install(env, code, bundle_with(env, 0)?)?;
     }
-    println!("binder: hosted Play Billing {BILLING_SERVICE_NAME} transaction codes 1..15 installed");
+    println!(
+        "binder: hosted Play Billing {BILLING_SERVICE_NAME} transaction codes 1..15 installed"
+    );
     Some(())
 }
 
@@ -9867,11 +11812,20 @@ fn install_vending_query_reply(env: &JniEnv) -> Option<()> {
         }
     };
     set_str(si_class, si, "packageName", "com.android.vending");
-    set_str(si_class, si, "name", "com.android.vending.billing.IInAppBillingService");
+    set_str(
+        si_class,
+        si,
+        "name",
+        "com.android.vending.billing.IInAppBillingService",
+    );
     // ComponentInfo.writeToParcel NPEs without an ApplicationInfo.
     let (ai_class, ai) = new_instance(env, "android/content/pm/ApplicationInfo")?;
     set_str(ai_class, ai, "packageName", "com.android.vending");
-    if let Some(id) = env.field_id(si_class, "applicationInfo", "Landroid/content/pm/ApplicationInfo;") {
+    if let Some(id) = env.field_id(
+        si_class,
+        "applicationInfo",
+        "Landroid/content/pm/ApplicationInfo;",
+    ) {
         env.set_object_field(si, id, ai);
     }
     if let Some(id) = env.field_id(ri_class, "serviceInfo", "Landroid/content/pm/ServiceInfo;") {
@@ -9907,10 +11861,22 @@ fn install_media_transactions(env: &JniEnv) -> Option<()> {
     let _frame = env.local_frame(16)?;
     let mut codes = [0u32; 4];
     for (out, (class, name)) in codes.iter_mut().zip([
-        ("android/media/session/ISessionManager$Stub", "TRANSACTION_createSession"),
-        ("android/media/session/ISession$Stub", "TRANSACTION_getController"),
-        ("android/media/session/ISession$Stub", "TRANSACTION_getBinderForSetQueue"),
-        ("android/media/metrics/IMediaMetricsManager$Stub", "TRANSACTION_getPlaybackSessionId"),
+        (
+            "android/media/session/ISessionManager$Stub",
+            "TRANSACTION_createSession",
+        ),
+        (
+            "android/media/session/ISession$Stub",
+            "TRANSACTION_getController",
+        ),
+        (
+            "android/media/session/ISession$Stub",
+            "TRANSACTION_getBinderForSetQueue",
+        ),
+        (
+            "android/media/metrics/IMediaMetricsManager$Stub",
+            "TRANSACTION_getPlaybackSessionId",
+        ),
     ]) {
         let stub = env.find_class(class)?;
         let field = env.static_field_id(stub, name, "I")?;
@@ -9919,7 +11885,9 @@ fn install_media_transactions(env: &JniEnv) -> Option<()> {
     let setter = shim_symbol("__pengudroid_binder_set_media_transactions")?;
     let setter: unsafe extern "C" fn(*const u32, usize) -> bool =
         unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(codes.as_ptr(), codes.len()) } { return None; }
+    if !unsafe { setter(codes.as_ptr(), codes.len()) } {
+        return None;
+    }
     println!("media: framework session/metrics transaction codes = {codes:?}");
     Some(())
 }
@@ -9953,7 +11921,9 @@ fn install_media_session_transactions(env: &JniEnv) -> Option<()> {
     for (out, candidates) in codes.iter_mut().zip(MEDIA_SESSION_SETTERS) {
         for method in candidates {
             let name = format!("TRANSACTION_{method}");
-            let Some(field) = env.try_static_field_id(stub, &name, "I") else { continue };
+            let Some(field) = env.try_static_field_id(stub, &name, "I") else {
+                continue;
+            };
             let code = env.static_int_field(stub, field);
             if code > 0 {
                 *out = code as u32;
@@ -9966,8 +11936,11 @@ fn install_media_session_transactions(env: &JniEnv) -> Option<()> {
         return None;
     }
     let setter = shim_symbol("__pengudroid_binder_set_media_session_transactions")?;
-    let setter: unsafe extern "C" fn(*const u32, usize) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(codes.as_ptr(), codes.len()) } { return None; }
+    let setter: unsafe extern "C" fn(*const u32, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(codes.as_ptr(), codes.len()) } {
+        return None;
+    }
     println!("media: framework ISession setter transaction codes = {codes:?}");
     Some(())
 }
@@ -9983,10 +11956,17 @@ fn install_audio_policy_transactions(env: &JniEnv) -> Option<()> {
     // The third code is getAttributesForStreamType, answered with the
     // marshalled AudioAttributes installed by install_audio_attributes_reply;
     // the fourth is getStreamTypeForAttributes, answered with STREAM_MUSIC.
-    install_service_transactions(env,
+    install_service_transactions(
+        env,
         "android/media/IAudioPolicyService$Stub",
         "__pengudroid_binder_set_audio_policy_transactions",
-        &["listAudioPorts", "listAudioPatches", "getAttributesForStreamType", "getStreamTypeForAttributes"])
+        &[
+            "listAudioPorts",
+            "listAudioPatches",
+            "getAttributesForStreamType",
+            "getStreamTypeForAttributes",
+        ],
+    )
 }
 
 /// `AudioSystem.getAttributesForStreamType` asks the audio policy service for
@@ -10004,7 +11984,12 @@ fn install_audio_attributes_reply(env: &JniEnv) {
         let ctor = env.method_id(class, "<init>", "()V")?;
         let attrs = env.new_object(class, ctor, &[])?;
         // USAGE_MEDIA=1, CONTENT_TYPE_MUSIC=2.
-        for (field, value) in [("usage", 1), ("contentType", 2), ("flags", 0), ("source", 0)] {
+        for (field, value) in [
+            ("usage", 1),
+            ("contentType", 2),
+            ("flags", 0),
+            ("source", 0),
+        ] {
             let id = env.field_id(class, field, "I")?;
             env.set_int_field(attrs, id, value);
         }
@@ -10013,9 +11998,14 @@ fn install_audio_attributes_reply(env: &JniEnv) {
     match build {
         Some(data) => {
             install_reply(&data, "__pengudroid_binder_set_audio_attributes");
-            println!("audio: legacy-stream AudioAttributes installed ({} bytes)", data.len());
+            println!(
+                "audio: legacy-stream AudioAttributes installed ({} bytes)",
+                data.len()
+            );
         }
-        None => eprintln!("apphost: could not marshal AudioAttributes; getAttributesForStreamType stays null"),
+        None => eprintln!(
+            "apphost: could not marshal AudioAttributes; getAttributesForStreamType stays null"
+        ),
     }
 }
 
@@ -10024,9 +12014,12 @@ fn install_audio_focus_transactions(env: &JniEnv) -> Option<()> {
     let stub = env.find_class("android/media/IAudioService$Stub")?;
     let mut codes = [0u32; 6];
     for (out, name) in codes.iter_mut().zip([
-        "TRANSACTION_requestAudioFocus", "TRANSACTION_abandonAudioFocus",
-        "TRANSACTION_unregisterAudioFocusClient", "TRANSACTION_getCurrentAudioFocus",
-        "TRANSACTION_setAllowedCapturePolicy", "TRANSACTION_getAllowedCapturePolicy",
+        "TRANSACTION_requestAudioFocus",
+        "TRANSACTION_abandonAudioFocus",
+        "TRANSACTION_unregisterAudioFocusClient",
+        "TRANSACTION_getCurrentAudioFocus",
+        "TRANSACTION_setAllowedCapturePolicy",
+        "TRANSACTION_getAllowedCapturePolicy",
     ]) {
         let field = env.static_field_id(stub, name, "I")?;
         *out = u32::try_from(env.static_int_field(stub, field)).ok()?;
@@ -10034,7 +12027,9 @@ fn install_audio_focus_transactions(env: &JniEnv) -> Option<()> {
     let setter = shim_symbol("__pengudroid_binder_set_audio_focus_transactions")?;
     let setter: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) -> bool =
         unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3], codes[4], codes[5]) } { return None; }
+    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3], codes[4], codes[5]) } {
+        return None;
+    }
     println!("audio: framework focus transaction codes = {codes:?}");
     Some(())
 }
@@ -10049,8 +12044,12 @@ fn install_audio_player_transactions(env: &JniEnv) -> Option<()> {
     let stub = env.find_class("android/media/IAudioService$Stub")?;
     let mut codes = [0u32; 7];
     for (out, name) in codes.iter_mut().zip([
-        "TRANSACTION_trackPlayer", "TRANSACTION_playerAttributes", "TRANSACTION_playerEvent",
-        "TRANSACTION_releasePlayer", "TRANSACTION_trackRecorder", "TRANSACTION_recorderEvent",
+        "TRANSACTION_trackPlayer",
+        "TRANSACTION_playerAttributes",
+        "TRANSACTION_playerEvent",
+        "TRANSACTION_releasePlayer",
+        "TRANSACTION_trackRecorder",
+        "TRANSACTION_recorderEvent",
         "TRANSACTION_releaseRecorder",
     ]) {
         let field = env.static_field_id(stub, name, "I")?;
@@ -10059,7 +12058,13 @@ fn install_audio_player_transactions(env: &JniEnv) -> Option<()> {
     let setter = shim_symbol("__pengudroid_binder_set_audio_player_transactions")?;
     let setter: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, u32) -> bool =
         unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(codes[0], codes[1], codes[2], codes[3], codes[4], codes[5], codes[6]) } { return None; }
+    if !unsafe {
+        setter(
+            codes[0], codes[1], codes[2], codes[3], codes[4], codes[5], codes[6],
+        )
+    } {
+        return None;
+    }
     println!("audio: framework player transaction codes = {codes:?}");
     Some(())
 }
@@ -10072,14 +12077,23 @@ pub fn probe_audio_focus(env: &JniEnv) -> bool {
         install_audio_focus_transactions(env)?;
         let _frame = env.local_frame(32)?;
         let sm = env.find_class("android/os/ServiceManager")?;
-        let get = env.static_method_id(sm, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;")?;
+        let get =
+            env.static_method_id(sm, "getService", "(Ljava/lang/String;)Landroid/os/IBinder;")?;
         let name = env.new_string("audio");
         let binder = env.call_static_object(sm, get, &[JValue { l: name }])?;
-        if binder.is_null() { return None; }
+        if binder.is_null() {
+            return None;
+        }
         let stub = env.find_class("android/media/IAudioService$Stub")?;
-        let as_interface = env.static_method_id(stub, "asInterface", "(Landroid/os/IBinder;)Landroid/media/IAudioService;")?;
+        let as_interface = env.static_method_id(
+            stub,
+            "asInterface",
+            "(Landroid/os/IBinder;)Landroid/media/IAudioService;",
+        )?;
         let service = env.call_static_object(stub, as_interface, &[JValue { l: binder }])?;
-        if service.is_null() { return None; }
+        if service.is_null() {
+            return None;
+        }
         let (builder_class, builder) = new_instance(env, "android/media/AudioAttributes$Builder")?;
         let build = env.method_id(builder_class, "build", "()Landroid/media/AudioAttributes;")?;
         let attrs = env.call_object(builder, build, &[])?;
@@ -10097,22 +12111,37 @@ pub fn probe_audio_focus(env: &JniEnv) -> bool {
         let sdk = env.static_int_field(version, sdk_field);
         println!("audio: probe framework SDK_INT={sdk}, focusEnvironmentToken=true");
         let request_args = [
-            JValue { l: attrs }, JValue { i: 1 }, JValue { l: client }, JValue { l: null },
-            JValue { l: client_id }, JValue { l: package }, JValue { l: null },
-            JValue { i: 0 }, JValue { l: null }, JValue { i: sdk }, JValue { l: null },
+            JValue { l: attrs },
+            JValue { i: 1 },
+            JValue { l: client },
+            JValue { l: null },
+            JValue { l: client_id },
+            JValue { l: package },
+            JValue { l: null },
+            JValue { i: 0 },
+            JValue { l: null },
+            JValue { i: sdk },
+            JValue { l: null },
         ];
         let current_args = [JValue { l: null }];
         let result = env.call_int(service, request, &request_args)?;
-        if result != 1 || env.call_int(service, current, &current_args)? != 1 { return None; }
+        if result != 1 || env.call_int(service, current, &current_args)? != 1 {
+            return None;
+        }
         let abandon_signature =
             "(Landroid/media/IAudioFocusDispatcher;Ljava/lang/String;Landroid/media/AudioAttributes;Ljava/lang/String;Landroid/os/IBinder;)I";
         let abandon = env.method_id(class, "abandonAudioFocus", abandon_signature)?;
         let abandon_args = [
-            JValue { l: null }, JValue { l: client_id }, JValue { l: attrs }, JValue { l: package },
+            JValue { l: null },
+            JValue { l: client_id },
+            JValue { l: attrs },
+            JValue { l: package },
             JValue { l: null },
         ];
         let result = env.call_int(service, abandon, &abandon_args)?;
-        if result != 1 || env.call_int(service, current, &current_args)? != 0 { return None; }
+        if result != 1 || env.call_int(service, current, &current_args)? != 0 {
+            return None;
+        }
         println!("audio: AIDL focus granted, current gain verified, abandon cleared");
         Some(())
     };
@@ -10125,26 +12154,34 @@ pub fn probe_native_display(env: &JniEnv) -> bool {
         install_service_manager_abi(env)?;
         unsafe {
             let handle = libc::dlopen(c"libnativedisplay.so".as_ptr(), libc::RTLD_NOW);
-            if handle.is_null() { return None; }
+            if handle.is_null() {
+                return None;
+            }
             let result = (|| -> Option<()> {
                 let symbol = |name: &std::ffi::CStr| {
                     let ptr = libc::dlsym(handle, name.as_ptr());
                     (!ptr.is_null()).then_some(ptr)
                 };
-                let acquire: unsafe extern "C" fn(*mut *mut *mut c_void) -> i32 = std::mem::transmute(
-                    symbol(c"_ZN7android32ADisplay_acquirePhysicalDisplaysEPPPNS_8ADisplayE")?);
-                let release: unsafe extern "C" fn(*mut *mut c_void) = std::mem::transmute(
-                    symbol(c"_ZN7android16ADisplay_releaseEPPNS_8ADisplayE")?);
+                let acquire: unsafe extern "C" fn(*mut *mut *mut c_void) -> i32 =
+                    std::mem::transmute(symbol(
+                        c"_ZN7android32ADisplay_acquirePhysicalDisplaysEPPPNS_8ADisplayE",
+                    )?);
+                let release: unsafe extern "C" fn(*mut *mut c_void) =
+                    std::mem::transmute(symbol(c"_ZN7android16ADisplay_releaseEPPNS_8ADisplayE")?);
                 let display_type: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(
-                    symbol(c"_ZN7android23ADisplay_getDisplayTypeEPNS_8ADisplayE")?);
+                    symbol(c"_ZN7android23ADisplay_getDisplayTypeEPNS_8ADisplayE")?,
+                );
                 let config: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(
                     symbol(c"_ZN7android25ADisplay_getCurrentConfigEPNS_8ADisplayEPPNS_14ADisplayConfigE")?);
-                let width: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(
-                    symbol(c"_ZN7android23ADisplayConfig_getWidthEPNS_14ADisplayConfigE")?);
-                let height: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(
-                    symbol(c"_ZN7android24ADisplayConfig_getHeightEPNS_14ADisplayConfigE")?);
-                let fps: unsafe extern "C" fn(*mut c_void) -> f32 = std::mem::transmute(
-                    symbol(c"_ZN7android21ADisplayConfig_getFpsEPNS_14ADisplayConfigE")?);
+                let width: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(symbol(
+                    c"_ZN7android23ADisplayConfig_getWidthEPNS_14ADisplayConfigE",
+                )?);
+                let height: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(symbol(
+                    c"_ZN7android24ADisplayConfig_getHeightEPNS_14ADisplayConfigE",
+                )?);
+                let fps: unsafe extern "C" fn(*mut c_void) -> f32 = std::mem::transmute(symbol(
+                    c"_ZN7android21ADisplayConfig_getFpsEPNS_14ADisplayConfigE",
+                )?);
                 let color: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) = std::mem::transmute(
                     symbol(c"_ZN7android36ADisplay_getPreferredWideColorFormatEPNS_8ADisplayEP10ADataSpaceP22AHardwareBuffer_Format")?);
                 let mut displays = std::ptr::null_mut();
@@ -10154,16 +12191,25 @@ pub fn probe_native_display(env: &JniEnv) -> bool {
                     return None;
                 }
                 let valid = (|| -> Option<()> {
-                    if count != 1 || (*displays).is_null() { return None; }
+                    if count != 1 || (*displays).is_null() {
+                        return None;
+                    }
                     let display = *displays;
                     let mut current = std::ptr::null_mut();
-                    if config(display, &mut current) != 0 || current.is_null() { return None; }
+                    if config(display, &mut current) != 0 || current.is_null() {
+                        return None;
+                    }
                     let (w, h, rate) = (width(current), height(current), fps(current));
                     let (mut dataspace, mut format) = (-1, -1);
                     color(display, &mut dataspace, &mut format);
-                    if display_type(display) != 0 || (w, h) != surface_size()
-                        || !rate.is_finite() || (rate - 60.0).abs() > 0.01
-                        || (dataspace, format) != (0, 1) { return None; }
+                    if display_type(display) != 0
+                        || (w, h) != surface_size()
+                        || !rate.is_finite()
+                        || (rate - 60.0).abs() > 0.01
+                        || (dataspace, format) != (0, 1)
+                    {
+                        return None;
+                    }
                     println!("display: native internal {w}x{h} @ 60 Hz, SDR RGBA_8888 passed");
                     Some(())
                 })();
@@ -10196,13 +12242,24 @@ pub fn probe_blast_lifecycle(env: &JniEnv) -> bool {
             let name = env.new_string("PenguDroid lifecycle probe");
             let queue = env.new_object(class, ctor, &[JValue { l: name }, JValue { z: 0 }])?;
             let pointer = env.long_field(queue, native);
-            if pointer == 0 || pointer == previous { return None; }
+            if pointer == 0 || pointer == previous {
+                return None;
+            }
             previous = pointer;
             for (width, height) in [(720, 405), (1280, 720)] {
-                if !env.call_static_void(class, update, &[
-                    JValue { j: pointer }, JValue { j: 0 },
-                    JValue { j: width }, JValue { j: height }, JValue { i: 4 },
-                ]) { return None; }
+                if !env.call_static_void(
+                    class,
+                    update,
+                    &[
+                        JValue { j: pointer },
+                        JValue { j: 0 },
+                        JValue { j: width },
+                        JValue { j: height },
+                        JValue { i: 4 },
+                    ],
+                ) {
+                    return None;
+                }
             }
             // Exercise destruction after the consumer has had a chance to start.
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -10215,7 +12272,9 @@ pub fn probe_blast_lifecycle(env: &JniEnv) -> bool {
         println!("blast: real framework create/destroy/recreate passed");
         Some(())
     };
-    if run().is_some() { true } else {
+    if run().is_some() {
+        true
+    } else {
         env.describe_exception();
         false
     }
@@ -10226,9 +12285,15 @@ pub fn probe_window_configuration(env: &JniEnv) -> bool {
         let _frame = env.local_frame(48)?;
         let config = new_configuration(env)?;
         let config_class = env.find_class("android/content/res/Configuration")?;
-        let window_field = env.field_id(config_class, "windowConfiguration", "Landroid/app/WindowConfiguration;")?;
+        let window_field = env.field_id(
+            config_class,
+            "windowConfiguration",
+            "Landroid/app/WindowConfiguration;",
+        )?;
         let window = env.object_field(config, window_field);
-        if window.is_null() { return None; }
+        if window.is_null() {
+            return None;
+        }
         let window_class = env.find_class("android/app/WindowConfiguration")?;
         let get_bounds = env.method_id(window_class, "getBounds", "()Landroid/graphics/Rect;")?;
         let bounds = env.call_object(window, get_bounds, &[])?;
@@ -10237,10 +12302,18 @@ pub fn probe_window_configuration(env: &JniEnv) -> bool {
             env.set_int_field(params, env.field_id(params_class, name, "I")?, value);
         }
         let (insets_class, insets) = new_instance(env, "android/view/InsetsState")?;
-        let set_display = env.method_id(insets_class, "setDisplayFrame", "(Landroid/graphics/Rect;)V")?;
+        let set_display = env.method_id(
+            insets_class,
+            "setDisplayFrame",
+            "(Landroid/graphics/Rect;)V",
+        )?;
         env.call_void(insets, set_display, &[JValue { l: bounds }]);
         let (_, safe) = new_instance(env, "android/graphics/Rect")?;
-        let safe_method = env.method_id(insets_class, "getDisplayCutoutSafe", "(Landroid/graphics/Rect;)V")?;
+        let safe_method = env.method_id(
+            insets_class,
+            "getDisplayCutoutSafe",
+            "(Landroid/graphics/Rect;)V",
+        )?;
         env.call_void(insets, safe_method, &[JValue { l: safe }]);
         let (frames_class, frames) = new_instance(env, "android/window/ClientWindowFrames")?;
         let (layout_class, layout) = new_instance(env, "android/view/WindowLayout")?;
@@ -10248,20 +12321,45 @@ pub fn probe_window_configuration(env: &JniEnv) -> bool {
             "(Landroid/view/WindowManager$LayoutParams;Landroid/view/InsetsState;Landroid/graphics/Rect;Landroid/graphics/Rect;IIIIFLandroid/window/ClientWindowFrames;)V")?;
         let types = env.find_class("android/view/WindowInsets$Type")?;
         let default_visible = env.static_method_id(types, "defaultVisible", "()I")?;
-        let visible = JValue { i: env.call_static_int(types, default_visible, &[])? };
-        if !env.call_void(layout, compute, &[
-            JValue { l: params }, JValue { l: insets }, JValue { l: safe }, JValue { l: bounds },
-            JValue { i: 1 }, JValue { i: surface_w() }, JValue { i: surface_h() },
-            visible, JValue { f: 1.0 }, JValue { l: frames },
-        ]) { return None; }
-        let frame = env.object_field(frames, env.field_id(frames_class, "frame", "Landroid/graphics/Rect;")?);
-        if frame.is_null() { return None; }
+        let visible = JValue {
+            i: env.call_static_int(types, default_visible, &[])?,
+        };
+        if !env.call_void(
+            layout,
+            compute,
+            &[
+                JValue { l: params },
+                JValue { l: insets },
+                JValue { l: safe },
+                JValue { l: bounds },
+                JValue { i: 1 },
+                JValue { i: surface_w() },
+                JValue { i: surface_h() },
+                visible,
+                JValue { f: 1.0 },
+                JValue { l: frames },
+            ],
+        ) {
+            return None;
+        }
+        let frame = env.object_field(
+            frames,
+            env.field_id(frames_class, "frame", "Landroid/graphics/Rect;")?,
+        );
+        if frame.is_null() {
+            return None;
+        }
         let rect_class = env.find_class("android/graphics/Rect")?;
         let width = env.method_id(rect_class, "width", "()I")?;
         let height = env.method_id(rect_class, "height", "()I")?;
-        let (w, h) = (env.call_int(frame, width, &[])?, env.call_int(frame, height, &[])?);
+        let (w, h) = (
+            env.call_int(frame, width, &[])?,
+            env.call_int(frame, height, &[])?,
+        );
         println!("window: local WindowLayout.computeFrames = {w}x{h}");
-        if w != surface_w() || h != surface_h() { return None; }
+        if w != surface_w() || h != surface_h() {
+            return None;
+        }
         probe_window_resized_payload(env)?;
         Some(())
     };
@@ -10277,24 +12375,39 @@ pub fn probe_keyboard(env: &JniEnv) -> bool {
         let class = env.find_class("android/view/KeyCharacterMap")?;
         let load = env.static_method_id(class, "load", "(I)Landroid/view/KeyCharacterMap;")?;
         let map = env.call_static_object(class, load, &[JValue { i: -1 }])?;
-        if map.is_null() { return None; }
+        if map.is_null() {
+            return None;
+        }
         let get = env.method_id(class, "get", "(II)I")?;
-        for (code, meta, expected) in [(29, 0, 97), (29, 1, 65), (29, 0x100000, 65),
-            (29, 0x100001, 97), (8, 1, 33), (29, 0x3000, 0)] {
+        for (code, meta, expected) in [
+            (29, 0, 97),
+            (29, 1, 65),
+            (29, 0x100000, 65),
+            (29, 0x100001, 97),
+            (8, 1, 33),
+            (29, 0x3000, 0),
+        ] {
             if env.call_int(map, get, &[JValue { i: code }, JValue { i: meta }])? != expected {
                 return None;
             }
         }
         let device_class = env.find_class("android/view/InputDevice")?;
-        let get_device = env.static_method_id(device_class, "getDevice", "(I)Landroid/view/InputDevice;")?;
+        let get_device =
+            env.static_method_id(device_class, "getDevice", "(I)Landroid/view/InputDevice;")?;
         let device = env.call_static_object(device_class, get_device, &[JValue { i: -1 }])?;
-        if device.is_null() { return None; }
+        if device.is_null() {
+            return None;
+        }
         let virtual_method = env.method_id(device_class, "isVirtual", "()Z")?;
-        if env.call_boolean(device, virtual_method, &[]) != Some(true) { return None; }
+        if env.call_boolean(device, virtual_method, &[]) != Some(true) {
+            return None;
+        }
         // A genuinely absent device stays absent; only KeyCharacterMap.load
         // (not InputDevice lookup) is allowed to use the virtual fallback.
         let missing = env.call_static_object(device_class, get_device, &[JValue { i: 123456 }])?;
-        if !missing.is_null() { return None; }
+        if !missing.is_null() {
+            return None;
+        }
         println!("keyboard: InputManager -> InputDevice(-1) -> native KeyCharacterMap: 6 Unicode cases passed");
         Some(())
     };
@@ -10309,17 +12422,31 @@ fn install_virtual_keyboard(env: &JniEnv) -> Option<()> {
     require_android17(env)?;
     let input_stub = env.find_class("android/hardware/input/IInputManager$Stub")?;
     let mut input_codes = Vec::new();
-    for name in ["getInputDevice", "getInputDeviceIds", "isInputDeviceEnabled", "enableInputDevice",
-        "disableInputDevice", "hasKeys", "getKeyCodeForKeyLocation", "registerInputDevicesChangedListener",
-        "getVelocityTrackerStrategy"] {
+    for name in [
+        "getInputDevice",
+        "getInputDeviceIds",
+        "isInputDeviceEnabled",
+        "enableInputDevice",
+        "disableInputDevice",
+        "hasKeys",
+        "getKeyCodeForKeyLocation",
+        "registerInputDevicesChangedListener",
+        "getVelocityTrackerStrategy",
+    ] {
         // API 37 moved enabled state into InputDevice itself.
-        if name == "isInputDeviceEnabled" { input_codes.push(0); continue; }
+        if name == "isInputDeviceEnabled" {
+            input_codes.push(0);
+            continue;
+        }
         let field = env.static_field_id(input_stub, &format!("TRANSACTION_{name}"), "I")?;
         input_codes.push(u32::try_from(env.static_int_field(input_stub, field)).ok()?);
     }
     let setter = shim_symbol("__pengudroid_binder_set_input_transactions")?;
-    let setter: unsafe extern "C" fn(*const u32, usize) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(input_codes.as_ptr(), input_codes.len()) } { return None; }
+    let setter: unsafe extern "C" fn(*const u32, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(input_codes.as_ptr(), input_codes.len()) } {
+        return None;
+    }
     println!("input: framework transaction codes = {input_codes:?}");
     let parcel_class = env.find_class("android/os/Parcel")?;
     let obtain = env.static_method_id(parcel_class, "obtain", "()Landroid/os/Parcel;")?;
@@ -10328,12 +12455,25 @@ fn install_virtual_keyboard(env: &JniEnv) -> Option<()> {
     // on an ordinary key event types what the user's keyboard says: EditText,
     // WebView and engines all read characters through this map.
     let (keys, source) = crate::keyboard::desktop_keys();
-    println!("keyboard: character map from {source} ({} keys)", keys.len());
+    println!(
+        "keyboard: character map from {source} ({} keys)",
+        keys.len()
+    );
     let raw = crate::keyboard::character_map_parcel(&keys);
     let bytes = env.new_byte_array(raw.len() as i32)?;
     env.set_byte_array_region(bytes, 0, &raw);
     let unmarshall = env.method_id(parcel_class, "unmarshall", "([BII)V")?;
-    if !env.call_void(parcel, unmarshall, &[JValue { l: bytes }, JValue { i: 0 }, JValue { i: raw.len() as i32 }]) {
+    if !env.call_void(
+        parcel,
+        unmarshall,
+        &[
+            JValue { l: bytes },
+            JValue { i: 0 },
+            JValue {
+                i: raw.len() as i32,
+            },
+        ],
+    ) {
         return None;
     }
     let reset = env.method_id(parcel_class, "setDataPosition", "(I)V")?;
@@ -10343,12 +12483,20 @@ fn install_virtual_keyboard(env: &JniEnv) -> Option<()> {
     let map = env.new_object(map_class, ctor, &[JValue { l: parcel }])?;
     let recycle = env.method_id(parcel_class, "recycle", "()V")?;
     env.call_void(parcel, recycle, &[]);
-    if map.is_null() { return None; }
+    if map.is_null() {
+        return None;
+    }
     // Exercise the actual libinput map, not a Rust model of its result. A
     // sysroot with a different native parcel format fails here before launch.
     let get = env.method_id(map_class, "get", "(II)I")?;
-    for (code, meta, expected) in [(29, 0, 97), (29, 1, 65), (29, 0x100000, 65),
-        (29, 0x100001, 97), (8, 1, 33), (29, 0x3000, 0)] {
+    for (code, meta, expected) in [
+        (29, 0, 97),
+        (29, 1, 65),
+        (29, 0x100000, 65),
+        (29, 0x100001, 97),
+        (8, 1, 33),
+        (29, 0x3000, 0),
+    ] {
         let actual = env.call_int(map, get, &[JValue { i: code }, JValue { i: meta }])?;
         if actual != expected {
             eprintln!("apphost: keyboard map mismatch: code={code} meta={meta:#x} expected={expected} actual={actual}");
@@ -10359,22 +12507,38 @@ fn install_virtual_keyboard(env: &JniEnv) -> Option<()> {
     let descriptor = env.new_string("pengudroid:virtual-keyboard");
     let device = {
         let (class, builder) = new_instance(env, "android/view/InputDevice$Builder")?;
-        for (method, value) in [("setId", -1), ("setGeneration", 1), ("setSources", 0x101), ("setKeyboardType", 2)] {
+        for (method, value) in [
+            ("setId", -1),
+            ("setGeneration", 1),
+            ("setSources", 0x101),
+            ("setKeyboardType", 2),
+        ] {
             let method = env.method_id(class, method, "(I)Landroid/view/InputDevice$Builder;")?;
             env.call_object(builder, method, &[JValue { i: value }])?;
         }
         for (method, value) in [("setName", name), ("setDescriptor", descriptor)] {
-            let method = env.method_id(class, method, "(Ljava/lang/String;)Landroid/view/InputDevice$Builder;")?;
+            let method = env.method_id(
+                class,
+                method,
+                "(Ljava/lang/String;)Landroid/view/InputDevice$Builder;",
+            )?;
             env.call_object(builder, method, &[JValue { l: value }])?;
         }
-        let enabled = env.method_id(class, "setEnabled", "(Z)Landroid/view/InputDevice$Builder;")?;
+        let enabled =
+            env.method_id(class, "setEnabled", "(Z)Landroid/view/InputDevice$Builder;")?;
         env.call_object(builder, enabled, &[JValue { z: 1 }])?;
-        let set_map = env.method_id(class, "setKeyCharacterMap", "(Landroid/view/KeyCharacterMap;)Landroid/view/InputDevice$Builder;")?;
+        let set_map = env.method_id(
+            class,
+            "setKeyCharacterMap",
+            "(Landroid/view/KeyCharacterMap;)Landroid/view/InputDevice$Builder;",
+        )?;
         env.call_object(builder, set_map, &[JValue { l: map }])?;
         let build = env.method_id(class, "build", "()Landroid/view/InputDevice;")?;
         env.call_object(builder, build, &[])?
     };
-    if device.is_null() { return None; }
+    if device.is_null() {
+        return None;
+    }
     let data = marshal_object(env, device, "android/view/InputDevice")?;
     install_reply(&data, "__pengudroid_binder_set_input_device");
     println!("apphost: virtual keyboard installed; native character map validated");
@@ -10397,7 +12561,13 @@ fn build_virtual_key_character_map(env: &JniEnv) -> Option<JObject> {
     if !env.call_void(
         parcel,
         unmarshall,
-        &[JValue { l: bytes }, JValue { i: 0 }, JValue { i: raw.len() as i32 }],
+        &[
+            JValue { l: bytes },
+            JValue { i: 0 },
+            JValue {
+                i: raw.len() as i32,
+            },
+        ],
     ) {
         return None;
     }
@@ -10434,7 +12604,11 @@ fn install_virtual_gamepad(env: &JniEnv) -> Option<()> {
         env.call_object(builder, m, &[JValue { i: value }])?;
     }
     for (method, value) in [("setName", name), ("setDescriptor", descriptor)] {
-        let m = env.method_id(class, method, "(Ljava/lang/String;)Landroid/view/InputDevice$Builder;")?;
+        let m = env.method_id(
+            class,
+            method,
+            "(Ljava/lang/String;)Landroid/view/InputDevice$Builder;",
+        )?;
         env.call_object(builder, m, &[JValue { l: value }])?;
     }
     for method in ["setExternal", "setEnabled"] {
@@ -10454,16 +12628,16 @@ fn install_virtual_gamepad(env: &JniEnv) -> Option<()> {
         "(IIFFFFF)Landroid/view/InputDevice$Builder;",
     )?;
     for &(axis, min, max, flat, fuzz) in &[
-        (0, -1.0f32, 1.0f32, 0.05f32, 0.01f32),  // AXIS_X
-        (1, -1.0, 1.0, 0.05, 0.01),              // AXIS_Y
-        (11, -1.0, 1.0, 0.05, 0.01),             // AXIS_Z (RX)
-        (14, -1.0, 1.0, 0.05, 0.01),             // AXIS_RZ (RY)
-        (15, -1.0, 1.0, 0.0, 0.0),               // AXIS_HAT_X
-        (16, -1.0, 1.0, 0.0, 0.0),               // AXIS_HAT_Y
-        (17, 0.0, 1.0, 0.0, 0.0),                // AXIS_LTRIGGER
-        (18, 0.0, 1.0, 0.0, 0.0),                // AXIS_RTRIGGER
-        (22, 0.0, 1.0, 0.0, 0.0),                // AXIS_GAS
-        (23, 0.0, 1.0, 0.0, 0.0),                // AXIS_BRAKE
+        (0, -1.0f32, 1.0f32, 0.05f32, 0.01f32), // AXIS_X
+        (1, -1.0, 1.0, 0.05, 0.01),             // AXIS_Y
+        (11, -1.0, 1.0, 0.05, 0.01),            // AXIS_Z (RX)
+        (14, -1.0, 1.0, 0.05, 0.01),            // AXIS_RZ (RY)
+        (15, -1.0, 1.0, 0.0, 0.0),              // AXIS_HAT_X
+        (16, -1.0, 1.0, 0.0, 0.0),              // AXIS_HAT_Y
+        (17, 0.0, 1.0, 0.0, 0.0),               // AXIS_LTRIGGER
+        (18, 0.0, 1.0, 0.0, 0.0),               // AXIS_RTRIGGER
+        (22, 0.0, 1.0, 0.0, 0.0),               // AXIS_GAS
+        (23, 0.0, 1.0, 0.0, 0.0),               // AXIS_BRAKE
     ] {
         env.call_object(
             builder,
@@ -10520,19 +12694,39 @@ fn install_storage_volumes(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
     std::fs::create_dir_all(&root).ok()?;
     let root = root.display().to_string();
     let stub = env.find_class("android/os/storage/IStorageManager$Stub")?;
-    let code = u32::try_from(env.static_int_field(stub, env.static_field_id(stub, "TRANSACTION_getVolumeList", "I")?)).ok()?;
+    let code = u32::try_from(env.static_int_field(
+        stub,
+        env.static_field_id(stub, "TRANSACTION_getVolumeList", "I")?,
+    ))
+    .ok()?;
 
     let file_class = env.find_class("java/io/File")?;
     let file_ctor = env.method_id(file_class, "<init>", "(Ljava/lang/String;)V")?;
-    let path = env.new_object(file_class, file_ctor, &[JValue { l: env.new_string(&root) }])?;
+    let path = env.new_object(
+        file_class,
+        file_ctor,
+        &[JValue {
+            l: env.new_string(&root),
+        }],
+    )?;
     let user_class = env.find_class("android/os/UserHandle")?;
     let user_of = env.static_method_id(user_class, "of", "(I)Landroid/os/UserHandle;")?;
     let owner = env.call_static_object(user_class, user_of, &[JValue { i: 0 }])?;
     let volume_class = env.find_class("android/os/storage/StorageVolume")?;
-    let (id, description, state) = (env.new_string("emulated;0"), env.new_string("Internal shared storage"), env.new_string("mounted"));
+    let (id, description, state) = (
+        env.new_string("emulated;0"),
+        env.new_string("Internal shared storage"),
+        env.new_string("mounted"),
+    );
     let flag = |value: bool| JValue { z: value as u8 };
     // primary, removable, emulated, [externallyManaged,] allowMassStorage.
-    let flags = [flag(true), flag(false), flag(true), flag(false), flag(false)];
+    let flags = [
+        flag(true),
+        flag(false),
+        flag(true),
+        flag(false),
+        flag(false),
+    ];
     let mut volume = None;
     for (signature, flag_count) in [
         ("(Ljava/lang/String;Ljava/io/File;Ljava/io/File;Ljava/lang/String;ZZZZZJLandroid/os/UserHandle;Ljava/util/UUID;Ljava/lang/String;Ljava/lang/String;)V", 5),
@@ -10552,14 +12746,26 @@ fn install_storage_volumes(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
     let parcel_class = env.find_class("android/os/Parcel")?;
     let obtain = env.static_method_id(parcel_class, "obtain", "()Landroid/os/Parcel;")?;
     let parcel = env.call_static_object(parcel_class, obtain, &[])?;
-    let write = env.method_id(parcel_class, "writeTypedArray", "([Landroid/os/Parcelable;I)V")?;
-    if !env.call_void(parcel, write, &[JValue { l: array }, JValue { i: 0 }]) { return None; }
+    let write = env.method_id(
+        parcel_class,
+        "writeTypedArray",
+        "([Landroid/os/Parcelable;I)V",
+    )?;
+    if !env.call_void(parcel, write, &[JValue { l: array }, JValue { i: 0 }]) {
+        return None;
+    }
     let marshall = env.method_id(parcel_class, "marshall", "()[B")?;
     let bytes = env.byte_array_copy(env.call_object(parcel, marshall, &[])?)?;
     let setter = shim_symbol("__pengudroid_binder_set_storage_volumes")?;
-    let setter: unsafe extern "C" fn(u32, *const u8, usize) -> bool = unsafe { std::mem::transmute(setter) };
-    if !unsafe { setter(code, bytes.as_ptr(), bytes.len()) } { return None; }
-    println!("apphost: primary storage volume {root} (getVolumeList = {code}, {} bytes)", bytes.len());
+    let setter: unsafe extern "C" fn(u32, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    if !unsafe { setter(code, bytes.as_ptr(), bytes.len()) } {
+        return None;
+    }
+    println!(
+        "apphost: primary storage volume {root} (getVolumeList = {code}, {} bytes)",
+        bytes.len()
+    );
     Some(())
 }
 
@@ -10576,7 +12782,9 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
     let stub = env.find_class("android/net/IConnectivityManager$Stub")?;
     let code = |name: &str| -> Option<u32> {
         let field = env.static_field_id(stub, &format!("TRANSACTION_{name}"), "I");
-        if field.is_none() { env.exception_check(); }
+        if field.is_none() {
+            env.exception_check();
+        }
         u32::try_from(env.static_int_field(stub, field?)).ok()
     };
     let parcel_class = env.find_class("android/os/Parcel")?;
@@ -10589,22 +12797,60 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
     let typed = |object: JObject| -> Option<Vec<u8>> {
         let parcel = env.call_static_object(parcel_class, obtain, &[])?;
         env.call_void(parcel, write_int, &[JValue { i: 1 }]);
-        if !env.call_void(object, write_to, &[JValue { l: parcel }, JValue { i: 0 }]) { return None; }
+        if !env.call_void(object, write_to, &[JValue { l: parcel }, JValue { i: 0 }]) {
+            return None;
+        }
         env.byte_array_copy(env.call_object(parcel, marshall, &[])?)
     };
 
     // NetworkInfo(TYPE_WIFI, 0, "WIFI", ""), CONNECTED and available.
     let info_class = env.find_class("android/net/NetworkInfo")?;
-    let info_ctor = env.method_id(info_class, "<init>", "(IILjava/lang/String;Ljava/lang/String;)V")?;
-    let info = env.new_object(info_class, info_ctor, &[
-        JValue { i: 1 }, JValue { i: 0 }, JValue { l: env.new_string("WIFI") }, JValue { l: env.new_string("") },
-    ])?;
+    let info_ctor = env.method_id(
+        info_class,
+        "<init>",
+        "(IILjava/lang/String;Ljava/lang/String;)V",
+    )?;
+    let info = env.new_object(
+        info_class,
+        info_ctor,
+        &[
+            JValue { i: 1 },
+            JValue { i: 0 },
+            JValue {
+                l: env.new_string("WIFI"),
+            },
+            JValue {
+                l: env.new_string(""),
+            },
+        ],
+    )?;
     let state_class = env.find_class("android/net/NetworkInfo$DetailedState")?;
-    let connected = env.static_object_field(state_class,
-        env.static_field_id(state_class, "CONNECTED", "Landroid/net/NetworkInfo$DetailedState;")?);
-    let set_state = env.method_id(info_class, "setDetailedState",
-        "(Landroid/net/NetworkInfo$DetailedState;Ljava/lang/String;Ljava/lang/String;)V")?;
-    env.call_void(info, set_state, &[JValue { l: connected }, JValue { l: std::ptr::null_mut() }, JValue { l: std::ptr::null_mut() }]);
+    let connected = env.static_object_field(
+        state_class,
+        env.static_field_id(
+            state_class,
+            "CONNECTED",
+            "Landroid/net/NetworkInfo$DetailedState;",
+        )?,
+    );
+    let set_state = env.method_id(
+        info_class,
+        "setDetailedState",
+        "(Landroid/net/NetworkInfo$DetailedState;Ljava/lang/String;Ljava/lang/String;)V",
+    )?;
+    env.call_void(
+        info,
+        set_state,
+        &[
+            JValue { l: connected },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+        ],
+    );
     if let Some(set_available) = env.method_id(info_class, "setIsAvailable", "(Z)V") {
         env.call_void(info, set_available, &[JValue { z: 1 }]);
     }
@@ -10615,15 +12861,26 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
 
     let caps_class = env.find_class("android/net/NetworkCapabilities")?;
     let caps = env.new_object(caps_class, env.method_id(caps_class, "<init>", "()V")?, &[])?;
-    let add_transport = env.method_id(caps_class, "addTransportType", "(I)Landroid/net/NetworkCapabilities;")?;
-    let add_capability = env.method_id(caps_class, "addCapability", "(I)Landroid/net/NetworkCapabilities;")?;
+    let add_transport = env.method_id(
+        caps_class,
+        "addTransportType",
+        "(I)Landroid/net/NetworkCapabilities;",
+    )?;
+    let add_capability = env.method_id(
+        caps_class,
+        "addCapability",
+        "(I)Landroid/net/NetworkCapabilities;",
+    )?;
     env.call_object(caps, add_transport, &[JValue { i: 1 }]); // TRANSPORT_WIFI
-    // INTERNET, NOT_METERED, NOT_RESTRICTED, TRUSTED, NOT_VPN, VALIDATED,
-    // NOT_ROAMING, FOREGROUND, NOT_CONGESTED, NOT_SUSPENDED.
+                                                              // INTERNET, NOT_METERED, NOT_RESTRICTED, TRUSTED, NOT_VPN, VALIDATED,
+                                                              // NOT_ROAMING, FOREGROUND, NOT_CONGESTED, NOT_SUSPENDED.
     for capability in [12, 11, 13, 14, 15, 16, 18, 19, 20, 21] {
         env.call_object(caps, add_capability, &[JValue { i: capability }]);
     }
-    for (setter, kbps) in [("setLinkUpstreamBandwidthKbps", 100_000), ("setLinkDownstreamBandwidthKbps", 100_000)] {
+    for (setter, kbps) in [
+        ("setLinkUpstreamBandwidthKbps", 100_000),
+        ("setLinkDownstreamBandwidthKbps", 100_000),
+    ] {
         if let Some(m) = env.method_id(caps_class, setter, "(I)Landroid/net/NetworkCapabilities;") {
             env.call_object(caps, m, &[JValue { i: kbps }]);
         }
@@ -10632,7 +12889,13 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
     let link_class = env.find_class("android/net/LinkProperties")?;
     let link = env.new_object(link_class, env.method_id(link_class, "<init>", "()V")?, &[])?;
     if let Some(set_name) = env.method_id(link_class, "setInterfaceName", "(Ljava/lang/String;)V") {
-        env.call_void(link, set_name, &[JValue { l: env.new_string("wlan0") }]);
+        env.call_void(
+            link,
+            set_name,
+            &[JValue {
+                l: env.new_string("wlan0"),
+            }],
+        );
     }
 
     // `registerNetworkCallback`/`requestNetwork` keep the callback only when
@@ -10643,11 +12906,23 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
     // initial onAvailable; legacy monitor receivers are dispatched after
     // Activity.onResume through their LoadedApk ReceiverDispatcher.
     let request_builder = env.find_class("android/net/NetworkRequest$Builder")?;
-    let builder = env.new_object(request_builder, env.method_id(request_builder, "<init>", "()V")?, &[])?;
-    if let Some(add) = env.method_id(request_builder, "addCapability", "(I)Landroid/net/NetworkRequest$Builder;") {
+    let builder = env.new_object(
+        request_builder,
+        env.method_id(request_builder, "<init>", "()V")?,
+        &[],
+    )?;
+    if let Some(add) = env.method_id(
+        request_builder,
+        "addCapability",
+        "(I)Landroid/net/NetworkRequest$Builder;",
+    ) {
         env.call_object(builder, add, &[JValue { i: 12 }]);
     }
-    let request = env.call_object(builder, env.method_id(request_builder, "build", "()Landroid/net/NetworkRequest;")?, &[])?;
+    let request = env.call_object(
+        builder,
+        env.method_id(request_builder, "build", "()Landroid/net/NetworkRequest;")?,
+        &[],
+    )?;
     let request_bytes = typed(request)?;
 
     // ConnectivityService sends an initial CALLBACK_AVAILABLE through the
@@ -10678,7 +12953,16 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
             ("NetworkCapabilities", caps),
             ("LinkProperties", link),
         ] {
-            env.call_void(data, put, &[JValue { l: env.new_string(key) }, JValue { l: value }]);
+            env.call_void(
+                data,
+                put,
+                &[
+                    JValue {
+                        l: env.new_string(key),
+                    },
+                    JValue { l: value },
+                ],
+            );
         }
         env.call_void(
             message,
@@ -10704,8 +12988,14 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
         let (_, intent) = new_instance(env, "android/content/Intent")?;
         env.call_object(
             intent,
-            env.method_id(intent_class, "setAction", "(Ljava/lang/String;)Landroid/content/Intent;")?,
-            &[JValue { l: env.new_string("android.net.conn.CONNECTIVITY_CHANGE") }],
+            env.method_id(
+                intent_class,
+                "setAction",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+            )?,
+            &[JValue {
+                l: env.new_string("android.net.conn.CONNECTIVITY_CHANGE"),
+            }],
         )?;
         // Receivers query ConnectivityManager for the current state; no
         // deprecated NetworkInfo extra is needed.
@@ -10716,10 +13006,10 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
             "TRANSACTION_registerReceiver",
             "TRANSACTION_registerReceiverWithFeature",
         ]) {
-            *out = u32::try_from(env.static_int_field(
-                manager,
-                env.static_field_id(manager, field, "I")?,
-            )).ok()?;
+            *out = u32::try_from(
+                env.static_int_field(manager, env.static_field_id(manager, field, "I")?),
+            )
+            .ok()?;
         }
         Some((codes, intent_bytes))
     })();
@@ -10729,7 +13019,15 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
             unsafe { std::mem::transmute(install) };
         let service = b"activity";
         for code in codes {
-            unsafe { install(service.as_ptr(), service.len(), code, reply.as_ptr(), reply.len()) };
+            unsafe {
+                install(
+                    service.as_ptr(),
+                    service.len(),
+                    code,
+                    reply.as_ptr(),
+                    reply.len(),
+                )
+            };
         }
         println!("apphost: sticky CONNECTIVITY_CHANGE reply installed for {codes:?}");
     }
@@ -10745,7 +13043,8 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
         bytes
     };
     let setter = shim_symbol("__pengudroid_binder_set_reply")?;
-    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool = unsafe { std::mem::transmute(setter) };
+    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
     let mut installed = Vec::new();
     for (name, body) in [
         ("getActiveNetworkInfo", &info_bytes),
@@ -10766,11 +13065,22 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
     ] {
         let Some(code) = code(name) else { continue };
         let service = b"connectivity";
-        if unsafe { setter(service.as_ptr(), service.len(), code, body.as_ptr(), body.len()) } {
+        if unsafe {
+            setter(
+                service.as_ptr(),
+                service.len(),
+                code,
+                body.as_ptr(),
+                body.len(),
+            )
+        } {
             installed.push(name);
         }
     }
-    println!("apphost: active network published (Wi-Fi, validated): {}", installed.join(", "));
+    println!(
+        "apphost: active network published (Wi-Fi, validated): {}",
+        installed.join(", ")
+    );
     (!installed.is_empty()).then_some(())
 }
 
@@ -10799,17 +13109,19 @@ fn deliver_connectivity_receivers(env: &JniEnv, loaded_apk: JObject) -> Option<u
         "mReceiver",
         "Landroid/content/BroadcastReceiver;",
     )?;
-    let context_field = env.field_id(
-        dispatcher_class,
-        "mContext",
-        "Landroid/content/Context;",
-    )?;
+    let context_field = env.field_id(dispatcher_class, "mContext", "Landroid/content/Context;")?;
     let (_, intent) = new_instance(env, "android/content/Intent")?;
     let intent_class = env.find_class("android/content/Intent")?;
     env.call_object(
         intent,
-        env.method_id(intent_class, "setAction", "(Ljava/lang/String;)Landroid/content/Intent;")?,
-        &[JValue { l: env.new_string("android.net.conn.CONNECTIVITY_CHANGE") }],
+        env.method_id(
+            intent_class,
+            "setAction",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+        )?,
+        &[JValue {
+            l: env.new_string("android.net.conn.CONNECTIVITY_CHANGE"),
+        }],
     )?;
     let receiver_base = env.find_class("android/content/BroadcastReceiver")?;
     let on_receive = env.method_id(
@@ -10837,24 +13149,24 @@ fn deliver_connectivity_receivers(env: &JniEnv, loaded_apk: JObject) -> Option<u
             let class = env.object_class(receiver)?;
             // Most BroadcastReceivers do not expose this monitor-specific
             // method. Skipping them avoids delivering an unrelated action.
-            let Some(expected) = env.method_id_quiet(
-                class,
-                "getExpectedAction",
-                "()Ljava/lang/String;",
-            ) else {
+            let Some(expected) =
+                env.method_id_quiet(class, "getExpectedAction", "()Ljava/lang/String;")
+            else {
                 continue;
             };
             let action = env.call_object(receiver, expected, &[])?;
-            if env.get_string(action).as_deref()
-                != Some("android.net.conn.CONNECTIVITY_CHANGE")
-            {
+            if env.get_string(action).as_deref() != Some("android.net.conn.CONNECTIVITY_CHANGE") {
                 continue;
             }
             let context = env.object_field(dispatcher, context_field);
             if context.is_null() {
                 continue;
             }
-            if !env.call_void(receiver, on_receive, &[JValue { l: context }, JValue { l: intent }]) {
+            if !env.call_void(
+                receiver,
+                on_receive,
+                &[JValue { l: context }, JValue { l: intent }],
+            ) {
                 env.describe_exception();
                 return None;
             }
@@ -10862,7 +13174,9 @@ fn deliver_connectivity_receivers(env: &JniEnv, loaded_apk: JObject) -> Option<u
         }
     }
     if delivered != 0 {
-        println!("apphost: delivered initial CONNECTIVITY_CHANGE to {delivered} registered receiver(s)");
+        println!(
+            "apphost: delivered initial CONNECTIVITY_CHANGE to {delivered} registered receiver(s)"
+        );
     }
     Some(delivered)
 }
@@ -10881,17 +13195,16 @@ fn install_reply(data: &[u8], symbol: &str) {
         }
         let install: unsafe extern "C" fn(*const u8, usize) = std::mem::transmute(sym);
         install(data.as_ptr(), data.len());
-        println!("apphost: installed a {} byte reply for {symbol}", data.len());
+        println!(
+            "apphost: installed a {} byte reply for {symbol}",
+            data.len()
+        );
     }
 }
 
 /// Verify the real signing certificate chain with Android's own APK verifier.
 /// No placeholder certificate is used when verification succeeds.
-fn parse_apk_signing(
-    env: &JniEnv,
-    apk: &Path,
-    target_sdk: i32,
-) -> Option<(JObject, JObject)> {
+fn parse_apk_signing(env: &JniEnv, apk: &Path, target_sdk: i32) -> Option<(JObject, JObject)> {
     let input_class = env.find_class("android/content/pm/parsing/result/ParseTypeImpl")?;
     let input = env.call_static_object(
         input_class,
@@ -10931,12 +13244,26 @@ fn parse_apk_signing(
     let mut verified = true;
     if env.call_boolean(result, is_error, &[])? {
         let message = env.call_object(result, error_message, &[])?;
-        eprintln!("apphost: APK signature verification failed: {:?}", env.get_string(message));
+        eprintln!(
+            "apphost: APK signature verification failed: {:?}",
+            env.get_string(message)
+        );
         // Diagnostic copies may intentionally modify DEX and therefore invalidate
         // the original signature. Their embedded certificate is still real, but
         // it is explicitly reported as unverified rather than presented as a
-        // successful integrity check. Unmodified production APKs never use this
-        // fallback.
+        // successful integrity check. Request scheme 1 here even when targetSdk
+        // requires v2: the target policy check already failed above, while this
+        // fallback's purpose is to preserve the original certificate rather than
+        // replace it with a placeholder.
+        if minimum > 1 {
+            if let Some((info, signatures)) = parse_v1_apk_signing(env, apk) {
+                println!(
+                    "apphost: using UNVERIFIED original v1 APK signing certificate(s): {}",
+                    env.array_length(signatures)
+                );
+                return Some((info, signatures));
+            }
+        }
         result = env.call_static_object(
             verifier,
             env.static_method_id(
@@ -10952,7 +13279,10 @@ fn parse_apk_signing(
         )?;
         if env.call_boolean(result, is_error, &[])? {
             let message = env.call_object(result, error_message, &[])?;
-            eprintln!("apphost: cannot read embedded APK certificates: {:?}", env.get_string(message));
+            eprintln!(
+                "apphost: cannot read embedded APK certificates: {:?}",
+                env.get_string(message)
+            );
             return None;
         }
         verified = false;
@@ -10992,10 +13322,134 @@ fn parse_apk_signing(
     )?;
     println!(
         "apphost: {} {} embedded APK signing certificate(s), scheme {scheme}",
-        if verified { "verified" } else { "using UNVERIFIED diagnostic" },
+        if verified {
+            "verified"
+        } else {
+            "using UNVERIFIED diagnostic"
+        },
         env.array_length(signatures)
     );
     Some((info, signatures))
+}
+
+/// Read an original JAR/v1 certificate without claiming that the rest of the
+/// APK passed integrity verification. StrictJarFile verifies the manifest entry
+/// while collecting its signer chain; DEX-only diagnostic changes therefore do
+/// not force us to replace the vendor certificate with a placeholder.
+fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> {
+    let jar_class = env.find_class("android/util/jar/StrictJarFile")?;
+    let jar = env.new_object(
+        jar_class,
+        env.method_id(jar_class, "<init>", "(Ljava/lang/String;ZZ)V")?,
+        &[
+            JValue {
+                l: env.new_string(&apk.display().to_string()),
+            },
+            JValue { z: 1 }, // collect certificates
+            JValue { z: 0 }, // no newer-scheme rollback enforcement
+        ],
+    )?;
+    let result = (|| -> Option<(JObject, JObject)> {
+        let entry = env.call_object(
+            jar,
+            env.method_id(
+                jar_class,
+                "findEntry",
+                "(Ljava/lang/String;)Ljava/util/zip/ZipEntry;",
+            )?,
+            &[JValue {
+                l: env.new_string("AndroidManifest.xml"),
+            }],
+        )?;
+        if entry.is_null() {
+            return None;
+        }
+        let stream = env.call_object(
+            jar,
+            env.method_id(
+                jar_class,
+                "getInputStream",
+                "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;",
+            )?,
+            &[JValue { l: entry }],
+        )?;
+        let input_class = env.find_class("java/io/InputStream")?;
+        let read = env.method_id(input_class, "read", "([BII)I")?;
+        let buffer = env.new_byte_array(8192)?;
+        loop {
+            let count = env.call_int(
+                stream,
+                read,
+                &[
+                    JValue { l: buffer },
+                    JValue { i: 0 },
+                    JValue { i: 8192 },
+                ],
+            )?;
+            if count < 0 {
+                break;
+            }
+            if count == 0 {
+                continue;
+            }
+        }
+        env.call_void(
+            stream,
+            env.method_id(input_class, "close", "()V")?,
+            &[],
+        );
+        let chains = env.call_object(
+            jar,
+            env.method_id(
+                jar_class,
+                "getCertificateChains",
+                "(Ljava/util/zip/ZipEntry;)[[Ljava/security/cert/Certificate;",
+            )?,
+            &[JValue { l: entry }],
+        )?;
+        if chains.is_null() || env.array_length(chains) == 0 {
+            return None;
+        }
+        let signature_class = env.find_class("android/content/pm/Signature")?;
+        let signature_ctor =
+            env.method_id(signature_class, "<init>", "([Ljava/security/cert/Certificate;)V")?;
+        let signatures = env.new_object_array(
+            env.array_length(chains),
+            signature_class,
+            std::ptr::null_mut(),
+        )?;
+        for index in 0..env.array_length(chains) {
+            let chain = env.array_get(chains, index);
+            let signature = env.new_object(
+                signature_class,
+                signature_ctor,
+                &[JValue { l: chain }],
+            )?;
+            env.set_object_array_element(signatures, index, signature);
+            if !env.exception_check() {
+                return None;
+            }
+        }
+        let details_class = env.find_class("android/content/pm/SigningDetails")?;
+        let details = env.new_object(
+            details_class,
+            env.method_id(
+                details_class,
+                "<init>",
+                "([Landroid/content/pm/Signature;I)V",
+            )?,
+            &[JValue { l: signatures }, JValue { i: 1 }],
+        )?;
+        let info_class = env.find_class("android/content/pm/SigningInfo")?;
+        let info = env.new_object(
+            info_class,
+            env.method_id(info_class, "<init>", "(Landroid/content/pm/SigningDetails;)V")?,
+            &[JValue { l: details }],
+        )?;
+        Some((info, signatures))
+    })();
+    env.call_void(jar, env.method_id(jar_class, "close", "()V")?, &[]);
+    result
 }
 
 /// Answer the `IPackageManager` queries `handleBindApplication` makes.
@@ -11045,14 +13499,11 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     let signing_apk = std::env::var_os("PENGUDROID_SIGNATURE_APK")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| spec.apk.to_path_buf());
-    let (real_signing_info, real_signatures) = match parse_apk_signing(
-        env,
-        &signing_apk,
-        spec.target_sdk,
-    ) {
-        Some((info, signatures)) => (Some(info), Some(signatures)),
-        None => (None, None),
-    };
+    let (real_signing_info, real_signatures) =
+        match parse_apk_signing(env, &signing_apk, spec.target_sdk) {
+            Some((info, signatures)) => (Some(info), Some(signatures)),
+            None => (None, None),
+        };
     // NewPipe's `PackageValidator` (the media3 `MediaBrowserServiceCompat`
     // caller check) reads `PackageInfo.signatures` for the `"android"` package
     // while its `PlayerService` is being created and throws "Platform signature
@@ -11061,11 +13512,7 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     // The validator only compares this signature with the caller's, and both
     // answers come from this same reply, so their SHA-256 hashes match.
     if let Some(array) = real_signatures {
-        if let Some(id) = env.field_id(
-            pi_class,
-            "signatures",
-            "[Landroid/content/pm/Signature;",
-        ) {
+        if let Some(id) = env.field_id(pi_class, "signatures", "[Landroid/content/pm/Signature;") {
             env.set_object_field(pi, id, array);
         }
     } else if let Some(signature_class) = env.find_class("android/content/pm/Signature") {
@@ -11080,11 +13527,9 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
                         env.new_object_array(1, signature_class, std::ptr::null_mut())
                     {
                         env.set_object_array_element(array, 0, signature);
-                        if let Some(id) = env.field_id(
-                            pi_class,
-                            "signatures",
-                            "[Landroid/content/pm/Signature;",
-                        ) {
+                        if let Some(id) =
+                            env.field_id(pi_class, "signatures", "[Landroid/content/pm/Signature;")
+                        {
                             env.set_object_field(pi, id, array);
                         }
                     }
@@ -11095,11 +13540,13 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     // Publish the certificate chain verified from this APK. The default
     // fallback is retained only for an unsigned/unparseable fixture.
     if let Some(signing) = real_signing_info {
-        if let Some(id) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;") {
+        if let Some(id) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;")
+        {
             env.set_object_field(pi, id, signing);
         }
     } else if let Some((_, signing)) = new_instance(env, "android/content/pm/SigningInfo") {
-        if let Some(id) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;") {
+        if let Some(id) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;")
+        {
             env.set_object_field(pi, id, signing);
         }
     }
@@ -11131,11 +13578,19 @@ fn install_install_source_reply(env: &JniEnv) -> Option<()> {
         class,
         ctor,
         &[
-            JValue { l: std::ptr::null_mut() },
-            JValue { l: std::ptr::null_mut() },
-            JValue { l: std::ptr::null_mut() },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
             JValue { l: installer },
-            JValue { l: std::ptr::null_mut() }, // updateOwnerPackageName
+            JValue {
+                l: std::ptr::null_mut(),
+            }, // updateOwnerPackageName
             JValue { i: 0 }, // PACKAGE_SOURCE_LOCAL_FILE
         ],
     )?;
@@ -11144,7 +13599,15 @@ fn install_install_source_reply(env: &JniEnv) -> Option<()> {
     let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
         unsafe { std::mem::transmute(setter) };
     let service = b"package";
-    if !unsafe { setter(service.as_ptr(), service.len(), code, body.as_ptr(), body.len()) } {
+    if !unsafe {
+        setter(
+            service.as_ptr(),
+            service.len(),
+            code,
+            body.as_ptr(),
+            body.len(),
+        )
+    } {
         return None;
     }
     println!("apphost: InstallSourceInfo reply installed (transaction {code})");
@@ -11163,11 +13626,19 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
     for service in spec.services {
         let _frame = env.local_frame(32)?;
         let (class, info) = new_instance(env, "android/content/pm/ServiceInfo")?;
-        for (name, value) in [("name", service.name.as_str()), ("packageName", spec.package), ("processName", spec.package)] {
+        for (name, value) in [
+            ("name", service.name.as_str()),
+            ("packageName", spec.package),
+            ("processName", spec.package),
+        ] {
             let field = env.field_id(class, name, "Ljava/lang/String;")?;
             env.set_object_field(info, field, env.new_string(value));
         }
-        let field = env.field_id(class, "applicationInfo", "Landroid/content/pm/ApplicationInfo;")?;
+        let field = env.field_id(
+            class,
+            "applicationInfo",
+            "Landroid/content/pm/ApplicationInfo;",
+        )?;
         env.set_object_field(info, field, app_info);
         for (name, value) in [("enabled", true), ("exported", service.exported)] {
             let field = env.field_id(class, name, "Z")?;
@@ -11178,9 +13649,20 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
             env.set_object_field(info, field, bundle);
         }
         let bytes = marshal_object(env, info, "android/content/pm/ServiceInfo")?;
-        unsafe { publish(code, service.name.as_ptr(), service.name.len(), bytes.as_ptr(), bytes.len()) };
+        unsafe {
+            publish(
+                code,
+                service.name.as_ptr(),
+                service.name.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        };
     }
-    println!("apphost: published {} manifest ServiceInfo entries", spec.services.len());
+    println!(
+        "apphost: published {} manifest ServiceInfo entries",
+        spec.services.len()
+    );
     Some(())
 }
 
@@ -11325,9 +13807,16 @@ fn install_display_replies(env: &JniEnv) {
         let class = env.find_class("android/view/Display$Mode")?;
         // This constructor is present in the pinned API-37 framework source.
         let ctor = env.method_id(class, "<init>", "(IIIF)V")?;
-        let mode = env.new_object(class, ctor, &[
-            JValue { i: 1 }, JValue { i: surface_w() }, JValue { i: surface_h() }, JValue { f: 60.0 },
-        ])?;
+        let mode = env.new_object(
+            class,
+            ctor,
+            &[
+                JValue { i: 1 },
+                JValue { i: surface_w() },
+                JValue { i: surface_h() },
+                JValue { f: 60.0 },
+            ],
+        )?;
         let modes = env.new_object_array(1, class, std::ptr::null_mut())?;
         env.set_object_array_element(modes, 0, mode);
         let field = env.field_id(info_class, "supportedModes", "[Landroid/view/Display$Mode;")?;
@@ -11446,7 +13935,10 @@ fn install_window_session_codes(env: &JniEnv) {
     };
     let f: unsafe extern "C" fn(*const u32, usize) -> bool = unsafe { std::mem::transmute(f) };
     if unsafe { f(pairs.as_ptr(), pairs.len()) } {
-        println!("apphost: installed {} window session codes", pairs.len() / 2);
+        println!(
+            "apphost: installed {} window session codes",
+            pairs.len() / 2
+        );
     } else {
         eprintln!("apphost: the shim rejected the window session code table");
     }
@@ -11460,17 +13952,116 @@ fn install_window_session_codes(env: &JniEnv) {
 /// `94b4c16`). Writing it by hand would hard-code five nested framework
 /// layouts, so the host lets each object serialize itself and hands the bytes
 /// over.
+/// Persistent system-bar state returned by every window relayout. Manual
+/// WindowInsets dispatch updates the current view immediately, but only this
+/// InsetsState survives activity navigation and DecorView replacement.
+fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
+    let (state_class, state) = new_instance(env, "android/view/InsetsState")?;
+    let rect_class = env.find_class("android/graphics/Rect")?;
+    let rect_ctor = env.method_id(rect_class, "<init>", "(IIII)V")?;
+    let display = env.new_object(
+        rect_class,
+        rect_ctor,
+        &[
+            JValue { i: 0 },
+            JValue { i: 0 },
+            JValue { i: surface_w() },
+            JValue { i: surface_h() },
+        ],
+    )?;
+    let set_display = env.method_id(
+        state_class,
+        "setDisplayFrame",
+        "(Landroid/graphics/Rect;)V",
+    )?;
+    if !env.call_void(state, set_display, &[JValue { l: display }]) {
+        return None;
+    }
+    let get_source = env.method_id(
+        state_class,
+        "getOrCreateSource",
+        "(II)Landroid/view/InsetsSource;",
+    )?;
+    let source_class = env.find_class("android/view/InsetsSource")?;
+    let create_id = env.static_method_id(
+        source_class,
+        "createId",
+        "(Ljava/lang/Object;II)I",
+    )?;
+    let set_source_visible =
+        env.method_id(source_class, "setVisible", "(Z)Landroid/view/InsetsSource;")?;
+    let types = env.find_class("android/view/WindowInsets$Type")?;
+    let status_type = env.call_static_int(
+        types,
+        env.static_method_id(types, "statusBars", "()I")?,
+        &[],
+    )?;
+    let ime_type = env.call_static_int(types, env.static_method_id(types, "ime", "()I")?, &[])?;
+    let status_height = current_statusbar_height();
+    let ime_height = ime_inset_height();
+    for (kind, top, visible) in [
+        (status_type, 0, status_height > 0),
+        (ime_type, surface_h() - ime_height, ime_height > 0),
+    ] {
+        let id = env.call_static_int(
+            source_class,
+            create_id,
+            &[
+                JValue { l: std::ptr::null_mut() },
+                JValue { i: 0 },
+                JValue { i: kind },
+            ],
+        )?;
+        let source = env.call_object(
+            state,
+            get_source,
+            &[JValue { i: id }, JValue { i: kind }],
+        )?;
+        let bottom = if kind == status_type {
+            status_height
+        } else {
+            surface_h()
+        };
+        let frame = env.new_object(
+            rect_class,
+            rect_ctor,
+            &[
+                JValue { i: 0 },
+                JValue { i: top },
+                JValue { i: surface_w() },
+                JValue { i: bottom },
+            ],
+        )?;
+        let set_frame_rect =
+            env.method_id(source_class, "setFrame", "(Landroid/graphics/Rect;)Landroid/view/InsetsSource;")?;
+        env.call_object(source, set_frame_rect, &[JValue { l: frame }])?;
+        env.call_object(
+            source,
+            set_source_visible,
+            &[JValue { z: u8::from(visible) }],
+        )?;
+    }
+    Some(state)
+}
+
 fn build_window_relayout_result(env: &JniEnv) -> Option<JObject> {
     let (class, result) = new_instance(env, "android/view/WindowRelayoutResult")?;
     let frames = build_client_window_frames(env)?;
     let field = env.field_id(class, "frames", "Landroid/window/ClientWindowFrames;")?;
     env.set_object_field(result, field, frames);
-    // Keep constructor-owned configuration/insets and nullable controls. Both
+    let insets = build_window_insets_state(env)?;
+    let field = env.field_id(class, "insetsState", "Landroid/view/InsetsState;")?;
+    env.set_object_field(result, field, insets);
+    // Keep constructor-owned configuration and nullable controls. Both
     // synchronous replies and resized callbacks use this same API-37 object.
     Some(result)
 }
 
 fn install_window_relayout_result(env: &JniEnv) {
+    update_window_relayout_result(env, true);
+}
+
+fn update_window_relayout_result(env: &JniEnv, verbose: bool) {
     let Some(result) = build_window_relayout_result(env) else {
         eprintln!("apphost: required Android 17 WindowRelayoutResult contract missing");
         return;
@@ -11479,10 +14070,14 @@ fn install_window_relayout_result(env: &JniEnv) {
         eprintln!("apphost: WindowRelayoutResult.marshall failed");
         return;
     };
-    println!(
-        "apphost: WindowRelayoutResult parcel ({} bytes)",
-        bytes.len()
-    );
+    if verbose {
+        println!(
+            "apphost: WindowRelayoutResult parcel ({} bytes), persistent top={}px ime={}px",
+            bytes.len(),
+            current_statusbar_height(),
+            ime_inset_height()
+        );
+    }
     install_reply(&bytes, "__pengudroid_binder_set_window_relayout_result");
 }
 
@@ -11532,7 +14127,10 @@ fn window_resized_payload(env: &JniEnv) -> Option<Vec<u8>> {
             || !env.call_void(parcel, boolean, &[JValue { z: 1 }]) // forceLayout
             || !env.call_void(parcel, integer, &[JValue { i: 0 }]) // default display
             || !env.call_void(parcel, boolean, &[JValue { z: 0 }]) // syncWithBuffers
-            || !env.call_void(parcel, boolean, &[JValue { z: 0 }]) { return None; } // dragResizing
+            || !env.call_void(parcel, boolean, &[JValue { z: 0 }])
+        {
+            return None;
+        } // dragResizing
         let marshall = env.method_id(class, "marshall", "()[B")?;
         let bytes = env.call_object(parcel, marshall, &[])?;
         env.byte_array_copy(bytes)
@@ -11555,21 +14153,45 @@ fn probe_window_resized_payload(env: &JniEnv) -> Option<()> {
         env.set_byte_array_region(bytes, 0, &raw);
         let unmarshall = env.method_id(class, "unmarshall", "([BII)V")?;
         let reset = env.method_id(class, "setDataPosition", "(I)V")?;
-        if !env.call_void(parcel, unmarshall, &[JValue { l: bytes }, JValue { i: 0 }, JValue { i: raw.len() as i32 }])
-            || !env.call_void(parcel, reset, &[JValue { i: 0 }]) { return None; }
+        if !env.call_void(
+            parcel,
+            unmarshall,
+            &[
+                JValue { l: bytes },
+                JValue { i: 0 },
+                JValue {
+                    i: raw.len() as i32,
+                },
+            ],
+        ) || !env.call_void(parcel, reset, &[JValue { i: 0 }])
+        {
+            return None;
+        }
         let result_class = env.find_class("android/view/WindowRelayoutResult")?;
-        let creator_field = env.static_field_id(result_class, "CREATOR", "Landroid/os/Parcelable$Creator;")?;
+        let creator_field =
+            env.static_field_id(result_class, "CREATOR", "Landroid/os/Parcelable$Creator;")?;
         let creator = env.static_object_field(result_class, creator_field);
-        let read = env.method_id(class, "readTypedObject", "(Landroid/os/Parcelable$Creator;)Ljava/lang/Object;")?;
+        let read = env.method_id(
+            class,
+            "readTypedObject",
+            "(Landroid/os/Parcelable$Creator;)Ljava/lang/Object;",
+        )?;
         let decoded = env.call_object(parcel, read, &[JValue { l: creator }])?;
-        if decoded.is_null() { return None; }
+        if decoded.is_null() {
+            return None;
+        }
         let boolean = env.method_id(class, "readBoolean", "()Z")?;
         let integer = env.method_id(class, "readInt", "()I")?;
         let remaining = env.method_id(class, "dataAvail", "()I")?;
-        if !env.call_boolean(parcel, boolean, &[])? || !env.call_boolean(parcel, boolean, &[])?
+        if !env.call_boolean(parcel, boolean, &[])?
+            || !env.call_boolean(parcel, boolean, &[])?
             || env.call_int(parcel, integer, &[])? != 0
-            || env.call_boolean(parcel, boolean, &[])? || env.call_boolean(parcel, boolean, &[])?
-            || env.call_int(parcel, remaining, &[])? != 0 { return None; }
+            || env.call_boolean(parcel, boolean, &[])?
+            || env.call_boolean(parcel, boolean, &[])?
+            || env.call_int(parcel, remaining, &[])? != 0
+        {
+            return None;
+        }
         println!("window: API-37 resized parcel typed result and flags passed");
         Some(())
     })();
@@ -11581,7 +14203,10 @@ fn install_resized_payload(env: &JniEnv) {
     match window_resized_payload(env) {
         Some(bytes) => {
             install_reply(&bytes, "__pengudroid_binder_set_resized_payload");
-            println!("apphost: Android 17 IWindow.resized payload ({} bytes)", bytes.len());
+            println!(
+                "apphost: Android 17 IWindow.resized payload ({} bytes)",
+                bytes.len()
+            );
         }
         None => eprintln!("apphost: required Android 17 IWindow.resized contract missing"),
     }
@@ -11675,10 +14300,7 @@ fn install_provider_list(env: &JniEnv, list: JObject, app_info: JObject, spec: &
 }
 
 /// Build a `Bundle` from a component's `<meta-data>`.
-fn build_meta_bundle(
-    env: &JniEnv,
-    meta: &[(String, crate::apk::MetaValue)],
-) -> Option<JObject> {
+fn build_meta_bundle(env: &JniEnv, meta: &[(String, crate::apk::MetaValue)]) -> Option<JObject> {
     if meta.is_empty() {
         return None;
     }
@@ -11695,7 +14317,16 @@ fn build_meta_bundle(
         match value {
             crate::apk::MetaValue::Str(s) => {
                 if let Some(m) = put_string {
-                    env.call_void(bundle, m, &[JValue { l: k }, JValue { l: env.new_string(s) }]);
+                    env.call_void(
+                        bundle,
+                        m,
+                        &[
+                            JValue { l: k },
+                            JValue {
+                                l: env.new_string(s),
+                            },
+                        ],
+                    );
                 }
             }
             crate::apk::MetaValue::Int(i) => {
@@ -11721,9 +14352,19 @@ fn build_meta_bundle(
 
 /// Let `resolveContentProvider(authority)` find the entry published above.
 fn install_provider_authority(name: &str, authority: &str) {
-    let Some(f) = shim_symbol("__pengudroid_binder_set_provider_authority") else { return };
-    let f: unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool = unsafe { std::mem::transmute(f) };
-    unsafe { f(name.as_ptr(), name.len(), authority.as_ptr(), authority.len()) };
+    let Some(f) = shim_symbol("__pengudroid_binder_set_provider_authority") else {
+        return;
+    };
+    let f: unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(f) };
+    unsafe {
+        f(
+            name.as_ptr(),
+            name.len(),
+            authority.as_ptr(),
+            authority.len(),
+        )
+    };
 }
 
 /// Publish one marshalled `ProviderInfo` under its class name.
@@ -11890,13 +14531,21 @@ fn system_compat_info(env: &JniEnv) -> Option<JObject> {
         return None;
     }
     let ctx_class = env.find_class("android/app/ContextImpl")?;
-    let get_resources = env.method_id(ctx_class, "getResources", "()Landroid/content/res/Resources;")?;
+    let get_resources = env.method_id(
+        ctx_class,
+        "getResources",
+        "()Landroid/content/res/Resources;",
+    )?;
     let res = env.call_object(ctx, get_resources, &[])?;
     if res.is_null() {
         return None;
     }
     let res_class = env.find_class("android/content/res/Resources")?;
-    let method = env.method_id(res_class, "getCompatibilityInfo", "()Landroid/content/res/CompatibilityInfo;")?;
+    let method = env.method_id(
+        res_class,
+        "getCompatibilityInfo",
+        "()Landroid/content/res/CompatibilityInfo;",
+    )?;
     let compatibility = env.call_object(res, method, &[])?;
     (!compatibility.is_null()).then_some(compatibility)
 }
@@ -11933,7 +14582,10 @@ pub fn print_java_props(env: &JniEnv) {
                 let text = env.get_string(x).unwrap_or_default();
                 println!("  {name} = {text:?}");
             }
-            other => println!("  {name} = <call failed: {:?}> (exception above, if any)", other.is_some()),
+            other => println!(
+                "  {name} = <call failed: {:?}> (exception above, if any)",
+                other.is_some()
+            ),
         }
     }
 }
@@ -11963,8 +14615,16 @@ pub fn dump_class(env: &JniEnv, name: &str) {
     };
     let (Some(get_name), Some(get_fields), Some(get_methods)) = (
         env.method_id(class_cls, "getName", "()Ljava/lang/String;"),
-        env.method_id(class_cls, "getDeclaredFields", "()[Ljava/lang/reflect/Field;"),
-        env.method_id(class_cls, "getDeclaredMethods", "()[Ljava/lang/reflect/Method;"),
+        env.method_id(
+            class_cls,
+            "getDeclaredFields",
+            "()[Ljava/lang/reflect/Field;",
+        ),
+        env.method_id(
+            class_cls,
+            "getDeclaredMethods",
+            "()[Ljava/lang/reflect/Method;",
+        ),
     ) else {
         return;
     };
@@ -12010,7 +14670,9 @@ pub fn dump_class(env: &JniEnv, name: &str) {
             if f.is_null() {
                 continue;
             }
-            let n = env.call_object(f, f_name, &[]).and_then(|s| env.get_string(s));
+            let n = env
+                .call_object(f, f_name, &[])
+                .and_then(|s| env.get_string(s));
             let ty = env
                 .call_object(f, f_type, &[])
                 .and_then(|c| env.call_object(c, get_name, &[]))
@@ -12024,7 +14686,13 @@ pub fn dump_class(env: &JniEnv, name: &str) {
                     env.call_void(f, acc, &[JValue { z: 1 }]);
                 }
                 if let Some(get) = f_get {
-                    if let Some(v) = env.call_object(f, get, &[JValue { l: std::ptr::null_mut() }]) {
+                    if let Some(v) = env.call_object(
+                        f,
+                        get,
+                        &[JValue {
+                            l: std::ptr::null_mut(),
+                        }],
+                    ) {
                         // Method ids are per-class, so pick the accessor that
                         // matches the field's declared type.
                         value = match ty.as_deref() {
@@ -12065,7 +14733,10 @@ pub fn dump_class(env: &JniEnv, name: &str) {
             if m.is_null() {
                 continue;
             }
-            if let Some(n) = env.call_object(m, m_name, &[]).and_then(|s| env.get_string(s)) {
+            if let Some(n) = env
+                .call_object(m, m_name, &[])
+                .and_then(|s| env.get_string(s))
+            {
                 let mut params = Vec::new();
                 if let Some(get_params) = get_params {
                     if let Some(types) = env.call_object(m, get_params, &[]) {
@@ -12197,6 +14868,15 @@ mod tests {
         assert_eq!((surface_w(), surface_h(), density_dpi()), (720, 1280, 320));
         assert_eq!((surface_w_dp(), surface_h_dp()), (360, 640));
         assert!(surface_w_dp() >= crate::geometry::MIN_USABLE_DP);
+    }
+
+    /// The memory-pressure trigger consumes Linux's aggregate PSS in kB.
+    #[test]
+    fn memory_gc_parses_smaps_rollup_pss() {
+        let smaps = "Rss:                1234 kB\nPss:                 567 kB\nPss_Anon:            500 kB\n";
+        assert_eq!(parse_smaps_rollup_pss(smaps), Some(567 * 1024));
+        assert_eq!(parse_smaps_rollup_pss("Rss: 1234 kB\n"), None);
+        assert_eq!(parse_smaps_rollup_pss("Pss: invalid kB\n"), None);
     }
 
     /// A large window must reach the framework as a tablet, not as a phone laid

@@ -109,7 +109,10 @@ pub fn real_main(args: &[String]) {
     // Refuse to clobber a live daemon's socket.
     if let Ok(conn) = Connection::connect_endpoint(&args.socket) {
         if probe(&conn) {
-            eprintln!("pengudroid-daemon: already running on {}", args.socket.display());
+            eprintln!(
+                "pengudroid-daemon: already running on {}",
+                args.socket.display()
+            );
             std::process::exit(0);
         }
     }
@@ -128,7 +131,11 @@ pub fn real_main(args: &[String]) {
         .join("pengudroid.properties");
 
     let t0 = Instant::now();
-    let daemon = Arc::new(Daemon::new(args.socket.clone(), props_path, args.enable_wayland));
+    let daemon = Arc::new(Daemon::new(
+        args.socket.clone(),
+        props_path,
+        args.enable_wayland,
+    ));
     let shutdown_daemon = Arc::clone(&daemon);
     let listener = match Listener::bind_or_abstract(&args.socket) {
         Ok(l) => {
@@ -165,7 +172,11 @@ fn probe(conn: &Connection) -> bool {
     use pengudroid_proto::{Message, Role, PROTO_VERSION};
     if conn
         .send_message(
-            &Message::Hello { version: PROTO_VERSION, role: Role::Cli, pid: std::process::id() as i32 },
+            &Message::Hello {
+                version: PROTO_VERSION,
+                role: Role::Cli,
+                pid: std::process::id() as i32,
+            },
             &[],
         )
         .is_err()
@@ -183,7 +194,11 @@ fn run_wayland_selftest() {
             println!("OK: connected to the Wayland compositor and bound required globals");
             println!(
                 "dmabuf: {} ({} formats advertised)",
-                if g.dmabuf_available() { "available" } else { "unavailable" },
+                if g.dmabuf_available() {
+                    "available"
+                } else {
+                    "unavailable"
+                },
                 g.dmabuf_format_count()
             );
         }
@@ -209,7 +224,11 @@ fn run_dmabuf_selftest() {
     g.refresh();
     println!(
         "compositor dmabuf: {} ({} formats advertised)",
-        if g.dmabuf_available() { "available" } else { "unavailable" },
+        if g.dmabuf_available() {
+            "available"
+        } else {
+            "unavailable"
+        },
         g.dmabuf_format_count()
     );
     if !g.dmabuf_available() {
@@ -241,10 +260,16 @@ fn run_dmabuf_selftest() {
     );
     println!(
         "compositor supports this format: {}",
-        if g.dmabuf_supports(d.fourcc, d.modifier) { "yes" } else { "not advertised" }
+        if g.dmabuf_supports(d.fourcc, d.modifier) {
+            "yes"
+        } else {
+            "not advertised"
+        }
     );
 
-    match g.dmabuf_selftest(d.width, d.height, d.fd, d.stride, d.fourcc, d.modifier, d.offset) {
+    match g.dmabuf_selftest(
+        d.width, d.height, d.fd, d.stride, d.fourcc, d.modifier, d.offset,
+    ) {
         Ok(()) => println!("OK: compositor accepted the dmabuf-backed wl_buffer"),
         Err(e) => {
             println!("FAIL: {e}");
@@ -256,7 +281,8 @@ fn run_dmabuf_selftest() {
     // reject it. If this wrongly reports success, our failure detection is not
     // observing `zwp_linux_buffer_params_v1.failed` and the positive result
     // above would be untrustworthy.
-    let memfd = unsafe { libc::memfd_create(c"pengudroid-not-a-dmabuf".as_ptr(), libc::MFD_CLOEXEC) };
+    let memfd =
+        unsafe { libc::memfd_create(c"pengudroid-not-a-dmabuf".as_ptr(), libc::MFD_CLOEXEC) };
     if memfd >= 0 {
         use std::os::fd::FromRawFd;
         let bad = unsafe { std::os::fd::OwnedFd::from_raw_fd(memfd) };
@@ -291,7 +317,10 @@ struct RawOut {
 
 impl RawOut {
     const fn new() -> Self {
-        Self { buf: [0; 96], len: 0 }
+        Self {
+            buf: [0; 96],
+            len: 0,
+        }
     }
 
     fn flush(&mut self) {
@@ -376,7 +405,10 @@ extern "C" fn on_crash(sig: libc::c_int) {
     out.flush();
     // Raw maps so `pc`/`lr` can be resolved to a library after the fact.
     unsafe {
-        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        let fd = libc::open(
+            c"/proc/self/maps".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        );
         if fd >= 0 {
             out.push(b"[pengudroid-daemon] maps:\n");
             out.flush();
@@ -398,7 +430,10 @@ extern "C" fn on_crash(sig: libc::c_int) {
 /// `addr` according to /proc/self/maps. Returns 0 when it cannot be found.
 fn stack_mapping_top(addr: usize) -> usize {
     unsafe {
-        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        let fd = libc::open(
+            c"/proc/self/maps".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        );
         if fd < 0 {
             return 0;
         }
@@ -465,8 +500,8 @@ fn install_signal_handlers() {
         // ARM32 Hybris vendor libraries can crash the daemon inside EGL/gralloc
         // calls; on-device gdbserver cannot start this binary under the old
         // ld.so, so keep a raw pc/lr reporter armed there by default.
-        let crash_bt = cfg!(target_arch = "arm")
-            || std::env::var_os("PENGUDROID_CRASH_BT").is_some();
+        let crash_bt =
+            cfg!(target_arch = "arm") || std::env::var_os("PENGUDROID_CRASH_BT").is_some();
         if crash_bt {
             libc::signal(libc::SIGSEGV, on_crash as *const () as libc::sighandler_t);
             libc::signal(libc::SIGBUS, on_crash as *const () as libc::sighandler_t);

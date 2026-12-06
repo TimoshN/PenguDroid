@@ -161,8 +161,9 @@ struct PendingAppTransaction {
     parcel: Vec<u8>,
 }
 
-static APP_TX_QUEUE: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<PendingAppTransaction>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+static APP_TX_QUEUE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<PendingAppTransaction>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
 
 /// Transaction flag: no reply is expected.
 const TF_ONE_WAY: u32 = 0x1;
@@ -196,8 +197,9 @@ thread_local! {
 }
 
 /// Handles handed out to the guest for brokered services.
-static SERVICE_HANDLES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, u32>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+static SERVICE_HANDLES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 /// `IBinder::PING_TRANSACTION` ("GNP_").
@@ -362,47 +364,88 @@ struct HidlStrings {
 
 impl HidlStrings {
     fn new(names: &[&str]) -> Self {
-        let strings: Vec<Box<[u8]>> = names.iter().map(|name| {
-            let mut bytes = name.as_bytes().to_vec();
-            bytes.push(0);
-            bytes.into_boxed_slice()
-        }).collect();
-        let elements: Box<[HidlHeader]> = strings.iter().map(|bytes| HidlHeader {
-            data: bytes.as_ptr() as u64,
-            size: (bytes.len() - 1) as u32,
-            owns_buffer: 0,
-        }).collect();
+        let strings: Vec<Box<[u8]>> = names
+            .iter()
+            .map(|name| {
+                let mut bytes = name.as_bytes().to_vec();
+                bytes.push(0);
+                bytes.into_boxed_slice()
+            })
+            .collect();
+        let elements: Box<[HidlHeader]> = strings
+            .iter()
+            .map(|bytes| HidlHeader {
+                data: bytes.as_ptr() as u64,
+                size: (bytes.len() - 1) as u32,
+                owns_buffer: 0,
+            })
+            .collect();
         let header = HidlHeader {
-            data: if elements.is_empty() { 0 } else { elements.as_ptr() as u64 },
+            data: if elements.is_empty() {
+                0
+            } else {
+                elements.as_ptr() as u64
+            },
             size: elements.len() as u32,
             owns_buffer: 0,
         };
-        Self { strings, elements, header }
+        Self {
+            strings,
+            elements,
+            header,
+        }
     }
 
     fn write_vec(&self, parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
-        let root = push_buffer_object(parcel, objects, 0,
-            &self.header as *const HidlHeader as u64, 16, 0, 0);
-        let array = push_buffer_object(parcel, objects, 1, self.header.data,
-            (self.elements.len() * 16) as u64, root, 0);
+        let root = push_buffer_object(
+            parcel,
+            objects,
+            0,
+            &self.header as *const HidlHeader as u64,
+            16,
+            0,
+            0,
+        );
+        let array = push_buffer_object(
+            parcel,
+            objects,
+            1,
+            self.header.data,
+            (self.elements.len() * 16) as u64,
+            root,
+            0,
+        );
         if self.elements.is_empty() {
             // libhwbinder Parcel::writeObject keeps the null record in the
             // parcel, but omits it from the object-offset table.
             objects.pop();
         }
         for (index, bytes) in self.strings.iter().enumerate() {
-            push_buffer_object(parcel, objects, 1, bytes.as_ptr() as u64,
-                bytes.len() as u64, array, (index * 16) as u64);
+            push_buffer_object(
+                parcel,
+                objects,
+                1,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                array,
+                (index * 16) as u64,
+            );
         }
     }
 
     fn write_string(&self, parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
         assert_eq!(self.elements.len(), 1);
-        let root = push_buffer_object(parcel, objects, 0,
-            self.elements.as_ptr() as u64, 16, 0, 0);
+        let root = push_buffer_object(parcel, objects, 0, self.elements.as_ptr() as u64, 16, 0, 0);
         let bytes = &self.strings[0];
-        push_buffer_object(parcel, objects, 1, bytes.as_ptr() as u64,
-            bytes.len() as u64, root, 0);
+        push_buffer_object(
+            parcel,
+            objects,
+            1,
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+            root,
+            0,
+        );
     }
 }
 
@@ -416,14 +459,18 @@ static HIDL_DEFAULT_INSTANCE: std::sync::LazyLock<HidlStrings> =
     std::sync::LazyLock::new(|| HidlStrings::new(&["default"]));
 
 unsafe fn hidl_token(tr: &TransactionData) -> Option<&str> {
-    if tr.data_ptr == 0 || tr.data_size == 0 { return None; }
+    if tr.data_ptr == 0 || tr.data_size == 0 {
+        return None;
+    }
     let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
     let end = data.iter().take(512).position(|&b| b == 0)?;
     std::str::from_utf8(&data[..end]).ok()
 }
 
 fn hosted_hidl_service(fq: &str, instance: &str) -> Option<&'static str> {
-    if instance != "default" { return None; }
+    if instance != "default" {
+        return None;
+    }
     if HIDL_MANAGER_CHAIN[..3].contains(&fq) {
         Some(HIDL_MANAGER_HANDLE)
     } else if fq == HIDL_COMPONENT_STORE && crate::codec2::available() {
@@ -454,7 +501,9 @@ fn push_hidl_binder(parcel: &mut Vec<u8>, objects: &mut Vec<u64>, handle: Option
 /// hwservicemanager@60271965. Unsupported calls fail; absent services are typed
 /// successful results, otherwise Codec2Client retries manifest discovery forever.
 unsafe fn hidl_service_manager_reply(
-    tr: &TransactionData, parcel: &mut Vec<u8>, objects: &mut Vec<u64>,
+    tr: &TransactionData,
+    parcel: &mut Vec<u8>,
+    objects: &mut Vec<u64>,
 ) -> Result<(), &'static str> {
     let expected_token = match tr.code {
         PING_TRANSACTION if tr.data_size == 0 => return Ok(()),
@@ -469,7 +518,7 @@ unsafe fn hidl_service_manager_reply(
     match tr.code {
         HIDL_INTERFACE_CHAIN => HIDL_MANAGER_STRINGS.write_vec(parcel, objects),
         HIDL_INTERFACE_DESCRIPTOR => HIDL_MANAGER_DESCRIPTOR.write_string(parcel, objects),
-        HIDL_PING => {},
+        HIDL_PING => {}
         HIDL_GET | HIDL_GET_TRANSPORT => {
             let fq = hidl_arg_string(tr, 0).ok_or("missing HIDL service descriptor")?;
             let instance = hidl_arg_string(tr, 1).ok_or("missing HIDL service instance")?;
@@ -482,7 +531,10 @@ unsafe fn hidl_service_manager_reply(
                 parcel.extend_from_slice(&u32::from(service.is_some()).to_ne_bytes());
             }
             if trace_enabled() {
-                diag(&format!("[binder] hidl discovery code={} {fq}/{instance}: {service:?}\n", tr.code));
+                diag(&format!(
+                    "[binder] hidl discovery code={} {fq}/{instance}: {service:?}\n",
+                    tr.code
+                ));
             }
         }
         HIDL_LIST_BY_INTERFACE | HIDL_LIST_MANIFEST_BY_INTERFACE => {
@@ -497,8 +549,11 @@ unsafe fn hidl_service_manager_reply(
                 HIDL_EMPTY_INSTANCES.write_vec(parcel, objects);
             }
             if trace_enabled() {
-                diag(&format!("[binder] hidl instances code={} {fq}: {}\n", tr.code,
-                    if available { "[default]" } else { "[]" }));
+                diag(&format!(
+                    "[binder] hidl instances code={} {fq}: {}\n",
+                    tr.code,
+                    if available { "[default]" } else { "[]" }
+                ));
             }
         }
         _ => unreachable!(),
@@ -511,10 +566,16 @@ unsafe fn hidl_service_manager_reply(
 static SERVICE_MANAGER_CODES: Mutex<[u32; 4]> = Mutex::new([0; 4]);
 
 fn service_manager_shape(codes: [u32; 4], code: u32) -> Option<bool> {
-    if code == 0 || codes.contains(&0) { return None; }
-    if codes[..2].contains(&code) { Some(false) }
-    else if codes[2..].contains(&code) { Some(true) }
-    else { None }
+    if code == 0 || codes.contains(&0) {
+        return None;
+    }
+    if codes[..2].contains(&code) {
+        Some(false)
+    } else if codes[2..].contains(&code) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Install getService/checkService/getService2/checkService2 from the loaded Stub.
@@ -522,23 +583,103 @@ fn service_manager_shape(codes: [u32; 4], code: u32) -> Option<bool> {
 /// previously installed table unchanged.
 #[no_mangle]
 pub extern "C" fn __pengudroid_binder_set_service_manager_codes(
-    get: u32, check: u32, get2: u32, check2: u32,
+    get: u32,
+    check: u32,
+    get2: u32,
+    check2: u32,
 ) -> bool {
     let codes = [get, check, get2, check2];
     if codes.iter().any(|&c| c == 0 || c >= 0x00ff_fffe)
-        || codes.iter().enumerate().any(|(i, c)| codes[..i].contains(c)) {
+        || codes
+            .iter()
+            .enumerate()
+            .any(|(i, c)| codes[..i].contains(c))
+    {
         return false;
     }
-    *SERVICE_MANAGER_CODES.lock().unwrap_or_else(|e| e.into_inner()) = codes;
+    *SERVICE_MANAGER_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = codes;
     true
 }
-
 
 /// `android.content.pm.IPackageManager` transaction code for `getPackageInfo`.
 ///
 /// Read off a live transaction (`PENGUDROID_TRACE_BINDER=1`): the app asks the
 /// `package` service with code 3 and the package name as the only argument.
 const IPM_GET_PACKAGE_INFO: u32 = 3;
+
+/// Package names probed by PSB's bundled RootBeer and antifraud SDK. In a
+/// hosted process there is no real installed-package database, so returning
+/// the app's cached PackageInfo for these names creates a false positive.
+const PSB_ROOT_PACKAGES: &[&str] = &[
+    "com.noshufou.android.su",
+    "com.noshufou.android.su.elite",
+    "eu.chainfire.supersu",
+    "eu.chainfire.supersu.pro",
+    "com.koushikdutta.superuser",
+    "com.thirdparty.superuser",
+    "com.yellowes.su",
+    "com.topjohnwu.magisk",
+    "com.kingroot.kinguser",
+    "com.kingo.root",
+    "com.smedialink.oneclickroot",
+    "com.zhiqupk.root.global",
+    "com.alephzain.framaroot",
+    "com.koushikdutta.rommanager",
+    "com.koushikdutta.rommanager.license",
+    "com.dimonvideo.luckypatcher",
+    "com.chelpus.lackypatch",
+    "com.chelpus.luckypatcher",
+    "com.ramdroid.appquarantine",
+    "com.ramdroid.appquarantinepro",
+    "com.android.vending.billing.InAppBillingService.COIN",
+    "com.android.vending.billing.InAppBillingService.LUCK",
+    "com.blackmartalpha",
+    "org.blackmart.market",
+    "com.allinone.free",
+    "com.repodroid.app",
+    "org.creeplays.hack",
+    "com.baseappfull.fwd",
+    "com.zmapp",
+    "com.dv.marketmod.installer",
+    "org.mobilism.android",
+    "com.android.wp.net.log",
+    "com.android.camera.update",
+    "cc.madkite.freedom",
+    "com.solohsu.android.edxp.manager",
+    "org.meowcat.edxposed.manager",
+    "com.xmodgame",
+    "com.cih.game_cih",
+    "com.charles.lpoqasert",
+    "catch_.me_.if_.you_.can_",
+    "com.devadvance.rootcloak",
+    "com.devadvance.rootcloakplus",
+    "de.robv.android.xposed.installer",
+    "com.saurik.substrate",
+    "com.zachspong.temprootremovejb",
+    "com.amphoras.hidemyroot",
+    "com.amphoras.hidemyrootadfree",
+    "com.formyhm.hiderootPremium",
+    "com.formyhm.hideroot",
+    "david.lahuta.superuser.free.pro",
+    "david.lahuta.superuser",
+    "com.bitcubate.android.su.installer",
+    "com.bitcubate.superuser.pro",
+];
+
+fn psb_package_hidden_with_enabled(enabled: bool, data: &[u8]) -> bool {
+    enabled
+        && PSB_ROOT_PACKAGES
+            .iter()
+            .any(|package| parcel_contains_string16(data, package))
+}
+
+fn psb_package_hidden(data: &[u8]) -> bool {
+    let enabled = std::env::var_os("PENGUDROID_PSB_ROOT_COMPAT").is_some()
+        && std::env::var_os("PENGUDROID_PSB_ROOT_ENV_DISABLE").is_none();
+    psb_package_hidden_with_enabled(enabled, data)
+}
 
 /// `IPackageManager` transaction code for `getApplicationInfo`.
 ///
@@ -596,9 +737,19 @@ pub extern "C" fn __pengudroid_binder_set_application_transactions(
     bind_service: u32,
     bind_service_instance: u32,
 ) -> bool {
-    let codes = [controller, provider, start_service, bind_service, bind_service_instance];
-    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe) { return false; }
-    *APPLICATION_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) = codes;
+    let codes = [
+        controller,
+        provider,
+        start_service,
+        bind_service,
+        bind_service_instance,
+    ];
+    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe) {
+        return false;
+    }
+    *APPLICATION_TRANSACTION_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = codes;
     true
 }
 
@@ -611,9 +762,16 @@ static STORAGE_VOLUMES: Mutex<(u32, Vec<u8>)> = Mutex::new((u32::MAX, Vec::new()
 /// # Safety
 /// `ptr` must be readable for `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_set_storage_volumes(code: u32, ptr: *const u8, len: usize) -> bool {
-    if code == 0 || code >= 0x00ff_fffe || ptr.is_null() || len < 4 { return false; }
-    *STORAGE_VOLUMES.lock().unwrap_or_else(|e| e.into_inner()) = (code, std::slice::from_raw_parts(ptr, len).to_vec());
+pub unsafe extern "C" fn __pengudroid_binder_set_storage_volumes(
+    code: u32,
+    ptr: *const u8,
+    len: usize,
+) -> bool {
+    if code == 0 || code >= 0x00ff_fffe || ptr.is_null() || len < 4 {
+        return false;
+    }
+    *STORAGE_VOLUMES.lock().unwrap_or_else(|e| e.into_inner()) =
+        (code, std::slice::from_raw_parts(ptr, len).to_vec());
     true
 }
 
@@ -639,8 +797,7 @@ pub unsafe extern "C" fn __pengudroid_binder_set_connectivity_callback(
     }
     *CONNECTIVITY_CALLBACK_MESSAGE
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) =
-        std::slice::from_raw_parts(ptr, len).to_vec();
+        .unwrap_or_else(|e| e.into_inner()) = std::slice::from_raw_parts(ptr, len).to_vec();
     true
 }
 
@@ -652,13 +809,27 @@ pub unsafe extern "C" fn __pengudroid_binder_set_connectivity_callback(
 /// `service` and `body` must be readable for their lengths.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_reply(
-    service: *const u8, service_len: usize, code: u32, body: *const u8, body_len: usize,
+    service: *const u8,
+    service_len: usize,
+    code: u32,
+    body: *const u8,
+    body_len: usize,
 ) -> bool {
-    if service.is_null() || service_len == 0 || code == 0 || code >= 0x00ff_fffe || (body.is_null() && body_len != 0) {
+    if service.is_null()
+        || service_len == 0
+        || code == 0
+        || code >= 0x00ff_fffe
+        || (body.is_null() && body_len != 0)
+    {
         return false;
     }
-    let name = String::from_utf8_lossy(std::slice::from_raw_parts(service, service_len)).into_owned();
-    let body = if body_len == 0 { Vec::new() } else { std::slice::from_raw_parts(body, body_len).to_vec() };
+    let name =
+        String::from_utf8_lossy(std::slice::from_raw_parts(service, service_len)).into_owned();
+    let body = if body_len == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(body, body_len).to_vec()
+    };
     let mut replies = SERVICE_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
     replies.retain(|(n, c, _)| !(*n == name && *c == code));
     replies.push((name, code, body));
@@ -668,7 +839,10 @@ pub unsafe extern "C" fn __pengudroid_binder_set_reply(
 /// The installed reply body for this transaction, if any.
 fn installed_reply(handle: u32, code: u32) -> Option<Vec<u8>> {
     let replies = SERVICE_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
-    replies.iter().find(|(name, c, _)| *c == code && handle_for(name) == handle).map(|(_, _, b)| b.clone())
+    replies
+        .iter()
+        .find(|(name, c, _)| *c == code && handle_for(name) == handle)
+        .map(|(_, _, b)| b.clone())
 }
 
 /// `IPackageManager.resolveContentProvider`, read from the loaded Stub.
@@ -682,9 +856,15 @@ static PROVIDER_AUTHORITIES: Mutex<std::collections::BTreeMap<String, String>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 #[no_mangle]
-pub extern "C" fn __pengudroid_binder_set_package_transactions(resolve_content_provider: u32) -> bool {
-    if resolve_content_provider == 0 || resolve_content_provider >= 0x00ff_fffe { return false; }
-    *RESOLVE_CONTENT_PROVIDER_CODE.lock().unwrap_or_else(|e| e.into_inner()) = resolve_content_provider;
+pub extern "C" fn __pengudroid_binder_set_package_transactions(
+    resolve_content_provider: u32,
+) -> bool {
+    if resolve_content_provider == 0 || resolve_content_provider >= 0x00ff_fffe {
+        return false;
+    }
+    *RESOLVE_CONTENT_PROVIDER_CODE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = resolve_content_provider;
     true
 }
 
@@ -695,13 +875,25 @@ pub extern "C" fn __pengudroid_binder_set_package_transactions(resolve_content_p
 /// Both pointers must be readable for their stated lengths.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_provider_authority(
-    name: *const u8, name_len: usize, authority: *const u8, authority_len: usize,
+    name: *const u8,
+    name_len: usize,
+    authority: *const u8,
+    authority_len: usize,
 ) -> bool {
-    if name.is_null() || authority.is_null() || name_len == 0 || authority_len == 0 { return false; }
+    if name.is_null() || authority.is_null() || name_len == 0 || authority_len == 0 {
+        return false;
+    }
     let name = String::from_utf8_lossy(std::slice::from_raw_parts(name, name_len)).into_owned();
-    let authorities = String::from_utf8_lossy(std::slice::from_raw_parts(authority, authority_len)).into_owned();
-    let mut map = PROVIDER_AUTHORITIES.lock().unwrap_or_else(|e| e.into_inner());
-    for authority in authorities.split(';').map(str::trim).filter(|a| !a.is_empty()) {
+    let authorities =
+        String::from_utf8_lossy(std::slice::from_raw_parts(authority, authority_len)).into_owned();
+    let mut map = PROVIDER_AUTHORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for authority in authorities
+        .split(';')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
         map.insert(authority.to_string(), name.clone());
     }
     true
@@ -710,8 +902,12 @@ pub unsafe extern "C" fn __pengudroid_binder_set_provider_authority(
 /// The provider class whose authority is the request's `String16` argument.
 /// Matched as a whole, aligned String16 field, so `a.b` never answers `a.b.c`.
 fn provider_for_authority(data: &[u8]) -> Option<String> {
-    let map = PROVIDER_AUTHORITIES.lock().unwrap_or_else(|e| e.into_inner());
-    map.iter().find(|(authority, _)| parcel_contains_string16(data, authority)).map(|(_, name)| name.clone())
+    let map = PROVIDER_AUTHORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.iter()
+        .find(|(authority, _)| parcel_contains_string16(data, authority))
+        .map(|(_, name)| name.clone())
 }
 
 /// `startActivity` on the task/activity manager, then `finishActivity` on the
@@ -725,11 +921,22 @@ static ACTIVITY_START_RESULTS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 /// # Safety
 /// `codes` must reference four readable i32s when `len == 4`.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_set_activity_start_results(codes: *const i32, len: usize) -> bool {
-    if codes.is_null() || len != 4 { return false; }
-    let Ok(values) = <[i32; 4]>::try_from(std::slice::from_raw_parts(codes, len)) else { return false; };
-    if values[0] != 0 || values[1..].iter().any(|v| *v >= 0) { return false; }
-    *ACTIVITY_START_RESULTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(values);
+pub unsafe extern "C" fn __pengudroid_binder_set_activity_start_results(
+    codes: *const i32,
+    len: usize,
+) -> bool {
+    if codes.is_null() || len != 4 {
+        return false;
+    }
+    let Ok(values) = <[i32; 4]>::try_from(std::slice::from_raw_parts(codes, len)) else {
+        return false;
+    };
+    if values[0] != 0 || values[1..].iter().any(|v| *v >= 0) {
+        return false;
+    }
+    *ACTIVITY_START_RESULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(values);
     true
 }
 
@@ -742,8 +949,12 @@ pub extern "C" fn __pengudroid_binder_set_activity_lifecycle_transactions(
     finish_client: u32,
 ) -> bool {
     let codes = [start_task, start_activity, finish, finish_client];
-    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe) { return false; }
-    *ACTIVITY_LIFECYCLE_CODES.lock().unwrap_or_else(|e| e.into_inner()) = codes;
+    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe) {
+        return false;
+    }
+    *ACTIVITY_LIFECYCLE_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = codes;
     true
 }
 
@@ -754,19 +965,29 @@ pub extern "C" fn __pengudroid_binder_set_activity_lifecycle_transactions(
 /// manager. The shim checks the component before admitting a request, so an
 /// unhostable start fails in the caller instead of being acknowledged.
 static HOSTED_PACKAGE: Mutex<Option<String>> = Mutex::new(None);
-static HOSTED_ACTIVITIES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+static HOSTED_ACTIVITIES: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// Install the NUL-separated UTF-8 class names from the hosted manifest.
 ///
 /// # Safety
 /// `ptr` must reference `len` readable bytes; no pointer is retained.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_set_hosted_activities(ptr: *const u8, len: usize) -> bool {
-    if ptr.is_null() || len > 1024 * 1024 { return false; }
-    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)) else { return false; };
+pub unsafe extern "C" fn __pengudroid_binder_set_hosted_activities(
+    ptr: *const u8,
+    len: usize,
+) -> bool {
+    if ptr.is_null() || len > 1024 * 1024 {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)) else {
+        return false;
+    };
     let mut names = std::collections::BTreeSet::new();
     for name in text.split('\0').filter(|name| !name.is_empty()) {
-        if name.len() > 1024 { return false; }
+        if name.len() > 1024 {
+            return false;
+        }
         names.insert(name.to_owned());
     }
     *HOSTED_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()) = names;
@@ -787,20 +1008,27 @@ pub extern "C" fn __pengudroid_binder_take_activity_wakeup() -> bool {
 
 #[no_mangle]
 pub extern "C" fn __pengudroid_binder_forget_activity_token(id: u64) {
-    ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, value| *value != id);
+    ACTIVITY_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, value| *value != id);
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_set_hosted_package(ptr: *const u8, len: usize) -> bool {
+pub unsafe extern "C" fn __pengudroid_binder_set_hosted_package(
+    ptr: *const u8,
+    len: usize,
+) -> bool {
     if ptr.is_null() || len == 0 {
         return false;
     }
     let bytes = std::slice::from_raw_parts(ptr, len);
-    let Ok(package) = std::str::from_utf8(bytes) else { return false; };
+    let Ok(package) = std::str::from_utf8(bytes) else {
+        return false;
+    };
     *HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(package.to_string());
     true
 }
-
 
 /// ISessionManager.createSession, ISession.getController/getBinderForSetQueue,
 /// IMediaMetricsManager.getPlaybackSessionId, installed from the API-37 Stubs.
@@ -825,13 +1053,16 @@ pub unsafe extern "C" fn __pengudroid_binder_set_media_transactions(
     codes: *const u32,
     len: usize,
 ) -> bool {
-    if codes.is_null() || len != 4 { return false; }
-    let codes: [u32; 4] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
-    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe)
-        || codes[1] == codes[2] {
+    if codes.is_null() || len != 4 {
         return false;
     }
-    *MEDIA_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    let codes: [u32; 4] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
+    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe) || codes[1] == codes[2] {
+        return false;
+    }
+    *MEDIA_TRANSACTION_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(codes);
     true
 }
 
@@ -848,13 +1079,17 @@ pub unsafe extern "C" fn __pengudroid_binder_set_media_session_transactions(
     len: usize,
 ) -> bool {
     let count = crate::mediasession::OPERATIONS.len();
-    if codes.is_null() || len != count { return false; }
+    if codes.is_null() || len != count {
+        return false;
+    }
     let codes: [u32; crate::mediasession::OPERATIONS.len()] =
         std::slice::from_raw_parts(codes, len).try_into().unwrap();
     let Some(table) = crate::mediasession::Transactions::new(codes) else {
         return false;
     };
-    *MEDIA_SESSION_TRANSACTIONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(table);
+    *MEDIA_SESSION_TRANSACTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(table);
     true
 }
 
@@ -874,13 +1109,16 @@ pub unsafe extern "C" fn __pengudroid_binder_set_user_transactions(
     codes: *const u32,
     len: usize,
 ) -> bool {
-    if codes.is_null() || len != 2 { return false; }
-    let codes: [u32; 2] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
-    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe)
-        || codes[0] == codes[1] {
+    if codes.is_null() || len != 2 {
         return false;
     }
-    *USER_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    let codes: [u32; 2] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
+    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe) || codes[0] == codes[1] {
+        return false;
+    }
+    *USER_TRANSACTION_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(codes);
     true
 }
 
@@ -906,7 +1144,9 @@ static AUDIO_ATTRIBUTES: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 fn audio_policy_empty_lists() -> ([u32; 4], usize) {
-    *AUDIO_POLICY_EMPTY_LISTS.lock().unwrap_or_else(|e| e.into_inner())
+    *AUDIO_POLICY_EMPTY_LISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Install `IAudioPolicyService$Stub.TRANSACTION_list*` codes that we answer
@@ -926,7 +1166,9 @@ pub unsafe extern "C" fn __pengudroid_binder_set_audio_policy_transactions(
     codes: *const u32,
     len: usize,
 ) -> bool {
-    if codes.is_null() || len == 0 || len > 4 { return false; }
+    if codes.is_null() || len == 0 || len > 4 {
+        return false;
+    }
     let codes: [u32; 4] = {
         let slice = std::slice::from_raw_parts(codes, len);
         let mut table = [0u32; 4];
@@ -934,9 +1176,13 @@ pub unsafe extern "C" fn __pengudroid_binder_set_audio_policy_transactions(
         table
     };
     for (i, &code) in codes[..len].iter().enumerate() {
-        if code == 0 || code >= 0x00ff_fffe || codes[..i].contains(&code) { return false; }
+        if code == 0 || code >= 0x00ff_fffe || codes[..i].contains(&code) {
+            return false;
+        }
     }
-    *AUDIO_POLICY_EMPTY_LISTS.lock().unwrap_or_else(|e| e.into_inner()) = (codes, len);
+    *AUDIO_POLICY_EMPTY_LISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = (codes, len);
     true
 }
 
@@ -1034,13 +1280,19 @@ static NEXT_DISPLAY_EVENT_HANDLE: AtomicU32 = AtomicU32::new(0x10000);
 
 fn create_display_event_handle() -> u32 {
     let handle = NEXT_DISPLAY_EVENT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    DISPLAY_EVENT_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
+    DISPLAY_EVENT_HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle);
     handle
 }
 
 fn is_display_event_connection(handle: u32) -> bool {
     handle == handle_for("display_event_connection")
-        || DISPLAY_EVENT_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle)
+        || DISPLAY_EVENT_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&handle)
 }
 
 /// `IWindowManager` transaction code for `openSession`.
@@ -1129,7 +1381,9 @@ pub unsafe extern "C" fn __pengudroid_binder_set_window_session_codes(
     if table.is_empty() {
         return false;
     }
-    *WINDOW_SESSION_CODES.lock().unwrap_or_else(|e| e.into_inner()) = table;
+    *WINDOW_SESSION_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = table;
     true
 }
 
@@ -1234,13 +1488,21 @@ pub unsafe extern "C" fn __pengudroid_binder_set_thermal_transactions(
     codes: *const u32,
     len: usize,
 ) -> bool {
-    if codes.is_null() || len != 11 { return false; }
-    let codes: [u32; 11] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
-    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe)
-        || codes.iter().enumerate().any(|(i, code)| codes[..i].contains(code)) {
+    if codes.is_null() || len != 11 {
         return false;
     }
-    *THERMAL_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    let codes: [u32; 11] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
+    if codes.iter().any(|&code| code == 0 || code >= 0x00ff_fffe)
+        || codes
+            .iter()
+            .enumerate()
+            .any(|(i, code)| codes[..i].contains(code))
+    {
+        return false;
+    }
+    *THERMAL_TRANSACTION_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(codes);
     true
 }
 
@@ -1267,20 +1529,34 @@ static INPUT_TRANSACTION_CODES: Mutex<Option<[u32; 9]>> = Mutex::new(None);
 /// For a non-null pointer and len == 9, `codes` must point to nine aligned,
 /// readable u32s for this call. The contents are copied, not retained.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_set_input_transactions(codes: *const u32, len: usize) -> bool {
-    if codes.is_null() || len != 9 { return false; }
+pub unsafe extern "C" fn __pengudroid_binder_set_input_transactions(
+    codes: *const u32,
+    len: usize,
+) -> bool {
+    if codes.is_null() || len != 9 {
+        return false;
+    }
     let codes: [u32; 9] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
-    if codes.iter().enumerate().any(|(i, &c)| (c == 0 && i != 2) || c >= 0x00ff_fffe)
-        || codes.iter().enumerate().any(|(i, c)| *c != 0 && codes[..i].contains(c)) { return false; }
-    *INPUT_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    if codes
+        .iter()
+        .enumerate()
+        .any(|(i, &c)| (c == 0 && i != 2) || c >= 0x00ff_fffe)
+        || codes
+            .iter()
+            .enumerate()
+            .any(|(i, c)| *c != 0 && codes[..i].contains(c))
+    {
+        return false;
+    }
+    *INPUT_TRANSACTION_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(codes);
     true
 }
 
-
 static AUDIO_FOCUS: crate::audiofocus::AudioFocus = crate::audiofocus::AudioFocus::new();
 static CAPTURE_POLICY: crate::audiofocus::CapturePolicy = crate::audiofocus::CapturePolicy::new();
-static AUDIO_FOCUS_TRANSACTIONS: Mutex<Option<crate::audiofocus::Transactions>> =
-    Mutex::new(None);
+static AUDIO_FOCUS_TRANSACTIONS: Mutex<Option<crate::audiofocus::Transactions>> = Mutex::new(None);
 
 /// `IAudioService` player/recorder lifecycle codes in Stub order:
 /// trackPlayer, playerAttributes, playerEvent, releasePlayer, trackRecorder,
@@ -1292,8 +1568,7 @@ static AUDIO_FOCUS_TRANSACTIONS: Mutex<Option<crate::audiofocus::Transactions>> 
 static AUDIO_PLAYER_TRANSACTIONS: Mutex<Option<[u32; 7]>> = Mutex::new(None);
 
 /// Player/recorder ids handed out by the track methods, starting at 1.
-static AUDIO_PLAYER_NEXT_ID: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(1);
+static AUDIO_PLAYER_NEXT_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
 /// Per-service tables of transaction codes that answer with an empty
 /// `ParceledListSlice` (`shortcut` and `jobscheduler`). A status-only
@@ -1308,14 +1583,25 @@ static EMPTY_LIST_SERVICES: Mutex<std::collections::BTreeMap<u32, Vec<u32>>> =
 /// the previous table. Until installation the service keeps falling through.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_empty_list_transactions(
-    service: *const std::ffi::c_char, codes: *const u32, len: usize,
+    service: *const std::ffi::c_char,
+    codes: *const u32,
+    len: usize,
 ) -> bool {
-    if service.is_null() || codes.is_null() || len == 0 { return false; }
-    let Ok(name) = (unsafe { std::ffi::CStr::from_ptr(service) }).to_str() else { return false };
+    if service.is_null() || codes.is_null() || len == 0 {
+        return false;
+    }
+    let Ok(name) = (unsafe { std::ffi::CStr::from_ptr(service) }).to_str() else {
+        return false;
+    };
     let slice = unsafe { std::slice::from_raw_parts(codes, len) };
     if slice.iter().any(|&c| c == 0 || c >= 0x00ff_fffe)
-        || slice.iter().enumerate().any(|(i, c)| slice[..i].contains(c))
-    { return false; }
+        || slice
+            .iter()
+            .enumerate()
+            .any(|(i, c)| slice[..i].contains(c))
+    {
+        return false;
+    }
     EMPTY_LIST_SERVICES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1346,14 +1632,25 @@ const GFXSTATS_ASHMEM_SIZE: usize = 0x248;
 /// falling through.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_fd_transactions(
-    service: *const std::ffi::c_char, codes: *const u32, len: usize,
+    service: *const std::ffi::c_char,
+    codes: *const u32,
+    len: usize,
 ) -> bool {
-    if service.is_null() || codes.is_null() || len == 0 { return false; }
-    let Ok(name) = (unsafe { std::ffi::CStr::from_ptr(service) }).to_str() else { return false };
+    if service.is_null() || codes.is_null() || len == 0 {
+        return false;
+    }
+    let Ok(name) = (unsafe { std::ffi::CStr::from_ptr(service) }).to_str() else {
+        return false;
+    };
     let slice = unsafe { std::slice::from_raw_parts(codes, len) };
     if slice.iter().any(|&c| c == 0 || c >= 0x00ff_fffe)
-        || slice.iter().enumerate().any(|(i, c)| slice[..i].contains(c))
-    { return false; }
+        || slice
+            .iter()
+            .enumerate()
+            .any(|(i, c)| slice[..i].contains(c))
+    {
+        return false;
+    }
     FD_SERVICES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1400,7 +1697,9 @@ pub extern "C" fn __pengudroid_binder_set_billing_is_supported(code: u32) -> boo
     if code == 0 || code >= 0x00ff_fffe {
         return false;
     }
-    *BILLING_IS_SUPPORTED.lock().unwrap_or_else(|e| e.into_inner()) = code;
+    *BILLING_IS_SUPPORTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = code;
     true
 }
 
@@ -1469,15 +1768,26 @@ pub unsafe extern "C" fn __pengudroid_binder_set_vending_query_reply(
 
 #[no_mangle]
 pub extern "C" fn __pengudroid_binder_set_audio_focus_transactions(
-    request: u32, abandon: u32, unregister: u32, current: u32,
-    set_capture_policy: u32, get_capture_policy: u32,
+    request: u32,
+    abandon: u32,
+    unregister: u32,
+    current: u32,
+    set_capture_policy: u32,
+    get_capture_policy: u32,
 ) -> bool {
-    let Some(table) = crate::audiofocus::Transactions::new(
-        [request, abandon, unregister, current, set_capture_policy, get_capture_policy],
-    ) else {
+    let Some(table) = crate::audiofocus::Transactions::new([
+        request,
+        abandon,
+        unregister,
+        current,
+        set_capture_policy,
+        get_capture_policy,
+    ]) else {
         return false;
     };
-    *AUDIO_FOCUS_TRANSACTIONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(table);
+    *AUDIO_FOCUS_TRANSACTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(table);
     true
 }
 
@@ -1487,21 +1797,36 @@ pub extern "C" fn __pengudroid_binder_set_audio_focus_transactions(
 /// table. Until installation none of these methods dispatch.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_audio_player_transactions(
-    track_player: u32, player_attributes: u32, player_event: u32, release_player: u32,
-    track_recorder: u32, recorder_event: u32, release_recorder: u32,
+    track_player: u32,
+    player_attributes: u32,
+    player_event: u32,
+    release_player: u32,
+    track_recorder: u32,
+    recorder_event: u32,
+    release_recorder: u32,
 ) -> bool {
     let codes = [
-        track_player, player_attributes, player_event, release_player,
-        track_recorder, recorder_event, release_recorder,
+        track_player,
+        player_attributes,
+        player_event,
+        release_player,
+        track_recorder,
+        recorder_event,
+        release_recorder,
     ];
     if codes.iter().any(|&c| c == 0 || c >= 0x00ff_fffe)
-        || codes.iter().enumerate().any(|(i, c)| codes[..i].contains(c)) {
+        || codes
+            .iter()
+            .enumerate()
+            .any(|(i, c)| codes[..i].contains(c))
+    {
         return false;
     }
-    *AUDIO_PLAYER_TRANSACTIONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    *AUDIO_PLAYER_TRANSACTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(codes);
     true
 }
-
 
 /// A serialized `DisplayInfo` for the default display.
 static DISPLAY_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
@@ -1526,8 +1851,9 @@ static APPLICATION_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
 static ACTIVITY_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
-static SERVICE_ENTRIES: std::sync::LazyLock<std::sync::Mutex<(u32, std::collections::BTreeMap<String, Vec<u8>>)>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::BTreeMap::new())));
+static SERVICE_ENTRIES: std::sync::LazyLock<
+    std::sync::Mutex<(u32, std::collections::BTreeMap<String, Vec<u8>>)>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::BTreeMap::new())));
 
 #[derive(Default)]
 struct WebViewReplies {
@@ -1606,7 +1932,10 @@ struct WriteRead {
 /// Milliseconds on `CLOCK_MONOTONIC`. The apphost stamps its probe lines with
 /// the same clock, so the two logs can be aligned exactly.
 pub(crate) fn monotonic_ms() -> u128 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid `timespec`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000
@@ -1615,7 +1944,10 @@ pub(crate) fn monotonic_ms() -> u128 {
 /// Nanoseconds on `CLOCK_MONOTONIC` — the same clock `System.nanoTime()` reads,
 /// which is what vsync timestamps must be on.
 pub(crate) fn monotonic_ns() -> i64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid `timespec`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
@@ -1634,8 +1966,12 @@ fn trace_enabled() -> bool {
 pub(crate) fn is_binder_device(path: &[u8]) -> bool {
     matches!(
         path,
-        b"/dev/binder" | b"/dev/binderfs/binder" | b"/dev/hwbinder" | b"/dev/vndbinder"
-            | b"/dev/binderfs/hwbinder" | b"/dev/binderfs/vndbinder"
+        b"/dev/binder"
+            | b"/dev/binderfs/binder"
+            | b"/dev/hwbinder"
+            | b"/dev/vndbinder"
+            | b"/dev/binderfs/hwbinder"
+            | b"/dev/binderfs/vndbinder"
     )
 }
 
@@ -1728,7 +2064,10 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
 
 fn push_transaction(out: &mut Vec<u8>, tr: &TransactionData) {
     out.extend_from_slice(unsafe {
-        std::slice::from_raw_parts(tr as *const TransactionData as *const u8, std::mem::size_of::<TransactionData>())
+        std::slice::from_raw_parts(
+            tr as *const TransactionData as *const u8,
+            std::mem::size_of::<TransactionData>(),
+        )
     });
 }
 
@@ -1745,7 +2084,9 @@ impl Reply {
             diag(&format!(
                 "[binder] UNKNOWN_TRANSACTION target={} ({}) code={}: {reason}\n",
                 tr.target_handle,
-                name_for_handle(tr.target_handle).as_deref().unwrap_or("service_manager"),
+                name_for_handle(tr.target_handle)
+                    .as_deref()
+                    .unwrap_or("service_manager"),
                 tr.code,
             ));
         }
@@ -1760,17 +2101,26 @@ impl Reply {
 /// Keep native replies byte-for-byte; a missing reply is not a software codec.
 fn codec2_dispatch_reply(tr: &TransactionData, reply: Option<(Vec<u8>, Vec<u64>)>) -> Reply {
     let Some((parcel, objects)) = reply else {
-        return Reply::unknown_transaction(tr, "native Codec2 dispatch failed; no fabricated reply");
+        return Reply::unknown_transaction(
+            tr,
+            "native Codec2 dispatch failed; no fabricated reply",
+        );
     };
     if trace_enabled() {
         unsafe {
             diag(&format!(
                 "[binder]   -> codec2 service code {} ({} bytes, {} objects)\n",
-                tr.code, parcel.len(), objects.len()
+                tr.code,
+                parcel.len(),
+                objects.len()
             ));
         }
     }
-    Reply { parcel, objects, flags: 0 }
+    Reply {
+        parcel,
+        objects,
+        flags: 0,
+    }
 }
 
 fn decode_utf16le(bytes: &[u8]) -> String {
@@ -1800,7 +2150,8 @@ fn last_string16(data: &[u8]) -> Option<String> {
     let mut pos = (n - 4) & !3;
     loop {
         if pos + 4 <= n {
-            let l = u32::from_ne_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let l = u32::from_ne_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
             let end = pos + 4 + l * 2;
             if l > 0 && l <= 512 && end + 2 <= n && ((end + 2 + 3) & !3) == n {
                 return Some(decode_utf16le(&data[pos + 4..end]));
@@ -1831,25 +2182,33 @@ fn push_flat_handle(parcel: &mut Vec<u8>, objects: &mut Vec<u64>, handle: u32) {
     parcel.extend_from_slice(&handle.to_ne_bytes());
     parcel.extend_from_slice(&0u32.to_ne_bytes()); // alignment
     parcel.extend_from_slice(&0u64.to_ne_bytes()); // cookie
-    // Android 12+ writes the binder's stability right after the object and
-    // `Parcel::finishUnflattenBinder` reads it back. libbinder accepts only the
-    // bitmask values 3 (vendor), 0xc (system) and 0x3f; a `handle` handed to a
-    // system-context client must be 0xc, otherwise every transaction fails with
-    // "Cannot do a user transaction on a vendor stability binder ... in a
-    // system stability context".
+                                                   // Android 12+ writes the binder's stability right after the object and
+                                                   // `Parcel::finishUnflattenBinder` reads it back. libbinder accepts only the
+                                                   // bitmask values 3 (vendor), 0xc (system) and 0x3f; a `handle` handed to a
+                                                   // system-context client must be 0xc, otherwise every transaction fails with
+                                                   // "Cannot do a user transaction on a vendor stability binder ... in a
+                                                   // system stability context".
     parcel.extend_from_slice(&BINDER_STABILITY_SYSTEM.to_ne_bytes());
 }
 
 /// Encode our own reply from the AIDL schema. New clients read a typed Service
 /// union (tag 0) containing a typed, size-delimited ServiceWithMetadata.
-fn push_service_reply(parcel: &mut Vec<u8>, objects: &mut Vec<u64>,
-    handle: Option<u32>, metadata: bool) {
+fn push_service_reply(
+    parcel: &mut Vec<u8>,
+    objects: &mut Vec<u64>,
+    handle: Option<u32>,
+    metadata: bool,
+) {
     let size_at = if metadata {
-        for value in [1u32, 0, 1] { parcel.extend_from_slice(&value.to_ne_bytes()); }
+        for value in [1u32, 0, 1] {
+            parcel.extend_from_slice(&value.to_ne_bytes());
+        }
         let at = parcel.len();
         parcel.extend_from_slice(&0u32.to_ne_bytes());
         Some(at)
-    } else { None };
+    } else {
+        None
+    };
     if let Some(handle) = handle {
         push_flat_handle(parcel, objects, handle);
     } else {
@@ -1931,7 +2290,10 @@ fn provider_reply(code: u32, data: Option<&[u8]>, parcel: &mut Vec<u8>, objects:
             match matched {
                 Some(bytes) if !bytes.is_empty() => parcel.extend_from_slice(&bytes),
                 _ => {
-                    let bundle = EMPTY_BUNDLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let bundle = EMPTY_BUNDLE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if bundle.is_empty() {
                         parcel.extend_from_slice(&(-1i32).to_ne_bytes()); // null Bundle
                     } else {
@@ -2065,7 +2427,7 @@ fn push_window_relayout_result(parcel: &mut Vec<u8>) {
 /// `[client][handle][layerId][transformHint][w][h][format]`.
 fn push_surface_control_reply(parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
     parcel.extend_from_slice(&1u32.to_ne_bytes()); // present
-    // `SurfaceControl.readFromParcel` starts with `readString8`.
+                                                   // `SurfaceControl.readFromParcel` starts with `readString8`.
     push_string8(parcel, "pengudroid");
     parcel.extend_from_slice(&1280i32.to_ne_bytes()); // width
     parcel.extend_from_slice(&720i32.to_ne_bytes()); // height
@@ -2106,12 +2468,7 @@ fn push_surface_control_reply(parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
 /// `kNonNullParcelableFlag` word is the second half of the same story: without
 /// it `readData(Parcelable*)` returns `UNEXPECTED_NULL` and the descriptor is
 /// never read.
-fn push_input_channel_core(
-    parcel: &mut Vec<u8>,
-    objects: &mut Vec<u64>,
-    name: &str,
-    fd: RawFd,
-) {
+fn push_input_channel_core(parcel: &mut Vec<u8>, objects: &mut Vec<u64>, name: &str, fd: RawFd) {
     parcel.extend_from_slice(&1i32.to_ne_bytes()); // isInitialized
     let size_at = parcel.len();
     parcel.extend_from_slice(&0i32.to_ne_bytes()); // coreSize placeholder
@@ -2124,10 +2481,10 @@ fn push_input_channel_core(
     parcel.extend_from_slice(&(fd as u32).to_ne_bytes()); // handle = fd
     parcel.extend_from_slice(&0u32.to_ne_bytes()); // alignment
     parcel.extend_from_slice(&1u64.to_ne_bytes()); // cookie: takeOwnership
-    // `IBinder token` is null: the client only hands it back to a window manager,
-    // which PenguDroid does not have. `writeStrongBinder` emits the object and
-    // then its stability word (`finishFlattenBinder`), so the null token is 28
-    // bytes, not 24.
+                                                   // `IBinder token` is null: the client only hands it back to a window manager,
+                                                   // which PenguDroid does not have. `writeStrongBinder` emits the object and
+                                                   // then its stability word (`finishFlattenBinder`), so the null token is 28
+                                                   // bytes, not 24.
     parcel.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
     parcel.extend_from_slice(&0u32.to_ne_bytes()); // flags
     parcel.extend_from_slice(&0u32.to_ne_bytes()); // binder == 0
@@ -2147,7 +2504,11 @@ fn push_input_channel_present(parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
             // reason and we would be looking in the wrong place.
             let open = unsafe { libc::fcntl(client, libc::F_GETFD) };
             if trace_enabled() {
-                unsafe { diag(&format!("[binder]   input channel client={client} server={server} F_GETFD={open}\n")) };
+                unsafe {
+                    diag(&format!(
+                        "[binder]   input channel client={client} server={server} F_GETFD={open}\n"
+                    ))
+                };
             }
             INPUT_SERVER_FDS
                 .lock()
@@ -2241,7 +2602,11 @@ fn vsync_event(vsync_time: i64, frame: u32) -> [u8; DISPLAY_EVENT_SIZE] {
     vsync_event_with_interval(vsync_time, frame, frame_interval_ns())
 }
 
-fn vsync_event_with_interval(vsync_time: i64, frame: u32, interval_ns: i64) -> [u8; DISPLAY_EVENT_SIZE] {
+fn vsync_event_with_interval(
+    vsync_time: i64,
+    frame: u32,
+    interval_ns: i64,
+) -> [u8; DISPLAY_EVENT_SIZE] {
     let mut event = [0u8; DISPLAY_EVENT_SIZE];
     event[0..4].copy_from_slice(&DISPLAY_EVENT_VSYNC.to_ne_bytes());
     // displayId stays 0 (the hosted display).
@@ -2250,7 +2615,7 @@ fn vsync_event_with_interval(vsync_time: i64, frame: u32, interval_ns: i64) -> [
     event[32..40].copy_from_slice(&frame_interval_ns().to_ne_bytes());
     event[40..44].copy_from_slice(&0u32.to_ne_bytes()); // preferredFrameTimelineIndex
     event[44..48].copy_from_slice(&1u32.to_ne_bytes()); // frameTimelinesLength
-    // numberQueuedBuffers and alignment precede FrameTimeline[7] at offset 56.
+                                                        // numberQueuedBuffers and alignment precede FrameTimeline[7] at offset 56.
     let expected = vsync_time + frame_interval_ns();
     event[56..64].copy_from_slice(&(frame as i64).to_ne_bytes());
     event[64..72].copy_from_slice(&expected.to_ne_bytes());
@@ -2282,8 +2647,10 @@ fn compositor_vsync_requested() -> bool {
     // a desktop compositor as well.
     match std::env::var("PENGUDROID_VSYNC_COMPOSITOR") {
         Ok(value) => value != "0" && !value.is_empty(),
-        Err(_) => std::env::var_os("PENGUDROID_HYBRIS").is_some()
-            || std::env::var_os("PENGUDROID_GRALLOC").is_some(),
+        Err(_) => {
+            std::env::var_os("PENGUDROID_HYBRIS").is_some()
+                || std::env::var_os("PENGUDROID_GRALLOC").is_some()
+        }
     }
 }
 
@@ -2473,10 +2840,17 @@ fn send_requested_vsync_to(connection: u32) -> Result<(), String> {
         std::sync::LazyLock::new(Default::default);
     // The compositor clock, when present, defines the minimum spacing too:
     // never answer two requests inside one display frame.
-    let clock_interval = compositor_clock().state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    let clock_interval = compositor_clock()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1;
     let now = monotonic_ns();
-    let previous = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner())
-        .get(&connection).copied();
+    let previous = LAST_REQUEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&connection)
+        .copied();
     if let Some(previous) = previous {
         let elapsed = now.saturating_sub(previous);
         let minimum = (clock_interval.max(frame_interval_ns())) / 2;
@@ -2495,26 +2869,44 @@ fn send_requested_vsync_to(connection: u32) -> Result<(), String> {
                     if remaining > 0 {
                         std::thread::sleep(std::time::Duration::from_nanos(remaining as u64));
                     }
-                    let covered = LAST_SEND.lock().unwrap_or_else(|e| e.into_inner())
-                        .get(&connection).is_some_and(|sent| *sent >= deliver_at);
+                    let covered = LAST_SEND
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&connection)
+                        .is_some_and(|sent| *sent >= deliver_at);
                     if !covered {
                         if let Err(error) = send_vsync_impl(false, Some(connection)) {
-                            unsafe { diag(&format!("[binder] delayed targeted display request failed: {error}\n")) };
+                            unsafe {
+                                diag(&format!(
+                                    "[binder] delayed targeted display request failed: {error}\n"
+                                ))
+                            };
                         } else {
-                            LAST_SEND.lock().unwrap_or_else(|e| e.into_inner())
+                            LAST_SEND
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .insert(connection, monotonic_ns());
                         }
                     }
-                    DELAYED.lock().unwrap_or_else(|e| e.into_inner()).remove(&connection);
+                    DELAYED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&connection);
                 });
             }
             return Ok(());
         }
     }
-    LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).insert(connection, now);
+    LAST_REQUEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(connection, now);
     let result = send_vsync_impl(false, Some(connection));
     if result.is_ok() {
-        LAST_SEND.lock().unwrap_or_else(|e| e.into_inner()).insert(connection, monotonic_ns());
+        LAST_SEND
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(connection, monotonic_ns());
     }
     result
 }
@@ -2539,12 +2931,18 @@ fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<()
     // reported, not the time we happened to process the request; that is what
     // Choreographer schedules its next frame against.
     let compositor_time = {
-        let state = compositor_clock().state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = compositor_clock()
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         (state.0 != 0).then_some((state.0, state.1))
     };
 
     let vsync_time = {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: `ts` is a valid `timespec` for `clock_gettime` to fill.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         (ts.tv_sec as i64) * 1_000_000_000 + ts.tv_nsec as i64
@@ -2576,9 +2974,15 @@ fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<()
     };
 
     let fds = VSYNC_SEND_FDS.lock().unwrap_or_else(|e| e.into_inner());
-    let channels = fds.iter().filter(|(owner, _)| connection.is_none_or(|h| *owner == h)).count();
+    let channels = fds
+        .iter()
+        .filter(|(owner, _)| connection.is_none_or(|h| *owner == h))
+        .count();
     let mut dropped = 0usize;
-    for (_, fd) in fds.iter().filter(|(owner, _)| connection.is_none_or(|h| *owner == h)) {
+    for (_, fd) in fds
+        .iter()
+        .filter(|(owner, _)| connection.is_none_or(|h| *owner == h))
+    {
         // SAFETY: `event` is a valid buffer and `fd` is a socket we own.
         // `MSG_DONTWAIT` keeps a client that stopped reading from blocking the
         // frame clock; a full socket just drops the pulse.
@@ -2596,8 +3000,7 @@ fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<()
     }
     // Keep normal binder tracing sparse; PENGUDROID_TRACE_VSYNC opts into every
     // pulse when diagnosing frame-timeline stalls.
-    if (trace_enabled() && frame % 60 == 0)
-        || std::env::var_os("PENGUDROID_TRACE_VSYNC").is_some()
+    if (trace_enabled() && frame % 60 == 0) || std::env::var_os("PENGUDROID_TRACE_VSYNC").is_some()
     {
         unsafe {
             diag(&format!(
@@ -2623,7 +3026,11 @@ pub extern "C" fn __pengudroid_vsync_request(_connection: usize) {
         unsafe { diag("[binder]   <- hosted display requestNextVsync\n") };
     }
     if let Err(error) = send_requested_vsync() {
-        unsafe { diag(&format!("[binder] hosted display request failed: {error}\n")) };
+        unsafe {
+            diag(&format!(
+                "[binder] hosted display request failed: {error}\n"
+            ))
+        };
     }
 }
 
@@ -2668,7 +3075,12 @@ pub extern "C" fn __pengudroid_vsync_input_wakeup() {
     }
     LAST_INPUT_WAKEUP_MS.store(now, Ordering::Relaxed);
     if std::env::var_os("PENGUDROID_TRACE_VSYNC").is_some() {
-        unsafe { diag(&format!("[binder]   <- input wakeup after {} ms without present\n", now - presented)) };
+        unsafe {
+            diag(&format!(
+                "[binder]   <- input wakeup after {} ms without present\n",
+                now - presented
+            ))
+        };
     }
     if let Err(error) = send_requested_vsync() {
         unsafe { diag(&format!("[binder] input-wakeup vsync failed: {error}\n")) };
@@ -2722,14 +3134,35 @@ mod installed_reply_tests {
     fn installed_replies_are_keyed_by_service_and_code_and_replaceable() {
         let name = b"pengudroid.test.connectivity";
         unsafe {
-            assert!(__pengudroid_binder_set_reply(name.as_ptr(), name.len(), 7, [1u8, 0, 0, 0].as_ptr(), 4));
-            assert!(__pengudroid_binder_set_reply(name.as_ptr(), name.len(), 7, [2u8, 0, 0, 0].as_ptr(), 4));
-            assert!(!__pengudroid_binder_set_reply(name.as_ptr(), name.len(), 0, std::ptr::null(), 0));
+            assert!(__pengudroid_binder_set_reply(
+                name.as_ptr(),
+                name.len(),
+                7,
+                [1u8, 0, 0, 0].as_ptr(),
+                4
+            ));
+            assert!(__pengudroid_binder_set_reply(
+                name.as_ptr(),
+                name.len(),
+                7,
+                [2u8, 0, 0, 0].as_ptr(),
+                4
+            ));
+            assert!(!__pengudroid_binder_set_reply(
+                name.as_ptr(),
+                name.len(),
+                0,
+                std::ptr::null(),
+                0
+            ));
         }
         let handle = handle_for("pengudroid.test.connectivity");
         assert_eq!(installed_reply(handle, 7), Some(vec![2, 0, 0, 0]));
         assert_eq!(installed_reply(handle, 8), None);
-        assert_eq!(installed_reply(handle_for("pengudroid.test.other"), 7), None);
+        assert_eq!(
+            installed_reply(handle_for("pengudroid.test.other"), 7),
+            None
+        );
     }
 }
 
@@ -2741,18 +3174,28 @@ mod provider_authority_tests {
         let mut out = (units.len() as u32).to_le_bytes().to_vec();
         out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
         out.extend_from_slice(&[0, 0]);
-        while out.len() % 4 != 0 { out.push(0); }
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
         out
     }
     #[test]
     fn resolve_content_provider_matches_whole_authorities_only() {
         unsafe {
             let (name, list) = ("com.example.Share", "com.example.share;com.example.share2");
-            assert!(__pengudroid_binder_set_provider_authority(name.as_ptr(), name.len(), list.as_ptr(), list.len()));
+            assert!(__pengudroid_binder_set_provider_authority(
+                name.as_ptr(),
+                name.len(),
+                list.as_ptr(),
+                list.len()
+            ));
         }
         let mut request = vec![0u8; 8];
         request.extend(string16("com.example.share2"));
-        assert_eq!(provider_for_authority(&request).as_deref(), Some("com.example.Share"));
+        assert_eq!(
+            provider_for_authority(&request).as_deref(),
+            Some("com.example.Share")
+        );
         let mut other = vec![0u8; 8];
         other.extend(string16("com.example.share3"));
         assert_eq!(provider_for_authority(&other), None);
@@ -2783,18 +3226,24 @@ fn parcel_contains_string16(data: &[u8], value: &str) -> bool {
     let mut needle = (units.len() as u32).to_le_bytes().to_vec();
     needle.extend(units.iter().flat_map(|u| u.to_le_bytes()));
     needle.extend_from_slice(&[0, 0]);
-    (0..data.len()).step_by(4).any(|offset| {
-        data.get(offset..offset + needle.len()) == Some(needle.as_slice())
-    })
+    (0..data.len())
+        .step_by(4)
+        .any(|offset| data.get(offset..offset + needle.len()) == Some(needle.as_slice()))
 }
 
 /// Reverse lookup of a handle, for diagnostics and service aliases.
 fn name_for_handle(handle: u32) -> Option<String> {
-    if DISPLAY_EVENT_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
+    if DISPLAY_EVENT_HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&handle)
+    {
         return Some("display_event_connection".into());
     }
     let map = SERVICE_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
-    map.iter().find(|(_, h)| **h == handle).map(|(n, _)| n.clone())
+    map.iter()
+        .find(|(_, h)| **h == handle)
+        .map(|(n, _)| n.clone())
 }
 
 /// Whether `handle` is the SurfaceFlinger service.
@@ -2841,7 +3290,8 @@ fn string16_candidates(data: &[u8]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 6 <= data.len() {
-        let len = u32::from_ne_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let len =
+            u32::from_ne_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         if (1..=256).contains(&len) && pos + 4 + len * 2 <= data.len() {
             let text = decode_utf16le(&data[pos + 4..pos + 4 + len * 2]);
             let plausible = !text.is_empty()
@@ -3051,7 +3501,9 @@ fn intent_component_at(data: &[u8], at: usize) -> Option<(String, String, usize)
 /// Parsing forward keeps `callingPackage` from being mistaken for the
 /// component package. Only the loaded platform's wire format is accepted.
 fn activity_intent(data: &[u8]) -> Option<(usize, String, String)> {
-    if data.get(8..12)? != b"TSYS" { return None; }
+    if data.get(8..12)? != b"TSYS" {
+        return None;
+    }
     let (descriptor, mut at) = read_string16(data, 12)?;
     let descriptor = descriptor?;
     let task_manager = match descriptor.as_str() {
@@ -3079,7 +3531,9 @@ fn activity_intent(data: &[u8]) -> Option<(usize, String, String)> {
     // AIDL's writeTypedObject adds a presence word before Intent.writeToParcel.
     // Skipping it is mandatory: treating `1` as an action string length can
     // make a hand-written fixture pass while every real start is rejected.
-    if u32_at(data, at)? != 1 { return None; }
+    if u32_at(data, at)? != 1 {
+        return None;
+    }
     at += 4;
     let (package, class, _) = intent_component_at(data, at)?;
     Some((at, package, class))
@@ -3089,14 +3543,19 @@ fn activity_intent(data: &[u8]) -> Option<(usize, String, String)> {
 /// task-wide removal. Unsupported finishes return false instead of closing an
 /// unrelated top activity.
 fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32)> {
-    if first_string16(data).as_deref() != Some(descriptor) { return None; }
+    if first_string16(data).as_deref() != Some(descriptor) {
+        return None;
+    }
     let (_, at) = read_string16(data, 12)?;
     let (weak, cookie, offset) = find_local_binder(data)?;
     if offset != at || u32_at(data, at + 32)? != 0 || u32_at(data, at + 36)? != 0 {
         return None;
     }
     let result = u32_at(data, at + 28)? as i32;
-    let token = *ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(&(weak, cookie))?;
+    let token = *ACTIVITY_TOKENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(weak, cookie))?;
     Some((token, result))
 }
 
@@ -3130,11 +3589,17 @@ fn intent_start(data: &[u8], package_offset: usize) -> Option<usize> {
 /// libbinder prefixes the token with a 12-byte header (`[u32][i32 -1]["TSYS"]`)
 /// before the `String16`, so the string does not start at offset 0.
 fn first_string16(data: &[u8]) -> Option<String> {
-    if data.get(8..12)? != b"TSYS" { return None; }
+    if data.get(8..12)? != b"TSYS" {
+        return None;
+    }
     let len = u32::from_ne_bytes(data.get(12..16)?.try_into().ok()?) as usize;
-    if len == 0 || len > 512 { return None; }
+    if len == 0 || len > 512 {
+        return None;
+    }
     let end = 16 + len * 2;
-    if data.get(end..end + 2)? != [0, 0] { return None; }
+    if data.get(end..end + 2)? != [0, 0] {
+        return None;
+    }
     Some(decode_utf16le(data.get(16..end)?))
 }
 
@@ -3147,10 +3612,20 @@ fn after_interface_token<'a>(data: &'a [u8], descriptor: &str) -> Option<&'a [u8
     let token: Vec<u16> = descriptor.encode_utf16().collect();
     for start in [12usize, 0] {
         let n = u32::from_le_bytes(data.get(start..start + 4)?.try_into().ok()?) as usize;
-        if n != token.len() { continue; }
+        if n != token.len() {
+            continue;
+        }
         let text = data.get(start + 4..start + 4 + n * 2)?;
-        if !text.chunks_exact(2).zip(&token).all(|(b, c)| u16::from_le_bytes([b[0], b[1]]) == *c) { continue; }
-        if data.get(start + 4 + n * 2..start + 6 + n * 2)? != [0, 0] { continue; }
+        if !text
+            .chunks_exact(2)
+            .zip(&token)
+            .all(|(b, c)| u16::from_le_bytes([b[0], b[1]]) == *c)
+        {
+            continue;
+        }
+        if data.get(start + 4 + n * 2..start + 6 + n * 2)? != [0, 0] {
+            continue;
+        }
         let end = (start + 6 + n * 2 + 3) & !3;
         return data.get(end..);
     }
@@ -3160,7 +3635,6 @@ fn after_interface_token<'a>(data: &'a [u8], descriptor: &str) -> Option<&'a [u8
 /// Whether a reply starts with an AIDL `Status` word. SurfaceComposer and its
 /// client are API-37 generated AIDL; neither has a handwritten reply variant.
 fn reply_has_status(handle: u32, code: u32) -> bool {
-
     if handle == handle_for("media.resource_manager") && code == INTERFACE_TRANSACTION {
         // `BpBinder::getInterfaceDescriptor` (`libbinder.so` `0x5ef60`) calls
         // `transact` and then `Parcel::readString16()` straight away, with no
@@ -3204,8 +3678,13 @@ fn push_dynamic_display_info(parcel: &mut Vec<u8>) {
                 parcel.extend_from_slice(&width.to_ne_bytes());
                 parcel.extend_from_slice(&height.to_ne_bytes());
             });
-            for word in [320.0f32.to_bits(), 320.0f32.to_bits(), 0,
-                60.0f32.to_bits(), 60.0f32.to_bits()] {
+            for word in [
+                320.0f32.to_bits(),
+                320.0f32.to_bits(),
+                0,
+                60.0f32.to_bits(),
+                60.0f32.to_bits(),
+            ] {
                 parcel.extend_from_slice(&word.to_ne_bytes());
             }
             for value in [0i64, 16_666_667, 16_666_667] {
@@ -3216,7 +3695,8 @@ fn push_dynamic_display_info(parcel: &mut Vec<u8>) {
         });
         parcel.extend_from_slice(&1i32.to_ne_bytes()); // active mode ID
         parcel.extend_from_slice(&60.0f32.to_ne_bytes()); // render frame rate
-        for value in [1i32, 0, 0] { // one native color mode, active native mode
+        for value in [1i32, 0, 0] {
+            // one native color mode, active native mode
             parcel.extend_from_slice(&value.to_ne_bytes());
         }
         // The generated reader accepts a body ending at activeColorMode.
@@ -3231,20 +3711,32 @@ fn push_dynamic_display_info(parcel: &mut Vec<u8>) {
 static LAST_CLIP: std::sync::Mutex<Option<(String, Vec<u8>)>> = std::sync::Mutex::new(None);
 
 fn clipboard_transaction(tr: &TransactionData) -> Option<Reply> {
-    if tr.target_handle != handle_for("clipboard") { return None; }
+    if tr.target_handle != handle_for("clipboard") {
+        return None;
+    }
     let data = if tr.data_ptr != 0 && tr.data_size > 0 {
         unsafe { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) }
-    } else { &[] };
+    } else {
+        &[]
+    };
     let ok = |parcel: Vec<u8>| {
         let mut body = 0u32.to_ne_bytes().to_vec(); // AIDL Status: no exception
         body.extend_from_slice(&parcel);
-        Some(Reply { parcel: body, objects: Vec::new(), flags: 0 })
+        Some(Reply {
+            parcel: body,
+            objects: Vec::new(),
+            flags: 0,
+        })
     };
     let bool_reply = |value: bool| ok((i32::from(value)).to_ne_bytes().to_vec());
     match tr.code {
-        1 | 2 => { // setPrimaryClip / setPrimaryClipAsPackage
+        1 | 2 => {
+            // setPrimaryClip / setPrimaryClipAsPackage
             if std::env::var_os("PENGUDROID_TEST_CLIPBOARD").is_some() {
-                eprintln!("[clipboard:test] setPrimaryClip parcel {} bytes", data.len());
+                eprintln!(
+                    "[clipboard:test] setPrimaryClip parcel {} bytes",
+                    data.len()
+                );
                 let _ = std::fs::write(
                     "/srv/shared/io.github.denizomer10/PenguDroid/cache/clipboard-test-parcel.bin",
                     data,
@@ -3258,16 +3750,27 @@ fn clipboard_transaction(tr: &TransactionData) -> Option<Reply> {
             });
             match result {
                 Ok(()) => ok(Vec::new()),
-                Err(error) => Some(Reply::unknown_transaction(tr, &format!("clipboard set: {error}"))),
+                Err(error) => Some(Reply::unknown_transaction(
+                    tr,
+                    &format!("clipboard set: {error}"),
+                )),
             }
         }
-        3 => match crate::clipboard::clear() { // clearPrimaryClip
+        3 => match crate::clipboard::clear() {
+            // clearPrimaryClip
             Ok(()) => ok(Vec::new()),
-            Err(error) => Some(Reply::unknown_transaction(tr, &format!("clipboard clear: {error}"))),
+            Err(error) => Some(Reply::unknown_transaction(
+                tr,
+                &format!("clipboard clear: {error}"),
+            )),
         },
-        4 => match crate::clipboard::get() { // getPrimaryClip
+        4 => match crate::clipboard::get() {
+            // getPrimaryClip
             Ok(Some(text)) => {
-                let raw = LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                let raw = LAST_CLIP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
                     .filter(|(saved, _)| saved == &text)
                     .map(|(_, raw)| raw.clone())
                     .unwrap_or_else(|| crate::clipboard::clip_data_parcel(&text));
@@ -3282,27 +3785,38 @@ fn clipboard_transaction(tr: &TransactionData) -> Option<Reply> {
                 ok(parcel)
             }
             Ok(None) => ok(0u32.to_ne_bytes().to_vec()),
-            Err(error) => Some(Reply::unknown_transaction(tr, &format!("clipboard get: {error}"))),
+            Err(error) => Some(Reply::unknown_transaction(
+                tr,
+                &format!("clipboard get: {error}"),
+            )),
         },
-        5 => match crate::clipboard::get() { // getPrimaryClipDescription
+        5 => match crate::clipboard::get() {
+            // getPrimaryClipDescription
             Ok(Some(_)) => {
                 let mut parcel = 1u32.to_ne_bytes().to_vec();
                 parcel.extend_from_slice(&crate::clipboard::description_parcel());
                 ok(parcel)
             }
             Ok(None) => ok(0u32.to_ne_bytes().to_vec()),
-            Err(error) => Some(Reply::unknown_transaction(tr, &format!("clipboard description: {error}"))),
+            Err(error) => Some(Reply::unknown_transaction(
+                tr,
+                &format!("clipboard description: {error}"),
+            )),
         },
         6 => bool_reply(matches!(crate::clipboard::get(), Ok(Some(_)))), // hasPrimaryClip
         7 | 8 => ok(Vec::new()), // add/removePrimaryClipChangedListener
-        9 => bool_reply(match crate::clipboard::get() { // hasClipboardText
+        9 => bool_reply(match crate::clipboard::get() {
+            // hasClipboardText
             Ok(Some(text)) => !text.is_empty(),
             _ => false,
         }),
         10 => ok((-1i32).to_ne_bytes().to_vec()), // getPrimaryClipSource: null
-        11 => bool_reply(false), // areClipboardAccessNotificationsEnabledForUser
-        12 => ok(Vec::new()), // setClipboardAccessNotificationsEnabledForUser
-        _ => Some(Reply::unknown_transaction(tr, "unsupported IClipboard transaction")),
+        11 => bool_reply(false),                  // areClipboardAccessNotificationsEnabledForUser
+        12 => ok(Vec::new()),                     // setClipboardAccessNotificationsEnabledForUser
+        _ => Some(Reply::unknown_transaction(
+            tr,
+            "unsupported IClipboard transaction",
+        )),
     }
 }
 
@@ -3325,7 +3839,11 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     if tr.code == IBINDER_INTERFACE_TRANSACTION {
         if let Some(descriptor) = hosted_interface_descriptor(tr.target_handle) {
             let parcel = string16(descriptor);
-            return Reply { parcel, objects: Vec::new(), flags: 0 };
+            return Reply {
+                parcel,
+                objects: Vec::new(),
+                flags: 0,
+            };
         }
     }
     if let Some(reply) = keystore2::transaction(tr) {
@@ -3336,13 +3854,19 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     }
     let mut parcel = Vec::new();
     let mut objects = Vec::new();
-    if is_hidl_request(tr) && (tr.target_handle == 0
-        || name_for_handle(tr.target_handle).as_deref() == Some(HIDL_MANAGER_HANDLE)) {
+    if is_hidl_request(tr)
+        && (tr.target_handle == 0
+            || name_for_handle(tr.target_handle).as_deref() == Some(HIDL_MANAGER_HANDLE))
+    {
         parcel.extend_from_slice(&0i32.to_ne_bytes()); // HIDL Status::EX_NONE
         if let Err(reason) = hidl_service_manager_reply(tr, &mut parcel, &mut objects) {
             return Reply::unknown_transaction(tr, reason);
         }
-        return Reply { parcel, objects, flags: 0 };
+        return Reply {
+            parcel,
+            objects,
+            flags: 0,
+        };
     }
     if is_surface_flinger(tr.target_handle) {
         if let Err(error) = require_api37() {
@@ -3350,7 +3874,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
         let data = if tr.data_size > 0 && tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-        } else { &[] };
+        } else {
+            &[]
+        };
         if first_string16(data).as_deref() == Some("android.ui.ISurfaceComposer") {
             // The C++ interface writes no AIDL status word and no payload for the
             // tags it accepts, so the reply body stays empty; libbinder carries the
@@ -3369,7 +3895,11 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                             tr.code
                         ));
                     }
-                    Reply { parcel: Vec::new(), objects: Vec::new(), flags: 0 }
+                    Reply {
+                        parcel: Vec::new(),
+                        objects: Vec::new(),
+                        flags: 0,
+                    }
                 }
                 _ => Reply::unknown_transaction(
                     tr,
@@ -3393,17 +3923,29 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     first_string16(data)
                 ));
             }
-            return Reply::unknown_transaction(tr, "API-37 android.gui.ISurfaceComposer token required");
+            return Reply::unknown_transaction(
+                tr,
+                "API-37 android.gui.ISurfaceComposer token required",
+            );
         }
         parcel.extend_from_slice(&0u32.to_ne_bytes()); // AIDL Status
         match tr.code {
-            ISC_CREATE_DISPLAY_EVENT_CONNECTION => push_flat_handle(&mut parcel, &mut objects, create_display_event_handle()),
-            ISC_CREATE_CONNECTION => push_flat_handle(&mut parcel, &mut objects, handle_for("surface_composer_client")),
-            ISC_GET_PHYSICAL_DISPLAY_IDS => { // one hosted display
+            ISC_CREATE_DISPLAY_EVENT_CONNECTION => {
+                push_flat_handle(&mut parcel, &mut objects, create_display_event_handle())
+            }
+            ISC_CREATE_CONNECTION => push_flat_handle(
+                &mut parcel,
+                &mut objects,
+                handle_for("surface_composer_client"),
+            ),
+            ISC_GET_PHYSICAL_DISPLAY_IDS => {
+                // one hosted display
                 parcel.extend_from_slice(&1i32.to_ne_bytes());
                 parcel.extend_from_slice(&0i64.to_ne_bytes());
             }
-            ISC_GET_PHYSICAL_DISPLAY_TOKEN => push_flat_handle(&mut parcel, &mut objects, handle_for("display_token")),
+            ISC_GET_PHYSICAL_DISPLAY_TOKEN => {
+                push_flat_handle(&mut parcel, &mut objects, handle_for("display_token"))
+            }
             ISC_GET_STATIC_DISPLAY_INFO => push_static_display_info(&mut parcel),
             ISC_GET_DYNAMIC_DISPLAY_INFO => push_dynamic_display_info(&mut parcel),
             ISC_GET_COMPOSITION_PREFERENCE => push_sized_parcelable(&mut parcel, |parcel| {
@@ -3414,34 +3956,57 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             // Measured BpSurfaceComposer::getMaxAcquiredBufferCount in libgui.
             // BLASTBufferQueue::initialize requires a nonzero consumer count.
             ISC_GET_MAX_ACQUIRED_BUFFER_COUNT => parcel.extend_from_slice(&2i32.to_ne_bytes()),
-            _ => return Reply::unknown_transaction(tr, "unimplemented API-37 ISurfaceComposer method"),
+            _ => {
+                return Reply::unknown_transaction(
+                    tr,
+                    "unimplemented API-37 ISurfaceComposer method",
+                )
+            }
         }
-        return Reply { parcel, objects, flags: 0 };
+        return Reply {
+            parcel,
+            objects,
+            flags: 0,
+        };
     }
     if name_for_handle(tr.target_handle).as_deref() == Some("pengudroid.activity_host") {
         let data = if tr.data_size != 0 && tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-        } else { &[] };
+        } else {
+            &[]
+        };
         if tr.code != 1 || first_string16(data).as_deref() != Some(ACTIVITY_HOST_DESCRIPTOR) {
             return Reply::unknown_transaction(tr, "unsupported hosted-activity registration");
         }
         let Some((_, at)) = read_string16(data, 12) else {
             return Reply::unknown_transaction(tr, "missing hosted-activity interface token");
         };
-        let Some((weak, cookie, offset)) = find_local_binder(data).filter(|(_, _, offset)| *offset == at) else {
-            return Reply::unknown_transaction(tr, "activity token must be a non-null local Binder");
+        let Some((weak, cookie, offset)) =
+            find_local_binder(data).filter(|(_, _, offset)| *offset == at)
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "activity token must be a non-null local Binder",
+            );
         };
         let Some(bytes) = data.get(offset + 28..offset + 36) else {
             return Reply::unknown_transaction(tr, "missing activity token id");
         };
         let id = u64::from_ne_bytes(bytes.try_into().unwrap());
         let mut tokens = ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
-        if id == 0 || tokens.len() >= 64 || tokens.contains_key(&(weak, cookie))
-            || tokens.values().any(|value| *value == id) {
+        if id == 0
+            || tokens.len() >= 64
+            || tokens.contains_key(&(weak, cookie))
+            || tokens.values().any(|value| *value == id)
+        {
             return Reply::unknown_transaction(tr, "activity token registration refused");
         }
         tokens.insert((weak, cookie), id);
-        return Reply { parcel: vec![0; 4], objects: Vec::new(), flags: 0 };
+        return Reply {
+            parcel: vec![0; 4],
+            objects: Vec::new(),
+            flags: 0,
+        };
     }
     if trace_enabled() {
         let name = name_for_handle(tr.target_handle).unwrap_or_else(|| "?".to_string());
@@ -3461,12 +4026,18 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             // installed payload the status-only fallthrough decodes as null,
             // which is what produced `AudioSystem: getAttributesForStreamType
             // Failed` in the bridged BBR2 run.
-            let attrs = AUDIO_ATTRIBUTES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let attrs = AUDIO_ATTRIBUTES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if !attrs.is_empty() {
                 parcel.extend_from_slice(&1u32.to_ne_bytes()); // present
                 parcel.extend_from_slice(&attrs);
                 if trace_enabled() {
-                    diag(&format!("[binder]   -> AudioAttributes ({} bytes)\n", attrs.len()));
+                    diag(&format!(
+                        "[binder]   -> AudioAttributes ({} bytes)\n",
+                        attrs.len()
+                    ));
                 }
             }
         } else if len > 3 && tr.code == codes[3] {
@@ -3517,7 +4088,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         };
         let descriptor = hosted_interface_descriptor(tr.target_handle).unwrap_or("");
         let body = after_interface_token(data, descriptor).unwrap_or(&[]);
-        let is_supported_code = *BILLING_IS_SUPPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        let is_supported_code = *BILLING_IS_SUPPORTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if tr.code == is_supported_code && is_supported_code != 0 {
             // isBillingSupported(apiVersion, packageName, type) returns a
             // RESPONSE_* code: 0 (RESPONSE_OK) when vending supports the
@@ -3568,7 +4141,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 diag(&format!(
                     "[binder]   -> billing code={} reply={} total={} bytes\n",
                     tr.code,
-                    match reply { BillingReply::Int(_) => "int", BillingReply::Bundle(_) => "bundle" },
+                    match reply {
+                        BillingReply::Int(_) => "int",
+                        BillingReply::Bundle(_) => "bundle",
+                    },
                     parcel.len()
                 ));
             }
@@ -3580,11 +4156,16 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("package") {
-        let installed = VENDING_QUERY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let installed = VENDING_QUERY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some((code, body)) = installed {
             if tr.code == code {
                 let data = if tr.data_size > 0 && tr.data_ptr != 0 {
-                    unsafe { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) }
+                    unsafe {
+                        std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+                    }
                 } else {
                     &[]
                 };
@@ -3598,7 +4179,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     .collect();
                 let needle8 = b"com.android.vending".to_vec();
                 let targets_vending = (data.len() >= needle16.len()
-                    && data.windows(needle16.len()).any(|w| w == needle16.as_slice()))
+                    && data
+                        .windows(needle16.len())
+                        .any(|w| w == needle16.as_slice()))
                     || (data.len() >= needle8.len()
                         && data.windows(needle8.len()).any(|w| w == needle8.as_slice()));
                 if targets_vending {
@@ -3677,9 +4260,14 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     }
 
     if tr.target_handle == 0 && !is_hidl_request(tr) {
-        let codes = *SERVICE_MANAGER_CODES.lock().unwrap_or_else(|e| e.into_inner());
+        let codes = *SERVICE_MANAGER_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(metadata) = service_manager_shape(codes, tr.code) else {
-            return Reply::unknown_transaction(tr, "IServiceManager codes not installed or method unsupported");
+            return Reply::unknown_transaction(
+                tr,
+                "IServiceManager codes not installed or method unsupported",
+            );
         };
         let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
         let Some(name) = last_string16(data) else {
@@ -3690,7 +4278,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     }
     if tr.target_handle == handle_for("codec2") {
         if !crate::codec2::available() {
-            return Reply::unknown_transaction(tr, "native Codec2 component store unavailable; no placeholder service");
+            return Reply::unknown_transaction(
+                tr,
+                "native Codec2 component store unavailable; no placeholder service",
+            );
         }
         // Only the real backend may list codecs or create components. Its
         // captured reply owns the native service's marshalling contract.
@@ -3718,11 +4309,19 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             ];
             push_hidl_string_vec(&mut parcel, &mut objects, &chain);
         } else {
-            return Reply::unknown_transaction(tr, "native Codec2 dispatch unavailable or method unsupported; no fabricated reply");
+            return Reply::unknown_transaction(
+                tr,
+                "native Codec2 dispatch unavailable or method unsupported; no fabricated reply",
+            );
         }
     }
 
-    if tr.target_handle == handle_for("activity_task") && tr.code == APPLICATION_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner())[0] {
+    if tr.target_handle == handle_for("activity_task")
+        && tr.code
+            == APPLICATION_TRANSACTION_CODES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())[0]
+    {
         push_flat_handle(
             &mut parcel,
             &mut objects,
@@ -3776,9 +4375,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     let bind_service = application_codes[3];
     let bind_service_instance = application_codes[4];
     if tr.target_handle == handle_for("activity")
-        && (tr.code == start_service
-            || tr.code == bind_service
-            || tr.code == bind_service_instance)
+        && (tr.code == start_service || tr.code == bind_service || tr.code == bind_service_instance)
     {
         // The player lives in the app's own process (`PlayerService`), and with
         // no system_server nothing schedules its creation, so these two calls
@@ -3795,7 +4392,11 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         if trace_enabled() {
             diag(&format!(
                 "[binder]   -> {} component={component:?}\n",
-                if tr.code == start_service { "startService" } else { "bindService" }
+                if tr.code == start_service {
+                    "startService"
+                } else {
+                    "bindService"
+                }
             ));
         }
         if tr.code == start_service {
@@ -3841,11 +4442,18 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     let lifecycle = *ACTIVITY_LIFECYCLE_CODES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let start_activity = (tr.target_handle == handle_for("activity_task") && tr.code == lifecycle[0])
+    let start_activity = (tr.target_handle == handle_for("activity_task")
+        && tr.code == lifecycle[0])
         || (tr.target_handle == handle_for("activity") && tr.code == lifecycle[1]);
     if start_activity {
-        let Some(results) = *ACTIVITY_START_RESULTS.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return Reply::unknown_transaction(tr, "framework activity-start result codes not installed");
+        let Some(results) = *ACTIVITY_START_RESULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "framework activity-start result codes not installed",
+            );
         };
         let data = if tr.data_size > 0 && tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
@@ -3891,30 +4499,55 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 // accidentally treating rejection as START_SUCCESS.
                 let result = match other {
                     None => results[1],
-                    Some((_, ref package, ref class)) if
-                        HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(package.as_str())
-                        || !HOSTED_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()).contains(class) => results[2],
+                    Some((_, ref package, ref class))
+                        if HOSTED_PACKAGE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_deref()
+                            != Some(package.as_str())
+                            || !HOSTED_ACTIVITIES
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(class) =>
+                    {
+                        results[2]
+                    }
                     Some(_) => results[3],
                 };
                 parcel.extend_from_slice(&result.to_ne_bytes());
             }
         }
     }
-    let finish_descriptor = if tr.target_handle == handle_for("activity") && tr.code == lifecycle[2] {
+    let finish_descriptor = if tr.target_handle == handle_for("activity") && tr.code == lifecycle[2]
+    {
         Some("android.app.IActivityManager")
-    } else if tr.target_handle == handle_for("activity_client_controller") && tr.code == lifecycle[3] {
+    } else if tr.target_handle == handle_for("activity_client_controller")
+        && tr.code == lifecycle[3]
+    {
         Some("android.app.IActivityClientController")
-    } else { None };
+    } else {
+        None
+    };
     if let Some(descriptor) = finish_descriptor {
         let data = if tr.data_size != 0 && tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-        } else { &[] };
+        } else {
+            &[]
+        };
         let admitted = activity_finish_token(data, descriptor)
             .is_some_and(|(token, result)| note_activity_finish(token, result));
         parcel.extend_from_slice(&i32::from(admitted).to_ne_bytes());
     }
-    if tr.target_handle == handle_for("activity") && tr.code == APPLICATION_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner())[1] {
-        let info = PROVIDER_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if tr.target_handle == handle_for("activity")
+        && tr.code
+            == APPLICATION_TRANSACTION_CODES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())[1]
+    {
+        let info = PROVIDER_INFO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if !info.is_empty() {
             // API-37 ContentProviderHolder.writeToParcel (frameworks/base 94b4c16):
             // ProviderInfo, provider/connection binders, then three int flags.
@@ -3928,25 +4561,47 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             parcel.extend_from_slice(&0u32.to_ne_bytes()); // mLocal
             parcel.extend_from_slice(&0u32.to_ne_bytes()); // noReleaseNeededIfUnstable
             if trace_enabled() {
-                diag(&format!("[binder]   -> ContentProviderHolder ({} bytes)\n", info.len()));
+                diag(&format!(
+                    "[binder]   -> ContentProviderHolder ({} bytes)\n",
+                    info.len()
+                ));
             }
         }
     }
     let media_name = name_for_handle(tr.target_handle);
-    if matches!(media_name.as_deref(), Some("media_session" | "media_session_session"
-        | "media_session_controller" | "media_session_queue" | "media.metrics" | "media_metrics"))
-    {
-        let Some(codes) = *MEDIA_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) else {
+    if matches!(
+        media_name.as_deref(),
+        Some(
+            "media_session"
+                | "media_session_session"
+                | "media_session_controller"
+                | "media_session_queue"
+                | "media.metrics"
+                | "media_metrics"
+        )
+    ) {
+        let Some(codes) = *MEDIA_TRANSACTION_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
             return Reply::unknown_transaction(tr, "API-37 media Stub transactions not installed");
         };
         match (media_name.as_deref(), tr.code) {
             (Some("media_session"), code) if code == codes[0] => {
                 // MediaSession's constructor requires non-null session/controller
                 // handles. These placeholders do not publish a real media session.
-                push_flat_handle(&mut parcel, &mut objects, handle_for("media_session_session"));
+                push_flat_handle(
+                    &mut parcel,
+                    &mut objects,
+                    handle_for("media_session_session"),
+                );
             }
             (Some("media_session_session"), code) if code == codes[1] => {
-                push_flat_handle(&mut parcel, &mut objects, handle_for("media_session_controller"));
+                push_flat_handle(
+                    &mut parcel,
+                    &mut objects,
+                    handle_for("media_session_controller"),
+                );
             }
             (Some("media_session_session"), code) if code == codes[2] => {
                 // Preserve the non-null result required by ParcelableListBinder.send.
@@ -3978,7 +4633,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 };
                 let data = if tr.data_size != 0 && tr.data_ptr != 0 {
                     std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-                } else { &[] };
+                } else {
+                    &[]
+                };
                 // SetFlags(int) and SetCurrentVolume(int) carry their value as
                 // the first parcel word; no other recorded setter reads one.
                 let word = data
@@ -3996,10 +4653,17 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     }
                 }
                 if trace_enabled() {
-                    unsafe { diag(&format!("[binder]   -> ISession {op:?}\n")); }
+                    unsafe {
+                        diag(&format!("[binder]   -> ISession {op:?}\n"));
+                    }
                 }
             }
-            _ => return Reply::unknown_transaction(tr, "unimplemented media method (including controller and queue transfer)"),
+            _ => {
+                return Reply::unknown_transaction(
+                    tr,
+                    "unimplemented media method (including controller and queue transfer)",
+                )
+            }
         }
     }
     if tr.target_handle == handle_for("media.resource_manager") {
@@ -4042,8 +4706,14 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("user") {
-        let Some(codes) = *USER_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return Reply::unknown_transaction(tr, "API-37 IUserManager Stub transactions not installed");
+        let Some(codes) = *USER_TRANSACTION_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "API-37 IUserManager Stub transactions not installed",
+            );
         };
         if !codes.contains(&tr.code) {
             return Reply::unknown_transaction(tr, "unimplemented IUserManager method");
@@ -4053,36 +4723,56 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         parcel.extend_from_slice(&1u32.to_ne_bytes());
     }
     if tr.target_handle == handle_for("audio") {
-        let Some(table) = *AUDIO_FOCUS_TRANSACTIONS.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return Reply::unknown_transaction(tr, "API-37 audio-focus Stub transactions not installed");
+        let Some(table) = *AUDIO_FOCUS_TRANSACTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "API-37 audio-focus Stub transactions not installed",
+            );
         };
         match table.operation(tr.code) {
             Some(crate::audiofocus::Operation::Request) => {
                 let data = if tr.data_size > 0 && tr.data_ptr != 0 {
                     std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-                } else { &[] };
+                } else {
+                    &[]
+                };
                 // AIDL order: AudioAttributes, durationHint, IBinder client.
                 // Locate the real client object instead of guessing the
                 // variable-length AudioAttributes parcel's size.
-                let gain = find_local_binder(data).and_then(|(_, _, at)| {
-                    let from = at.checked_sub(4)?;
-                    Some(i32::from_ne_bytes(data.get(from..at)?.try_into().ok()?))
-                }).unwrap_or(0);
+                let gain = find_local_binder(data)
+                    .and_then(|(_, _, at)| {
+                        let from = at.checked_sub(4)?;
+                        Some(i32::from_ne_bytes(data.get(from..at)?.try_into().ok()?))
+                    })
+                    .unwrap_or(0);
                 let result = AUDIO_FOCUS.request(gain);
                 parcel.extend_from_slice(&result.to_ne_bytes());
                 if trace_enabled() {
-                    diag(&format!("[binder]   -> audio focus gain={gain} result={result}\n"));
+                    diag(&format!(
+                        "[binder]   -> audio focus gain={gain} result={result}\n"
+                    ));
                 }
             }
-            Some(crate::audiofocus::Operation::Abandon) => parcel.extend_from_slice(&AUDIO_FOCUS.abandon().to_ne_bytes()),
-            Some(crate::audiofocus::Operation::Unregister) => { AUDIO_FOCUS.abandon(); }
-            Some(crate::audiofocus::Operation::Current) => parcel.extend_from_slice(&AUDIO_FOCUS.current().to_ne_bytes()),
+            Some(crate::audiofocus::Operation::Abandon) => {
+                parcel.extend_from_slice(&AUDIO_FOCUS.abandon().to_ne_bytes())
+            }
+            Some(crate::audiofocus::Operation::Unregister) => {
+                AUDIO_FOCUS.abandon();
+            }
+            Some(crate::audiofocus::Operation::Current) => {
+                parcel.extend_from_slice(&AUDIO_FOCUS.current().to_ne_bytes())
+            }
             Some(crate::audiofocus::Operation::SetCapturePolicy) => {
                 // `setAllowedCapturePolicy(int capturePolicy)`: one int32 after
                 // the interface token; the reply is the AudioManager result code.
                 let data = if tr.data_size > 0 && tr.data_ptr != 0 {
                     std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-                } else { &[] };
+                } else {
+                    &[]
+                };
                 let policy = after_interface_token(data, "android.media.IAudioService")
                     .and_then(|args| args.get(..4))
                     .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
@@ -4090,73 +4780,126 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 let result = CAPTURE_POLICY.set(policy);
                 parcel.extend_from_slice(&result.to_ne_bytes());
                 if trace_enabled() {
-                    diag(&format!("[binder]   -> setAllowedCapturePolicy policy={policy} result={result}\n"));
+                    diag(&format!(
+                        "[binder]   -> setAllowedCapturePolicy policy={policy} result={result}\n"
+                    ));
                 }
             }
             Some(crate::audiofocus::Operation::GetCapturePolicy) => {
                 let policy = CAPTURE_POLICY.get();
                 parcel.extend_from_slice(&policy.to_ne_bytes());
                 if trace_enabled() {
-                    diag(&format!("[binder]   -> getAllowedCapturePolicy policy={policy}\n"));
+                    diag(&format!(
+                        "[binder]   -> getAllowedCapturePolicy policy={policy}\n"
+                    ));
                 }
             }
             None => {
                 // Player/recorder lifecycle: trackPlayer (index 0) and
                 // trackRecorder (index 4) return an int id; the rest are void
                 // and keep the status-only reply.
-                let players = *AUDIO_PLAYER_TRANSACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+                let players = *AUDIO_PLAYER_TRANSACTIONS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 match players.and_then(|p| p.iter().position(|&c| c == tr.code)) {
                     Some(0) | Some(4) => {
-                        let id = AUDIO_PLAYER_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let id =
+                            AUDIO_PLAYER_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         parcel.extend_from_slice(&id.to_ne_bytes());
                         if trace_enabled() {
                             diag(&format!("[binder]   -> audio player id={id}\n"));
                         }
                     }
                     Some(_) => {}
-                    None => return Reply::unknown_transaction(tr, "unimplemented IAudioService method"),
+                    None => {
+                        return Reply::unknown_transaction(tr, "unimplemented IAudioService method")
+                    }
                 }
             }
         }
     }
     if tr.target_handle == handle_for("input") {
-        let Some(codes) = *INPUT_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return Reply::unknown_transaction(tr, "API-37 IInputManager Stub transactions not installed");
+        let Some(codes) = *INPUT_TRANSACTION_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "API-37 IInputManager Stub transactions not installed",
+            );
         };
-        let Some(operation) = codes.iter().position(|&code| code != 0 && code == tr.code)
-            .map(|i| INPUT_OPERATIONS[i]) else {
+        let Some(operation) = codes
+            .iter()
+            .position(|&code| code != 0 && code == tr.code)
+            .map(|i| INPUT_OPERATIONS[i])
+        else {
             return Reply::unknown_transaction(tr, "unimplemented IInputManager method");
         };
         let data = if tr.data_size > 0 && tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-        } else { &[] };
+        } else {
+            &[]
+        };
         let Some(args) = crate::virtual_input::arguments(data) else {
             return Reply::unknown_transaction(tr, "invalid IInputManager interface token");
         };
-        let device = VIRTUAL_INPUT_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let gamepad = VIRTUAL_GAMEPAD_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(body) = crate::virtual_input::reply_with_devices(operation, args, &device, &gamepad) else {
-            return Reply::unknown_transaction(tr, "unsupported or malformed IInputManager arguments");
+        let device = VIRTUAL_INPUT_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let gamepad = VIRTUAL_GAMEPAD_DEVICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(body) =
+            crate::virtual_input::reply_with_devices(operation, args, &device, &gamepad)
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "unsupported or malformed IInputManager arguments",
+            );
         };
         parcel.extend_from_slice(&body);
     }
     if tr.target_handle == handle_for("display") && tr.code == IDM_GET_DISPLAY_INFO {
-        let info = DISPLAY_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let info = DISPLAY_INFO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if !info.is_empty() {
             // `getDisplayInfo` reads the result with `readTypedObject`.
             parcel.extend_from_slice(&1u32.to_ne_bytes());
             parcel.extend_from_slice(&info);
             if trace_enabled() {
-                diag(&format!("[binder]   -> DisplayInfo ({} bytes)\n", info.len()));
+                diag(&format!(
+                    "[binder]   -> DisplayInfo ({} bytes)\n",
+                    info.len()
+                ));
             }
         }
     }
     if tr.target_handle == handle_for("package") && tr.code == IPM_GET_PACKAGE_INFO {
         let webview = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
         let cached_app = PACKAGE_INFO.lock().unwrap_or_else(|e| e.into_inner());
-        let data = if tr.data_ptr != 0 { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) } else { &[] };
-        let cached = if !webview.package.is_empty() && parcel_contains_string16(data, "com.android.webview") { &webview.package } else { &*cached_app };
-        if !cached.is_empty() {
+        let data = if tr.data_ptr != 0 {
+            std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+        } else {
+            &[]
+        };
+        let cached = if !webview.package.is_empty()
+            && parcel_contains_string16(data, "com.android.webview")
+        {
+            &webview.package
+        } else {
+            &*cached_app
+        };
+        if psb_package_hidden(data) {
+            // Typed null makes ApplicationPackageManager throw the normal
+            // NameNotFoundException instead of falsely reporting the hosted
+            // app's PackageInfo under a root package's name.
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            if trace_enabled() {
+                diag("[binder]   -> PSB root package hidden (typed null)\n");
+            }
+        } else if !cached.is_empty() {
             // `IPackageManager$Stub$Proxy.getPackageInfo` reads the result with
             // `Parcel.readTypedObject`, which first reads a presence int and
             // only then hands the parcel to `PackageInfo.CREATOR`. Without the
@@ -4164,7 +4907,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             parcel.extend_from_slice(&1u32.to_ne_bytes());
             parcel.extend_from_slice(&cached);
             if trace_enabled() {
-                diag(&format!("[binder]   -> PackageInfo ({} bytes)\n", cached.len()));
+                diag(&format!(
+                    "[binder]   -> PackageInfo ({} bytes)\n",
+                    cached.len()
+                ));
             }
         }
     }
@@ -4173,7 +4919,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             return Reply::unknown_transaction(tr, &error);
         }
         if tr.code != ISCC_CREATE_SURFACE {
-            return Reply::unknown_transaction(tr, "unimplemented API-37 ISurfaceComposerClient method");
+            return Reply::unknown_transaction(
+                tr,
+                "unimplemented API-37 ISurfaceComposerClient method",
+            );
         }
         // `CreateSurfaceResult createSurface(@utf8InCpp String name, int flags,
         //   @nullable IBinder parent, in LayerMetadata metadata)`
@@ -4209,15 +4958,17 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         if let Err(error) = require_api37() {
             return Reply::unknown_transaction(tr, &error);
         }
-        if !matches!(tr.code, IDEC_STEAL_RECEIVE_CHANNEL | IDEC_SET_VSYNC_RATE
-            | IDEC_REQUEST_NEXT_VSYNC | IDEC_GET_LATEST_VSYNC_EVENT_DATA)
-        {
+        if !matches!(
+            tr.code,
+            IDEC_STEAL_RECEIVE_CHANNEL
+                | IDEC_SET_VSYNC_RATE
+                | IDEC_REQUEST_NEXT_VSYNC
+                | IDEC_GET_LATEST_VSYNC_EVENT_DATA
+        ) {
             return Reply::unknown_transaction(tr, "unimplemented IDisplayEventConnection method");
         }
     }
-    if is_display_event_connection(tr.target_handle)
-        && tr.code == IDEC_STEAL_RECEIVE_CHANNEL
-    {
+    if is_display_event_connection(tr.target_handle) && tr.code == IDEC_STEAL_RECEIVE_CHANNEL {
         // `[present=1][BitTube]` — the status word was already written above.
         // The presence int is `Parcel::readData(Parcelable*)`, which returns
         // UNEXPECTED_NULL unless it reads `kNonNullParcelableFlag` (1) before
@@ -4242,8 +4993,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             }
         }
     }
-    if is_display_event_connection(tr.target_handle)
-        && tr.code == IDEC_GET_LATEST_VSYNC_EVENT_DATA
+    if is_display_event_connection(tr.target_handle) && tr.code == IDEC_GET_LATEST_VSYNC_EVENT_DATA
     {
         // `VsyncEventData` wire layout, from `ParcelableVsyncEventData::
         // writeToParcel`/`readFromParcel` in the shipped libgui.so:
@@ -4262,14 +5012,18 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         parcel.extend_from_slice(&deadline.to_ne_bytes()); // deadlineTimestamp
         parcel.extend_from_slice(&deadline.to_ne_bytes()); // expectedPresentationTime
         if trace_enabled() {
-            diag(&format!("[binder]   -> VsyncEventData deadline={deadline}\n"));
+            diag(&format!(
+                "[binder]   -> VsyncEventData deadline={deadline}\n"
+            ));
         }
     }
-    if is_display_event_connection(tr.target_handle)
-        && tr.code == IDEC_REQUEST_NEXT_VSYNC
-    {
+    if is_display_event_connection(tr.target_handle) && tr.code == IDEC_REQUEST_NEXT_VSYNC {
         if let Err(error) = send_requested_vsync_to(tr.target_handle) {
-            unsafe { diag(&format!("[binder] targeted display request failed: {error}\n")) };
+            unsafe {
+                diag(&format!(
+                    "[binder] targeted display request failed: {error}\n"
+                ))
+            };
         }
     }
     if is_display_event_connection(tr.target_handle) {
@@ -4309,9 +5063,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             && tr.data_size > 0
             && tr.data_ptr != 0
         {
-            let data =
-                std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
-            let win = find_local_binder(data).map(|(_, cookie, _)| cookie).unwrap_or(0);
+            let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+            let win = find_local_binder(data)
+                .map(|(_, cookie, _)| cookie)
+                .unwrap_or(0);
             diag(&format!(
                 "[binder]   addToDisplay win={win:#x} data={}\n",
                 data.len()
@@ -4321,8 +5076,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         // overlap across threads then show up as a `begin` without a matching
         // `end` before the next `begin` — which is what a shared reply buffer
         // would break, and what the old non-atomic bump pointer allowed.
-        static RELAYOUT_TICK: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
+        static RELAYOUT_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut relayout_tick: Option<(u64, u64)> = None;
         if trace_enabled()
             && window_session_method(tr.code) == Some(WS_RELAYOUT_ASYNC)
@@ -4335,7 +5089,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             // `IWindow` object; with this the *actual* requested width/height are
             // known and can be replayed to the window manager side.
             let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
-            let win = find_local_binder(data).map(|(_, cookie, _)| cookie).unwrap_or(0);
+            let win = find_local_binder(data)
+                .map(|(_, cookie, _)| cookie)
+                .unwrap_or(0);
             let mut dump = format!(
                 "[binder]   relayoutAsync dump win={win:#x} data={} offsets={}\n",
                 data.len(),
@@ -4352,9 +5108,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             && tr.data_size > 0
             && tr.data_ptr != 0
         {
-            let data =
-                std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
-            let win = find_local_binder(data).map(|(_, cookie, _)| cookie).unwrap_or(0);
+            let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+            let win = find_local_binder(data)
+                .map(|(_, cookie, _)| cookie)
+                .unwrap_or(0);
             // Everything after the `IWindow` object is the rest of the call:
             // `seq, requestedWidth, requestedHeight, viewVisibility, flags, …`.
             // The object is 24 bytes (type/flags/binder/cookie) plus a stability
@@ -4421,7 +5178,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         if payload.is_empty() && !interface_probe {
-                            diag("[binder]   relayoutAsync: no IWindow.resized payload installed\n");
+                            diag(
+                                "[binder]   relayoutAsync: no IWindow.resized payload installed\n",
+                            );
                         } else {
                             let mut body = string16(IWINDOW_DESCRIPTOR);
                             if !interface_probe {
@@ -4481,8 +5240,14 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("thermalservice") {
-        let Some(codes) = *THERMAL_TRANSACTION_CODES.lock().unwrap_or_else(|e| e.into_inner()) else {
-            return Reply::unknown_transaction(tr, "API-37 IThermalService Stub transactions not installed");
+        let Some(codes) = *THERMAL_TRANSACTION_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Reply::unknown_transaction(
+                tr,
+                "API-37 IThermalService Stub transactions not installed",
+            );
         };
         let Some(operation) = codes.iter().position(|&code| code == tr.code) else {
             return Reply::unknown_transaction(tr, "unimplemented IThermalService method");
@@ -4502,14 +5267,21 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             _ => unreachable!(),
         }
         if trace_enabled() {
-            diag(&format!("[binder]   -> thermal code {} operation={operation}\n", tr.code));
+            diag(&format!(
+                "[binder]   -> thermal code {} operation={operation}\n",
+                tr.code
+            ));
         }
     }
     if tr.target_handle == handle_for("package") {
         let entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         if entries.0 != 0 && tr.code == entries.0 && tr.data_size > 0 && tr.data_ptr != 0 {
             let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
-            if let Some((_, bytes)) = entries.1.iter().find(|(name, _)| parcel_contains_string16(data, name)) {
+            if let Some((_, bytes)) = entries
+                .1
+                .iter()
+                .find(|(name, _)| parcel_contains_string16(data, name))
+            {
                 parcel.extend_from_slice(&1u32.to_ne_bytes());
                 parcel.extend_from_slice(bytes);
             }
@@ -4517,7 +5289,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     }
     let mut provider_answered = false;
     {
-        let empty_lists = EMPTY_LIST_SERVICES.lock().unwrap_or_else(|e| e.into_inner());
+        let empty_lists = EMPTY_LIST_SERVICES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(codes) = empty_lists.get(&tr.target_handle) {
             if !codes.contains(&tr.code) {
                 return Reply::unknown_transaction(tr, "unimplemented empty-list service method");
@@ -4530,7 +5304,8 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             if trace_enabled() {
                 diag(&format!(
                     "[binder]   -> empty ParceledListSlice for {} code {}\n",
-                    name_for_handle(tr.target_handle).unwrap_or_default(), tr.code
+                    name_for_handle(tr.target_handle).unwrap_or_default(),
+                    tr.code
                 ));
             }
         }
@@ -4560,7 +5335,8 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             if trace_enabled() {
                 diag(&format!(
                     "[binder]   -> ParcelFileDescriptor fd={fd} for {} code {}\n",
-                    name_for_handle(tr.target_handle).unwrap_or_default(), tr.code
+                    name_for_handle(tr.target_handle).unwrap_or_default(),
+                    tr.code
                 ));
             }
         }
@@ -4617,7 +5393,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         if trace_enabled() {
             diag(&format!(
                 "[binder]   -> installed reply for {} code {} ({} bytes)\n",
-                name_for_handle(tr.target_handle).unwrap_or_default(), tr.code, body.len()
+                name_for_handle(tr.target_handle).unwrap_or_default(),
+                tr.code,
+                body.len()
             ));
         }
     }
@@ -4626,17 +5404,31 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         if tr.code == volumes.0 && tr.target_handle == handle_for("mount") {
             parcel.extend_from_slice(&volumes.1);
             if trace_enabled() {
-                diag(&format!("[binder]   -> StorageVolume[] ({} bytes)\n", volumes.1.len()));
+                diag(&format!(
+                    "[binder]   -> StorageVolume[] ({} bytes)\n",
+                    volumes.1.len()
+                ));
             }
         }
     }
-    let resolve_code = *RESOLVE_CONTENT_PROVIDER_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    let resolve_code = *RESOLVE_CONTENT_PROVIDER_CODE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // The `auth:` entries above answer first; this authority map (installed
     // with the code read from the API-37 Stub) covers the remaining case.
-    if !provider_answered && tr.target_handle == handle_for("package") && tr.code == resolve_code && tr.data_size > 0 && tr.data_ptr != 0 {
+    if !provider_answered
+        && tr.target_handle == handle_for("package")
+        && tr.code == resolve_code
+        && tr.data_size > 0
+        && tr.data_ptr != 0
+    {
         let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
         let entry = provider_for_authority(data).and_then(|name| {
-            PROVIDER_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).get(&name).cloned()
+            PROVIDER_ENTRIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&name)
+                .cloned()
         });
         // No entry: an empty reply reads as null, i.e. "no such provider",
         // which is the truthful answer for an authority this app does not own.
@@ -4644,7 +5436,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             parcel.extend_from_slice(&1u32.to_ne_bytes());
             parcel.extend_from_slice(&bytes);
             if trace_enabled() {
-                diag(&format!("[binder]   -> resolveContentProvider ProviderInfo ({} bytes)\n", bytes.len()));
+                diag(&format!(
+                    "[binder]   -> resolveContentProvider ProviderInfo ({} bytes)\n",
+                    bytes.len()
+                ));
             }
         }
     }
@@ -4654,20 +5449,36 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             parcel.extend_from_slice(&1u32.to_ne_bytes());
             parcel.extend_from_slice(&cached);
             if trace_enabled() {
-                diag(&format!("[binder]   -> ActivityInfo ({} bytes)\n", cached.len()));
+                diag(&format!(
+                    "[binder]   -> ActivityInfo ({} bytes)\n",
+                    cached.len()
+                ));
             }
         }
     }
     if tr.target_handle == handle_for("package") && tr.code == IPM_GET_APPLICATION_INFO {
         let webview = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
         let cached_app = APPLICATION_INFO.lock().unwrap_or_else(|e| e.into_inner());
-        let data = if tr.data_ptr != 0 { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) } else { &[] };
-        let cached = if !webview.application.is_empty() && parcel_contains_string16(data, "com.android.webview") { &webview.application } else { &*cached_app };
+        let data = if tr.data_ptr != 0 {
+            std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+        } else {
+            &[]
+        };
+        let cached = if !webview.application.is_empty()
+            && parcel_contains_string16(data, "com.android.webview")
+        {
+            &webview.application
+        } else {
+            &*cached_app
+        };
         if !cached.is_empty() {
             parcel.extend_from_slice(&1u32.to_ne_bytes());
             parcel.extend_from_slice(&cached);
             if trace_enabled() {
-                diag(&format!("[binder]   -> ApplicationInfo ({} bytes)\n", cached.len()));
+                diag(&format!(
+                    "[binder]   -> ApplicationInfo ({} bytes)\n",
+                    cached.len()
+                ));
             }
         }
     }
@@ -4675,8 +5486,15 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         let view = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
         if !view.response.is_empty() {
             if tr.target_handle == handle_for("package") && tr.code == view.codes[0] {
-                let data = if tr.data_ptr != 0 { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) } else { &[] };
-                parcel.extend_from_slice(&(parcel_contains_string16(data, "android.software.webview") as u32).to_ne_bytes());
+                let data = if tr.data_ptr != 0 {
+                    std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+                } else {
+                    &[]
+                };
+                parcel.extend_from_slice(
+                    &(parcel_contains_string16(data, "android.software.webview") as u32)
+                        .to_ne_bytes(),
+                );
             }
             if tr.target_handle == handle_for("webviewupdate") {
                 if tr.code == view.codes[1] {
@@ -4697,7 +5515,11 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     while parcel.len() % 8 != 0 {
         parcel.push(0);
     }
-    Reply { parcel, objects, flags: 0 }
+    Reply {
+        parcel,
+        objects,
+        flags: 0,
+    }
 }
 
 /// Find a `flat_binder_object` describing a binder that lives in this process.
@@ -4902,7 +5724,9 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     while off + 4 <= wr.write_size {
         let cmd = std::ptr::read_unaligned((wr.write_buffer + off) as *const u32);
         off += 4;
-        let Some(size) = command_payload(cmd) else { break };
+        let Some(size) = command_payload(cmd) else {
+            break;
+        };
         if off + size > wr.write_size {
             break;
         }
@@ -4942,7 +5766,13 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
                     diag(&hex);
                     let text: String = bytes
                         .iter()
-                        .map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' })
+                        .map(|b| {
+                            if b.is_ascii_graphic() || *b == b' ' {
+                                *b as char
+                            } else {
+                                '.'
+                            }
+                        })
                         .collect();
                     diag(&format!("[binder]   app reply text: {text}\n"));
                 }
@@ -4973,7 +5803,9 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
         if weak != 0 && wr.read_size > 0 {
             // One code per read call; stop when the list is exhausted.
             if let Some(code) = next_probe_code() {
-                if let Some(bytes) = unsafe { incoming_transaction(weak, cookie, code, 0, &probe_parcel()) } {
+                if let Some(bytes) =
+                    unsafe { incoming_transaction(weak, cookie, code, 0, &probe_parcel()) }
+                {
                     if bytes.len() as u64 <= wr.read_size {
                         diag(&format!(
                             "[binder] delivering code={code:#x} to app node weak={weak:#x} cookie={cookie:#x} (read_size={}, cmd_len={}, before {} reply/replies)\n",
@@ -5013,9 +5845,9 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
             else {
                 break;
             };
-            let Some(bytes) =
-                (unsafe { incoming_transaction(tx.weak, tx.cookie, tx.code, tx.flags, &tx.parcel) })
-            else {
+            let Some(bytes) = (unsafe {
+                incoming_transaction(tx.weak, tx.cookie, tx.code, tx.flags, &tx.parcel)
+            }) else {
                 if trace_enabled() {
                     diag("[binder]   queued callback could not be placed\n");
                 }
@@ -5067,7 +5899,10 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
             for b in &reply.parcel {
                 hex.push_str(&format!(" {b:02x}"));
             }
-            hex.push_str(&format!(" objects={:?} buf={:#x} offs={:#x}\n", reply.objects, tr.data_ptr, tr.offsets_ptr));
+            hex.push_str(&format!(
+                " objects={:?} buf={:#x} offs={:#x}\n",
+                reply.objects, tr.data_ptr, tr.offsets_ptr
+            ));
             diag(&hex);
         }
     }
@@ -5097,7 +5932,10 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
         // A looper thread waiting for incoming transactions. Nothing can arrive
         // yet, so sleep briefly instead of returning immediately: a busy loop
         // here would spin a core.
-        let ts = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
         libc::nanosleep(&ts, std::ptr::null_mut());
     }
     0
@@ -5247,7 +6085,10 @@ unsafe fn open_dma_heap() -> Option<c_int> {
     if fd < 0 {
         return None;
     }
-    DMA_HEAP_FDS.lock().unwrap_or_else(|e| e.into_inner()).push(fd);
+    DMA_HEAP_FDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(fd);
     if trace_enabled() {
         diag(&format!("[binder]   dma_heap fd {fd}\n"));
     }
@@ -5311,11 +6152,7 @@ pub unsafe extern "C" fn __pengudroid_binder_ioctl(
 /// # Safety
 /// Called from C with the result of the `mmap` syscall.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_mapping(
-    fd: c_int,
-    addr: *mut c_void,
-    len: usize,
-) {
+pub unsafe extern "C" fn __pengudroid_binder_mapping(fd: c_int, addr: *mut c_void, len: usize) {
     if !addr.is_null() {
         record_mapping(fd, addr as usize, len);
     }
@@ -5385,13 +6222,21 @@ pub unsafe extern "C" fn __pengudroid_binder_set_provider_entry(
 /// Both pointers must be readable for their stated lengths.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_service_entry(
-    code: u32, name: *const u8, name_len: usize, bytes: *const u8, len: usize,
+    code: u32,
+    name: *const u8,
+    name_len: usize,
+    bytes: *const u8,
+    len: usize,
 ) {
-    if code == 0 || name.is_null() || bytes.is_null() || name_len == 0 || len == 0 { return; }
+    if code == 0 || name.is_null() || bytes.is_null() || name_len == 0 || len == 0 {
+        return;
+    }
     let key = String::from_utf8_lossy(std::slice::from_raw_parts(name, name_len)).into_owned();
     let value = std::slice::from_raw_parts(bytes, len).to_vec();
     let mut entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    if entries.0 != code { entries.1.clear(); }
+    if entries.0 != code {
+        entries.1.clear();
+    }
     entries.0 = code;
     entries.1.insert(key, value);
 }
@@ -5401,15 +6246,31 @@ pub unsafe extern "C" fn __pengudroid_binder_set_service_entry(
 /// `codes` addresses four words; other pointers address their stated byte lengths.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_webview(
-    codes: *const u32, package: *const u8, package_len: usize,
-    application: *const u8, application_len: usize, response: *const u8, response_len: usize,
+    codes: *const u32,
+    package: *const u8,
+    package_len: usize,
+    application: *const u8,
+    application_len: usize,
+    response: *const u8,
+    response_len: usize,
 ) {
-    if codes.is_null() || package.is_null() || application.is_null() || response.is_null()
-        || package_len == 0 || application_len == 0 || response_len == 0 { return; }
+    if codes.is_null()
+        || package.is_null()
+        || application.is_null()
+        || response.is_null()
+        || package_len == 0
+        || application_len == 0
+        || response_len == 0
+    {
+        return;
+    }
     let codes: [u32; 4] = std::slice::from_raw_parts(codes, 4).try_into().unwrap();
-    if codes.iter().any(|code| *code == 0) { return; }
+    if codes.iter().any(|code| *code == 0) {
+        return;
+    }
     *WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner()) = WebViewReplies {
-        codes, package: std::slice::from_raw_parts(package, package_len).to_vec(),
+        codes,
+        package: std::slice::from_raw_parts(package, package_len).to_vec(),
         application: std::slice::from_raw_parts(application, application_len).to_vec(),
         response: std::slice::from_raw_parts(response, response_len).to_vec(),
     };
@@ -5428,7 +6289,9 @@ pub unsafe extern "C" fn __pengudroid_binder_set_window_relayout_result(
         return;
     }
     let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
-    *WINDOW_RELAYOUT_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+    *WINDOW_RELAYOUT_RESULT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = bytes;
 }
 
 /// `void __pengudroid_binder_set_activity_info(const uint8_t *bytes, size_t len)`
@@ -5578,8 +6441,12 @@ static ACTIVITY_REQUESTS: Mutex<Vec<ActivityRequest>> = Mutex::new(Vec::new());
 /// (unknown package, oversized buffer, or a full queue); the caller must not
 /// report success in that case.
 fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: usize) -> bool {
-    if data.len() > ACTIVITY_REQUEST_CAP || package.len() > 1024 || class.len() > 1024
-        || intent_offset == 0 || intent_offset >= data.len() {
+    if data.len() > ACTIVITY_REQUEST_CAP
+        || package.len() > 1024
+        || class.len() > 1024
+        || intent_offset == 0
+        || intent_offset >= data.len()
+    {
         unsafe {
             diag(&format!(
                 "[binder] startActivity rejected: {package}/{class} needs {} bytes (cap {ACTIVITY_REQUEST_CAP})\n",
@@ -5588,7 +6455,10 @@ fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: u
         }
         return false;
     }
-    let hosted = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let hosted = HOSTED_PACKAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if hosted.as_deref() != Some(package) {
         unsafe {
             diag(&format!(
@@ -5598,10 +6468,18 @@ fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: u
         }
         return false;
     }
-    if !HOSTED_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()).contains(class) { return false; }
+    if !HOSTED_ACTIVITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(class)
+    {
+        return false;
+    }
     let mut queue = ACTIVITY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     if queue.len() >= ACTIVITY_REQUEST_QUEUE_CAP {
-        unsafe { diag("[binder] startActivity rejected: activity request queue is full\n"); }
+        unsafe {
+            diag("[binder] startActivity rejected: activity request queue is full\n");
+        }
         return false;
     }
     queue.push(ActivityRequest {
@@ -5614,14 +6492,20 @@ fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: u
         intent_offset,
     });
     ACTIVITY_WAKEUP.store(true, Ordering::Release);
-    unsafe { diag(&format!("[binder] activity request: start {package}/{class}\n")); }
+    unsafe {
+        diag(&format!(
+            "[binder] activity request: start {package}/{class}\n"
+        ));
+    }
     true
 }
 
 fn note_activity_finish(token: u64, result: i32) -> bool {
     let mut queue = ACTIVITY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     if queue.len() >= ACTIVITY_REQUEST_QUEUE_CAP {
-        unsafe { diag("[binder] finishActivity rejected: activity request queue is full\n"); }
+        unsafe {
+            diag("[binder] finishActivity rejected: activity request queue is full\n");
+        }
         return false;
     }
     queue.push(ActivityRequest {
@@ -5634,7 +6518,11 @@ fn note_activity_finish(token: u64, result: i32) -> bool {
         intent_offset: 0,
     });
     ACTIVITY_WAKEUP.store(true, Ordering::Release);
-    unsafe { diag(&format!("[binder] activity request: finish token={token}\n")); }
+    unsafe {
+        diag(&format!(
+            "[binder] activity request: finish token={token}\n"
+        ));
+    }
     true
 }
 
@@ -5662,9 +6550,13 @@ pub unsafe extern "C" fn __pengudroid_binder_take_activity_request(
     }
     let request = {
         let mut queue = ACTIVITY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(first) = queue.first() else { return -1; };
+        let Some(first) = queue.first() else {
+            return -1;
+        };
         let total = 32 + first.package.len() + first.class.len() + first.parcel.len();
-        if total > cap { return -1; }
+        if total > cap {
+            return -1;
+        }
         queue.remove(0)
     };
     let pkg = request.package.as_bytes();
@@ -5753,9 +6645,12 @@ pub unsafe extern "C" fn __pengudroid_binder_set_setting(
 /// `ptr` must reference `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_input_device(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 { return; }
-    *VIRTUAL_INPUT_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) =
-        std::slice::from_raw_parts(ptr, len).to_vec();
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    *VIRTUAL_INPUT_DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = std::slice::from_raw_parts(ptr, len).to_vec();
 }
 
 /// Install the virtual Xbox 360 gamepad's framework-written InputDevice parcel.
@@ -5763,9 +6658,12 @@ pub unsafe extern "C" fn __pengudroid_binder_set_input_device(ptr: *const u8, le
 /// `ptr` must reference `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_gamepad_device(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 { return; }
-    *VIRTUAL_GAMEPAD_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) =
-        std::slice::from_raw_parts(ptr, len).to_vec();
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    *VIRTUAL_GAMEPAD_DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = std::slice::from_raw_parts(ptr, len).to_vec();
 }
 
 /// `void __pengudroid_binder_set_display_info(const uint8_t *bytes, size_t len)`
@@ -5826,8 +6724,12 @@ mod tests {
     }
 
     fn reset_table<T>(table: &Mutex<T>, value: T) -> RestoreTable<'_, T> {
-        let previous = std::mem::replace(&mut *table.lock().unwrap_or_else(|e| e.into_inner()), value);
-        RestoreTable { table, previous: Some(previous) }
+        let previous =
+            std::mem::replace(&mut *table.lock().unwrap_or_else(|e| e.into_inner()), value);
+        RestoreTable {
+            table,
+            previous: Some(previous),
+        }
     }
 
     impl<T> Drop for RestoreTable<'_, T> {
@@ -5897,7 +6799,11 @@ mod tests {
         ] {
             assert!(is_binder_device(p), "{p:?}");
         }
-        for p in [b"/dev/ashmem".as_slice(), b"/system/binder", b"/dev/binderx"] {
+        for p in [
+            b"/dev/ashmem".as_slice(),
+            b"/system/binder",
+            b"/dev/binderx",
+        ] {
             assert!(!is_binder_device(p), "{p:?}");
         }
     }
@@ -5950,14 +6856,19 @@ mod tests {
             .unwrap_or_else(|| root.join(".toolchain/references/kernel-android17-6.18-2026-06_r1"));
         let header = kernel.join("include/uapi/linux/android/binder.h");
         if !header.exists() {
-            eprintln!("reference kernel absent; set PENGUDROID_TEST_KERNEL_SOURCE for UAPI verification");
+            eprintln!(
+                "reference kernel absent; set PENGUDROID_TEST_KERNEL_SOURCE for UAPI verification"
+            );
             return;
         }
         let temp = std::env::temp_dir().join(format!("pd-binder-uapi-{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();
         let source = temp.join("probe.c");
         let executable = temp.join("probe");
-        let mut c = format!("#include <stdio.h>\n#include \"{}\"\nint main(void) {{\n", header.display());
+        let mut c = format!(
+            "#include <stdio.h>\n#include \"{}\"\nint main(void) {{\n",
+            header.display()
+        );
         c.push_str("printf(\"%u\\n\", (unsigned)BC_TRANSACTION);\n");
         c.push_str("printf(\"%u\\n\", (unsigned)BC_REPLY);\n");
         c.push_str("printf(\"%u\\n\", (unsigned)BC_ACQUIRE_RESULT);\n");
@@ -5983,11 +6894,20 @@ mod tests {
         c.push_str("printf(\"%u\\n\", (unsigned)TF_STATUS_CODE);\n");
         c.push_str("printf(\"%zu\\n%zu\\n\", sizeof(struct binder_transaction_data), sizeof(struct binder_write_read));\nreturn 0;}\n");
         std::fs::write(&source, c).unwrap();
-        assert!(Command::new("cc").arg(&source).arg("-o").arg(&executable).status().unwrap().success());
+        assert!(Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .unwrap()
+            .success());
         let output = Command::new(&executable).output().unwrap();
         assert!(output.status.success());
-        let actual: Vec<u64> = String::from_utf8(output.stdout).unwrap()
-            .lines().map(|s| s.parse().unwrap()).collect();
+        let actual: Vec<u64> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| s.parse().unwrap())
+            .collect();
         let expected: Vec<u64> = vec![
             BC_TRANSACTION as u64,
             BC_REPLY as u64,
@@ -6021,9 +6941,8 @@ mod tests {
 
     #[test]
     fn android17_display_info_has_sized_nested_parcelables() {
-        let word = |bytes: &[u8], at: usize| {
-            u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
-        };
+        let word =
+            |bytes: &[u8], at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
         let mut parcel = Vec::new();
         push_static_display_info(&mut parcel);
         assert_eq!(parcel.len(), 36);
@@ -6032,9 +6951,23 @@ mod tests {
         parcel.clear();
         push_dynamic_display_info(&mut parcel);
         assert_eq!(parcel.len(), 112);
-        for (offset, expected) in [(0, 1), (4, 108), (8, 1), (12, 1),
-            (16, 76), (20, 1), (24, 1), (28, 12), (32, 720), (36, 1280),
-            (92, 1), (96, 60.0f32.to_bits()), (100, 1), (104, 0), (108, 0)] {
+        for (offset, expected) in [
+            (0, 1),
+            (4, 108),
+            (8, 1),
+            (12, 1),
+            (16, 76),
+            (20, 1),
+            (24, 1),
+            (28, 12),
+            (32, 720),
+            (36, 1280),
+            (92, 1),
+            (96, 60.0f32.to_bits()),
+            (100, 1),
+            (104, 0),
+            (108, 0),
+        ] {
             assert_eq!(word(&parcel, offset), expected, "field at {offset}");
         }
     }
@@ -6056,14 +6989,36 @@ mod tests {
                 }
                 assert!(send_vsync().is_err());
                 for (name, code, descriptor) in [
-                    ("SurfaceFlinger", ISC_CREATE_CONNECTION, "android.gui.ISurfaceComposer"),
-                    ("SurfaceFlingerAIDL", ISC_GET_PHYSICAL_DISPLAY_IDS, "android.gui.ISurfaceComposer"),
-                    ("surface_composer_client", ISCC_CREATE_SURFACE, "android.gui.ISurfaceComposerClient"),
-                    ("display_event_connection", IDEC_STEAL_RECEIVE_CHANNEL, "android.gui.IDisplayEventConnection"),
-                    ("display_event_connection", IDEC_REQUEST_NEXT_VSYNC, "android.gui.IDisplayEventConnection"),
+                    (
+                        "SurfaceFlinger",
+                        ISC_CREATE_CONNECTION,
+                        "android.gui.ISurfaceComposer",
+                    ),
+                    (
+                        "SurfaceFlingerAIDL",
+                        ISC_GET_PHYSICAL_DISPLAY_IDS,
+                        "android.gui.ISurfaceComposer",
+                    ),
+                    (
+                        "surface_composer_client",
+                        ISCC_CREATE_SURFACE,
+                        "android.gui.ISurfaceComposerClient",
+                    ),
+                    (
+                        "display_event_connection",
+                        IDEC_STEAL_RECEIVE_CHANNEL,
+                        "android.gui.IDisplayEventConnection",
+                    ),
+                    (
+                        "display_event_connection",
+                        IDEC_REQUEST_NEXT_VSYNC,
+                        "android.gui.IDisplayEventConnection",
+                    ),
                 ] {
                     let data = service_request(descriptor, "");
-                    assert_unknown_transaction(unsafe { make_reply(&transaction(handle_for(name), code, &data), 1) });
+                    assert_unknown_transaction(unsafe {
+                        make_reply(&transaction(handle_for(name), code, &data), 1)
+                    });
                 }
                 assert!(VSYNC_SEND_FDS.lock().unwrap().is_empty());
             }
@@ -6078,13 +7033,22 @@ mod tests {
         // SDK selector or a default for a missing property.
         require_api37().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "binder::tests::display_contract_requires_the_shared_api37_property", "--nocapture"])
+            .args([
+                "--exact",
+                "binder::tests::display_contract_requires_the_shared_api37_property",
+                "--nocapture",
+            ])
             .env(CHILD, "1")
             .env_remove("PENGUDROID_ROOT")
             .env_remove("BIONIC_APPCOMPAT_OVERRIDE")
-            .output().unwrap();
-        assert!(output.status.success(), "{}\n{}",
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -6114,8 +7078,11 @@ mod tests {
         let data = service_request("android.gui.ISurfaceComposer", "");
         for alias in ["SurfaceFlinger", "SurfaceFlingerAIDL"] {
             let target = handle_for(alias);
-            for (code, result) in [(2, "display_event_connection"),
-                (3, "surface_composer_client"), (7, "display_token")] {
+            for (code, result) in [
+                (2, "display_event_connection"),
+                (3, "surface_composer_client"),
+                (7, "display_token"),
+            ] {
                 assert!(reply_has_status(target, code));
                 let reply = unsafe { make_reply(&transaction(target, code, &data), 1) };
                 if code == 2 {
@@ -6156,17 +7123,23 @@ mod tests {
         for alias in ["SurfaceFlinger", "SurfaceFlingerAIDL"] {
             let target = handle_for(alias);
             for code in [0, 2, 3, 4, 5, 6, 7, 9, 12, 13, 27, 34, 54, 55, 69] {
-                assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &cpp), 1) });
+                assert_unknown_transaction(unsafe {
+                    make_reply(&transaction(target, code, &cpp), 1)
+                });
             }
             for code in [0, 4, 5, 8, 9, 27, 54, 55, 9999] {
-                assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &aidl), 1) });
+                assert_unknown_transaction(unsafe {
+                    make_reply(&transaction(target, code, &aidl), 1)
+                });
             }
             for data in [&[][..], headerless.as_slice()] {
                 assert_unknown_transaction(unsafe { make_reply(&transaction(target, 6, data), 1) });
             }
         }
         for name in ["surface_composer_client", "display_event_connection"] {
-            assert_unknown_transaction(unsafe { make_reply(&transaction(handle_for(name), 9999, &[]), 1) });
+            assert_unknown_transaction(unsafe {
+                make_reply(&transaction(handle_for(name), 9999, &[]), 1)
+            });
         }
     }
 
@@ -6183,7 +7156,12 @@ mod tests {
         let data = service_request("android.gui.IDisplayEventConnection", "");
         VSYNC_SEND_FDS.lock().unwrap().clear();
         let before = monotonic_ns();
-        let reply = unsafe { make_reply(&transaction(target, IDEC_GET_LATEST_VSYNC_EVENT_DATA, &data), 1) };
+        let reply = unsafe {
+            make_reply(
+                &transaction(target, IDEC_GET_LATEST_VSYNC_EVENT_DATA, &data),
+                1,
+            )
+        };
         let after = monotonic_ns();
         assert_eq!(reply.flags, 0);
         assert!(reply.objects.is_empty());
@@ -6197,7 +7175,10 @@ mod tests {
         let deadline = i64::from_ne_bytes(reply.parcel[32..40].try_into().unwrap());
         let expected = i64::from_ne_bytes(reply.parcel[40..48].try_into().unwrap());
         assert_eq!(vsync_id, 1);
-        assert!(deadline >= before + VSYNC_FRAME_INTERVAL_NS && deadline <= after + VSYNC_FRAME_INTERVAL_NS);
+        assert!(
+            deadline >= before + VSYNC_FRAME_INTERVAL_NS
+                && deadline <= after + VSYNC_FRAME_INTERVAL_NS
+        );
         assert_eq!(deadline, expected);
         assert!(VSYNC_SEND_FDS.lock().unwrap().is_empty());
         // Codes outside the measured set still refuse instead of inventing a reply.
@@ -6227,13 +7208,21 @@ mod tests {
     #[test]
     fn surface_composer_client_keeps_the_api37_create_surface_parcelable() {
         let data = service_request("android.gui.ISurfaceComposerClient", "");
-        let reply = unsafe { make_reply(&transaction(handle_for("surface_composer_client"), 1, &data), 1) };
+        let reply = unsafe {
+            make_reply(
+                &transaction(handle_for("surface_composer_client"), 1, &data),
+                1,
+            )
+        };
         assert_eq!(reply.flags, 0);
         assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
         assert_eq!(&reply.parcel[4..8], &1i32.to_ne_bytes());
         assert_eq!(reply.objects, [12]); // Status, presence, self-size, then binder
         assert_eq!(&reply.parcel[12..16], &BINDER_TYPE_HANDLE.to_ne_bytes());
-        assert_eq!(&reply.parcel[20..24], &handle_for("surface_handle").to_ne_bytes());
+        assert_eq!(
+            &reply.parcel[20..24],
+            &handle_for("surface_handle").to_ne_bytes()
+        );
     }
 
     /// Build the parcel shape `writeInterfaceToken` + `writeString(name)`
@@ -6376,7 +7365,11 @@ mod tests {
     fn string8_length_divisible_by_four_keeps_the_backward_walk_aligned() {
         // Eight-byte action: `writeString8` advances by the padded length of
         // `len + 1`, which the old `align(len)` rule got wrong by four bytes.
-        let intent = api37_intent(Some("abcdefgh"), "org.schabi.newpipe", "org.schabi.newpipe.MainActivity");
+        let intent = api37_intent(
+            Some("abcdefgh"),
+            "org.schabi.newpipe",
+            "org.schabi.newpipe.MainActivity",
+        );
         let component = intent_component_at(&intent, 0).expect("component");
         assert_eq!(component.0, "org.schabi.newpipe");
         assert_eq!(component.2, 40);
@@ -6390,13 +7383,16 @@ mod tests {
         let _codes = reset_table(&ACTIVITY_LIFECYCLE_CODES, [1, 2, 3, 4]);
         let _results = reset_table(&ACTIVITY_START_RESULTS, Some([0, -101, -102, -103]));
         let _package = reset_table(&HOSTED_PACKAGE, Some("org.schabi.newpipe".to_string()));
-        let _activities = reset_table(&HOSTED_ACTIVITIES, ["org.schabi.newpipe.PlayerActivity".to_string()].into_iter().collect());
+        let _activities = reset_table(
+            &HOSTED_ACTIVITIES,
+            ["org.schabi.newpipe.PlayerActivity".to_string()]
+                .into_iter()
+                .collect(),
+        );
         let target = handle_for("activity_task");
 
-        let accepted = api37_start_activity(
-            "org.schabi.newpipe",
-            "org.schabi.newpipe.PlayerActivity",
-        );
+        let accepted =
+            api37_start_activity("org.schabi.newpipe", "org.schabi.newpipe.PlayerActivity");
         let reply = unsafe { make_reply(&transaction(target, 1, &accepted), 1) };
         assert_eq!(reply.flags, 0);
         assert_eq!(&reply.parcel[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
@@ -6414,7 +7410,12 @@ mod tests {
         assert_eq!(&reply.parcel[4..8], &(-101i32).to_ne_bytes());
 
         for _ in 1..ACTIVITY_REQUEST_QUEUE_CAP {
-            assert!(note_activity_start("org.schabi.newpipe", "org.schabi.newpipe.PlayerActivity", &accepted, 4));
+            assert!(note_activity_start(
+                "org.schabi.newpipe",
+                "org.schabi.newpipe.PlayerActivity",
+                &accepted,
+                4
+            ));
         }
         let reply = unsafe { make_reply(&transaction(target, 1, &accepted), 1) };
         assert_eq!(&reply.parcel[4..8], &(-103i32).to_ne_bytes());
@@ -6422,14 +7423,27 @@ mod tests {
         assert!(!__pengudroid_binder_take_activity_wakeup());
         let mut out = [0u8; 1];
         let mut len = 0;
-        assert_eq!(unsafe { __pengudroid_binder_take_activity_request(out.as_mut_ptr(), out.len(), &mut len) }, -1);
-        assert_eq!(ACTIVITY_REQUESTS.lock().unwrap().len(), ACTIVITY_REQUEST_QUEUE_CAP);
+        assert_eq!(
+            unsafe {
+                __pengudroid_binder_take_activity_request(out.as_mut_ptr(), out.len(), &mut len)
+            },
+            -1
+        );
+        assert_eq!(
+            ACTIVITY_REQUESTS.lock().unwrap().len(),
+            ACTIVITY_REQUEST_QUEUE_CAP
+        );
     }
 
     #[test]
     fn activity_finish_resolves_the_requested_token_not_the_top_activity() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _tokens = reset_table(&ACTIVITY_TOKENS, [((0x1234, 0x5678), 1), ((0x2345, 0x6789), 2)].into_iter().collect());
+        let _tokens = reset_table(
+            &ACTIVITY_TOKENS,
+            [((0x1234, 0x5678), 1), ((0x2345, 0x6789), 2)]
+                .into_iter()
+                .collect(),
+        );
         let _queue = reset_table(&ACTIVITY_REQUESTS, Vec::new());
         let descriptor = "android.app.IActivityClientController";
         let data = |weak: u64, cookie: u64| {
@@ -6445,11 +7459,23 @@ mod tests {
             out.extend_from_slice(&0i32.to_ne_bytes()); // no task-wide finish
             out
         };
-        assert_eq!(activity_finish_token(&data(0x1234, 0x5678), descriptor), Some((1, 0)));
-        assert_eq!(activity_finish_token(&data(0x2345, 0x6789), descriptor), Some((2, 0)));
-        assert_eq!(activity_finish_token(&data(0x1234, 0x6789), descriptor), None);
+        assert_eq!(
+            activity_finish_token(&data(0x1234, 0x5678), descriptor),
+            Some((1, 0))
+        );
+        assert_eq!(
+            activity_finish_token(&data(0x2345, 0x6789), descriptor),
+            Some((2, 0))
+        );
+        assert_eq!(
+            activity_finish_token(&data(0x1234, 0x6789), descriptor),
+            None
+        );
         __pengudroid_binder_forget_activity_token(1);
-        assert_eq!(activity_finish_token(&data(0x1234, 0x5678), descriptor), None);
+        assert_eq!(
+            activity_finish_token(&data(0x1234, 0x5678), descriptor),
+            None
+        );
         assert_eq!(ACTIVITY_TOKENS.lock().unwrap().len(), 1);
     }
 
@@ -6467,20 +7493,28 @@ mod tests {
 
         // Synthetic, deliberately remapped codes, not API-37 wire-number claims.
         let codes = [101, 203, 307, 409];
-        assert!(__pengudroid_binder_set_service_manager_codes(codes[0], codes[1], codes[2], codes[3]));
+        assert!(__pengudroid_binder_set_service_manager_codes(
+            codes[0], codes[1], codes[2], codes[3]
+        ));
         for i in 0..4 {
             for invalid in [0, 0x00ff_fffe, 0x00ff_ffff, 0x0100_0000] {
                 let mut bad = codes;
                 bad[i] = invalid;
-                assert!(!__pengudroid_binder_set_service_manager_codes(bad[0], bad[1], bad[2], bad[3]));
+                assert!(!__pengudroid_binder_set_service_manager_codes(
+                    bad[0], bad[1], bad[2], bad[3]
+                ));
             }
             for j in 0..i {
                 let mut bad = codes;
                 bad[i] = bad[j];
-                assert!(!__pengudroid_binder_set_service_manager_codes(bad[0], bad[1], bad[2], bad[3]));
+                assert!(!__pengudroid_binder_set_service_manager_codes(
+                    bad[0], bad[1], bad[2], bad[3]
+                ));
             }
         }
-        assert!(!__pengudroid_binder_set_service_manager_codes(101, 203, 0, 0));
+        assert!(!__pengudroid_binder_set_service_manager_codes(
+            101, 203, 0, 0
+        ));
         assert_eq!(*SERVICE_MANAGER_CODES.lock().unwrap(), codes);
         for (i, code) in codes.into_iter().enumerate() {
             let metadata = i >= 2;
@@ -6490,7 +7524,10 @@ mod tests {
             assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
             let object_at = if metadata { 20 } else { 4 };
             assert_eq!(reply.objects, [object_at as u64]);
-            assert_eq!(&reply.parcel[object_at..object_at + 4], &BINDER_TYPE_HANDLE.to_ne_bytes());
+            assert_eq!(
+                &reply.parcel[object_at..object_at + 4],
+                &BINDER_TYPE_HANDLE.to_ne_bytes()
+            );
         }
         for code in [0, 1, 2, 9999] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(0, code, &data), 1) });
@@ -6501,7 +7538,9 @@ mod tests {
     fn absent_autofill_does_not_advertise_a_binder_that_never_calls_back() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = reset_table(&SERVICE_MANAGER_CODES, [0; 4]);
-        assert!(__pengudroid_binder_set_service_manager_codes(101, 203, 307, 409));
+        assert!(__pengudroid_binder_set_service_manager_codes(
+            101, 203, 307, 409
+        ));
         let data = service_request("android.os.IServiceManager", "autofill");
         let reply = unsafe { make_reply(&transaction(0, 101, &data), 1) };
         assert_eq!(reply.flags, 0);
@@ -6528,11 +7567,20 @@ mod tests {
         for (name, descriptor) in [
             ("SurfaceFlinger", "android.gui.ISurfaceComposer"),
             ("SurfaceFlingerAIDL", "android.gui.ISurfaceComposer"),
-            ("surface_composer_client", "android.gui.ISurfaceComposerClient"),
-            ("display_event_connection", "android.gui.IDisplayEventConnection"),
+            (
+                "surface_composer_client",
+                "android.gui.ISurfaceComposerClient",
+            ),
+            (
+                "display_event_connection",
+                "android.gui.IDisplayEventConnection",
+            ),
         ] {
             let reply = unsafe {
-                make_reply(&transaction(handle_for(name), IBINDER_INTERFACE_TRANSACTION, &[]), 1)
+                make_reply(
+                    &transaction(handle_for(name), IBINDER_INTERFACE_TRANSACTION, &[]),
+                    1,
+                )
             };
             assert_eq!(reply.flags, 0, "{name}");
             assert!(reply.objects.is_empty(), "{name}");
@@ -6552,12 +7600,21 @@ mod tests {
         for code in [0, 71, 79, codes[0], codes[1], 9999] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &[]), 1) });
         }
-        assert_required_transaction_table(&USER_TRANSACTION_CODES,
-            __pengudroid_binder_set_user_transactions, codes);
+        assert_required_transaction_table(
+            &USER_TRANSACTION_CODES,
+            __pengudroid_binder_set_user_transactions,
+            codes,
+        );
         for code in codes {
             let reply = unsafe { make_reply(&transaction(target, code, &[]), 1) };
             assert_eq!(reply.flags, 0);
-            assert_eq!(reply.parcel, [0u32, 1].into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>());
+            assert_eq!(
+                reply.parcel,
+                [0u32, 1]
+                    .into_iter()
+                    .flat_map(u32::to_ne_bytes)
+                    .collect::<Vec<_>>()
+            );
             assert!(reply.objects.is_empty());
         }
         // In the pinned API-37 Stub, 71 is clearSeedAccountData, not an unlock
@@ -6577,15 +7634,24 @@ mod tests {
         for code in (0..=11).chain([codes[5], 9999]) {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &[]), 1) });
         }
-        assert_required_transaction_table(&THERMAL_TRANSACTION_CODES,
-            __pengudroid_binder_set_thermal_transactions, codes);
+        assert_required_transaction_table(
+            &THERMAL_TRANSACTION_CODES,
+            __pengudroid_binder_set_thermal_transactions,
+            codes,
+        );
         // register/unregister booleans, empty arrays, THERMAL_STATUS_NONE, and
         // zero headroom (float bits) from the hosted no-thermal-zone model.
         let results = [1u32, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0.0f32.to_bits()];
         for (code, result) in codes.into_iter().zip(results) {
             let reply = unsafe { make_reply(&transaction(target, code, &[]), 1) };
             assert_eq!(reply.flags, 0);
-            assert_eq!(reply.parcel, [0u32, result].into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>());
+            assert_eq!(
+                reply.parcel,
+                [0u32, result]
+                    .into_iter()
+                    .flat_map(u32::to_ne_bytes)
+                    .collect::<Vec<_>>()
+            );
             assert!(reply.objects.is_empty());
         }
         for code in (0..=11).chain([9999]) {
@@ -6604,7 +7670,9 @@ mod tests {
         let target = handle_for("shortcut");
         let jobsched = handle_for("jobscheduler");
         {
-            let mut table = EMPTY_LIST_SERVICES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut table = EMPTY_LIST_SERVICES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             table.remove(&target);
             table.remove(&jobsched);
         }
@@ -6618,16 +7686,31 @@ mod tests {
             assert_eq!(reply.parcel.len(), 8);
             assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
         }
-        assert!(!unsafe { __pengudroid_binder_set_empty_list_transactions(std::ptr::null(), codes.as_ptr(), 2) });
-        assert!(!unsafe { __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), std::ptr::null(), 2) });
-        assert!(!unsafe { __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), codes.as_ptr(), 0) });
-        assert!(!unsafe { __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), [0, 20].as_ptr(), 2) });
-        assert!(!unsafe { __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), [23, 23].as_ptr(), 2) });
-        assert!(unsafe { __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), codes.as_ptr(), 2) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_empty_list_transactions(std::ptr::null(), codes.as_ptr(), 2)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), std::ptr::null(), 2)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), codes.as_ptr(), 0)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), [0, 20].as_ptr(), 2)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), [23, 23].as_ptr(), 2)
+        });
+        assert!(unsafe {
+            __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), codes.as_ptr(), 2)
+        });
         for code in codes {
             let reply = unsafe { make_reply(&transaction(target, code, &[]), 1) };
             assert_eq!(reply.flags, 0);
-            let mut expected: Vec<u8> = [0u32, 1, 0].into_iter().flat_map(u32::to_ne_bytes).collect();
+            let mut expected: Vec<u8> = [0u32, 1, 0]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect();
             expected.resize((expected.len() + 7) & !7, 0);
             assert_eq!(reply.parcel, expected);
             assert!(reply.objects.is_empty());
@@ -6640,13 +7723,20 @@ mod tests {
         assert_eq!(reply.parcel.len(), 8);
         assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
         let name = std::ffi::CString::new("jobscheduler").unwrap();
-        assert!(unsafe { __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), [8, 17].as_ptr(), 2) });
+        assert!(unsafe {
+            __pengudroid_binder_set_empty_list_transactions(name.as_ptr(), [8, 17].as_ptr(), 2)
+        });
         let reply = unsafe { make_reply(&transaction(jobsched, 8, &[]), 1) };
-        let mut expected: Vec<u8> = [0u32, 1, 0].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut expected: Vec<u8> = [0u32, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
         expected.resize((expected.len() + 7) & !7, 0);
         assert_eq!(reply.parcel, expected);
         {
-            let mut table = EMPTY_LIST_SERVICES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut table = EMPTY_LIST_SERVICES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             table.remove(&target);
             table.remove(&jobsched);
         }
@@ -6665,11 +7755,17 @@ mod tests {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = handle_for(BILLING_SERVICE);
         {
-            BILLING_REPLIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            *BILLING_IS_SUPPORTED.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            BILLING_REPLIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            *BILLING_IS_SUPPORTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = 0;
         }
         // The interface descriptor answers the INTERFACE_TRANSACTION.
-        let reply = unsafe { make_reply(&transaction(target, IBINDER_INTERFACE_TRANSACTION, &[]), 1) };
+        let reply =
+            unsafe { make_reply(&transaction(target, IBINDER_INTERFACE_TRANSACTION, &[]), 1) };
         assert_eq!(reply.flags, 0);
         let descriptor = "com.android.vending.billing.IInAppBillingService";
         let mut expected = (descriptor.len() as u32).to_ne_bytes().to_vec();
@@ -6690,7 +7786,9 @@ mod tests {
         assert!(__pengudroid_binder_set_billing_is_supported(1));
         assert!(__pengudroid_binder_set_billing_int(5, 0));
         let bundle: Vec<u8> = vec![0x0a, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04];
-        assert!(unsafe { __pengudroid_binder_set_billing_bundle(2, bundle.as_ptr(), bundle.len()) });
+        assert!(unsafe {
+            __pengudroid_binder_set_billing_bundle(2, bundle.as_ptr(), bundle.len())
+        });
         assert!(!__pengudroid_binder_set_billing_is_supported(0));
         assert!(!__pengudroid_binder_set_billing_int(0, 0));
         assert!(unsafe { !__pengudroid_binder_set_billing_bundle(2, std::ptr::null(), 4) });
@@ -6724,25 +7822,37 @@ mod tests {
         assert_eq!(reply.flags, 0);
         // isBillingSupported("inapp") -> RESPONSE_OK (0) behind the
         // status word and the exception-code word.
-        let mut expected: Vec<u8> = [0u32, 0u32, 0u32].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut expected: Vec<u8> = [0u32, 0u32, 0u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
         expected.resize((expected.len() + 7) & !7, 0);
         assert_eq!(reply.parcel, expected);
         // "subs" is supported too; an unknown type is BILLING_UNAVAILABLE (3).
         let mut sub_data = head.clone();
         write_string16(&mut sub_data, "subs");
         let reply = unsafe { make_reply(&transaction(target, 1, &sub_data), 1) };
-        let mut expected: Vec<u8> = [0u32, 0u32, 0u32].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut expected: Vec<u8> = [0u32, 0u32, 0u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
         expected.resize((expected.len() + 7) & !7, 0);
         assert_eq!(reply.parcel, expected);
         let mut other_data = head;
         write_string16(&mut other_data, "other");
         let reply = unsafe { make_reply(&transaction(target, 1, &other_data), 1) };
-        let mut expected: Vec<u8> = [0u32, 0u32, 3u32].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut expected: Vec<u8> = [0u32, 0u32, 3u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
         expected.resize((expected.len() + 7) & !7, 0);
         assert_eq!(reply.parcel, expected);
         // Int reply: status + exception-code words then the installed int.
         let reply = unsafe { make_reply(&transaction(target, 5, &data), 1) };
-        let mut expected: Vec<u8> = [0u32, 0u32, 0u32].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut expected: Vec<u8> = [0u32, 0u32, 0u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
         expected.resize((expected.len() + 7) & !7, 0);
         assert_eq!(reply.parcel, expected);
         // Bundle reply: status + exception-code words then the marshalled
@@ -6760,8 +7870,13 @@ mod tests {
         assert_eq!(reply.parcel.len(), 8);
         assert_eq!(&reply.parcel[4..8], &0u32.to_ne_bytes());
         {
-            BILLING_REPLIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            *BILLING_IS_SUPPORTED.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            BILLING_REPLIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            *BILLING_IS_SUPPORTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = 0;
         }
     }
 
@@ -6776,10 +7891,14 @@ mod tests {
         *VENDING_QUERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Setter validation: code 0 and null/empty payloads are rejected.
         let body: Vec<u8> = vec![1, 0, 0, 0, 2, 3, 4, 5];
-        assert!(!unsafe { __pengudroid_binder_set_vending_query_reply(0, body.as_ptr(), body.len()) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_vending_query_reply(0, body.as_ptr(), body.len())
+        });
         assert!(unsafe { !__pengudroid_binder_set_vending_query_reply(34, std::ptr::null(), 4) });
         assert!(unsafe { !__pengudroid_binder_set_vending_query_reply(34, body.as_ptr(), 0) });
-        assert!(unsafe { __pengudroid_binder_set_vending_query_reply(34, body.as_ptr(), body.len()) });
+        assert!(unsafe {
+            __pengudroid_binder_set_vending_query_reply(34, body.as_ptr(), body.len())
+        });
         // A request parcel whose Intent carries package com.android.vending.
         let mut data = Vec::new();
         data.extend_from_slice(&3i32.to_ne_bytes()); // interface token length placeholder
@@ -6846,7 +7965,9 @@ mod tests {
         while data8.len() % 4 != 0 {
             data8.push(0);
         }
-        assert!(unsafe { __pengudroid_binder_set_vending_query_reply(34, body.as_ptr(), body.len()) });
+        assert!(unsafe {
+            __pengudroid_binder_set_vending_query_reply(34, body.as_ptr(), body.len())
+        });
         let reply = unsafe { make_reply(&transaction(target, 34, &data8), 1) };
         assert_eq!(reply.parcel.len(), 8 + body.len().div_ceil(8) * 8);
         // A different code on the package handle is untouched too.
@@ -6867,7 +7988,10 @@ mod tests {
     fn package_service_answers_resolve_content_provider_by_authority() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = handle_for("package");
-        PROVIDER_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        PROVIDER_ENTRIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let body: Vec<u8> = vec![9, 8, 7, 6, 5, 4, 3, 2, 1];
         let class_key = "com.combosdk.module.share.sora.ShareProvider";
         let auth_key = "auth:com.miHoYo.GenshinImpact.combosdk.ShareProvider";
@@ -6951,12 +8075,15 @@ mod tests {
         cn.extend_from_slice(&0u32.to_ne_bytes());
         let reply = unsafe { make_reply(&transaction(target, 15, &cn), 1) };
         assert_eq!(reply.parcel, expected); // class-name key still matches code 15
-        // Code 41 with a parcel that names only the class name (no authority
-        // key present) falls through: class keys are excluded for code 41.
+                                            // Code 41 with a parcel that names only the class name (no authority
+                                            // key present) falls through: class keys are excluded for code 41.
         let reply = unsafe { make_reply(&transaction(target, 41, &cn), 1) };
         assert_eq!(reply.parcel.len(), 8);
         assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
-        PROVIDER_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        PROVIDER_ENTRIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// `graphicsstats.requestBufferForProcess` must answer with a present
@@ -6981,15 +8108,28 @@ mod tests {
         assert_eq!(reply.parcel.len(), 8);
         assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
         assert!(reply.objects.is_empty());
-        assert!(!unsafe { __pengudroid_binder_set_fd_transactions(std::ptr::null(), codes.as_ptr(), 1) });
-        assert!(!unsafe { __pengudroid_binder_set_fd_transactions(name.as_ptr(), std::ptr::null(), 1) });
-        assert!(!unsafe { __pengudroid_binder_set_fd_transactions(name.as_ptr(), codes.as_ptr(), 0) });
-        assert!(!unsafe { __pengudroid_binder_set_fd_transactions(name.as_ptr(), [0].as_ptr(), 1) });
-        assert!(unsafe { __pengudroid_binder_set_fd_transactions(name.as_ptr(), codes.as_ptr(), 1) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_fd_transactions(std::ptr::null(), codes.as_ptr(), 1)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_fd_transactions(name.as_ptr(), std::ptr::null(), 1)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_fd_transactions(name.as_ptr(), codes.as_ptr(), 0)
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_fd_transactions(name.as_ptr(), [0].as_ptr(), 1)
+        });
+        assert!(unsafe {
+            __pengudroid_binder_set_fd_transactions(name.as_ptr(), codes.as_ptr(), 1)
+        });
         let reply = unsafe { make_reply(&transaction(target, 1, &[]), 1) };
         assert_eq!(reply.flags, 0);
         assert_eq!(reply.objects.len(), 1);
-        let mut expected: Vec<u8> = [0u32, 1, 0].into_iter().flat_map(u32::to_ne_bytes).collect();
+        let mut expected: Vec<u8> = [0u32, 1, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
         // status + presence + hasComm, then the flat fd object (24 bytes).
         let flat_off = expected.len();
         expected.extend_from_slice(&BINDER_TYPE_FD.to_ne_bytes());
@@ -7028,7 +8168,8 @@ mod tests {
         }
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = reset_table(&INPUT_TRANSACTION_CODES, None);
-        let _device_restore = reset_table(&VIRTUAL_INPUT_DEVICE, 0x1234_5678u32.to_ne_bytes().to_vec());
+        let _device_restore =
+            reset_table(&VIRTUAL_INPUT_DEVICE, 0x1234_5678u32.to_ne_bytes().to_vec());
         let target = handle_for("input");
         let data = request(&[-1]);
         for code in [0, 1, 2, 3, 4, 5, 6, 7, 22, 8, 101, 203, 9999] {
@@ -7044,16 +8185,22 @@ mod tests {
         assert!(unsafe { __pengudroid_binder_set_input_transactions(codes.as_ptr(), codes.len()) });
         for i in 0..9 {
             for invalid in [0, 0x00ff_fffe, 0x00ff_ffff, 0x0100_0000] {
-                if i == 2 && invalid == 0 { continue; }
+                if i == 2 && invalid == 0 {
+                    continue;
+                }
                 let mut bad = codes;
                 bad[i] = invalid;
-                assert!(!unsafe { __pengudroid_binder_set_input_transactions(bad.as_ptr(), bad.len()) });
+                assert!(!unsafe {
+                    __pengudroid_binder_set_input_transactions(bad.as_ptr(), bad.len())
+                });
                 assert_eq!(*INPUT_TRANSACTION_CODES.lock().unwrap(), Some(codes));
             }
             for j in 0..i {
                 let mut bad = codes;
                 bad[i] = bad[j];
-                assert!(!unsafe { __pengudroid_binder_set_input_transactions(bad.as_ptr(), bad.len()) });
+                assert!(!unsafe {
+                    __pengudroid_binder_set_input_transactions(bad.as_ptr(), bad.len())
+                });
                 assert_eq!(*INPUT_TRANSACTION_CODES.lock().unwrap(), Some(codes));
             }
         }
@@ -7068,7 +8215,11 @@ mod tests {
         ] {
             let data = request(&args);
             let reply = unsafe { make_reply(&transaction(target, code, &data), 1) };
-            let mut expected: Vec<u8> = [0i32].into_iter().chain(body).flat_map(i32::to_ne_bytes).collect();
+            let mut expected: Vec<u8> = [0i32]
+                .into_iter()
+                .chain(body)
+                .flat_map(i32::to_ne_bytes)
+                .collect();
             expected.resize((expected.len() + 7) & !7, 0);
             assert_eq!(reply.flags, 0);
             assert_eq!(reply.parcel, expected);
@@ -7084,13 +8235,32 @@ mod tests {
         for code in [0, 1, 2, 3, 4, 5, 6, 7, 22, 8, 9999] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &data), 1) });
         }
-        for args in [vec![], vec![-1, 0, -1], vec![-1, 0, 769], vec![-1, 0, 1, 29]] {
+        for args in [
+            vec![],
+            vec![-1, 0, -1],
+            vec![-1, 0, 769],
+            vec![-1, 0, 1, 29],
+        ] {
             let data = request(&args);
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, 607, &data), 1) });
         }
         for data in [vec![], service_request("not.IInputManager", "")] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, 203, &data), 1) });
         }
+    }
+
+    #[test]
+    fn psb_root_package_filter_is_exact_and_opt_in() {
+        let magisk = service_request("android.content.pm.IPackageManager", "com.topjohnwu.magisk");
+        let suffix = service_request(
+            "android.content.pm.IPackageManager",
+            "com.topjohnwu.magisk.fake",
+        );
+        let ordinary = service_request("android.content.pm.IPackageManager", "host.app");
+        assert!(psb_package_hidden_with_enabled(true, &magisk));
+        assert!(!psb_package_hidden_with_enabled(false, &magisk));
+        assert!(!psb_package_hidden_with_enabled(true, &suffix));
+        assert!(!psb_package_hidden_with_enabled(true, &ordinary));
     }
 
     #[test]
@@ -7102,19 +8272,43 @@ mod tests {
         let package = 0x22222222u32.to_ne_bytes();
         let application = 0x33333333u32.to_ne_bytes();
         let response = 0x44444444u32.to_ne_bytes();
-        unsafe { __pengudroid_binder_set_webview(codes.as_ptr(), package.as_ptr(), 4, application.as_ptr(), 4, response.as_ptr(), 4) };
-        for (name, expected) in [("com.android.webview", package), ("host.app", 0x11111111u32.to_ne_bytes()), ("com.android.webview.fake", 0x11111111u32.to_ne_bytes())] {
+        unsafe {
+            __pengudroid_binder_set_webview(
+                codes.as_ptr(),
+                package.as_ptr(),
+                4,
+                application.as_ptr(),
+                4,
+                response.as_ptr(),
+                4,
+            )
+        };
+        for (name, expected) in [
+            ("com.android.webview", package),
+            ("host.app", 0x11111111u32.to_ne_bytes()),
+            ("com.android.webview.fake", 0x11111111u32.to_ne_bytes()),
+        ] {
             let request = service_request("android.content.pm.IPackageManager", name);
-            let reply = unsafe { make_reply(&transaction(handle_for("package"), IPM_GET_PACKAGE_INFO, &request), 1) };
+            let reply = unsafe {
+                make_reply(
+                    &transaction(handle_for("package"), IPM_GET_PACKAGE_INFO, &request),
+                    1,
+                )
+            };
             assert_eq!(&reply.parcel[4..8], &1u32.to_ne_bytes());
             assert_eq!(&reply.parcel[8..12], &expected);
         }
-        for (name, expected) in [("android.software.webview", 1u32), ("android.hardware.camera", 0)] {
+        for (name, expected) in [
+            ("android.software.webview", 1u32),
+            ("android.hardware.camera", 0),
+        ] {
             let request = service_request("android.content.pm.IPackageManager", name);
-            let reply = unsafe { make_reply(&transaction(handle_for("package"), codes[0], &request), 1) };
+            let reply =
+                unsafe { make_reply(&transaction(handle_for("package"), codes[0], &request), 1) };
             assert_eq!(&reply.parcel[4..8], &expected.to_ne_bytes());
         }
-        let reply = unsafe { make_reply(&transaction(handle_for("webviewupdate"), codes[1], &[]), 1) };
+        let reply =
+            unsafe { make_reply(&transaction(handle_for("webviewupdate"), codes[1], &[]), 1) };
         assert_eq!(&reply.parcel[4..8], &1u32.to_ne_bytes());
         assert_eq!(&reply.parcel[8..12], &response);
     }
@@ -7124,16 +8318,36 @@ mod tests {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = reset_table(&SERVICE_ENTRIES, (0, std::collections::BTreeMap::new()));
         let name = "com.google.firebase.components.ComponentDiscoveryService";
-        let bytes = [0x12345678u32, 0x87654321].into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>();
-        unsafe { __pengudroid_binder_set_service_entry(123, name.as_ptr(), name.len(), bytes.as_ptr(), bytes.len()) };
+        let bytes = [0x12345678u32, 0x87654321]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        unsafe {
+            __pengudroid_binder_set_service_entry(
+                123,
+                name.as_ptr(),
+                name.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        };
         let request = service_request("android.content.pm.IPackageManager", name);
         let reply = unsafe { make_reply(&transaction(handle_for("package"), 123, &request), 1) };
-        assert_eq!(&reply.parcel[..8], &[0u32, 1].into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>());
+        assert_eq!(
+            &reply.parcel[..8],
+            &[0u32, 1]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(&reply.parcel[8..16], bytes);
         let missing = service_request("android.content.pm.IPackageManager", "missing.Service");
         for (code, data) in [(123, &missing), (124, &request)] {
             let reply = unsafe { make_reply(&transaction(handle_for("package"), code, data), 1) };
-            assert!(!reply.parcel.windows(bytes.len()).any(|window| window == bytes));
+            assert!(!reply
+                .parcel
+                .windows(bytes.len())
+                .any(|window| window == bytes));
         }
     }
 
@@ -7142,11 +8356,16 @@ mod tests {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _codes_restore = reset_table(&APPLICATION_TRANSACTION_CODES, [u32::MAX; 5]);
         let _info_restore = reset_table(&PROVIDER_INFO, Vec::new());
-        assert!(__pengudroid_binder_set_application_transactions(101, 203, 307, 409, 503));
+        assert!(__pengudroid_binder_set_application_transactions(
+            101, 203, 307, 409, 503
+        ));
         for info_words in [vec![0x1234_5678u32], vec![0x1234_5678, 0x8765_4321]] {
             // ProviderInfo is an opaque, framework-marshalled body here. Vary
             // its alignment so final padding cannot masquerade as a flag.
-            *PROVIDER_INFO.lock().unwrap() = info_words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            *PROVIDER_INFO.lock().unwrap() = info_words
+                .iter()
+                .flat_map(|word| word.to_ne_bytes())
+                .collect();
             let reply = unsafe { make_reply(&transaction(handle_for("activity"), 203, &[]), 1) };
             let handle = handle_for("settings_provider");
             // Independent wrapper oracle: do not call any production writer.
@@ -7165,8 +8384,16 @@ mod tests {
             let expected: Vec<u8> = expected.into_iter().flat_map(u32::to_ne_bytes).collect();
             assert_eq!(reply.flags, 0);
             assert_eq!(reply.objects, [provider_at, connection_at]);
-            assert_eq!(reply.parcel, expected, "ProviderInfo words: {}", info_words.len());
-            assert_eq!(reply.parcel.len(), if info_words.len() == 1 { 80 } else { 88 });
+            assert_eq!(
+                reply.parcel,
+                expected,
+                "ProviderInfo words: {}",
+                info_words.len()
+            );
+            assert_eq!(
+                reply.parcel.len(),
+                if info_words.len() == 1 { 80 } else { 88 }
+            );
         }
     }
 
@@ -7177,11 +8404,19 @@ mod tests {
     fn media_session_requires_installation_and_scopes_codes_to_each_stub() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = reset_table(&MEDIA_TRANSACTION_CODES, None);
-        let names = ["media_session", "media_session_session", "media_session_controller",
-            "media_session_queue", "media.metrics", "media_metrics"];
+        let names = [
+            "media_session",
+            "media_session_session",
+            "media_session_controller",
+            "media_session_queue",
+            "media.metrics",
+            "media_metrics",
+        ];
         for name in names {
             for code in [0, 1, 2, 12, 101, 307] {
-                assert_unknown_transaction(unsafe { make_reply(&transaction(handle_for(name), code, &[]), 1) });
+                assert_unknown_transaction(unsafe {
+                    make_reply(&transaction(handle_for(name), code, &[]), 1)
+                });
             }
         }
         // Reuse across ISessionManager/ISession/IMediaMetricsManager is legal.
@@ -7197,30 +8432,45 @@ mod tests {
             for invalid in [0, 0x00ff_fffe, 0x00ff_ffff, 0x0100_0000] {
                 let mut bad = codes;
                 bad[i] = invalid;
-                assert!(!unsafe { __pengudroid_binder_set_media_transactions(bad.as_ptr(), bad.len()) });
+                assert!(!unsafe {
+                    __pengudroid_binder_set_media_transactions(bad.as_ptr(), bad.len())
+                });
                 assert_eq!(*MEDIA_TRANSACTION_CODES.lock().unwrap(), Some(codes));
             }
         }
         let collision = [101, 307, 307, 101];
-        assert!(!unsafe { __pengudroid_binder_set_media_transactions(collision.as_ptr(), collision.len()) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_media_transactions(collision.as_ptr(), collision.len())
+        });
         assert_eq!(*MEDIA_TRANSACTION_CODES.lock().unwrap(), Some(codes));
         for (name, code, result) in [
             ("media_session", 101, "media_session_session"),
             ("media_session_session", 101, "media_session_controller"),
             ("media_session_session", 307, "media_session_queue"),
         ] {
-            assert_handle_reply(unsafe { make_reply(&transaction(handle_for(name), code, &[]), 1) }, result);
+            assert_handle_reply(
+                unsafe { make_reply(&transaction(handle_for(name), code, &[]), 1) },
+                result,
+            );
         }
         for name in names {
             for code in [0, 1, 2, 12, 9999] {
-                assert_unknown_transaction(unsafe { make_reply(&transaction(handle_for(name), code, &[]), 1) });
+                assert_unknown_transaction(unsafe {
+                    make_reply(&transaction(handle_for(name), code, &[]), 1)
+                });
             }
         }
         // A session code does not select a method on another Stub, and returned
         // controller/queue handles do not claim to implement their protocols.
-        for (name, code) in [("media_session", 307), ("media.metrics", 307),
-            ("media_session_controller", 101), ("media_session_queue", 101)] {
-            assert_unknown_transaction(unsafe { make_reply(&transaction(handle_for(name), code, &[]), 1) });
+        for (name, code) in [
+            ("media_session", 307),
+            ("media.metrics", 307),
+            ("media_session_controller", 101),
+            ("media_session_queue", 101),
+        ] {
+            assert_unknown_transaction(unsafe {
+                make_reply(&transaction(handle_for(name), code, &[]), 1)
+            });
         }
     }
 
@@ -7237,14 +8487,25 @@ mod tests {
         MEDIA_SESSION.reset();
         let session = handle_for("media_session_session");
         let setters = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
-        assert!(!unsafe { __pengudroid_binder_set_media_session_transactions(std::ptr::null(), setters.len()) });
-        assert!(!unsafe { __pengudroid_binder_set_media_session_transactions(setters.as_ptr(), setters.len() - 1) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_media_session_transactions(std::ptr::null(), setters.len())
+        });
+        assert!(!unsafe {
+            __pengudroid_binder_set_media_session_transactions(setters.as_ptr(), setters.len() - 1)
+        });
         let mut duplicate = setters;
         duplicate[5] = setters[4];
-        assert!(!unsafe { __pengudroid_binder_set_media_session_transactions(duplicate.as_ptr(), duplicate.len()) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_media_session_transactions(duplicate.as_ptr(), duplicate.len())
+        });
         let mut out_of_range = setters;
         out_of_range[10] = 0x00ff_fffe;
-        assert!(!unsafe { __pengudroid_binder_set_media_session_transactions(out_of_range.as_ptr(), out_of_range.len()) });
+        assert!(!unsafe {
+            __pengudroid_binder_set_media_session_transactions(
+                out_of_range.as_ptr(),
+                out_of_range.len(),
+            )
+        });
         assert_eq!(*MEDIA_SESSION_TRANSACTIONS.lock().unwrap(), None);
         for code in setters {
             assert_unknown_transaction(unsafe { make_reply(&transaction(session, code, &[]), 1) });
@@ -7254,7 +8515,9 @@ mod tests {
         let media = [101, 102, 103, 104];
         assert!(unsafe { __pengudroid_binder_set_media_transactions(media.as_ptr(), media.len()) });
 
-        assert!(unsafe { __pengudroid_binder_set_media_session_transactions(setters.as_ptr(), setters.len()) });
+        assert!(unsafe {
+            __pengudroid_binder_set_media_session_transactions(setters.as_ptr(), setters.len())
+        });
         let word = 5i32.to_ne_bytes();
         // A setter answers with a bare status word (padded to 8 bytes): AIDL void.
         let void_reply = [0u8; 8];
@@ -7267,7 +8530,13 @@ mod tests {
         assert_eq!((MEDIA_SESSION.flags(), MEDIA_SESSION.volume()), (5, 5));
         let reply = unsafe { make_reply(&transaction(session, 21, &[]), 1) };
         assert_eq!(reply.flags, 0);
-        assert_eq!(reply.parcel, [0i32, 1].into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<u8>>());
+        assert_eq!(
+            reply.parcel,
+            [0i32, 1]
+                .into_iter()
+                .flat_map(i32::to_ne_bytes)
+                .collect::<Vec<u8>>()
+        );
 
         // A disconnect ends the session, so a reused handle reports nothing.
         let reply = unsafe { make_reply(&transaction(session, 12, &[]), 1) };
@@ -7276,12 +8545,20 @@ mod tests {
         assert!(!MEDIA_SESSION.playback_active());
         assert_eq!((MEDIA_SESSION.flags(), MEDIA_SESSION.volume()), (0, 0));
         let reply = unsafe { make_reply(&transaction(session, 21, &[]), 1) };
-        assert_eq!(reply.parcel, [0i32, 0].into_iter().flat_map(i32::to_ne_bytes).collect::<Vec<u8>>());
+        assert_eq!(
+            reply.parcel,
+            [0i32, 0]
+                .into_iter()
+                .flat_map(i32::to_ne_bytes)
+                .collect::<Vec<u8>>()
+        );
 
         // A method this framework revision omits is installed as 0 and refused.
         let mut sparse = setters;
         sparse[4] = 0;
-        assert!(unsafe { __pengudroid_binder_set_media_session_transactions(sparse.as_ptr(), sparse.len()) });
+        assert!(unsafe {
+            __pengudroid_binder_set_media_session_transactions(sparse.as_ptr(), sparse.len())
+        });
         assert_unknown_transaction(unsafe { make_reply(&transaction(session, 15, &word), 1) });
         let reply = unsafe { make_reply(&transaction(session, 20, &word), 1) };
         assert_eq!(reply.flags, 0);
@@ -7314,8 +8591,7 @@ mod tests {
             let reply = unsafe { make_reply(&tr, 1) };
             assert_eq!(reply.flags, 0);
             assert_eq!(&reply.parcel[0..4], &0u32.to_ne_bytes(), "status word");
-            let len =
-                u32::from_ne_bytes(reply.parcel[4..8].try_into().unwrap()) as usize;
+            let len = u32::from_ne_bytes(reply.parcel[4..8].try_into().unwrap()) as usize;
             assert!(len > 0, "{name}: the session id must not be null");
             let text: Vec<u16> = reply.parcel[8..8 + len * 2]
                 .chunks(2)
@@ -7338,10 +8614,18 @@ mod tests {
         for code in [0, 66, 67, 68, 69, 101, 203, 307, 409, 511, 613] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &[]), 1) });
         }
-        assert!(__pengudroid_binder_set_audio_focus_transactions(101, 203, 307, 409, 511, 613));
-        assert!(!__pengudroid_binder_set_audio_focus_transactions(0, 203, 307, 409, 511, 613));
-        assert!(!__pengudroid_binder_set_audio_focus_transactions(101, 101, 307, 409, 511, 613));
-        assert!(!__pengudroid_binder_set_audio_focus_transactions(101, 203, 307, 409, 101, 613));
+        assert!(__pengudroid_binder_set_audio_focus_transactions(
+            101, 203, 307, 409, 511, 613
+        ));
+        assert!(!__pengudroid_binder_set_audio_focus_transactions(
+            0, 203, 307, 409, 511, 613
+        ));
+        assert!(!__pengudroid_binder_set_audio_focus_transactions(
+            101, 101, 307, 409, 511, 613
+        ));
+        assert!(!__pengudroid_binder_set_audio_focus_transactions(
+            101, 203, 307, 409, 101, 613
+        ));
         AUDIO_FOCUS.request(3);
         for code in [0, 66, 67, 68, 69, 9999] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &[]), 1) });
@@ -7407,7 +8691,9 @@ mod tests {
         let target = handle_for("audio");
         // Focus table must exist for the audio branch to run at all.
         let _focus = reset_table(&AUDIO_FOCUS_TRANSACTIONS, None);
-        assert!(__pengudroid_binder_set_audio_focus_transactions(101, 203, 307, 409, 511, 613));
+        assert!(__pengudroid_binder_set_audio_focus_transactions(
+            101, 203, 307, 409, 511, 613
+        ));
         for code in [0, 2, 3, 4, 5, 6, 7, 8, 9999] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &[]), 1) });
         }
@@ -7422,7 +8708,10 @@ mod tests {
         assert!(first > 0, "trackPlayer must not answer id 0: {first}");
         let reply = unsafe { make_reply(&transaction(target, 6, &[]), 1) };
         let second: i32 = i32::from_ne_bytes(reply.parcel[4..8].try_into().unwrap());
-        assert!(second > 0 && second != first, "trackRecorder id {second} must differ from {first}");
+        assert!(
+            second > 0 && second != first,
+            "trackRecorder id {second} must differ from {first}"
+        );
         // Void methods answer status-only (the reply is the 4-byte status plus
         // 8-byte-alignment padding).
         for code in [3, 4, 5, 7, 8] {
@@ -7507,7 +8796,7 @@ mod tests {
         let reply = unsafe { make_reply(&transaction(target, attrs_code, &[]), 1) };
         assert_eq!(reply.flags, 0);
         assert_eq!(reply.parcel.len(), 8); // status + padding, no typed object
-        // With a payload: status + presence + bytes.
+                                           // With a payload: status + presence + bytes.
         let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55];
         unsafe { __pengudroid_binder_set_audio_attributes(payload.as_ptr(), payload.len()) };
         let reply = unsafe { make_reply(&transaction(target, attrs_code, &[]), 1) };
@@ -7545,12 +8834,7 @@ mod tests {
         let value = vec![0xde, 0xad, 0xbe, 0xef];
         // SAFETY: both slices outlive the call.
         unsafe {
-            __pengudroid_binder_set_setting(
-                key.as_ptr(),
-                key.len(),
-                value.as_ptr(),
-                value.len(),
-            );
+            __pengudroid_binder_set_setting(key.as_ptr(), key.len(), value.as_ptr(), value.len());
         }
         let request = |values: &[&str]| {
             let mut data = Vec::new();
@@ -7559,7 +8843,9 @@ mod tests {
                 data.extend_from_slice(&(units.len() as u32).to_le_bytes());
                 data.extend(units.iter().flat_map(|u| u.to_le_bytes()));
                 data.extend_from_slice(&[0, 0]);
-                while data.len() % 4 != 0 { data.push(0); }
+                while data.len() % 4 != 0 {
+                    data.push(0);
+                }
             }
             data
         };
@@ -7611,8 +8897,12 @@ mod tests {
                 .env("PENGUDROID_NO_CODEC2_SERVICE", "1")
                 .env_remove("PENGUDROID_ROOT")
                 .output().unwrap();
-            assert!(output.status.success(), "{}\n{}",
-                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         assert!(!crate::codec2::available());
@@ -7620,17 +8910,30 @@ mod tests {
         let request = b"android.hardware.media.c2@1.0::IComponentStore\0";
         for code in [1, 2, 3, 4, 5, 9999, 0x0f43_484e] {
             for data in [&[][..], request.as_slice()] {
-                assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, data), 1) });
+                assert_unknown_transaction(unsafe {
+                    make_reply(&transaction(target, code, data), 1)
+                });
             }
         }
-        assert!(!SERVICE_HANDLES.lock().unwrap().contains_key("codec2_component"));
+        assert!(!SERVICE_HANDLES
+            .lock()
+            .unwrap()
+            .contains_key("codec2_component"));
 
         // Absence is a successful, typed discovery result, not a transport
         // error: Codec2Client retries a failed manifest query in a tight loop.
         // OMX and unknown interfaces must not receive fabricated handles either.
-        for fq in [HIDL_COMPONENT_STORE, "android.hardware.media.omx@1.0::IOmxStore",
-            "unsupported.media.c2@9.0::ICodec2"] {
-            let transport = hidl_reply(0, HIDL_GET_TRANSPORT, HIDL_MANAGER_CHAIN[2], &[fq, "default"]);
+        for fq in [
+            HIDL_COMPONENT_STORE,
+            "android.hardware.media.omx@1.0::IOmxStore",
+            "unsupported.media.c2@9.0::ICodec2",
+        ] {
+            let transport = hidl_reply(
+                0,
+                HIDL_GET_TRANSPORT,
+                HIDL_MANAGER_CHAIN[2],
+                &[fq, "default"],
+            );
             assert_eq!(transport.flags, 0);
             assert!(transport.objects.is_empty());
             assert_eq!(transport.parcel, [0; 8]); // status + padded Transport::EMPTY
@@ -7641,27 +8944,47 @@ mod tests {
             assert_eq!(&get.parcel[..4], &[0; 4]);
             assert_eq!(&get.parcel[4..8], &BINDER_TYPE_BINDER.to_ne_bytes());
             assert_eq!(&get.parcel[8..], &[0; 20]);
-            for (code, token) in [(HIDL_LIST_BY_INTERFACE, HIDL_MANAGER_CHAIN[2]),
-                (HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_MANAGER_CHAIN[0])] {
+            for (code, token) in [
+                (HIDL_LIST_BY_INTERFACE, HIDL_MANAGER_CHAIN[2]),
+                (HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_MANAGER_CHAIN[0]),
+            ] {
                 assert!(decode_hidl_vec(&hidl_reply(0, code, token, &[fq])).is_empty());
             }
             assert!(!SERVICE_HANDLES.lock().unwrap().contains_key(fq));
         }
-        assert_eq!(decode_hidl_vec(&hidl_reply(0, HIDL_INTERFACE_CHAIN, HIDL_BASE, &[])),
-            HIDL_MANAGER_CHAIN);
+        assert_eq!(
+            decode_hidl_vec(&hidl_reply(0, HIDL_INTERFACE_CHAIN, HIDL_BASE, &[])),
+            HIDL_MANAGER_CHAIN
+        );
     }
 
     fn hidl_reply(target: u32, code: u32, token: &str, args: &[&str]) -> Reply {
         let backing = HidlStrings::new(args);
         let mut data = token.as_bytes().to_vec();
         data.push(0);
-        while data.len() % 4 != 0 { data.push(0); }
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
         let mut offsets = Vec::new();
         for (index, bytes) in backing.strings.iter().enumerate() {
-            let parent = push_buffer_object(&mut data, &mut offsets, 0,
-                &backing.elements[index] as *const HidlHeader as u64, 16, 0, 0);
-            push_buffer_object(&mut data, &mut offsets, 1, bytes.as_ptr() as u64,
-                bytes.len() as u64, parent, 0);
+            let parent = push_buffer_object(
+                &mut data,
+                &mut offsets,
+                0,
+                &backing.elements[index] as *const HidlHeader as u64,
+                16,
+                0,
+                0,
+            );
+            push_buffer_object(
+                &mut data,
+                &mut offsets,
+                1,
+                bytes.as_ptr() as u64,
+                bytes.len() as u64,
+                parent,
+                0,
+            );
         }
         let mut tr = transaction(target, code, &data);
         tr.offsets_size = (offsets.len() * 8) as u64;
@@ -7678,8 +9001,11 @@ mod tests {
         assert_eq!(&bytes[4..8], &u32::from(record != 0).to_ne_bytes());
         let word = |offset| u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap());
         let data = word(8);
-        if data != 0 { assert!(reply.objects.contains(&(at as u64))); }
-        else { assert!(!reply.objects.contains(&(at as u64))); }
+        if data != 0 {
+            assert!(reply.objects.contains(&(at as u64)));
+        } else {
+            assert!(!reply.objects.contains(&(at as u64)));
+        }
         (data, word(16), word(24), word(32))
     }
 
@@ -7692,7 +9018,10 @@ mod tests {
         assert!(header.size <= 4);
         let count = header.size as usize;
         let (array, length, parent, offset) = hidl_buffer(reply, 1);
-        assert_eq!((array, length, parent, offset), (header.data, (count * 16) as u64, 0, 0));
+        assert_eq!(
+            (array, length, parent, offset),
+            (header.data, (count * 16) as u64, 0, 0)
+        );
         assert_eq!(reply.parcel.len(), 4 + (2 + count) * 40);
         if count == 0 {
             assert_eq!(array, 0);
@@ -7701,15 +9030,29 @@ mod tests {
         }
         assert_eq!(reply.objects.len(), count + 2);
         let elements = unsafe { std::slice::from_raw_parts(array as *const HidlHeader, count) };
-        elements.iter().enumerate().map(|(index, element)| {
-            let (ptr, length, parent, offset) = hidl_buffer(reply, index + 2);
-            assert_eq!((ptr, length, parent, offset),
-                (element.data, element.size as u64 + 1, 1, (index * 16) as u64));
-            assert_eq!(element.owns_buffer, 0);
-            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, length as usize) };
-            assert_eq!(bytes.last(), Some(&0));
-            std::str::from_utf8(&bytes[..bytes.len() - 1]).unwrap().to_owned()
-        }).collect()
+        elements
+            .iter()
+            .enumerate()
+            .map(|(index, element)| {
+                let (ptr, length, parent, offset) = hidl_buffer(reply, index + 2);
+                assert_eq!(
+                    (ptr, length, parent, offset),
+                    (
+                        element.data,
+                        element.size as u64 + 1,
+                        1,
+                        (index * 16) as u64
+                    )
+                );
+                assert_eq!(element.owns_buffer, 0);
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(ptr as *const u8, length as usize) };
+                assert_eq!(bytes.last(), Some(&0));
+                std::str::from_utf8(&bytes[..bytes.len() - 1])
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
     }
 
     #[test]
@@ -7724,19 +9067,36 @@ mod tests {
             let handle = u32::from_ne_bytes(reply.parcel[12..16].try_into().unwrap());
             assert_ne!(handle, 0);
             assert_eq!(*target.get_or_insert(handle), handle);
-            assert_eq!(name_for_handle(handle).as_deref(), Some(HIDL_MANAGER_HANDLE));
+            assert_eq!(
+                name_for_handle(handle).as_deref(),
+                Some(HIDL_MANAGER_HANDLE)
+            );
             for at in [0, handle] {
                 let chain = hidl_reply(at, HIDL_INTERFACE_CHAIN, HIDL_BASE, &[]);
                 assert_eq!(decode_hidl_vec(&chain), HIDL_MANAGER_CHAIN);
                 let ping = hidl_reply(at, HIDL_PING, HIDL_BASE, &[]);
                 assert_eq!(ping.parcel, [0; 4]);
                 assert!(ping.objects.is_empty());
-                let transport = hidl_reply(at, HIDL_GET_TRANSPORT, HIDL_MANAGER_CHAIN[2],
-                    &[version, "default"]);
+                let transport = hidl_reply(
+                    at,
+                    HIDL_GET_TRANSPORT,
+                    HIDL_MANAGER_CHAIN[2],
+                    &[version, "default"],
+                );
                 assert_eq!(transport.parcel, [0, 0, 0, 0, 1, 0, 0, 0]);
-                let registered = hidl_reply(at, HIDL_LIST_BY_INTERFACE, HIDL_MANAGER_CHAIN[2], &[version]);
+                let registered = hidl_reply(
+                    at,
+                    HIDL_LIST_BY_INTERFACE,
+                    HIDL_MANAGER_CHAIN[2],
+                    &[version],
+                );
                 assert_eq!(decode_hidl_vec(&registered), ["default"]);
-                let declared = hidl_reply(at, HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_MANAGER_CHAIN[0], &[version]);
+                let declared = hidl_reply(
+                    at,
+                    HIDL_LIST_MANIFEST_BY_INTERFACE,
+                    HIDL_MANAGER_CHAIN[0],
+                    &[version],
+                );
                 assert_eq!(decode_hidl_vec(&declared), ["default"]);
             }
         }
@@ -7749,7 +9109,10 @@ mod tests {
         assert_eq!(length, 16);
         let header = unsafe { &*(header as *const HidlHeader) };
         let (data, length, parent, offset) = hidl_buffer(&reply, 1);
-        assert_eq!((data, length, parent, offset), (header.data, header.size as u64 + 1, 0, 0));
+        assert_eq!(
+            (data, length, parent, offset),
+            (header.data, header.size as u64 + 1, 0, 0)
+        );
         let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, length as usize) };
         assert_eq!(&bytes[..bytes.len() - 1], HIDL_MANAGER_CHAIN[0].as_bytes());
         assert_eq!(bytes.last(), Some(&0));
@@ -7759,17 +9122,36 @@ mod tests {
 
     #[test]
     fn hidl_discovery_rejects_wrong_tokens_and_malformed_arguments() {
-        for code in [HIDL_GET, HIDL_GET_TRANSPORT, HIDL_LIST_BY_INTERFACE,
-            HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_INTERFACE_CHAIN, HIDL_PING] {
+        for code in [
+            HIDL_GET,
+            HIDL_GET_TRANSPORT,
+            HIDL_LIST_BY_INTERFACE,
+            HIDL_LIST_MANIFEST_BY_INTERFACE,
+            HIDL_INTERFACE_CHAIN,
+            HIDL_PING,
+        ] {
             assert_unknown_transaction(hidl_reply(0, code, "wrong.interface", &[]));
         }
         assert_unknown_transaction(hidl_reply(0, HIDL_GET, HIDL_MANAGER_CHAIN[2], &[]));
-        assert_unknown_transaction(hidl_reply(0, HIDL_GET, HIDL_MANAGER_CHAIN[2], &[HIDL_MANAGER_CHAIN[0]]));
-        assert_unknown_transaction(hidl_reply(0, HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_MANAGER_CHAIN[2],
-            &[HIDL_MANAGER_CHAIN[0]]));
+        assert_unknown_transaction(hidl_reply(
+            0,
+            HIDL_GET,
+            HIDL_MANAGER_CHAIN[2],
+            &[HIDL_MANAGER_CHAIN[0]],
+        ));
+        assert_unknown_transaction(hidl_reply(
+            0,
+            HIDL_LIST_MANIFEST_BY_INTERFACE,
+            HIDL_MANAGER_CHAIN[2],
+            &[HIDL_MANAGER_CHAIN[0]],
+        ));
         for instance in ["", "missing", "default_extra"] {
-            let reply = hidl_reply(0, HIDL_GET_TRANSPORT, HIDL_MANAGER_CHAIN[2],
-                &[HIDL_MANAGER_CHAIN[0], instance]);
+            let reply = hidl_reply(
+                0,
+                HIDL_GET_TRANSPORT,
+                HIDL_MANAGER_CHAIN[2],
+                &[HIDL_MANAGER_CHAIN[0], instance],
+            );
             assert_eq!(reply.parcel, [0; 8]);
         }
         assert_unknown_transaction(hidl_reply(0, 9999, HIDL_MANAGER_CHAIN[2], &[]));
@@ -7780,8 +9162,16 @@ mod tests {
         for (code, token, args) in [
             (HIDL_INTERFACE_CHAIN, HIDL_BASE, &[][..]),
             (HIDL_INTERFACE_DESCRIPTOR, HIDL_BASE, &[][..]),
-            (HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_MANAGER_CHAIN[0], &["unknown.interface"][..]),
-            (HIDL_LIST_MANIFEST_BY_INTERFACE, HIDL_MANAGER_CHAIN[0], &HIDL_MANAGER_CHAIN[..1]),
+            (
+                HIDL_LIST_MANIFEST_BY_INTERFACE,
+                HIDL_MANAGER_CHAIN[0],
+                &["unknown.interface"][..],
+            ),
+            (
+                HIDL_LIST_MANIFEST_BY_INTERFACE,
+                HIDL_MANAGER_CHAIN[0],
+                &HIDL_MANAGER_CHAIN[..1],
+            ),
         ] {
             let baseline = hidl_reply(0, code, token, args);
             for _ in 0..1024 {
@@ -7815,14 +9205,19 @@ mod tests {
         };
         let rc = unsafe { handle_write_read(&mut wr) };
         let response = unsafe { transaction_at(read.as_ptr() as u64, 8) };
-        let status = response.data_ptr.checked_sub(mapping.as_ptr() as u64)
+        let status = response
+            .data_ptr
+            .checked_sub(mapping.as_ptr() as u64)
             .and_then(|at| mapping.get(at as usize..at as usize + 4))
             .map(|bytes| i32::from_ne_bytes(bytes.try_into().unwrap()));
         MAP_BASE.store(old_base, Ordering::Relaxed);
         MAP_LEN.store(old_len, Ordering::Relaxed);
         assert_eq!(rc, 0);
         assert_eq!(wr.write_consumed, write.len() as u64);
-        assert_eq!(wr.read_consumed, 8 + std::mem::size_of::<TransactionData>() as u64);
+        assert_eq!(
+            wr.read_consumed,
+            8 + std::mem::size_of::<TransactionData>() as u64
+        );
         assert_eq!(&read[..4], &BR_TRANSACTION_COMPLETE.to_ne_bytes());
         assert_eq!(&read[4..8], &BR_REPLY.to_ne_bytes());
         assert_eq!(response.flags, TF_STATUS_CODE);
@@ -7915,8 +9310,16 @@ pub unsafe extern "C" fn _ZNK7android8hardware6Parcel18readEmbeddedBufferEmPmmmP
     parent_offset: usize,
     out: *mut *const c_void,
 ) -> i32 {
-    type F = unsafe extern "C" fn(*mut c_void, usize, *mut usize, usize, usize, *mut *const c_void) -> i32;
-    let next: Option<F> = crate::rootfs::next(b"_ZNK7android8hardware6Parcel18readEmbeddedBufferEmPmmmPPKv\0");
+    type F = unsafe extern "C" fn(
+        *mut c_void,
+        usize,
+        *mut usize,
+        usize,
+        usize,
+        *mut *const c_void,
+    ) -> i32;
+    let next: Option<F> =
+        crate::rootfs::next(b"_ZNK7android8hardware6Parcel18readEmbeddedBufferEmPmmmPPKv\0");
     let rc = match next {
         Some(f) => f(this, size, handle, parent_handle, parent_offset, out),
         None => -22,
@@ -7943,8 +9346,17 @@ pub unsafe extern "C" fn _ZNK7android8hardware6Parcel26readNullableEmbeddedBuffe
     offset: usize,
     out: *mut *const c_void,
 ) -> i32 {
-    type F = unsafe extern "C" fn(*mut c_void, usize, *mut usize, usize, usize, *mut *const c_void) -> i32;
-    let next: Option<F> = crate::rootfs::next(b"_ZNK7android8hardware6Parcel26readNullableEmbeddedBufferEmPmmmPPKv\0");
+    type F = unsafe extern "C" fn(
+        *mut c_void,
+        usize,
+        *mut usize,
+        usize,
+        usize,
+        *mut *const c_void,
+    ) -> i32;
+    let next: Option<F> = crate::rootfs::next(
+        b"_ZNK7android8hardware6Parcel26readNullableEmbeddedBufferEmPmmmPPKv\0",
+    );
     let rc = match next {
         Some(f) => f(this, size, handle, parent_offset, offset, out),
         None => -22,

@@ -121,7 +121,7 @@ impl UinputUserDev {
             // BUS_VIRTUAL: the device is not attached to real hardware.
             id: InputId {
                 bustype: 0x06,
-                vendor: 0x5044,  // "PD"
+                vendor: 0x5044, // "PD"
                 product: 0x0001,
                 version: 1,
             },
@@ -166,7 +166,11 @@ impl VirtualDevice {
         OpenOptions::new()
             .write(true)
             .open(Path::new("/dev/uinput"))
-            .or_else(|_| OpenOptions::new().write(true).open(Path::new("/dev/input/uinput")))
+            .or_else(|_| {
+                OpenOptions::new()
+                    .write(true)
+                    .open(Path::new("/dev/input/uinput"))
+            })
     }
 
     fn set_bit(&self, request: libc::c_ulong, bit: u16) -> io::Result<()> {
@@ -191,10 +195,7 @@ impl VirtualDevice {
     fn write_events(&mut self, events: &[InputEvent]) -> io::Result<()> {
         use std::io::Write;
         let bytes = unsafe {
-            std::slice::from_raw_parts(
-                events.as_ptr() as *const u8,
-                std::mem::size_of_val(events),
-            )
+            std::slice::from_raw_parts(events.as_ptr() as *const u8, std::mem::size_of_val(events))
         };
         self.file.write_all(bytes)
     }
@@ -492,7 +493,9 @@ impl VirtualGamepad {
         for btn in GAMEPAD_BUTTONS {
             dev.set_bit(UI_SET_KEYBIT, btn)?;
         }
-        for axis in [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y] {
+        for axis in [
+            ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y,
+        ] {
             dev.set_bit(UI_SET_ABSBIT, axis)?;
         }
 
@@ -544,26 +547,43 @@ impl VirtualGamepad {
     }
 
     pub fn left_stick(&mut self, x: f32, y: f32) -> io::Result<()> {
-        self.dev.emit(EV_ABS, ABS_X, (x.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_Y, (y.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_X, (x.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_Y, (y.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
         self.dev.sync()
     }
 
     pub fn right_stick(&mut self, x: f32, y: f32) -> io::Result<()> {
-        self.dev.emit(EV_ABS, ABS_RX, (x.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_RY, (y.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_RX,
+            (x.clamp(-1.0, 1.0) * 32767.0).round() as i32,
+        )?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_RY,
+            (y.clamp(-1.0, 1.0) * 32767.0).round() as i32,
+        )?;
         self.dev.sync()
     }
 
     pub fn triggers(&mut self, left: f32, right: f32) -> io::Result<()> {
-        self.dev.emit(EV_ABS, ABS_Z, (left.clamp(0.0, 1.0) * 255.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_RZ, (right.clamp(0.0, 1.0) * 255.0).round() as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_Z, (left.clamp(0.0, 1.0) * 255.0).round() as i32)?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_RZ,
+            (right.clamp(0.0, 1.0) * 255.0).round() as i32,
+        )?;
         self.dev.sync()
     }
 
     pub fn hat(&mut self, x: f32, y: f32) -> io::Result<()> {
-        self.dev.emit(EV_ABS, ABS_HAT0X, x.round().clamp(-1.0, 1.0) as i32)?;
-        self.dev.emit(EV_ABS, ABS_HAT0Y, y.round().clamp(-1.0, 1.0) as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_HAT0X, x.round().clamp(-1.0, 1.0) as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_HAT0Y, y.round().clamp(-1.0, 1.0) as i32)?;
         self.dev.sync()
     }
 
@@ -582,14 +602,34 @@ impl VirtualGamepad {
         for &(code, down) in buttons {
             self.dev.emit(EV_KEY, code, i32::from(down))?;
         }
-        self.dev.emit(EV_ABS, ABS_X, (lx.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_Y, (ly.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_RX, (rx.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_RY, (ry.clamp(-1.0, 1.0) * 32767.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_Z, (lt.clamp(0.0, 1.0) * 255.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_RZ, (rt.clamp(0.0, 1.0) * 255.0).round() as i32)?;
-        self.dev.emit(EV_ABS, ABS_HAT0X, hat_x.round().clamp(-1.0, 1.0) as i32)?;
-        self.dev.emit(EV_ABS, ABS_HAT0Y, hat_y.round().clamp(-1.0, 1.0) as i32)?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_X,
+            (lx.clamp(-1.0, 1.0) * 32767.0).round() as i32,
+        )?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_Y,
+            (ly.clamp(-1.0, 1.0) * 32767.0).round() as i32,
+        )?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_RX,
+            (rx.clamp(-1.0, 1.0) * 32767.0).round() as i32,
+        )?;
+        self.dev.emit(
+            EV_ABS,
+            ABS_RY,
+            (ry.clamp(-1.0, 1.0) * 32767.0).round() as i32,
+        )?;
+        self.dev
+            .emit(EV_ABS, ABS_Z, (lt.clamp(0.0, 1.0) * 255.0).round() as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_RZ, (rt.clamp(0.0, 1.0) * 255.0).round() as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_HAT0X, hat_x.round().clamp(-1.0, 1.0) as i32)?;
+        self.dev
+            .emit(EV_ABS, ABS_HAT0Y, hat_y.round().clamp(-1.0, 1.0) as i32)?;
         self.dev.sync()
     }
 }
@@ -629,21 +669,40 @@ impl EventReader {
     /// Wait for at most `timeout`, then consume one physical input record.
     /// Key auto-repeat is ignored here: mapping a held key must not repeatedly
     /// fire tap/swipe actions, and idle keyboards must not prevent shutdown.
-    pub fn read_key_timeout(&mut self, timeout: std::time::Duration) -> io::Result<Option<(u16, bool)>> {
-        let mut fd = libc::pollfd { fd: self.file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let rc = unsafe { libc::poll(&mut fd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
+    pub fn read_key_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> io::Result<Option<(u16, bool)>> {
+        let mut fd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc =
+            unsafe { libc::poll(&mut fd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
         if rc < 0 {
             let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(error) };
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(error)
+            };
         }
-        if rc == 0 { return Ok(None); }
+        if rc == 0 {
+            return Ok(None);
+        }
         if fd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "input device disconnected"));
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "input device disconnected",
+            ));
         }
         let event = self.read_event()?;
         if event.kind == EV_KEY && (event.value == 0 || event.value == 1) {
             Ok(Some((event.code, event.value == 1)))
-        } else { Ok(None) }
+        } else {
+            Ok(None)
+        }
     }
 
     /// Block until a key event, returning `(code, pressed)`.
@@ -725,7 +784,8 @@ pub fn gamepads(exclude: &[PathBuf]) -> Vec<PathBuf> {
         if exclude.contains(&dev_path) {
             continue;
         }
-        let Ok(key_mask) = std::fs::read_to_string(entry.path().join("device/capabilities/key")) else {
+        let Ok(key_mask) = std::fs::read_to_string(entry.path().join("device/capabilities/key"))
+        else {
             continue;
         };
         if sysfs_bit_set(&key_mask, 0x130) {
@@ -751,10 +811,12 @@ pub fn touchscreens(exclude: &[PathBuf]) -> Vec<PathBuf> {
         if exclude.contains(&dev_path) {
             continue;
         }
-        let Ok(key_mask) = std::fs::read_to_string(entry.path().join("device/capabilities/key")) else {
+        let Ok(key_mask) = std::fs::read_to_string(entry.path().join("device/capabilities/key"))
+        else {
             continue;
         };
-        let Ok(abs_mask) = std::fs::read_to_string(entry.path().join("device/capabilities/abs")) else {
+        let Ok(abs_mask) = std::fs::read_to_string(entry.path().join("device/capabilities/abs"))
+        else {
             continue;
         };
         if sysfs_bit_set(&key_mask, BTN_TOUCH)
@@ -797,10 +859,16 @@ impl GamepadEventReader {
             unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         }
         let mut abs = [None; ABS_CNT];
-        for axis in [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y] {
+        for axis in [
+            ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y,
+        ] {
             abs[axis as usize] = read_abs_info(fd, axis);
         }
-        Ok(GamepadEventReader { file, path: path.to_path_buf(), abs })
+        Ok(GamepadEventReader {
+            file,
+            path: path.to_path_buf(),
+            abs,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -817,7 +885,11 @@ impl GamepadEventReader {
             return 0.0;
         }
         let v = ((raw as f32 - mid) / half).clamp(-1.0, 1.0);
-        if v.abs() < 0.06 { 0.0 } else { v }
+        if v.abs() < 0.06 {
+            0.0
+        } else {
+            v
+        }
     }
 
     fn normalize_trigger(&self, axis: u16, raw: i32) -> f32 {
@@ -842,18 +914,40 @@ impl GamepadEventReader {
                 Ok(()) => {
                     let ev = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const InputEvent) };
                     match ev.kind {
-                        EV_KEY if GAMEPAD_BUTTONS.contains(&ev.code) && (ev.value == 0 || ev.value == 1) => {
-                            out.push(GamepadHostEvent::Button { code: ev.code, pressed: ev.value == 1 });
+                        EV_KEY
+                            if GAMEPAD_BUTTONS.contains(&ev.code)
+                                && (ev.value == 0 || ev.value == 1) =>
+                        {
+                            out.push(GamepadHostEvent::Button {
+                                code: ev.code,
+                                pressed: ev.value == 1,
+                            });
                         }
                         EV_ABS => match ev.code {
-                            ABS_X => out.push(GamepadHostEvent::LeftX(self.normalize_signed(ABS_X, ev.value))),
-                            ABS_Y => out.push(GamepadHostEvent::LeftY(self.normalize_signed(ABS_Y, ev.value))),
-                            ABS_RX => out.push(GamepadHostEvent::RightX(self.normalize_signed(ABS_RX, ev.value))),
-                            ABS_RY => out.push(GamepadHostEvent::RightY(self.normalize_signed(ABS_RY, ev.value))),
-                            ABS_Z => out.push(GamepadHostEvent::LeftTrigger(self.normalize_trigger(ABS_Z, ev.value))),
-                            ABS_RZ => out.push(GamepadHostEvent::RightTrigger(self.normalize_trigger(ABS_RZ, ev.value))),
-                            ABS_HAT0X => out.push(GamepadHostEvent::HatX((ev.value as f32).clamp(-1.0, 1.0))),
-                            ABS_HAT0Y => out.push(GamepadHostEvent::HatY((ev.value as f32).clamp(-1.0, 1.0))),
+                            ABS_X => out.push(GamepadHostEvent::LeftX(
+                                self.normalize_signed(ABS_X, ev.value),
+                            )),
+                            ABS_Y => out.push(GamepadHostEvent::LeftY(
+                                self.normalize_signed(ABS_Y, ev.value),
+                            )),
+                            ABS_RX => out.push(GamepadHostEvent::RightX(
+                                self.normalize_signed(ABS_RX, ev.value),
+                            )),
+                            ABS_RY => out.push(GamepadHostEvent::RightY(
+                                self.normalize_signed(ABS_RY, ev.value),
+                            )),
+                            ABS_Z => out.push(GamepadHostEvent::LeftTrigger(
+                                self.normalize_trigger(ABS_Z, ev.value),
+                            )),
+                            ABS_RZ => out.push(GamepadHostEvent::RightTrigger(
+                                self.normalize_trigger(ABS_RZ, ev.value),
+                            )),
+                            ABS_HAT0X => {
+                                out.push(GamepadHostEvent::HatX((ev.value as f32).clamp(-1.0, 1.0)))
+                            }
+                            ABS_HAT0Y => {
+                                out.push(GamepadHostEvent::HatY((ev.value as f32).clamp(-1.0, 1.0)))
+                            }
                             _ => {}
                         },
                         _ => {}
@@ -923,7 +1017,10 @@ impl KernelTouchReader {
             abs_x,
             abs_y,
             current_slot: 0,
-            slots: [KernelSlotState { tracking_id: -1, ..KernelSlotState::default() }; 10],
+            slots: [KernelSlotState {
+                tracking_id: -1,
+                ..KernelSlotState::default()
+            }; 10],
             mt_seen: false,
             single_x: 0,
             single_y: 0,
@@ -1037,10 +1134,20 @@ impl KernelTouchReader {
                         } else {
                             KernelTouchPhase::Move
                         };
-                        out.push(KernelTouchEvent { slot: 0, phase, norm_x: nx, norm_y: ny });
+                        out.push(KernelTouchEvent {
+                            slot: 0,
+                            phase,
+                            norm_x: nx,
+                            norm_y: ny,
+                        });
                     } else if self.slots[0].active {
                         self.slots[0].active = false;
-                        out.push(KernelTouchEvent { slot: 0, phase: KernelTouchPhase::Up, norm_x: nx, norm_y: ny });
+                        out.push(KernelTouchEvent {
+                            slot: 0,
+                            phase: KernelTouchPhase::Up,
+                            norm_x: nx,
+                            norm_y: ny,
+                        });
                     }
                 }
             }
@@ -1102,7 +1209,10 @@ mod tests {
     #[test]
     fn kernel_motion_coalesces_without_reordering_gesture_boundaries() {
         let event = |slot, phase, x| KernelTouchEvent {
-            slot, phase, norm_x: x, norm_y: 0.5,
+            slot,
+            phase,
+            norm_x: x,
+            norm_y: 0.5,
         };
         let input = vec![
             event(0, KernelTouchPhase::Down, 0.0),
@@ -1114,14 +1224,17 @@ mod tests {
             event(0, KernelTouchPhase::Move, 0.6),
             event(0, KernelTouchPhase::Up, 0.7),
         ];
-        assert_eq!(coalesce_kernel_motion(input), vec![
-            event(0, KernelTouchPhase::Down, 0.0),
-            event(0, KernelTouchPhase::Move, 0.4),
-            event(1, KernelTouchPhase::Move, 0.3),
-            event(1, KernelTouchPhase::Up, 0.5),
-            event(0, KernelTouchPhase::Move, 0.6),
-            event(0, KernelTouchPhase::Up, 0.7),
-        ]);
+        assert_eq!(
+            coalesce_kernel_motion(input),
+            vec![
+                event(0, KernelTouchPhase::Down, 0.0),
+                event(0, KernelTouchPhase::Move, 0.4),
+                event(1, KernelTouchPhase::Move, 0.3),
+                event(1, KernelTouchPhase::Up, 0.5),
+                event(0, KernelTouchPhase::Move, 0.6),
+                event(0, KernelTouchPhase::Up, 0.7),
+            ]
+        );
     }
 
     #[test]
@@ -1130,12 +1243,26 @@ mod tests {
         use std::os::fd::OwnedFd;
         let (read, mut write) = std::os::unix::net::UnixStream::pair().unwrap();
         read.set_nonblocking(true).unwrap();
-        let mut reader = EventReader { file: File::from(OwnedFd::from(read)), path: PathBuf::new() };
+        let mut reader = EventReader {
+            file: File::from(OwnedFd::from(read)),
+            path: PathBuf::new(),
+        };
         let timeout = std::time::Duration::from_millis(10);
         assert_eq!(reader.read_key_timeout(timeout).unwrap(), None);
         for (value, expected) in [(1, Some((17, true))), (2, None), (0, Some((17, false)))] {
-            let event = InputEvent { sec: 0, usec: 0, kind: EV_KEY, code: 17, value };
-            let bytes = unsafe { std::slice::from_raw_parts((&event as *const InputEvent).cast::<u8>(), std::mem::size_of::<InputEvent>()) };
+            let event = InputEvent {
+                sec: 0,
+                usec: 0,
+                kind: EV_KEY,
+                code: 17,
+                value,
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&event as *const InputEvent).cast::<u8>(),
+                    std::mem::size_of::<InputEvent>(),
+                )
+            };
             write.write_all(bytes).unwrap();
             assert_eq!(reader.read_key_timeout(timeout).unwrap(), expected);
         }
@@ -1177,7 +1304,10 @@ mod tests {
         let mut reader = match EventReader::open(&node) {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("skipping read-back: {} is not readable ({e})", node.display());
+                eprintln!(
+                    "skipping read-back: {} is not readable ({e})",
+                    node.display()
+                );
                 return;
             }
             Err(e) => panic!("open {}: {e}", node.display()),
@@ -1205,7 +1335,11 @@ mod tests {
         }
         assert!(saw_touch_down, "no BTN_TOUCH press came back");
         assert!(saw_touch_up, "no BTN_TOUCH release came back");
-        assert_eq!(x, Some(100), "the X coordinate did not survive the round trip");
+        assert_eq!(
+            x,
+            Some(100),
+            "the X coordinate did not survive the round trip"
+        );
     }
 
     #[test]
@@ -1226,10 +1360,21 @@ mod tests {
         read.set_nonblocking(true).unwrap();
         let mut reader = KernelTouchReader {
             file: File::from(OwnedFd::from(read)),
-            abs_x: Some(InputAbsInfo { minimum: 0, maximum: 1000, ..Default::default() }),
-            abs_y: Some(InputAbsInfo { minimum: 0, maximum: 2000, ..Default::default() }),
+            abs_x: Some(InputAbsInfo {
+                minimum: 0,
+                maximum: 1000,
+                ..Default::default()
+            }),
+            abs_y: Some(InputAbsInfo {
+                minimum: 0,
+                maximum: 2000,
+                ..Default::default()
+            }),
             current_slot: 0,
-            slots: [KernelSlotState { tracking_id: -1, ..KernelSlotState::default() }; 10],
+            slots: [KernelSlotState {
+                tracking_id: -1,
+                ..KernelSlotState::default()
+            }; 10],
             mt_seen: false,
             single_x: 0,
             single_y: 0,
@@ -1237,8 +1382,19 @@ mod tests {
             single_dirty: false,
         };
         let emit = |w: &mut std::os::unix::net::UnixStream, kind: u16, code: u16, value: i32| {
-            let ev = InputEvent { sec: 0, usec: 0, kind, code, value };
-            let bytes = unsafe { std::slice::from_raw_parts((&ev as *const InputEvent).cast::<u8>(), std::mem::size_of::<InputEvent>()) };
+            let ev = InputEvent {
+                sec: 0,
+                usec: 0,
+                kind,
+                code,
+                value,
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&ev as *const InputEvent).cast::<u8>(),
+                    std::mem::size_of::<InputEvent>(),
+                )
+            };
             w.write_all(bytes).unwrap();
         };
         emit(&mut write, EV_ABS, ABS_MT_SLOT, 0);

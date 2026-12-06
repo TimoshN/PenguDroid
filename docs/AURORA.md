@@ -366,6 +366,64 @@ verify actual pixels/UI lifetime; `JNI_OK` alone is not application validation.
 APK compatibility, WebView, media and store/regular validation still need to be
 checked separately for every application and target device.
 
+### PSB Mobile against the minimized runtime (AArch64 and ARMv7hl)
+
+`tools/build-aurora-psb.sh` packages `io.github.denizomer10.PsbMobile` from
+start to finish for one or both architectures, using the minimized data-only
+Android 17 runtime instead of an externally provisioned full runtime:
+
+```sh
+tools/build-aurora-psb.sh --arch all --release 2
+# --apk FILE      use another APK (default: the documented no-DGis copy,
+#                 target/aurora/psbmobile-nodgis.apk)
+# --pack-only     reuse an already assembled staging tree
+# --skip-build    reuse existing cross-compiled binaries
+# --no-sign       leave the RPM unsigned
+```
+
+For each architecture the script:
+
+1. regenerates the minimized runtime with
+   `tools/prepare-aurora-minimal-runtime.sh` (`arm64` or `arm`);
+2. cross-builds the multi-call executable and shims with
+   `tools/build-aurora-rpm.sh --arch ... --no-rpm`;
+3. installs the APK unchanged under `usr/share/<pkg>/apps/` and its native
+   libraries for the package's ABI under `usr/share/<pkg>/lib/logo.com.mbanking/`;
+4. rebuilds the prepared library set from the pinned GSI with the host build's
+   `de-bionic` (Android symbol versions stripped, packed relocations expanded),
+   skipping the shim sonames, then overlays the freshly built shims plus
+   `libEGL.so` (gleshim), `libaaudio.so` and `libOpenSLES.so` (shim);
+5. copies the minimized runtime tree to `usr/share/<pkg>/runtime/android17-*`,
+   which the launcher uses in place — nothing is extracted on first launch;
+6. packs, signs with the regular PSDK certificate and prints the SHA-256.
+
+Because a data-only runtime carries no executable libraries, the package-owned
+library directory is mandatory: the launcher exports
+`PENGUDROID_ART_LIBS=/opt/app/<pkg>/current/data/lib` and
+`PENGUDROID_NATIVE_LIB_DIR=/opt/app/<pkg>/current/data/lib/logo.com.mbanking`
+for it, and `Documents` stays non-executable. The ARM32 library set is taken
+from the same pinned multilib GSI (`system/lib`, `apex/*/lib`), never from the
+AArch64 set.
+
+Build outputs:
+
+```text
+target/aurora/psb-rpm/rpm/RPMS/aarch64/
+target/aurora/armv7hl/psb-rpm/rpm/RPMS/armv7hl/
+```
+
+Verified on the build host (2026-11-29, Release `2.aurora`): both RPMs build
+and sign, the packaged APK is byte-identical to the input
+(`f097652c…9698`), `libart.so` and the ABI-specific app libraries are present
+in the package library directory, the runtime tree contains
+`system/framework/framework.jar` and no `services.jar`/`boot.art`, and both
+`usr/bin/<pkg> --version` binaries run under `qemu-aarch64`/`qemu-arm` with the
+Aurora 5.2.0.180 sysroot. The runtime checker still reports the boot image as
+missing, which is expected: the minimal runtime is imageless `-Xint` only.
+Neither package has been installed or launched on a device from this build;
+the Dialog-S and ARMv7 test phones were offline, and PSB's DGis blocker and the
+absence of a completed login flow are unchanged.
+
 ## Prepare the ARM64 Android runtime
 
 Preparation currently stays on the development host because it needs Python,
@@ -497,6 +555,24 @@ properties after `dlopen(libEGL)` was too late and caused `Process may not
 make oneway calls` on RenderThread. The ordinary non-Hybris/QEMU path is
 unchanged.
 
+TrustPhone T1 (MT6771) reaches the same fatal message through a different,
+earlier path: host `eglGetDisplay` initializes the Wayland/gralloc wrapper and
+makes a synchronous graphics-allocator HIDL query before `eglInitialize`.
+Guest Binder TLS separation therefore now runs before host `eglGetDisplay`.
+It resolves `android::IPCThreadState::self()` and `selfOrNull()` with `dlsym`,
+decodes the accessor's ADRP/LDR (or Thumb literal) sequence to locate private
+`gTLS`, and accepts that address only if it is writable and
+`pthread_getspecific(old_key)` returns the same object as `selfOrNull()`.
+This replaces the guest Binder's per-build ELF offsets on both AArch64 and
+ARMv7. On release 184 the MT6771 device logged `separated guest Binder TLS key
+2 -> 16 by symbol` and passed EGL/gralloc initialization without the former
+RenderThread SIGABRT (`target/aurora/diagnostics-108/symbolic184-trace.log`).
+The subsequent WLEGL daemon failure was a separate double-free on this
+MediaTek stack: its gralloc import consumes the source `native_handle_t`, so
+the daemon now transfers the words with `ManuallyDrop` instead of freeing them
+again after import. Release 189 survives the first EGL present and continues
+through desktop frames (`target/aurora/diagnostics-108/wlegl-final189.log`).
+
 The isolated Hybris namespace also used to load its own Bionic `libc.so`.
 Bionic and glibc independently allocated the same pthread key; on MAX's
 `OneVideoRenderT`, Hybris `eglGetError` consequently received Android
@@ -588,6 +664,113 @@ Selection and fallback rules:
 Binder/Hybris TLS separation is in `hybris_tls.rs` with independent
 `hybris_tls/aarch64.rs` and `hybris_tls/arm.rs` layouts. The common dma-buf path
 does not call it. ARM never inherits AArch64 offsets or object sizes.
+
+### Static TLS surplus: host Hybris EGL on the tetris VM (.147)
+
+On the tetris Aurora VM at 192.168.1.147 PSB died immediately after the first
+`ViewRootImpl` traversal with:
+
+```text
+[pengudroid-gleshim] could not dlopen libEGL.so.1
+FATAL HWUI: Failed to get EGL_DEFAULT_DISPLAY! err=EGL_NOT_INITIALIZED
+FATAL HWUI: assertion failed: mEglDisplay == EGL_NO_DISPLAY
+  #05 EglManager::initialize
+  #06 RenderThread::requireGlContext
+  #07 SkiaOpenGLPipeline::setSurface
+```
+
+The abort came from HWUI, not from a bad Android library. A standalone probe
+(`dlmopen`/`dlopen` of `/usr/lib/libEGL.so.1` as `defaultuser`) reproduced the
+real error:
+
+```text
+/opt/libhybris-tetris/lib/libhybris-common.so.1:
+    cannot allocate memory in static TLS block
+```
+
+Host Hybris is built with an initial-exec TLS segment, and its size is
+stack-specific: `/opt/libhybris-tetris` on this VM needs 4240 bytes, while the
+Dialog-S build needs 128. glibc's surplus static TLS covers 128 but not 4240, so
+a process that already mapped the Android libraries can no longer load the host
+EGL, and a process that loads it early (Aurora's own Qt apps, the daemon) can.
+`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=8192` already fixed the probe and
+the guest; 32768 is used as the shipped default. The launcher now sets that value
+in its own environment on detected Hybris hosts, so the daemon and the ART
+helper inherit it (`ensure_hybris_static_tls_surplus` in
+`crates/pengudroid-cli/src/launcher.rs`). An explicit `GLIBC_TUNABLES` is
+extended, not replaced, and the daemon has to be restarted to pick it up.
+
+Verified on the real package replacement binary: with no external tunable, the
+launcher, `__daemon`, `art-test` and `__art` all carry the tunable, no
+`libEGL`/HWUI failure appears, the daemon's EGL presenter initializes, PSB
+reaches `MainNoAuthActivity` and one frame is presented.
+
+A second defect is **not** specific to this VM. With the default WLEGL
+presentation the first frame reaches the screen and every later one deadlocks.
+`WAYLAND_DEBUG=1` traces from both 192.168.1.147 and the Dialog-S at
+192.168.1.110 show the same sequence: the daemon's Hybris EGL presentation binds
+`android_wlegl` v2 and allocates each output buffer with
+`android_wlegl.get_server_buffer_handle` (the compositor allocates the gralloc
+buffer and returns 240 handle words, three fds and a `wl_buffer`), then
+`wl_surface.attach` + `damage_buffer` + `commit`, then
+`guest frames presented through daemon EGL (eglSwapBuffers)`. The traces contain
+**zero `wl_buffer.release` events** — not for the attached buffer and not for
+the extra buffers the driver pre-allocates. libhybris'
+`WaylandNativeWindow::finishSwap` blocks in `wl_display_dispatch_queue` waiting
+for exactly that event (gdb: daemon thread inside
+`eglSwapBuffers` -> `finishSwap` -> `wl_display_dispatch_queue`), so the second
+`eglSwapBuffers` never returns; the daemon stops answering present requests and
+the guest's async present times out after 5 s with `async present failed:
+gralloc present reply failed: socket i/o error: Resource temporarily
+unavailable`, falls back, times out again, and the UI thread reports skipped
+frames.
+
+So the incompatibility is buffer *lifecycle*, not gralloc format or import: the
+allocation, the `EGLImage` import and the first composite all succeed, and the
+compositor never returns the compositor-allocated buffer. The manual transport
+(`present_wlegl_buffer`, `android_wlegl.create_buffer` with a client-owned
+handle) expects and gets one release per attach. It used to be ARM32-only, with
+`eglSwapBuffers` on AArch64; that EGL presenter can therefore present exactly one
+frame, which is invisible on a static screen (the Dialog-S PSB welcome screen
+needs one frame) and immediate on .147, whose session asks for more. A tap on the
+.110 EGL run reproduced the same two `async present failed` timeouts.
+
+The manual transport was verified on .147 with the replacement binary and no
+environment overrides (`WAYLAND_DEBUG=1`): 22 `wl_surface.attach` and 21
+`wl_buffer.release`, four `android_wlegl.create_buffer` allocations, zero
+`async present failed` and zero handshake timeouts. That result did not carry
+over to Dialog-S. On .110 the client-buffer path attached two/three native
+buffers, then Lipstick emitted `wl_surface.leave` and `wl_keyboard.leave`,
+reported `UpdateWindowStatus(MaxNext, 0, 0, 0)` and RuntimeManager terminated
+the application with SIGTERM. The compositor did not report a Wayland protocol
+error. The same package with `PENGUDROID_WLEGL_EGL=1` stayed alive and produced
+continuous EGL swaps and releases. EGL is therefore the AArch64 default again;
+manual client buffers remain the ARM32 path and an AArch64 opt-in through
+`PENGUDROID_WLEGL_CLIENT=1`. The launcher selects `PENGUDROID_WLEGL_BUFFER=0`
+for EGL and `1` for manual presentation so the GPU Y-flip is performed exactly
+once. Evidence: `target/aurora/maxnext-245-manual-wayland.log`,
+`target/aurora/maxnext-246-egl-wayland.log` and
+`target/aurora/maxnext-247-default30.png`.
+
+### Per-application in-process broker (release 247)
+
+`pengudroid launch` no longer starts a `__daemon` child. One desktop launcher
+owns one Android package, so `crates/pengudroid-cli/src/broker.rs` binds
+`<runtime>/pengudroid/<android-package>/daemon.sock` and runs the existing
+`Daemon` accept loop in a thread of that launcher. ART, gleshim and the Bionic
+shim still use the unchanged control protocol through `PENGUDROID_SOCKET`; only
+the broker's process ownership changed. A live externally supplied daemon is
+still accepted for `smoke_bundle.py` and other explicit-socket harnesses, which
+remain its clients and never shut it down.
+
+SIGTERM/SIGINT use `SA_SIGINFO`: the handler stops the accept loop, the broker
+kills its registered guests, and the main thread joins the broker after
+removing the loading surface. The reported `si_pid` is namespaced — on Aurora
+an externally requested stop normally appears as pid 1 (`firejail`). A clean
+RuntimeManager stop removes the per-package socket and leaves no launcher,
+`art-test`, `__art` or `__daemon` process. Device evidence: 30-second default
+launch with continuous EGL presentation and real touch navigation to Settings,
+then stop/relaunch; logs and screenshots are `target/aurora/maxnext-247-*`.
 
 ## SHM performance and dma-buf status
 
@@ -935,6 +1118,33 @@ open after Calls → Chats → Calls without old-tab textures or fatal errors.
 Evidence: `target/aurora/maxnext-layers126-menu-10.png`,
 `target/aurora/maxnext-layers126-after-navigation.png`.
 
+Release 259 makes this path the default for packaged ART launches
+(`PENGUDROID_ANDROID_LAYERS=1`; explicit 0 retains the old behavior). Previously
+Calls → menu produced a type-1000 ViewRoot but painted its full-screen surface
+into the Activity's main surface, replacing Calls with an opaque black
+background. With layers enabled it becomes an ARGB subsurface and the Calls UI
+stays visible under the menu. On Dialog-S, destroying such a popup's
+EGLSurface/wl_egl_window also crashed libGLES_mali on dismissal, so popup
+`DestroySurface`/ViewRoot retirement now only attaches `None` and hides the
+subsurface. The next popup on the same parent reuses that surface; actual
+application teardown still destroys children recursively. Ten consecutive
+open/dismiss cycles plus Calls → Chats → Calls → menu produced one allocation,
+reused it on every later opening, and left the application alive. Evidence:
+`target/aurora/maxnext-251-menu-after10.png` and
+`target/aurora/maxnext-251-menu-after-navigation.png`; final smoke uses
+`target/aurora/maxnext-257-calls-menu.png`.
+
+The EGL presenter now also keys imports by the protocol's unique gralloc
+`alloc_id`. Its former `ints + fd inode` key collided for same-size
+`anon_inode:gralloc_extra` allocations and could sample an older window's
+texture during a new popup/root transition. A regression test covers two
+identical fd/int layouts with different allocation ids.
+
+Gleshim reports `EGL_BUFFER_AGE_EXT = 0`, forcing complete HWUI redraws on
+these synthetic FBO surfaces. This is a conservative correctness measure, not
+by itself a fix for the route-content race: an earlier buffer-age experiment
+did not resolve the missing labels.
+
 For the opt-in Android WebView provider on Sailjail, `webview.apk` must be
 read-only like an application APK. Its extracted native libraries cannot be
 loaded from the noexec home prefix. Development MAX RPMs may therefore carry
@@ -946,12 +1156,277 @@ is unchanged. With release 129 the real provider reaches
 single-process Chromium renderer, and constructs `CookieManager`; this is
 provider initialization evidence, not yet a pixel-verified Channels page.
 
-A separate MAX route-content issue remains: labels/icons can be absent from a
-new Chats root until a later redraw. It reproduces with both synchronous and
-fenced async presentation; changing EGL_BUFFER_AGE_EXT did not fix it and was
-not retained. This is not covered by the popup fix. Diagnostic screenshots:
+The previous MAX route-content race also bypassed stale-root rejection on the
+active WLEGL transport: `native_window` was overloaded with a tagged 16-bit
+allocation id, and only the SHM branch called `stale_window_frame`. Protocol
+v14 now carries the real 64-bit `native_window` and full `alloc_id` separately.
+Both SHM and fenced async WLEGL presents reject invisible/superseded roots, so
+a late frame from the popup-time root cannot overwrite the replacement Chats
+root. The older diagnostic screenshots remain
 `target/aurora/maxnext-text-sync-chats-2.png` and
-`target/aurora/maxnext-text127-chats-2.png`.
+`target/aurora/maxnext-text127-chats-2.png`; release 259 verification uses
+`target/aurora/maxnext-259-chats-context-dismiss.png`.
+
+The EGL import cache is bounded to three stable GL texture ids per surface.
+Adding/reusing a frame makes it most-recently-used. A fourth allocation rebinds
+the least-recently-used texture with `glEGLImageTargetTexture2DOES`, then drops
+the daemon's old gralloc reference. No GL texture deletion occurs during normal
+root replacement: Dialog-S/Mali crashed on the first such deletion. Previously
+`ReleaseSurfaceBuffers` cleared only the manual WLEGL map, so the EGL cache
+retained every full-screen allocation from every root window replacement.
+Device evidence must show `textures <= 3` after repeated Chats context-menu
+cycles, alongside `recycled texture ... released old gralloc import` messages.
+
+Release 260 kept that bound on Dialog-S (`textures=3`, recycling and no daemon
+shutdown), but the missing-text defect reproduced on the first Chats menu
+dismissal. Release 262 avoids dispatching an unchanged status-bar inset when
+focus returns from a popup to the same application ViewRoot; this removes the
+redundant relayout but did not fix the text. A guest-FBO diagnostic dump then
+showed that the first frame of a replacement Chats root was already incomplete
+before daemon import: counters and images were present while unchanged labels
+were absent; later frames were complete. Evidence:
+`target/aurora/maxnext-263-chats-root-contact.png` and
+`target/aurora/maxnext-263-chats-root-dumps/`.
+
+The gleshim now advertises `EGL_EXT_buffer_age` as well as returning zero from
+`eglQuerySurface`; advertising it alone was insufficient in the release-264
+device test. Release 265 additionally invalidates the full Android View on the
+main Looper whenever a visible root gets a new native Surface, forcing HWUI to
+produce a complete frame rather than carrying only dirty regions across the
+replacement. Automated empty-env testing passed ten fully screenshot-verified
+Chats context-menu cycles, preserved Calls text through the earlier failing
+series, passed Calls → Chats → Calls → menu, and passed stop → launch. The EGL
+cache remained at three textures and no new crash dump appeared. Evidence:
+`target/aurora/maxnext-265-chats-menu-contact.png`,
+`target/aurora/maxnext-265-chats-dismiss-contact.png`,
+`target/aurora/maxnext-265-calls-after-navigation.png`, and
+`target/aurora/maxnext-265-final.log`. These are positive device results, not
+yet user confirmation that the intermittent text/status-bar visual defect is
+fully resolved.
+
+The release-265 user check confirmed that the status-bar jump was gone, but
+the incomplete first frame still flashed for one frame and a new popup could
+temporarily cover the main UI with black. Release 268 therefore suppresses the
+first WLEGL present of every new Android-layer EGLSurface; the previous
+Wayland buffer remains visible until apphost's full invalidation produces the
+next frame. Chats and Calls smoke tests show the main UI under each menu and
+complete text after dismissal, with nine suppressed transitional frames,
+`textures=3`, and no shutdown. Evidence: `target/aurora/maxnext-268-chats-menu.png`,
+`target/aurora/maxnext-268-chats-dismiss.png`,
+`target/aurora/maxnext-268-calls-menu.png`, and
+`target/aurora/maxnext-268-smoke.log`. An intermediate release-267 experiment
+with forced traversals was reverted after an Android `RenderNode.getInverseMatrix`
+NullPointerException ended the main Looper. Release 268 still requires a user
+check for one-frame flashes and black popup content; it is not declared final.
+The release-268 user check still saw the flash and the application terminated,
+so first-frame suppression was removed rather than extended. Protocol v15 adds
+a process-unique `presenter_serial` to `ResolveWindowLayer` and `PresentShm`.
+The daemon remembers the latest EGLSurface serial for each native window and
+drops late frames from an older serial even when Android reuses the same
+`native_window` address for a replacement root. Release 269 also instruments
+recycle import/rebind/gralloc-release boundaries to localize the native exit.
+Its automated Chats/Calls runs stayed alive with `textures=3` and all 84
+instrumented gralloc releases returned. No serial drop occurred in that run,
+so both the stale-serial path and the user-visible flash still require manual
+verification. Evidence: `target/aurora/maxnext-269-regression.log`.
+
+A separate memory measurement showed ART Pss around 704 MiB and 661 open fds,
+including 168 each of `anon_inode:gralloc_extra`, `/dmabuf:Gralloc` and
+`/dev/ashmem` (about 56 full-screen allocations). The daemon's three-texture
+LRU therefore does not bound the guest's BLASTBufferQueue lifetime. Experiments
+with `ConsumerBase::abandon`, tracked-fd closing, a direct destructor, two
+`decStrong` calls, and changed BBQ allocation/ownership were all rejected:
+they either failed to reduce the allocations or caused SIGABRT/SIGSEGV/startup
+failure. Release 276 restores the stable single-`decStrong` behavior and starts
+normally. The BLAST/gralloc leak is documented but not fixed; do not reapply
+those ownership changes without identifying the remaining strong reference.
+Evidence: `target/aurora/maxnext-269-memory-user-report.txt`,
+`target/aurora/maxnext-269-art-fd-links.txt`, and
+`target/aurora/maxnext-276-initial.log`.
+
+Release 290 addresses the measured guest-side growth without changing BLAST
+strong-reference ownership. `pengudroid-gleshim` keeps at most two retired
+gralloc-backed targets per `(GL share group, geometry)`, including their Mali
+textures, FBOs and flip buffers. New roots reuse them; context destruction
+invalidates dead pool entries. The old per-root deferred GL deletes were never
+flushed on this Hybris stack, but forcing their deletion caused Mali SIGSEGV in
+279/280 and is not used. BLAST heap-wide fd/pointer scans are now opt-in via
+`PENGUDROID_TRACE_BLAST_LEAKS`; they previously perturbed allocator/timing on
+every root.
+
+Popup metadata is published directly by `BLASTBufferQueue.nativeGetSurface` on
+the Android main thread: it finds the `ViewRootImpl` through its
+`mBlastBufferQueue.mNativeObject` and sends the existing `RegisterWindowLayer`
+before HWUI creates its EGLSurface. A transient type 0 is re-resolved at the
+first present. This prevents a transparent popup root from being presented as
+main surface 1. The apphost Looper also tolerates isolated Java dispatch
+exceptions (four consecutive failures still terminate), covering the observed
+transient `Matrix.ni()` NPE without hiding a persistent failure.
+
+Device regression with an empty env: 10 Calls and 10 Chats popup cycles, all
+ten Calls popups published as type 1000; main text and popup contents remained
+visible in sampled frames. Guest allocations stayed at 9 (three 1x1 and six
+full-screen buffers), with 23 target reuses after Calls and 44 after Chats,
+18–20 dmabuf fds, daemon `textures=3`, no native/Java termination. ART Pss was
+about 413 MiB after Calls and 465 MiB after Chats (versus 704 MiB plus 56
+allocations in the original leak report). Host: proto 13, daemon 76 and gleshim
+15 tests pass. The excluded gleshim host dmabuf test has a separate Mesa null
+function-pointer crash; shim has 193 passes and one unrelated DNS-environment
+failure (`EAI_NONAME`, expected 8 but host returned 2). The user manually
+confirmed that one-frame flicker is gone on release 290. Evidence:
+`maxnext-290-all-series.log`,
+`maxnext-290-calls-menu-10.png`, `maxnext-290-chats-menu-10.png`.
+
+Release 294 reduces the remaining ART/native footprint. Opt-in mmap/backtrace
+diagnostics (`PENGUDROID_TRACE_MMAP`, optionally
+`PENGUDROID_TRACE_MMAP_BACKTRACE`) showed that the growing unnamed anonymous
+reservations belong to `libart`/`libdexfile`, not to additional Mali/gralloc
+surfaces. After each window-root retirement the apphost now requests ART's
+asynchronous `VMRuntime.requestConcurrentGC()` and
+`VMRuntime.requestHeapTrim()`. This collects retired Java roots/native HWUI
+owners and returns free heap pages without synchronous trim, forced renderer
+teardown, or BLAST/EGL ownership changes. Set `PENGUDROID_TRIM_ON_ROOT=0` only
+for A/B diagnosis; the final device run has an empty env.
+
+The controlled 293 ten-Chats series kept unnamed anonymous growth to 3.7 MiB
+and reduced Java heap by 9.6 MiB. Final 294 after visually verified Chats and
+Calls popup cycles measures ART Pss 388413 kB (379.3 MiB), versus 740149 kB
+(722.8 MiB) in the manually used 290 snapshot. Detailed Pss falls from 730.0
+to 379.9 MiB: unnamed anonymous 362.5 -> 80.7 MiB, Java heap 85.8 -> 30.9 MiB,
+process heap 31.8 -> 17.4 MiB. Gralloc remains bounded at nine allocations,
+20 dmabuf fds and 229 total fds. Host proto 13, daemon 76 and gleshim 15 tests
+pass. One-frame flicker needs a fresh manual check on 294. Extended non-strict
+stress also exposed separate unresolved failures (control-socket EAGAIN/HWUI
+abort and a daemon Mali SIGBUS); they are documented rather than claimed fixed.
+See `target/aurora/SESSION_RESULT_294.md` and `maxnext-294-final.log`.
+
+Release 302 temporarily uses a safe WebView stub for MaxNext Digital ID. The
+real Chromium provider is not packaged or initialized; a Digital ID bottom-tab
+press is consumed before `WebAppRootScreen` is constructed, preserving the
+current working tab and application navigation. `PENGUDROID_WEBVIEW_REAL` is a
+separate future opt-in and is absent from the final env. Device testing
+confirmed two stub hits, no WebAppRootScreen/native Chromium load, and working
+Calls/Chats navigation afterward. The experimental provider investigation did
+fix Bionic's internal `egl_get_string_for_current_context` forwarding (empty
+`GL_VERSION` previously caused Chromium's `gl_version_info.cc` FATAL), but the
+remaining Chromium `strstr()` SIGSEGV is not claimed fixed.
+
+The same release restores visible standalone ART lifecycle diagnostics.
+Protocol v16 adds `SetSurfaceStatus`. The AArch64 loading text is CPU-painted
+and uploaded through the existing EGL presenter instead of attaching an
+incompatible wl_shm buffer; EGL current is released after swaps so connection
+threads cannot strand surface affinity (`EGL_BAD_ACCESS`). The daemon remembers
+the early surface's launcher creator and returns ownership to that living
+launcher when ART dies. `art-test` preserves exit codes/signals, and the
+launcher displays `ART CRASH: SIGSEGV 11 - SEE LAUNCH LOG` in the original
+foreground window for ten seconds before guaranteed teardown. Ordinary
+SIGKILL/SIGTERM shutdown does not wait. Loading, self-test crash, real Digital
+ID crash and final closure were pixel-verified on device. See
+`target/aurora/SESSION_RESULT_302.md`, `maxnext-296-loading-2s.png`,
+`maxnext-300-digital-10s.png`, and `maxnext-302-stub.log`.
+
+Release 303 adds a memory-pressure trigger alongside root-retirement GC. A
+worker reads the ART process's aggregate `Pss:` from
+`/proc/self/smaps_rollup` every 15 seconds. At or above 512 MiB PSS it queues
+the same asynchronous `requestConcurrentGC()` + `requestHeapTrim()` pair to the
+main Handler, with a 60-second cooldown between memory-pressure requests.
+`PENGUDROID_GC_MEMORY_MIB` overrides the threshold and `0` disables only this
+trigger; `PENGUDROID_TRIM_ON_ROOT=0` independently disables root-triggered GC.
+An empty env enables both. A device run with a temporary 1-MiB threshold proved
+the complete path at 404 MiB PSS, including the main-thread ART request, while
+root-triggered requests and UI navigation continued without a crash. The
+override was then removed and the final app relaunched below the default
+threshold. See `target/aurora/SESSION_RESULT_303.md`.
+
+Releases 304–345 investigated the MaxNext video-bubble/background-network
+failures. The historical 325 video-tap stub and 327
+`maxvd<N>.okcdn.ru` DNS block were removed: independent `io-*`, `one-log-*`
+and OkHttp threads still entered BoringSSL, so neither workaround addressed
+the underlying defect. Codec2 remains disabled by default, but the failure
+can occur before decoder creation.
+
+Native stacks repeatedly reach `SSL_new`/`RAND_bytes` or
+`EVP_DigestFinal_ex`, then `CRYPTO_set_thread_local` and
+`pthread_mutex_lock`, followed by an ART `SuspendThreadByPeer` watchdog. The
+problematic static BoringSSL destructor lock is `libcrypto.so+0x1adadc`.
+Bionic LP64 mutexes occupy 40 bytes and glibc AArch64 mutexes 48, so the
+normal production path keeps host mutexes in a side table and never writes a
+glibc mutex into guest storage.
+
+Releases 338/339 (dedicated host glibc mutex), 341 (diagnostic lock-free
+A/B), 342 (Bionic's exact NORMAL futex algorithm on the 16-bit guest state)
+and 344 (the same algorithm on independent host `AtomicU32` storage) were
+all rejected. They either retained the watchdog, corrupted state, produced
+a black UI, or caused severe rendering lag. In particular 342 later faulted
+at `CTR_DRBG_generate+456` after `CRYPTO_get_thread_local(3)` returned
+`0x6000003000` instead of a valid pointer; this is thread-local slot
+corruption, not evidence that the DRBG cipher itself is the root cause.
+Release 344 stayed alive briefly but skipped up to 784 frames with main in
+`HardwareRenderer.nSyncAndDrawFrame`.
+
+The TextureView/HWUI freeze is tracked separately: other SIGQUIT dumps show
+main in `TextureLayer.nSetSurfaceTexture`, `nSyncAndDrawFrame`, or sleeping
+in `nativePollOnce`. SurfaceTexture routing probes returned in 0 ms and did
+not identify the wrapper as the hung operation. Bionic and glibc LP64
+rwlocks both occupy 56 bytes; BoringSSL imports rwlock functions, which
+remain part of the complete synchronization/TLS audit but are not a proven
+overflow or culprit.
+
+Release 345 is the clean rollback currently intended for ordinary use: the
+general host side-table is restored, all BoringSSL special cases are absent,
+and `pengudroid.env` is empty. The user manually confirmed that the severe
+lag from the experimental builds disappeared after this rollback. Video-bubble
+loading, background BoringSSL operations and intermittent HWUI hangs are
+**not declared fixed**. A future
+candidate must identify the lock owner/TLS writer and pass fresh-process
+bubble loading, real playback, background network activity, popup cycles
+and manual lag/flicker verification. See
+`target/aurora/SESSION_RESULT_345.md` and the release-specific logs cited
+there.
+
+Releases 365–379 also proved a real but separate namespace hazard: a read-only
+shadow caught Mali writing its thread-local object into a BoringSSL pointers
+array. Mali rekey candidates were not accepted: they caused startup/early-native
+failures before a valid playback test and were removed. Release 381 captured
+both sides of a watchdog: the requester was collecting
+`Thread::CreateInternalStackTrace`, while main and RenderThread were idle in
+`Looper/epoll`. Thus HWUI was not the blocking party in that particular failure.
+A system-vs-APEX crypto replacement in 382 retained the same watchdog and was
+reverted.
+
+Release 386 takes a different approach: keep the original Conscrypt APEX
+`libjavacrypto.so`, but build `libcrypto.so` and `libssl.so` from the matching
+`android17-release` BoringSSL source (commit
+`0cd1f6a94b670e6b61af95a06e71e690ae8e3262`) against the existing system glibc.
+Their GLIBC-versioned pthread imports use real host objects directly; no second
+glibc, direct write into a 40-byte Bionic mutex, or lock-free workaround is
+involved. `tools/build-aurora-host-boringssl.sh` performs the pinned cross-build
+and verifies all 517 crypto/ssl symbols required by `libjavacrypto`.
+`tools/build-aurora-maxnext-test.sh` installs this host-native pair.
+
+Three fresh 386 processes passed Favorites → video viewer → back → Chats without
+FATAL/watchdog and with an empty `pengudroid.env`. Calls/Chats popups reopened
+and daemon textures stayed at or below three. The viewer's video channel remains
+black; its controls and back navigation work, so this is **not** a claim that
+video rendering is fixed. Manual lag/flicker confirmation is still required.
+The mixed post-video/popup snapshot measured 468.3 MiB PSS, zero swap and 256 FD;
+it is not a clean-start memory baseline. See
+`target/aurora/SESSION_RESULT_386.md` and the run-specific logs cited there.
+
+Release 388 addresses the one-frame black flash when a video bubble appears in
+the message list. An opt-in guest-FBO capture proved that a new native root's
+first frame was completely black before daemon import, with unresolved metadata
+`root=0,type=0,visible=false`. The daemon now holds presentation of an unknown
+root after Resolve until real `RegisterWindowLayer` metadata arrives; it ACKs the
+frame without replacing the currently visible main surface. The hold understands
+the existing `ANativeWindow`/`Surface.mNativeObject` 16-byte alias: BLAST normally
+registers the lower address. The initial alias-unaware 387 held startup and was
+rejected. Alias-aware 388 starts normally, passes video/back and Calls/Chats
+popup checks without FATAL/watchdog, and retains `textures<=3`. Daemon tests pass
+76/76, including registration and alias release of the hold. The user manually
+confirmed on the device that the one-frame black flash is gone. Video rendering
+and the independent HWUI defects are not thereby declared fixed; see
+`target/aurora/SESSION_RESULT_388.md`.
 
 Release 112 makes every ART exit terminate the complete standalone
 application lifecycle. The launcher explicitly destroys the early/Wayland

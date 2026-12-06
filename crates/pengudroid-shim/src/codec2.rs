@@ -182,8 +182,15 @@ unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>)
     vec_struct.extend_from_slice(&0u32.to_ne_bytes());
     let vec_struct: &'static [u8] = Box::leak(vec_struct.into_boxed_slice());
 
-    let vec_idx =
-        push_buffer_object(&mut parcel, &mut objects, 0, vec_struct.as_ptr() as u64, 16, 0, 0);
+    let vec_idx = push_buffer_object(
+        &mut parcel,
+        &mut objects,
+        0,
+        vec_struct.as_ptr() as u64,
+        16,
+        0,
+        0,
+    );
     let arr_idx = push_buffer_object(
         &mut parcel,
         &mut objects,
@@ -245,11 +252,21 @@ unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>)
             let (ptr, len) = copy_hidl_string(alias_src, j * 16);
             *(alias_ptr.add(j * 16) as *mut u64) = ptr;
             *(alias_ptr.add(j * 16 + 8) as *mut u32) = (len - 1) as u32;
-            push_buffer_object(&mut parcel, &mut objects, 1, ptr, len, alias_idx, (j * 16) as u64);
+            push_buffer_object(
+                &mut parcel,
+                &mut objects,
+                1,
+                ptr,
+                len,
+                alias_idx,
+                (j * 16) as u64,
+            );
         }
     }
     if trace_enabled() {
-        diag(&format!("[codec2]   built traits reply for {count} codecs\n"));
+        diag(&format!(
+            "[codec2]   built traits reply for {count} codecs\n"
+        ));
     }
     (parcel, objects)
 }
@@ -269,7 +286,8 @@ fn inc_strong() -> *mut c_void {
         return existing as *mut c_void;
     }
     let p = unsafe {
-        sym(b"libhidlbase.so\0", b"_ZNK7android7RefBase9incStrongEPKv\0").unwrap_or(std::ptr::null_mut())
+        sym(b"libhidlbase.so\0", b"_ZNK7android7RefBase9incStrongEPKv\0")
+            .unwrap_or(std::ptr::null_mut())
     };
     PTR.store(p as usize, Ordering::Relaxed);
     p
@@ -324,7 +342,8 @@ type OnTransact = unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_v
 /// The `std::function` is 48 bytes and passed by invisible reference; a zeroed
 /// buffer is a valid *empty* function, which is what a synchronous call wants
 /// (the reply parcel is already filled in by the time `onTransact` returns).
-type Transact = unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void, u32, *const u8) -> i32;
+type Transact =
+    unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void, u32, *const u8) -> i32;
 type GetPlatformStore = unsafe extern "C" fn(*mut [u64; 2]);
 type StoreCtor = unsafe extern "C" fn(*mut c_void, *const [u64; 2]);
 type BnCtor = unsafe extern "C" fn(*mut c_void, *const *mut c_void);
@@ -381,7 +400,10 @@ unsafe fn diag(line: &str) {
 
 /// Resolve `name` from the already-loaded `soname`; a miss is not traced.
 unsafe fn sym_optional(soname: &[u8], name: &[u8]) -> Option<*mut c_void> {
-    let handle = libc::dlopen(soname.as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    let handle = libc::dlopen(
+        soname.as_ptr() as *const c_char,
+        libc::RTLD_NOW | libc::RTLD_GLOBAL,
+    );
     if handle.is_null() {
         return None;
     }
@@ -395,7 +417,10 @@ unsafe fn sym_optional(soname: &[u8], name: &[u8]) -> Option<*mut c_void> {
 
 /// Resolve `name` from the already-loaded `soname`.
 unsafe fn sym(soname: &[u8], name: &[u8]) -> Option<*mut c_void> {
-    let handle = libc::dlopen(soname.as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    let handle = libc::dlopen(
+        soname.as_ptr() as *const c_char,
+        libc::RTLD_NOW | libc::RTLD_GLOBAL,
+    );
     if handle.is_null() {
         if trace_enabled() {
             diag(&format!(
@@ -444,13 +469,22 @@ unsafe fn build() -> Option<Api> {
     // API 37 removed `Parcel::setData`; `Parcel::write` is the exported method
     // that fills a fresh parcel with bytes. Keep `setData` as an optional
     // alternative so this stays correct if a runtime exports both.
-    let set_data = sym_optional(b"libhidlbase.so\0", b"_ZN7android8hardware6Parcel7setDataEPKhm\0");
-    let write_bytes =
-        sym(b"libhidlbase.so\0", b"_ZN7android8hardware6Parcel5writeEPKvm\0")?;
-    let set_data_position =
-        sym(b"libhidlbase.so\0", b"_ZNK7android8hardware6Parcel15setDataPositionEm\0")?;
-    let get_platform_store =
-        sym(b"libcodec2_vndk.so\0", b"_ZN7android31GetCodec2PlatformComponentStoreEv\0")?;
+    let set_data = sym_optional(
+        b"libhidlbase.so\0",
+        b"_ZN7android8hardware6Parcel7setDataEPKhm\0",
+    );
+    let write_bytes = sym(
+        b"libhidlbase.so\0",
+        b"_ZN7android8hardware6Parcel5writeEPKvm\0",
+    )?;
+    let set_data_position = sym(
+        b"libhidlbase.so\0",
+        b"_ZNK7android8hardware6Parcel15setDataPositionEm\0",
+    )?;
+    let get_platform_store = sym(
+        b"libcodec2_vndk.so\0",
+        b"_ZN7android31GetCodec2PlatformComponentStoreEv\0",
+    )?;
     let store_ctor = sym(
         b"libcodec2_hidl@1.0.so\0",
         b"_ZN7android8hardware5media2c24V1_05utils14ComponentStoreC1ERKNSt3__110shared_ptrI16C2ComponentStoreEE\0",
@@ -669,7 +703,11 @@ unsafe fn stabilize(bytes: &mut [u8], objects: &[u64], inc_strong: *mut c_void) 
 /// # Safety
 /// `data` must be the request parcel's bytes; the object offsets must be
 /// 4-byte aligned positions inside `data`.
-pub(crate) unsafe fn dispatch(code: u32, data: &[u8], objects: &[u64]) -> Option<(Vec<u8>, Vec<u64>)> {
+pub(crate) unsafe fn dispatch(
+    code: u32,
+    data: &[u8],
+    objects: &[u64],
+) -> Option<(Vec<u8>, Vec<u64>)> {
     let api = api()?;
 
     // `listComponents` writes its reply synchronously, so the `hidl_vec` it

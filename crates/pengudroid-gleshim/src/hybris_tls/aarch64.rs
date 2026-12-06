@@ -9,81 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::clear_legacy_tls_key;
 use crate::{cast_fn, mapped_elf_base, sym_ptr};
 
-fn clear_legacy_linux_binder_key(old: u32) {
-    clear_legacy_tls_key(old);
-}
-
 fn clear_legacy_hybris_hidl_key(old: u32) {
     clear_legacy_tls_key(old);
-}
-
-/// Separate guest android::IPCThreadState from Hybris hardware::IPCThreadState.
-pub fn rekey_linux_binder() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    static LEGACY_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
-    if DONE.load(Ordering::Relaxed) {
-        clear_legacy_linux_binder_key(LEGACY_KEY.load(Ordering::Relaxed));
-        return;
-    }
-    unsafe {
-        let Some(binder) = mapped_elf_base("/data/lib/libbinder.so") else {
-            eprintln!("[gleshim] guest libbinder mapping is absent for TLS separation");
-            return;
-        };
-        // Guest android::IPCThreadState is 496 bytes; Hybris' hardware state is
-        // 520. If both use the same low Bionic key, Hybris reads +512 beyond the
-        // guest object and interprets BR_REPLY as mCallRestriction.
-        if std::ptr::read_unaligned((binder + 0x54458) as *const u64) != 0xa9014ff4a9be7bfd {
-            eprintln!("[gleshim] guest IPCThreadState signature mismatch");
-            return;
-        }
-        type KeyCreate =
-            unsafe extern "C" fn(*mut u32, Option<unsafe extern "C" fn(*mut c_void)>) -> c_int;
-        type GetSpecific = unsafe extern "C" fn(u32) -> *mut c_void;
-        type SetSpecific = unsafe extern "C" fn(u32, *mut c_void) -> c_int;
-        let handle = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW);
-        if handle.is_null() {
-            return;
-        }
-        let (Some(create), Some(get), Some(set)) = (
-            sym_ptr(handle, "pthread_key_create").and_then(cast_fn),
-            sym_ptr(handle, "pthread_getspecific").and_then(cast_fn),
-            sym_ptr(handle, "pthread_setspecific").and_then(cast_fn),
-        ) else {
-            return;
-        };
-        let (create, get, set): (KeyCreate, GetSpecific, SetSpecific) = (create, get, set);
-        let key = (binder + 0xe8298) as *mut u32;
-        let old = *key;
-        if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!("[gleshim] guest Binder TLS key before separation={old}");
-        }
-        if old >= 16 {
-            DONE.store(true, Ordering::Relaxed);
-            return;
-        }
-        let current = get(old);
-        let mut new = 0u32;
-        while new < 16 {
-            if create(&mut new, None) != 0 {
-                return;
-            }
-        }
-        if set(new, current) != 0 {
-            return;
-        }
-        *key = new;
-        if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!(
-                "[gleshim] separated guest Binder TLS key {old} -> {new} (state={current:p})"
-            );
-        }
-        // Leave no stale state under the old key for Hybris' different 520-byte
-        // hardware::IPCThreadState. Its next self() constructs its own object.
-        LEGACY_KEY.store(old, Ordering::Relaxed);
-        clear_legacy_linux_binder_key(old);
-        DONE.store(true, Ordering::Relaxed);
-    }
 }
 
 pub fn rekey_hybris_hidl() {
@@ -145,7 +72,7 @@ pub fn rekey_hybris_hidl() {
 }
 
 pub fn rekey_egl() {
-    rekey_linux_binder();
+    super::rekey_linux_binder();
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.load(Ordering::Relaxed) {
         return;

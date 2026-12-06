@@ -45,6 +45,8 @@ const GL_VERTEX_SHADER: u32 = 0x8B31;
 const GL_COMPILE_STATUS: u32 = 0x8B81;
 const GL_LINK_STATUS: u32 = 0x8B82;
 const GL_TEXTURE0: u32 = 0x84C0;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
 
 #[rustfmt::skip]
 type EglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -70,6 +72,8 @@ type EglDestroyImageKhr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
 type GlGenTextures = unsafe extern "C" fn(c_int, *mut u32);
 type GlBindTexture = unsafe extern "C" fn(u32, u32);
 type GlTexParameteri = unsafe extern "C" fn(u32, u32, c_int);
+type GlTexImage2D =
+    unsafe extern "C" fn(u32, c_int, c_int, c_int, c_int, c_int, u32, u32, *const c_void);
 type GlEglImageTargetTexture2DOES = unsafe extern "C" fn(u32, *mut c_void);
 type GlCreateShader = unsafe extern "C" fn(u32) -> u32;
 type GlShaderSource = unsafe extern "C" fn(u32, c_int, *const *const c_char, *const c_int);
@@ -116,6 +120,7 @@ struct Api {
     gl_gen_textures: GlGenTextures,
     gl_bind_texture: GlBindTexture,
     gl_tex_parameteri: GlTexParameteri,
+    gl_tex_image_2d: GlTexImage2D,
     gl_image_target_texture: GlEglImageTargetTexture2DOES,
     gl_create_shader: GlCreateShader,
     gl_shader_source: GlShaderSource,
@@ -227,6 +232,7 @@ impl Api {
             gl_gen_textures: gl_fn!("glGenTextures", GlGenTextures),
             gl_bind_texture: gl_fn!("glBindTexture", GlBindTexture),
             gl_tex_parameteri: gl_fn!("glTexParameteri", GlTexParameteri),
+            gl_tex_image_2d: gl_fn!("glTexImage2D", GlTexImage2D),
             gl_image_target_texture: gl_fn!(
                 "glEGLImageTargetTexture2DOES",
                 GlEglImageTargetTexture2DOES
@@ -297,7 +303,10 @@ struct GrallocApi {
 impl GrallocApi {
     unsafe fn load() -> Result<Self, String> {
         let open_gralloc = || {
-            libc::dlopen(c"libgralloc.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
+            libc::dlopen(
+                c"libgralloc.so.1".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            )
         };
         let mut library = open_gralloc();
         let mut preload: Vec<*mut c_void> = Vec::new();
@@ -318,7 +327,9 @@ impl GrallocApi {
                 "/usr/lib64/libhybris/eglplatform_wayland.so"
             };
             for name in [platform, "libhybris-eglplatformcommon.so.1"] {
-                let Ok(cname) = CString::new(name) else { continue };
+                let Ok(cname) = CString::new(name) else {
+                    continue;
+                };
                 let loaded = libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
                 if loaded.is_null() {
                     continue;
@@ -424,6 +435,10 @@ struct ImportedTexture {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct BufferKey {
+    /// Guest-process-unique gralloc allocation. This is authoritative whenever
+    /// present: all these fds may be the same anon_inode, and Android's int
+    /// words are often identical for same-size allocations.
+    alloc_id: u32,
     ints: Vec<i32>,
     fd_identity: Option<(u64, u64)>,
     width: u32,
@@ -439,6 +454,10 @@ struct SurfaceEgl {
     width: u32,
     height: u32,
     textures: HashMap<BufferKey, ImportedTexture>,
+    /// Oldest first. Three live guest flip buffers are sufficient; anything
+    /// older belongs to a replaced HWUI surface and must not be retained for
+    /// the whole application lifetime.
+    lru: Vec<BufferKey>,
 }
 
 /// Minimal `wl_egl_window` owner. The `wayland-egl` crate lazily dlopens
@@ -478,12 +497,12 @@ impl WlEglApi {
         if library.is_null() {
             return Err("libwayland-egl.so.1 unavailable".into());
         }
-        let create = symbol(library, "wl_egl_window_create")
-            .ok_or("wl_egl_window_create unavailable")?;
-        let resize = symbol(library, "wl_egl_window_resize")
-            .ok_or("wl_egl_window_resize unavailable")?;
-        let destroy = symbol(library, "wl_egl_window_destroy")
-            .ok_or("wl_egl_window_destroy unavailable")?;
+        let create =
+            symbol(library, "wl_egl_window_create").ok_or("wl_egl_window_create unavailable")?;
+        let resize =
+            symbol(library, "wl_egl_window_resize").ok_or("wl_egl_window_resize unavailable")?;
+        let destroy =
+            symbol(library, "wl_egl_window_destroy").ok_or("wl_egl_window_destroy unavailable")?;
         Ok(Self {
             create: cast_function(create, "wl_egl_window_create")?,
             resize: cast_function(resize, "wl_egl_window_resize")?,
@@ -531,6 +550,12 @@ pub struct Presenter {
     gralloc: GrallocApi,
     state: State,
     surfaces: HashMap<u32, SurfaceEgl>,
+    /// Textures of already destroyed EGLSurfaces. Mali on Dialog-S SIGBUSes
+    /// when their deletion runs with the dying popup surface current; they are
+    /// deleted on the next present with a live surface/context instead.
+    pending_textures: Vec<ImportedTexture>,
+    /// One process-lifetime CPU texture shared by loading/error surfaces.
+    status_texture: Option<u32>,
     red_test: bool,
 }
 
@@ -630,13 +655,19 @@ fn buffer_key(
     stride: u32,
     format: i32,
     usage: i32,
+    alloc_id: u32,
 ) -> BufferKey {
-    let fd_identity = fds.first().and_then(|fd| {
-        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-        (unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } == 0)
-            .then_some((stat.st_dev as u64, stat.st_ino as u64))
-    });
+    let fd_identity = (alloc_id == 0)
+        .then(|| {
+            fds.first().and_then(|fd| {
+                let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+                (unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } == 0)
+                    .then_some((stat.st_dev as u64, stat.st_ino as u64))
+            })
+        })
+        .flatten();
     BufferKey {
+        alloc_id,
         ints: ints.to_vec(),
         fd_identity,
         width,
@@ -656,6 +687,7 @@ unsafe fn import_texture(
     stride: u32,
     format: i32,
     usage: i32,
+    reuse_texture: Option<u32>,
 ) -> Result<u32, String> {
     let mut native = NativeWindowBuffer::new(handle, width, height, stride, format, usage);
     let trace = std::env::var_os("PENGUDROID_TRACE_EGL").is_some();
@@ -676,12 +708,17 @@ unsafe fn import_texture(
         eprintln!("[pengudroid-daemon:egl]   eglCreateImageKHR -> {image:p}");
     }
 
-    let mut texture = 0;
-    (api.gl_gen_textures)(1, &mut texture);
-    if texture == 0 {
-        (api.egl_destroy_image)(display, image);
-        return Err("glGenTextures returned 0".into());
-    }
+    let texture = if let Some(texture) = reuse_texture {
+        texture
+    } else {
+        let mut texture = 0;
+        (api.gl_gen_textures)(1, &mut texture);
+        if texture == 0 {
+            (api.egl_destroy_image)(display, image);
+            return Err("glGenTextures returned 0".into());
+        }
+        texture
+    };
     (api.gl_bind_texture)(GL_TEXTURE_2D, texture);
     (api.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     (api.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -694,7 +731,9 @@ unsafe fn import_texture(
     let error = (api.gl_get_error)();
     (api.egl_destroy_image)(display, image);
     if error != 0 {
-        (api.gl_delete_textures)(1, &texture);
+        if reuse_texture.is_none() {
+            (api.gl_delete_textures)(1, &texture);
+        }
         return Err(format!(
             "glEGLImageTargetTexture2DOES failed: GL error {error:#x}"
         ));
@@ -769,6 +808,8 @@ impl Presenter {
                     program: None,
                 },
                 surfaces: HashMap::new(),
+                pending_textures: Vec::new(),
+                status_texture: None,
                 red_test,
             })
         }
@@ -791,7 +832,15 @@ impl Presenter {
         // identified even when the crash lies inside a format path.
         macro_rules! mark {
             ($lit:literal) => {{
-                unsafe { libc::write(2, concat!("[pengudroid-daemon:egl] create_surface: ", $lit, "\n").as_ptr().cast(), concat!("[pengudroid-daemon:egl] create_surface: ", $lit, "\n").len()) };
+                unsafe {
+                    libc::write(
+                        2,
+                        concat!("[pengudroid-daemon:egl] create_surface: ", $lit, "\n")
+                            .as_ptr()
+                            .cast(),
+                        concat!("[pengudroid-daemon:egl] create_surface: ", $lit, "\n").len(),
+                    )
+                };
             }};
         }
         if std::env::var_os("PENGUDROID_TRACE_EGL").is_some() {
@@ -868,6 +917,7 @@ impl Presenter {
                     width,
                     height,
                     textures: HashMap::new(),
+                    lru: Vec::new(),
                 },
             );
             crate::info!("EGL presenter: surface {id} ready ({width}x{height})");
@@ -887,6 +937,7 @@ impl Presenter {
         stride: u32,
         format: i32,
         usage: i32,
+        alloc_id: u32,
     ) -> Result<(), String> {
         if width == 0 || height == 0 || stride < width {
             return Err(format!(
@@ -909,7 +960,9 @@ impl Presenter {
             gralloc,
             state,
             surfaces,
+            pending_textures,
             red_test,
+            ..
         } = self;
         let surface = surfaces.get_mut(&id).ok_or("EGL surface missing")?;
         let trace = std::env::var_os("PENGUDROID_TRACE_EGL").is_some();
@@ -935,18 +988,52 @@ impl Presenter {
                 return Err(format!("eglMakeCurrent failed: {:#x}", api.error()));
             }
 
+            if !pending_textures.is_empty() {
+                let count = pending_textures.len();
+                for texture in pending_textures.drain(..) {
+                    (api.gl_delete_textures)(1, &texture.id);
+                    (gralloc.release)(texture.gralloc_handle, 0);
+                }
+                crate::info!(
+                    "EGL presenter: deleted {count} deferred texture(s) on live surface {id}"
+                );
+            }
+
             if *red_test {
                 (api.gl_clear_color)(1.0, 0.0, 0.0, 1.0);
                 (api.gl_clear)(GL_COLOR_BUFFER_BIT);
                 return swap(api, state.display, surface.surface);
             }
 
-            let key = buffer_key(fds, ints, width, height, stride, format, usage);
+            let key = buffer_key(fds, ints, width, height, stride, format, usage, alloc_id);
             if !surface.textures.contains_key(&key) {
+                // Mali on Dialog-S crashes on glDeleteTextures during normal
+                // root replacement. Rebind one of the three live texture names
+                // to the new EGLImage instead, then drop only our old gralloc
+                // reference. GL texture objects stay stable for the process.
+                let recycle_key = (surface.textures.len() >= 3)
+                    .then(|| surface.lru.first().cloned())
+                    .flatten();
+                let recycle_texture = recycle_key
+                    .as_ref()
+                    .and_then(|old| surface.textures.get(old))
+                    .map(|old| old.id);
                 let raw_fds: Vec<RawFd> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
-                let mut words = native_handle_words(&raw_fds, ints);
+                // On this Hybris/Mali stack import_buffer consumes the source
+                // native_handle_t: native_handle_delete eventually frees its
+                // words. Transfer that allocation instead of dropping the Vec a
+                // second time after import; the returned clone has its own lifetime.
+                let mut words = std::mem::ManuallyDrop::new(native_handle_words(&raw_fds, ints));
                 let mut gralloc_handle = std::ptr::null_mut();
-                step(&format!("gralloc import (fds={:?} ints={:?})", raw_fds, ints));
+                if recycle_key.is_some() {
+                    crate::info!(
+                        "EGL presenter: recycle import start on surface {id}, alloc={alloc_id}"
+                    );
+                }
+                step(&format!(
+                    "gralloc import (fds={:?} ints={:?})",
+                    raw_fds, ints
+                ));
                 if let Err(error) = gralloc.import(words.as_mut_ptr().cast(), &mut gralloc_handle) {
                     return Err(error);
                 }
@@ -960,10 +1047,27 @@ impl Presenter {
                     stride,
                     format,
                     usage,
+                    recycle_texture,
                 );
+                if recycle_key.is_some() {
+                    crate::info!(
+                        "EGL presenter: recycle rebind returned on surface {id}, alloc={alloc_id}"
+                    );
+                }
                 step("import_texture returned");
                 match texture {
                     Ok(texture) => {
+                        if let Some(old_key) = recycle_key {
+                            if let Some(old) = surface.textures.remove(&old_key) {
+                                crate::info!("EGL presenter: releasing old gralloc import on surface {id}, alloc={alloc_id}");
+                                (gralloc.release)(old.gralloc_handle, 0);
+                                crate::info!("EGL presenter: old gralloc release returned on surface {id}, alloc={alloc_id}");
+                            }
+                            surface.lru.retain(|old| old != &old_key);
+                            crate::info!(
+                                "EGL presenter: recycled texture {texture} on live surface {id}; released old gralloc import"
+                            );
+                        }
                         surface.textures.insert(
                             key.clone(),
                             ImportedTexture {
@@ -982,6 +1086,10 @@ impl Presenter {
                     }
                 }
             }
+            if let Some(position) = surface.lru.iter().position(|old| old == &key) {
+                surface.lru.remove(position);
+            }
+            surface.lru.push(key.clone());
             let texture = surface.textures.get(&key).unwrap().id;
             let program = state.program.ok_or("GL program missing")?;
             step("draw");
@@ -1026,7 +1134,124 @@ impl Presenter {
                 return Err(format!("guest textured draw failed: GL error {error:#x}"));
             }
             step("eglSwapBuffers");
-            swap(api, state.display, surface.surface)
+            let result = swap(api, state.display, surface.surface);
+            // The daemon serves different connections on different threads.
+            // Do not leave this EGLSurface current on a thread that may exit.
+            (api.egl_make_current)(
+                state.display,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                EGL_NO_CONTEXT,
+            );
+            result
+        }
+    }
+
+    /// Present the CPU-painted loading/error placeholder through the same EGL
+    /// surface used for guest frames. No wl_shm buffer is attached on AArch64.
+    pub fn present_status(
+        &mut self,
+        id: u32,
+        pixels: &[u8],
+        stride: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width == 0
+            || height == 0
+            || stride != width.saturating_mul(4)
+            || pixels.len() < stride.saturating_mul(height) as usize
+        {
+            return Err(format!(
+                "invalid status image: {width}x{height}, stride={stride}"
+            ));
+        }
+        let Self {
+            api,
+            state,
+            surfaces,
+            status_texture,
+            ..
+        } = self;
+        let surface = surfaces.get_mut(&id).ok_or("EGL surface missing")?;
+        unsafe {
+            if (api.egl_make_current)(
+                state.display,
+                surface.surface,
+                surface.surface,
+                state.context,
+            ) != EGL_TRUE
+            {
+                return Err(format!("eglMakeCurrent failed: {:#x}", api.error()));
+            }
+            let texture = *status_texture.get_or_insert_with(|| {
+                let mut texture = 0;
+                (api.gl_gen_textures)(1, &mut texture);
+                texture
+            });
+            if texture == 0 {
+                return Err("glGenTextures returned 0 for status image".into());
+            }
+            (api.gl_bind_texture)(GL_TEXTURE_2D, texture);
+            (api.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (api.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (api.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (api.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (api.gl_tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as c_int,
+                width as c_int,
+                height as c_int,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels.as_ptr().cast(),
+            );
+            let program = state.program.ok_or("GL program missing")?;
+            (api.gl_viewport)(0, 0, width as c_int, height as c_int);
+            (api.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
+            (api.gl_clear)(GL_COLOR_BUFFER_BIT);
+            (api.gl_use_program)(program.id);
+            (api.gl_active_texture)(GL_TEXTURE0);
+            (api.gl_bind_texture)(GL_TEXTURE_2D, texture);
+            (api.gl_uniform1i)(program.texture, 0);
+            // glTexImage2D's first row is the bottom row. Flip CPU text,
+            // unlike EGL_NATIVE_BUFFER_ANDROID which is already top-down.
+            const VERTICES: [f32; 16] = [
+                -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+            ];
+            (api.gl_enable_vertex_attrib_array)(program.position);
+            (api.gl_enable_vertex_attrib_array)(program.uv);
+            (api.gl_vertex_attrib_pointer)(
+                program.position,
+                2,
+                GL_FLOAT,
+                0,
+                16,
+                VERTICES.as_ptr().cast(),
+            );
+            (api.gl_vertex_attrib_pointer)(
+                program.uv,
+                2,
+                GL_FLOAT,
+                0,
+                16,
+                VERTICES.as_ptr().add(2).cast(),
+            );
+            (api.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            let error = (api.gl_get_error)();
+            if error != 0 {
+                return Err(format!("status textured draw failed: GL error {error:#x}"));
+            }
+            let result = swap(api, state.display, surface.surface);
+            (api.egl_make_current)(
+                state.display,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                EGL_NO_CONTEXT,
+            );
+            result
         }
     }
 
@@ -1035,19 +1260,20 @@ impl Presenter {
             return;
         };
         unsafe {
-            // Deletion needs a current GL context. Do it before EGLSurface and
-            // wl_egl_window disappear, and before graphics destroys wl_surface.
-            (self.api.egl_make_current)(
-                self.state.display,
-                surface.surface,
-                surface.surface,
-                self.state.context,
-            );
-            for (_, texture) in surface.textures.drain() {
-                (self.api.gl_delete_textures)(1, &texture.id);
-                (self.gralloc.release)(texture.gralloc_handle, 0);
+            // Do not delete textures with this dying popup current: Mali jumps
+            // through a corrupted pointer there (SIGBUS in libGLES_mali). Move
+            // the imports to the next present on a live surface instead. Their
+            // gralloc handles stay retained until that deletion.
+            let pending = surface.textures.len();
+            self.pending_textures
+                .extend(surface.textures.drain().map(|(_, texture)| texture));
+            if pending != 0 {
+                crate::info!(
+                    "EGL presenter: deferred {pending} texture deletion(s) from surface {id}"
+                );
             }
             (self.api.egl_destroy_surface)(self.state.display, surface.surface);
+            crate::info!("EGL presenter: surface {id} destroyed");
         }
     }
 }
@@ -1123,7 +1349,19 @@ impl NativeWindowBuffer {
 
 #[cfg(test)]
 mod tests {
-    use super::{native_handle_words, NativeWindowBuffer};
+    use super::{buffer_key, native_handle_words, NativeWindowBuffer};
+
+    #[test]
+    fn allocation_id_distinguishes_identical_anon_inode_buffers() {
+        let fds: Vec<std::os::fd::OwnedFd> = (0..2)
+            .map(|_| std::fs::File::open("/dev/null").unwrap().into())
+            .collect();
+        let first = buffer_key(&fds, &[7, 8], 1080, 2460, 1088, 5, 771, 41);
+        let same = buffer_key(&fds, &[7, 8], 1080, 2460, 1088, 5, 771, 41);
+        let other = buffer_key(&fds, &[7, 8], 1080, 2460, 1088, 5, 771, 42);
+        assert!(first == same);
+        assert!(first != other);
+    }
 
     #[test]
     fn native_handle_has_android_layout_and_payload() {

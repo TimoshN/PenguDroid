@@ -89,12 +89,18 @@ pub struct Daemon {
     /// Which process created each surface, so a guest can ask for a child layer
     /// of "its" window without knowing the surface id (the GL shim owns that).
     surface_owner: Mutex<std::collections::HashMap<u32, i32>>,
+    /// Original creator of an early surface. Ownership transfers to ART for
+    /// frames/input, then returns here if ART dies while the launcher lives.
+    surface_creators: Mutex<std::collections::HashMap<u32, i32>>,
     surface_processes: Mutex<std::collections::HashMap<i32, crate::lifecycle::GuestProcess>>,
     /// All guest pids seen in Hello, so a daemon shutdown tears down the whole
     /// guest tree instead of leaving orphaned `__art` processes behind.
     guest_pids: Mutex<std::collections::HashSet<i32>>,
     /// Real ViewRoot metadata, keyed by the native Surface consumed by HWUI.
     window_layers: Mutex<std::collections::HashMap<u64, WindowLayerState>>,
+    /// Latest EGLSurface serial bound to each native_window by ResolveWindowLayer.
+    /// Unlike root metadata this survives popup hiding and native pointer reuse.
+    window_presenters: Mutex<std::collections::HashMap<(i32, u64), u64>>,
     next_window_generation: AtomicU64,
     /// Guest connections that receive compositor-frame pulses, keyed by pid.
     vsync_sinks: Mutex<std::collections::HashMap<i32, (Sender<Message>, VsyncQueue)>>,
@@ -157,9 +163,11 @@ impl Daemon {
             spawned: Mutex::new(Vec::new()),
             input_sinks: Mutex::new(std::collections::HashMap::new()),
             surface_owner: Mutex::new(std::collections::HashMap::new()),
+            surface_creators: Mutex::new(std::collections::HashMap::new()),
             surface_processes: Mutex::new(std::collections::HashMap::new()),
             guest_pids: Mutex::new(std::collections::HashSet::new()),
             window_layers: Mutex::new(std::collections::HashMap::new()),
+            window_presenters: Mutex::new(std::collections::HashMap::new()),
             next_window_generation: AtomicU64::new(1),
             vsync_sinks: Mutex::new(std::collections::HashMap::new()),
         }
@@ -176,7 +184,11 @@ impl Daemon {
     }
 
     pub fn summary(&self) -> String {
-        let gfx = if self.graphics.lock().unwrap().is_some() { "wayland" } else { "none" };
+        let gfx = if self.graphics.lock().unwrap().is_some() {
+            "wayland"
+        } else {
+            "none"
+        };
         format!(
             "binder={}, graphics={}, audio={}, services={}, props={}",
             self.binder.describe(),
@@ -194,7 +206,9 @@ impl Daemon {
         for pid in pids {
             if pid > 0 && pid != std::process::id() as i32 {
                 crate::info!("daemon shutdown: killing guest pid {pid}");
-                unsafe { libc::kill(pid, libc::SIGKILL); }
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
     }
@@ -251,7 +265,9 @@ impl Daemon {
         let mut processes = self.surface_processes.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(entry) = processes.entry(pid) {
             match crate::lifecycle::GuestProcess::open(pid) {
-                Ok(process) => { entry.insert(process); }
+                Ok(process) => {
+                    entry.insert(process);
+                }
                 Err(e) => crate::debug!("cannot track guest {pid}: {e}"),
             }
         }
@@ -262,39 +278,116 @@ impl Daemon {
     /// older frame of the current root. A newer visible application root owns
     /// the shared base surface; an old async fence must not bring it back.
     fn stale_window_frame(&self, native_window: u64, pid: i32) -> bool {
-        if native_window == 0 { return false; }
+        if native_window == 0 {
+            return false;
+        }
         let layers = self.window_layers.lock().unwrap();
-        let Some(layer) = layers.get(&native_window) else { return false };
-        if layer.pid != pid || !layer.visible { return true; }
-        layer.window_type <= 1 && layers.values().any(|other| {
-            other.pid == pid && other.window_type <= 1 && other.visible
-                && other.generation > layer.generation
-        })
+        let mut layer = layers.get(&native_window).copied();
+        if layer.is_some_and(|layer| {
+            layer.root_id == 0 && layer.window_type == 0 && !layer.visible
+        }) && native_window >= 16
+        {
+            // HWUI passes the ANativeWindow base 16 bytes into Surface's
+            // mNativeObject. Resolve probes both addresses, while the BLAST
+            // publication normally registers the lower one. Do not leave the
+            // upper placeholder invisible after its lower alias becomes real.
+            if let Some(alias) = layers.get(&(native_window - 16)).copied() {
+                if alias.pid == pid && !(alias.root_id == 0 && alias.window_type == 0 && !alias.visible)
+                {
+                    layer = Some(alias);
+                }
+            }
+        }
+        let Some(layer) = layer else {
+            return false;
+        };
+        if layer.pid != pid || !layer.visible {
+            return true;
+        }
+        layer.window_type <= 1
+            && layers.values().any(|other| {
+                other.pid == pid
+                    && other.window_type <= 1
+                    && other.visible
+                    && other.generation > layer.generation
+            })
+    }
+
+    fn retired_presenter_serial(&self, native_window: u64, pid: i32, serial: u64) -> Option<u64> {
+        if native_window == 0 || serial == 0 {
+            return None;
+        }
+        self.window_presenters
+            .lock()
+            .unwrap()
+            .get(&(pid, native_window))
+            .copied()
+            .filter(|expected| *expected != serial)
     }
 
     fn remove_guest_surfaces(&self, pid: i32) {
         let mut graphics = self.graphics.lock().unwrap();
         let mut owners = self.surface_owner.lock().unwrap();
-        let ids: Vec<_> = owners.iter().filter_map(|(id, owner)| (*owner == pid).then_some(*id)).collect();
+        let creators = self.surface_creators.lock().unwrap();
+        let ids: Vec<_> = owners
+            .iter()
+            .filter_map(|(id, owner)| (*owner == pid).then_some(*id))
+            .collect();
         if let Some(gfx) = graphics.as_mut() {
-            for id in ids { gfx.destroy_surface(id); }
+            for id in ids {
+                let creator = creators.get(&id).copied().unwrap_or(pid);
+                let creator_alive = creator != pid && unsafe { libc::kill(creator, 0) } == 0;
+                if creator_alive {
+                    // Keep the foreground early surface alive long enough for
+                    // its launcher to replace it with the ART crash reason.
+                    owners.insert(id, creator);
+                    crate::info!(
+                        "surface {id} returned from dead guest {pid} to launcher {creator}"
+                    );
+                } else {
+                    gfx.destroy_surface(id);
+                }
+            }
             owners.retain(|id, _| gfx.contains_surface(*id));
         }
-        self.input_sinks.lock().unwrap().retain(|_, (owner, _, _)| *owner != pid);
+        drop(creators);
+        self.surface_creators
+            .lock()
+            .unwrap()
+            .retain(|id, _| owners.contains_key(id));
+        self.input_sinks
+            .lock()
+            .unwrap()
+            .retain(|_, (owner, _, _)| *owner != pid);
         self.vsync_sinks.lock().unwrap().remove(&pid);
-        self.window_layers.lock().unwrap().retain(|_, layer| layer.pid != pid);
+        self.window_layers
+            .lock()
+            .unwrap()
+            .retain(|_, layer| layer.pid != pid);
+        self.window_presenters
+            .lock()
+            .unwrap()
+            .retain(|(owner, _), _| *owner != pid);
     }
 
     /// Notice surfaces whose `xdg_toplevel` was closed by the compositor and ask
     /// the guest owning them to exit.
     pub fn reap_surfaces(&self) {
-        let exited: Vec<_> = self.surface_processes.lock().unwrap().iter()
-            .filter_map(|(pid, process)| process.exited().then_some(*pid)).collect();
+        let exited: Vec<_> = self
+            .surface_processes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(pid, process)| process.exited().then_some(*pid))
+            .collect();
         for pid in exited {
             crate::info!("guest {pid} exited; retiring its desktop windows");
             self.remove_guest_surfaces(pid);
             self.surface_processes.lock().unwrap().remove(&pid);
-            self.procs.lock().unwrap().retain(|process| process.pid != pid);
+            self.procs
+                .lock()
+                .unwrap()
+                .retain(|process| process.pid != pid);
         }
         let closed = {
             let mut guard = self.graphics.lock().unwrap();
@@ -311,14 +404,27 @@ impl Daemon {
             // EGL windows belong to the ART peer, which need not have a
             // matching RegisterProc surface id. Ownership is authoritative.
             let owner = self.surface_owner.lock().unwrap().get(&id).copied();
-            let pid = owner.or_else(|| self.procs.lock().unwrap().iter()
-                .find(|p| p.surface_id == id).map(|p| p.pid));
+            let pid = owner.or_else(|| {
+                self.procs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p.surface_id == id)
+                    .map(|p| p.pid)
+            });
             crate::info!("surface {id} closed by the compositor (owner {pid:?})");
-            if let Some(pid) = pid { pids.insert(pid); }
+            if let Some(pid) = pid {
+                pids.insert(pid);
+            }
         }
         for pid in pids {
-            let stopped = self.surface_processes.lock().unwrap().get(&pid)
-                .map(|process| process.stop()).unwrap_or_else(|| crate::lifecycle::stop_guest(pid));
+            let stopped = self
+                .surface_processes
+                .lock()
+                .unwrap()
+                .get(&pid)
+                .map(|process| process.stop())
+                .unwrap_or_else(|| crate::lifecycle::stop_guest(pid));
             if let Err(e) = stopped {
                 if e.raw_os_error() != Some(libc::ESRCH) {
                     crate::warn!("cannot close guest {pid}: {e}");
@@ -336,15 +442,26 @@ impl Daemon {
     /// event queue, so a pointer event reaches the guest within one poll.
     /// True when the compositor clock is available and should be forwarded.
     pub fn compositor_vsync_enabled(&self) -> bool {
-        self.graphics.lock().unwrap().as_ref().is_some_and(|gfx| gfx.vsync_available())
+        self.graphics
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|gfx| gfx.vsync_available())
     }
 
     /// Register a peer as a receiver of the compositor's frame pulses. The
     /// writer thread uses `vsync_frames`; `input_sinks` continues to carry
     /// ordinary pointer/key events.
-    pub fn register_vsync_sink(&self, pid: i32, inbox: std::sync::mpsc::Sender<Message>,
-        frames: VsyncQueue) {
-        self.vsync_sinks.lock().unwrap().insert(pid, (inbox, frames));
+    pub fn register_vsync_sink(
+        &self,
+        pid: i32,
+        inbox: std::sync::mpsc::Sender<Message>,
+        frames: VsyncQueue,
+    ) {
+        self.vsync_sinks
+            .lock()
+            .unwrap()
+            .insert(pid, (inbox, frames));
     }
 
     pub fn pump_input(&self) {
@@ -360,14 +477,20 @@ impl Daemon {
         // and replies, so a guest never sees a partial frame.
         let pulses = {
             let mut guard = self.graphics.lock().unwrap();
-            guard.as_mut().map(|gfx| gfx.take_vsync_frames()).unwrap_or_default()
+            guard
+                .as_mut()
+                .map(|gfx| gfx.take_vsync_frames())
+                .unwrap_or_default()
         };
         if !pulses.is_empty() {
             let sinks = self.vsync_sinks.lock().unwrap();
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 3 || n % 60 == 0 {
-                crate::info!("compositor vsync: fanout pulse #{n} to {} peers", sinks.len());
+                crate::info!(
+                    "compositor vsync: fanout pulse #{n} to {} peers",
+                    sinks.len()
+                );
             }
             for (_surface, frame) in pulses {
                 for (_pid, (_inbox, queue)) in sinks.iter() {
@@ -401,11 +524,13 @@ impl Daemon {
         crate::info!("guest pid {pid} exited ({})", exit.describe());
         // Surface the failure on the placeholder instead of a silent spinner.
         let description = exit.describe();
-        let is_error = !description.contains("0") || description.to_lowercase().contains("error")
+        let is_error = !description.contains("0")
+            || description.to_lowercase().contains("error")
             || description.to_lowercase().contains("signal");
         if is_error {
             if let Some(graphics) = self.graphics.lock().unwrap().as_mut() {
-                graphics.set_loading_status(format!("GUEST EXITED: {}", description.to_uppercase()));
+                graphics
+                    .set_loading_status(format!("GUEST EXITED: {}", description.to_uppercase()));
             }
         }
     }
@@ -461,12 +586,21 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
             if version != PROTO_VERSION {
                 let message = format!("client protocol v{version} != daemon v{PROTO_VERSION}; rebuild/restart matching peers");
                 crate::warn!("{message}");
-                let _ = conn.send_message(&Message::Error { code: -libc::EPROTO, message }, &[]);
+                let _ = conn.send_message(
+                    &Message::Error {
+                        code: -libc::EPROTO,
+                        message,
+                    },
+                    &[],
+                );
                 return Ok(());
             }
             crate::debug!("client connected: role={role:?} pid={pid}");
             let _ = conn.send_message(
-                &Message::Welcome { version: PROTO_VERSION, pid: std::process::id() as i32 },
+                &Message::Welcome {
+                    version: PROTO_VERSION,
+                    pid: std::process::id() as i32,
+                },
                 &[],
             );
             crate::info!(
@@ -483,7 +617,10 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         }
         other => {
             let _ = conn.send_message(
-                &Message::Error { code: -1, message: "expected Hello".into() },
+                &Message::Error {
+                    code: -1,
+                    message: "expected Hello".into(),
+                },
                 &[],
             );
             crate::warn!("first message was not Hello: {other:?}");
@@ -493,7 +630,12 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
 
     let (tx, inbox) = std::sync::mpsc::channel::<Message>();
     let pending: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
-    let peer = Peer { pid, connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed), inbox, pending };
+    let peer = Peer {
+        pid,
+        connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+        inbox,
+        pending,
+    };
     // `inbox_tx` is cloned into every service registration; keeping the original
     // alive means the receiver is never spuriously disconnected.
     let _keepalive = tx.clone();
@@ -502,8 +644,10 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
     // Compositor-frame pulses: the accept loop owns the Wayland connection, so
     // it also owns timestamping; a short forwarding thread delivers them to
     // the peer without racing its synchronous PresentShm request/reply pairs.
-    let vsync_frames = std::sync::Arc::new((std::sync::Mutex::new(Vec::<Vec<u8>>::new()),
-        std::sync::Condvar::new()));
+    let vsync_frames = std::sync::Arc::new((
+        std::sync::Mutex::new(Vec::<Vec<u8>>::new()),
+        std::sync::Condvar::new(),
+    ));
     // Only the shim's dedicated pulse connection (Hello pid 0) is vsync-only;
     // every other peer keeps the ordinary request/reply loop even when it also
     // receives frame pulses. Treating all peers as pulse-only silently skips
@@ -522,12 +666,18 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                 }
                 let batch = std::mem::take(&mut *pending);
                 drop(pending);
-                if batch.is_empty() { continue; }
+                if batch.is_empty() {
+                    continue;
+                }
                 for frame in batch {
-                    static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static SENT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
                     let n = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n < 3 {
-                        crate::info!("compositor vsync: writer send frame #{n} ({} bytes)", frame.len());
+                        crate::info!(
+                            "compositor vsync: writer send frame #{n} ({} bytes)",
+                            frame.len()
+                        );
                     }
                     if let Err(error) = writer.send_frame(&frame, &[]) {
                         crate::info!("compositor vsync: writer failed after {n} frames: {error}");
@@ -552,7 +702,11 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         loop {
             match conn.recv_frame() {
                 Ok((_, fds)) => {
-                    for fd in fds { unsafe { libc::close(fd); } }
+                    for fd in fds {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
                 }
                 Err(error) => {
                     crate::info!("compositor vsync: pulse-only peer closed: {error}");
@@ -578,7 +732,10 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         let received = match conn.recv_message() {
             Ok(v) => v,
             Err(pengudroid_socket::SocketError::Io(e))
-                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
             {
                 // Do not peek with try_recv: it consumes (and used to drop)
                 // the first queued key, pointer event or forwarded guest call.
@@ -605,8 +762,21 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         };
         let (msg, raw_fds) = received;
         let (reply, out_fds, close) = match msg {
-            Message::PresentShm { surface_id, width, height, stride, format, native_window, crop } => {
-                let owned: Vec<OwnedFd> = raw_fds.into_iter().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }).collect();
+            Message::PresentShm {
+                surface_id,
+                width,
+                height,
+                stride,
+                format,
+                native_window,
+                alloc_id,
+                presenter_serial,
+                crop,
+            } => {
+                let owned: Vec<OwnedFd> = raw_fds
+                    .into_iter()
+                    .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+                    .collect();
                 // An android_wlegl native handle carries all of its fds plus
                 // the int words in a following frame, rather than a single
                 // mmap-able fd. `WLEGL_FD_FLAG` marks that wire format.
@@ -614,32 +784,113 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                     let mut fds = owned.into_iter();
                     let ints = match conn.recv_frame() {
                         Ok((body, extra)) => {
-                            for fd in extra { unsafe { libc::close(fd); } }
+                            for fd in extra {
+                                unsafe {
+                                    libc::close(fd);
+                                }
+                            }
                             Some(body)
                         }
                         Err(e) => {
-                            let _ = conn.send_message(&Message::Error { code: -22,
-                                message: format!("android_wlegl native ints: {e}") }, &[]);
+                            let _ = conn.send_message(
+                                &Message::Error {
+                                    code: -22,
+                                    message: format!("android_wlegl native ints: {e}"),
+                                },
+                                &[],
+                            );
                             None
                         }
                     };
                     let Some(ints) = ints else {
                         continue;
                     };
-                    let ints: Vec<i32> = ints.chunks_exact(4)
-                        .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                    let ints: Vec<i32> = ints
+                        .chunks_exact(4)
+                        .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
                     let fds: Vec<OwnedFd> = fds.collect();
-                    let result = match daemon.graphics.lock().unwrap().as_mut() {
-                        Some(gfx) => gfx.present_wlegl(
-                            surface_id, fds, ints, width, height, stride,
-                            (format & !(pengudroid_proto::abi::NATIVE_FD_FLAG
-                                | pengudroid_proto::abi::WLEGL_FD_FLAG)) as i32,
-                            pengudroid_proto::abi::GRALLOC_USAGE_LINEAR_TEXTURE,
-                            // Bits 16..32 of the tagged native_window carry the
-                            // guest's allocation id (see gleshim WleglHandle).
-                            ((native_window >> 16) & 0xffff) as u32,
-                        ),
-                        None => Err("graphics unavailable".into()),
+                    let trace = std::env::var_os("PENGUDROID_TRACE_WLEGL_FRAMES").is_some();
+                    if trace {
+                        let layers = daemon.window_layers.lock().unwrap();
+                        let layer = layers.get(&native_window);
+                        let current = layers
+                            .iter()
+                            .filter(|(_, other)| {
+                                other.pid == peer.pid && other.window_type <= 1 && other.visible
+                            })
+                            .max_by_key(|(_, other)| other.generation);
+                        eprintln!(
+                            "[pengudroid-daemon:wlegl] frame native={native_window:#x} surface={surface_id} alloc={alloc_id} layer={} current={}",
+                            layer.map(|layer| format!(
+                                "root={} gen={} type={} visible={} bound_surface={}",
+                                layer.root_id, layer.generation, layer.window_type,
+                                layer.visible, layer.surface_id,
+                            )).unwrap_or_else(|| "none".into()),
+                            current.map(|(current_native, layer)| format!(
+                                "native={:#x} root={} gen={} bound_surface={}",
+                                current_native, layer.root_id, layer.generation, layer.surface_id,
+                            )).unwrap_or_else(|| "none".into()),
+                        );
+                    }
+                    let expected_serial = (native_window != 0 && presenter_serial != 0)
+                        .then(|| {
+                            daemon
+                                .window_presenters
+                                .lock()
+                                .unwrap()
+                                .get(&(peer.pid, native_window))
+                                .copied()
+                        })
+                        .flatten();
+                    let retired_serial = daemon
+                        .retired_presenter_serial(native_window, peer.pid, presenter_serial)
+                        .is_some();
+                    let stale =
+                        retired_serial || daemon.stale_window_frame(native_window, peer.pid);
+                    if trace {
+                        eprintln!(
+                            "[pengudroid-daemon:wlegl] decision={} native={native_window:#x} surface={surface_id} alloc={alloc_id} serial={presenter_serial} expected_serial={expected_serial:?}",
+                            if stale { "drop" } else { "accept" },
+                        );
+                    }
+                    let result = if stale {
+                        if retired_serial {
+                            crate::info!("retired Android WLEGL surface frame dropped: native={native_window:#x} surface={surface_id} alloc={alloc_id} serial={presenter_serial} expected={}", expected_serial.unwrap());
+                        } else {
+                            let unresolved = daemon
+                                .window_layers
+                                .lock()
+                                .unwrap()
+                                .get(&native_window)
+                                .is_some_and(|layer| {
+                                    layer.root_id == 0 && layer.window_type == 0 && !layer.visible
+                                });
+                            if unresolved {
+                                crate::info!("unresolved Android root frame held: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
+                            } else {
+                                crate::info!("retired Android WLEGL root frame dropped: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
+                            }
+                        }
+                        Ok(())
+                    } else {
+                        match daemon.graphics.lock().unwrap().as_mut() {
+                            Some(gfx) => gfx.present_wlegl(
+                                surface_id,
+                                fds,
+                                ints,
+                                width,
+                                height,
+                                stride,
+                                (format
+                                    & !(pengudroid_proto::abi::NATIVE_FD_FLAG
+                                        | pengudroid_proto::abi::WLEGL_FD_FLAG))
+                                    as i32,
+                                pengudroid_proto::abi::GRALLOC_USAGE_LINEAR_TEXTURE,
+                                alloc_id,
+                            ),
+                            None => Err("graphics unavailable".into()),
+                        }
                     };
                     let reply = match result {
                         Ok(()) => Message::Ack,
@@ -647,32 +898,44 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                     };
                     (Some(reply), vec![], false)
                 } else {
-                let mut fds = owned.into_iter();
-                let result = if daemon.stale_window_frame(native_window, pid) {
-                    crate::debug!("retired Android root frame dropped: native={native_window:#x} surface={surface_id}");
-                    Ok(())
-                } else {
-                    match (fds.next(), daemon.graphics.lock().unwrap().as_mut()) {
-                        (Some(fd), Some(gfx)) => gfx.present_shm(surface_id, fd, width, height, stride, format, crop),
-                        (None, _) => Err("PresentShm: no fd attached".into()),
-                        (_, None) => Err("graphics unavailable".into()),
-                    }
-                };
-                let reply = match result {
-                    Ok(()) => Message::Ack,
-                    Err(message) => Message::Error { code: -22, message },
-                };
-                (Some(reply), vec![], false)
+                    let mut fds = owned.into_iter();
+                    let result = if daemon.stale_window_frame(native_window, pid) {
+                        crate::debug!("retired Android root frame dropped: native={native_window:#x} surface={surface_id}");
+                        Ok(())
+                    } else {
+                        match (fds.next(), daemon.graphics.lock().unwrap().as_mut()) {
+                            (Some(fd), Some(gfx)) => {
+                                gfx.present_shm(surface_id, fd, width, height, stride, format, crop)
+                            }
+                            (None, _) => Err("PresentShm: no fd attached".into()),
+                            (_, None) => Err("graphics unavailable".into()),
+                        }
+                    };
+                    let reply = match result {
+                        Ok(()) => Message::Ack,
+                        Err(message) => Message::Error { code: -22, message },
+                    };
+                    (Some(reply), vec![], false)
                 }
             }
-            Message::PresentDmabuf { surface_id, width, height, stride, fourcc, modifier, offset, top_down } => {
+            Message::PresentDmabuf {
+                surface_id,
+                width,
+                height,
+                stride,
+                fourcc,
+                modifier,
+                offset,
+                top_down,
+            } => {
                 // SAFETY: these fds arrived via SCM_RIGHTS and are now ours.
                 let in_fds: Vec<OwnedFd> = raw_fds
                     .into_iter()
                     .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
                     .collect();
                 handle_present_dmabuf(
-                    &daemon, surface_id, width, height, stride, fourcc, modifier, offset, top_down, in_fds,
+                    &daemon, surface_id, width, height, stride, fourcc, modifier, offset, top_down,
+                    in_fds,
                 )
             }
             other => {
@@ -685,9 +948,17 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                 if video::is_request(&other) {
                     let reply = if _unexpected.is_empty() {
                         video.handle(&daemon, peer.pid, other)
-                    } else { Message::Error { code: -22, message: "hardware video packets do not accept attached descriptors".into() } };
+                    } else {
+                        Message::Error {
+                            code: -22,
+                            message: "hardware video packets do not accept attached descriptors"
+                                .into(),
+                        }
+                    };
                     (Some(reply), vec![], false)
-                } else { handle(&daemon, &peer, &_keepalive, other) }
+                } else {
+                    handle(&daemon, &peer, &_keepalive, other)
+                }
             }
         };
         if let Some(r) = reply {
@@ -732,8 +1003,49 @@ fn forget_peer(daemon: &Arc<Daemon>, peer: &Peer) {
     let before = sinks.len();
     sinks.retain(|_, (_, connection_id, _)| *connection_id != peer.connection_id);
     if sinks.len() != before {
-        crate::info!("connection {} (pid {}) closed; dropped its input sink", peer.connection_id, peer.pid);
+        crate::info!(
+            "connection {} (pid {}) closed; dropped its input sink",
+            peer.connection_id,
+            peer.pid
+        );
     }
+}
+
+/// ART bring-up is supervised through `launcher -> art-test -> __art`. The
+/// loading surface belongs to the launcher until HWUI attaches it to the guest,
+/// so runtime descendants must be allowed to publish their current stage.
+/// Restrict this to the actual process ancestry rather than opening status
+/// updates to unrelated broker clients.
+fn same_process_or_descendant(pid: i32, ancestor: i32) -> bool {
+    if pid <= 0 || ancestor <= 0 {
+        return false;
+    }
+    let mut current = pid;
+    for _ in 0..32 {
+        if current == ancestor {
+            return true;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
+            return false;
+        };
+        // The command inside parentheses may contain spaces. Everything after
+        // its final ')' starts with `state ppid`; select the second field.
+        let Some(end_of_command) = stat.rfind(')') else {
+            return false;
+        };
+        let Some(parent) = stat[end_of_command + 1..]
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<i32>().ok())
+        else {
+            return false;
+        };
+        if parent <= 1 || parent == current {
+            return false;
+        }
+        current = parent;
+    }
+    false
 }
 
 /// Dispatch one message. Returns `(reply, fds_to_send, should_close)`.
@@ -748,8 +1060,12 @@ fn handle(
         Message::Ping => (Some(Message::Pong), vec![], false),
         Message::Hello { .. } | Message::Welcome { .. } => (None, vec![], false),
         Message::ClipboardText { .. } => (
-            Some(Message::Error { code: -22, message: "unexpected clipboard reply".into() }),
-            vec![], false,
+            Some(Message::Error {
+                code: -22,
+                message: "unexpected clipboard reply".into(),
+            }),
+            vec![],
+            false,
         ),
 
         Message::SubscribeInput { surface_id } => {
@@ -757,7 +1073,12 @@ fn handle(
             // guest subscription is its attach operation: transfer ownership
             // so PresentShm/Dmabuf and compositor close events target the ART
             // process rather than being rejected as the launcher's window.
-            if daemon.surface_owner.lock().unwrap().contains_key(&surface_id) {
+            if daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .contains_key(&surface_id)
+            {
                 daemon.remember_surface_owner(surface_id, peer.pid);
                 crate::info!("surface {surface_id} attached to guest {}", peer.pid);
             }
@@ -766,7 +1087,10 @@ fn handle(
                 .lock()
                 .unwrap()
                 .insert(surface_id, (peer.pid, peer.connection_id, inbox.clone()));
-            crate::info!("pid {} subscribed to input on surface {surface_id}", peer.pid);
+            crate::info!(
+                "pid {} subscribed to input on surface {surface_id}",
+                peer.pid
+            );
             (Some(Message::Ack), vec![], false)
         }
         // A *client* sending `InputEvent` is an injection request: the daemon
@@ -793,12 +1117,15 @@ fn handle(
                 if let Some((_, _, tx)) = sinks.get(&id) {
                     match &event {
                         pengudroid_proto::InputKind::CommitText { text }
-                        | pengudroid_proto::InputKind::PreeditText { text } => crate::info!(
-                            "injected text ({} bytes) on surface {id}", text.len(),
-                        ),
+                        | pengudroid_proto::InputKind::PreeditText { text } => {
+                            crate::info!("injected text ({} bytes) on surface {id}", text.len(),)
+                        }
                         _ => crate::info!("injected {:?} on surface {id}", event),
                     }
-                    let _ = tx.send(Message::InputEvent { surface_id: id, event });
+                    let _ = tx.send(Message::InputEvent {
+                        surface_id: id,
+                        event,
+                    });
                 }
             } else {
                 crate::warn!("input injected but no surface is known");
@@ -819,7 +1146,14 @@ fn handle(
                     crate::debug!("setprop {name}={value}");
                     (Some(Message::Ack), vec![], false)
                 }
-                Err(message) => (Some(Message::Error { code: -libc::EPERM, message }), vec![], false),
+                Err(message) => (
+                    Some(Message::Error {
+                        code: -libc::EPERM,
+                        message,
+                    }),
+                    vec![],
+                    false,
+                ),
             }
         }
 
@@ -827,7 +1161,11 @@ fn handle(
             let props = daemon.props.lock().unwrap();
             let pairs: Vec<(String, String)> =
                 props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            (Some(Message::PropList { pairs, more: false }), vec![], false)
+            (
+                Some(Message::PropList { pairs, more: false }),
+                vec![],
+                false,
+            )
         }
 
         Message::ListServices => {
@@ -846,30 +1184,45 @@ fn handle(
                     Ok(fd) => fd,
                     Err(e) => {
                         return (
-                            Some(Message::Error { code: -5, message: format!("dup fd: {e}") }),
+                            Some(Message::Error {
+                                code: -5,
+                                message: format!("dup fd: {e}"),
+                            }),
                             vec![],
                             false,
                         )
                     }
                 };
                 let seam = region.seal().is_ok();
-                daemon.shmem_regions.lock().unwrap().push((name.clone(), size));
+                daemon
+                    .shmem_regions
+                    .lock()
+                    .unwrap()
+                    .push((name.clone(), size));
                 crate::info!("allocated ashmem '{name}' ({size} bytes)");
-                (Some(Message::ShmemAllocd { name, size, seam }), vec![fd], false)
+                (
+                    Some(Message::ShmemAllocd { name, size, seam }),
+                    vec![fd],
+                    false,
+                )
             }
             Err(e) => (
-                Some(Message::Error { code: -12, message: format!("ashmem create: {e}") }),
+                Some(Message::Error {
+                    code: -12,
+                    message: format!("ashmem create: {e}"),
+                }),
                 vec![],
                 false,
             ),
         },
 
         Message::RegisterService { name, iface } => {
-            let handle = daemon
-                .services
-                .lock()
-                .unwrap()
-                .register_guest(&name, &iface, inbox.clone(), cli_pid);
+            let handle = daemon.services.lock().unwrap().register_guest(
+                &name,
+                &iface,
+                inbox.clone(),
+                cli_pid,
+            );
             match handle {
                 Some(handle) => {
                     crate::info!(
@@ -888,24 +1241,47 @@ fn handle(
             }
         }
 
-        Message::BinderTransact { handle, code, flags, data } => {
+        Message::BinderTransact {
+            handle,
+            code,
+            flags,
+            data,
+        } => {
             let owner = daemon.services.lock().unwrap().guest_owner(handle).cloned();
             match owner {
                 Some(owner) => forward_guest_call(peer, &owner, code, data),
                 None => {
-                    let reply = daemon.services.lock().unwrap().transact(handle, code, flags, &data);
+                    let reply = daemon
+                        .services
+                        .lock()
+                        .unwrap()
+                        .transact(handle, code, flags, &data);
                     let reply = crate::stubs::clamp(reply);
-                    (Some(Message::BinderReply { status: reply.status, data: reply.data }), vec![], false)
+                    (
+                        Some(Message::BinderReply {
+                            status: reply.status,
+                            data: reply.data,
+                        }),
+                        vec![],
+                        false,
+                    )
                 }
             }
         }
 
         Message::GuestCallReply { status, data } => {
-            peer.pending.lock().unwrap().push(Message::BinderReply { status, data });
+            peer.pending
+                .lock()
+                .unwrap()
+                .push(Message::BinderReply { status, data });
             (None, vec![], false)
         }
 
-        Message::CreateSurface { width, height, title } => {
+        Message::CreateSurface {
+            width,
+            height,
+            title,
+        } => {
             let mut guard = daemon.graphics.lock().unwrap();
             let Some(gfx) = guard.as_mut() else {
                 return (
@@ -918,7 +1294,8 @@ fn handle(
                 );
             };
             let (w, h) = if width == 0 || height == 0 {
-                gfx.output_surface_size().unwrap_or((DEFAULT_SURFACE_W, DEFAULT_SURFACE_H))
+                gfx.output_surface_size()
+                    .unwrap_or((DEFAULT_SURFACE_W, DEFAULT_SURFACE_H))
             } else {
                 (width, height)
             };
@@ -926,6 +1303,11 @@ fn handle(
                 Some(info) => {
                     let fd = gfx.surface_fd(info.id);
                     daemon.remember_surface_owner(info.id, peer.pid);
+                    daemon
+                        .surface_creators
+                        .lock()
+                        .unwrap()
+                        .insert(info.id, peer.pid);
                     crate::info!("created surface {} '{}' {}×{}", info.id, title, w, h);
                     let reply = Message::SurfaceCreated {
                         surface_id: info.id,
@@ -937,14 +1319,24 @@ fn handle(
                     (Some(reply), fd.into_iter().collect(), false)
                 }
                 None => (
-                    Some(Message::Error { code: -19, message: "surface creation failed".into() }),
+                    Some(Message::Error {
+                        code: -19,
+                        message: "surface creation failed".into(),
+                    }),
                     vec![],
                     false,
                 ),
             }
         }
 
-        Message::CreateSubsurface { parent_pid, x, y, width, height, native_window } => {
+        Message::CreateSubsurface {
+            parent_pid,
+            x,
+            y,
+            width,
+            height,
+            native_window,
+        } => {
             // The GL shim creates the window surface, so the guest asking for a
             // child layer only knows its own pid. Pick the most recent live
             // toplevel, never another video layer belonging to that pid.
@@ -953,8 +1345,10 @@ fn handle(
                 let owners = daemon.surface_owner.lock().unwrap();
                 owners
                     .iter()
-                    .filter(|(id, pid)| **pid == parent_pid
-                        && guard.as_ref().is_some_and(|gfx| gfx.is_toplevel(**id)))
+                    .filter(|(id, pid)| {
+                        **pid == parent_pid
+                            && guard.as_ref().is_some_and(|gfx| gfx.is_toplevel(**id))
+                    })
                     .map(|(id, _)| *id)
                     .max()
             };
@@ -976,69 +1370,213 @@ fn handle(
                 Some(surface_id) => {
                     daemon.remember_surface_owner(surface_id, parent_pid);
                     if native_window != 0 {
-                        if let Some(layer) = daemon.window_layers.lock().unwrap().get_mut(&native_window) {
-                            if layer.pid == parent_pid { layer.surface_id = surface_id; }
+                        if let Some(layer) =
+                            daemon.window_layers.lock().unwrap().get_mut(&native_window)
+                        {
+                            if layer.pid == parent_pid {
+                                layer.surface_id = surface_id;
+                            }
                         }
                     }
-                    (Some(Message::SubsurfaceCreated { surface_id }), vec![], false)
+                    (
+                        Some(Message::SubsurfaceCreated { surface_id }),
+                        vec![],
+                        false,
+                    )
                 }
                 None => (
-                    Some(Message::Error { code: -19, message: "subsurface creation failed".into() }),
+                    Some(Message::Error {
+                        code: -19,
+                        message: "subsurface creation failed".into(),
+                    }),
                     vec![],
                     false,
                 ),
             }
         }
 
-        Message::RegisterWindowLayer { native_window, root_id, window_type, visible } => {
+        Message::RegisterWindowLayer {
+            native_window,
+            root_id,
+            window_type,
+            visible,
+        } => {
             if native_window == 0 {
-                return (Some(Message::Error { code: -22, message: "native window is null".into() }), vec![], false);
+                return (
+                    Some(Message::Error {
+                        code: -22,
+                        message: "native window is null".into(),
+                    }),
+                    vec![],
+                    false,
+                );
             }
-            let generation = daemon.next_window_generation.fetch_add(1, Ordering::Relaxed);
-            let previous = daemon.window_layers.lock().unwrap().insert(native_window, WindowLayerState {
-                root_id, window_type, visible, pid: peer.pid,
-                surface_id: 0, generation,
-            }).unwrap_or_default();
+            let generation = daemon
+                .next_window_generation
+                .fetch_add(1, Ordering::Relaxed);
+            let previous = daemon
+                .window_layers
+                .lock()
+                .unwrap()
+                .insert(
+                    native_window,
+                    WindowLayerState {
+                        root_id,
+                        window_type,
+                        visible,
+                        pid: peer.pid,
+                        surface_id: 0,
+                        generation,
+                    },
+                )
+                .unwrap_or_default();
             // Preserve the gleshim binding when apphost republishes unchanged
             // metadata from its main-loop observer.
-            daemon.window_layers.lock().unwrap().get_mut(&native_window).unwrap().surface_id = previous.surface_id;
+            daemon
+                .window_layers
+                .lock()
+                .unwrap()
+                .get_mut(&native_window)
+                .unwrap()
+                .surface_id = previous.surface_id;
             if !visible && window_type > 1 && previous.surface_id != 0 {
                 if let Some(gfx) = daemon.graphics.lock().unwrap().as_mut() {
-                    gfx.destroy_surface(previous.surface_id);
+                    if gfx.is_subsurface(previous.surface_id) {
+                        gfx.hide_subsurface(previous.surface_id);
+                    } else {
+                        gfx.destroy_surface(previous.surface_id);
+                    }
                 }
-                daemon.input_sinks.lock().unwrap().remove(&previous.surface_id);
-                crate::info!("Android popup surface {} retired with its ViewRoot", previous.surface_id);
+                daemon
+                    .input_sinks
+                    .lock()
+                    .unwrap()
+                    .remove(&previous.surface_id);
+                crate::info!(
+                    "Android popup surface {} retired with its ViewRoot",
+                    previous.surface_id
+                );
             }
             (Some(Message::Ack), vec![], false)
         }
 
-        Message::ResolveWindowLayer { native_window } => {
-            let layer = daemon.window_layers.lock().unwrap().get(&native_window).copied()
+        Message::ResolveWindowLayer {
+            native_window,
+            presenter_serial,
+        } => {
+            if presenter_serial != 0 {
+                daemon
+                    .window_presenters
+                    .lock()
+                    .unwrap()
+                    .insert((peer.pid, native_window), presenter_serial);
+            }
+            let mut layers = daemon.window_layers.lock().unwrap();
+            let existing = layers
+                .get(&native_window)
+                .copied()
                 .filter(|layer| layer.pid == peer.pid);
-            (Some(Message::WindowLayer {
-                native_window,
-                root_id: layer.map(|l| l.root_id).unwrap_or(0),
-                window_type: layer.map(|l| l.window_type).unwrap_or(0),
-                visible: layer.map(|l| l.visible).unwrap_or(false),
-            }), vec![], false)
+            if existing.is_none() && native_window != 0 {
+                // Resolve can run before ViewRoot metadata reaches apphost. Keep
+                // an explicit invisible placeholder so a not-yet-registered
+                // HWUI FBO cannot replace the previous visible main frame.
+                // RegisterWindowLayer replaces this entry with the real
+                // generation/type/visibility as soon as Android publishes it.
+                layers.insert(
+                    native_window,
+                    WindowLayerState {
+                        pid: peer.pid,
+                        ..WindowLayerState::default()
+                    },
+                );
+            }
+            let layer = existing;
+            drop(layers);
+            (
+                Some(Message::WindowLayer {
+                    native_window,
+                    root_id: layer.map(|l| l.root_id).unwrap_or(0),
+                    window_type: layer.map(|l| l.window_type).unwrap_or(0),
+                    visible: layer.map(|l| l.visible).unwrap_or(false),
+                }),
+                vec![],
+                false,
+            )
         }
 
-        Message::SetSurfaceOptions { surface_id, fps_meter } => {
+        Message::SetSurfaceOptions {
+            surface_id,
+            fps_meter,
+        } => {
             let mut graphics = daemon.graphics.lock().unwrap();
-            let owned = daemon.surface_owner.lock().unwrap().get(&surface_id).copied() == Some(peer.pid);
-            let ok = owned && graphics.as_mut().is_some_and(|gfx| gfx.set_surface_options(surface_id, fps_meter));
-            if ok { (Some(Message::Ack), vec![], false) } else {
-                (Some(Message::Error { code: -22, message: "surface is unavailable or belongs to another process".into() }), vec![], false)
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                == Some(peer.pid);
+            let ok = owned
+                && graphics
+                    .as_mut()
+                    .is_some_and(|gfx| gfx.set_surface_options(surface_id, fps_meter));
+            if ok {
+                (Some(Message::Ack), vec![], false)
+            } else {
+                (
+                    Some(Message::Error {
+                        code: -22,
+                        message: "surface is unavailable or belongs to another process".into(),
+                    }),
+                    vec![],
+                    false,
+                )
+            }
+        }
+
+        Message::SetSurfaceStatus { surface_id, status } => {
+            let mut graphics = daemon.graphics.lock().unwrap();
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                .is_some_and(|owner| same_process_or_descendant(peer.pid, owner));
+            let ok = owned
+                && graphics
+                    .as_mut()
+                    .is_some_and(|gfx| gfx.set_surface_status(surface_id, status));
+            if ok {
+                (Some(Message::Ack), vec![], false)
+            } else {
+                (
+                    Some(Message::Error {
+                        code: -22,
+                        message: "surface is unavailable or belongs to another process".into(),
+                    }),
+                    vec![],
+                    false,
+                )
             }
         }
 
         Message::SurfaceGeometry { surface_id, .. } => {
             let mut guard = daemon.graphics.lock().unwrap();
             let reply = match guard.as_mut() {
-                None => Message::Error { code: -19, message: "graphics unavailable".into() },
+                None => Message::Error {
+                    code: -19,
+                    message: "graphics unavailable".into(),
+                },
                 Some(gfx) => match gfx.surface_geometry(surface_id) {
                     Some((width, height, display_width, display_height)) => {
-                        Message::SurfaceGeometry { surface_id, width, height, display_width, display_height }
+                        Message::SurfaceGeometry {
+                            surface_id,
+                            width,
+                            height,
+                            display_width,
+                            display_height,
+                        }
                     }
                     // A caller polling a window that is being replaced sees this
                     // between surfaces; it is not an error worth reporting.
@@ -1055,15 +1593,30 @@ fn handle(
             // A window state is not a per-process secret the way pixels are: the
             // host asks for it from its own connection, exactly like input.
             if state & !pengudroid_proto::WINDOW_STATE_KNOWN != 0 {
-                return (Some(Message::Error {
-                    code: -22,
-                    message: format!("unknown window state bits {state:#x}"),
-                }), vec![], false);
+                return (
+                    Some(Message::Error {
+                        code: -22,
+                        message: format!("unknown window state bits {state:#x}"),
+                    }),
+                    vec![],
+                    false,
+                );
             }
             let mut guard = daemon.graphics.lock().unwrap();
-            let ok = guard.as_mut().is_some_and(|gfx| gfx.set_window_state(surface_id, state));
-            if ok { (Some(Message::Ack), vec![], false) } else {
-                (Some(Message::Error { code: -3, message: format!("no surface {surface_id}") }), vec![], false)
+            let ok = guard
+                .as_mut()
+                .is_some_and(|gfx| gfx.set_window_state(surface_id, state));
+            if ok {
+                (Some(Message::Ack), vec![], false)
+            } else {
+                (
+                    Some(Message::Error {
+                        code: -3,
+                        message: format!("no surface {surface_id}"),
+                    }),
+                    vec![],
+                    false,
+                )
             }
         }
 
@@ -1075,31 +1628,65 @@ fn handle(
             let surface_id = if surface_id != 0 {
                 surface_id
             } else if locked {
-                graphics.as_ref().and_then(|gfx| gfx.focused_surface()).unwrap_or(0)
+                graphics
+                    .as_ref()
+                    .and_then(|gfx| gfx.focused_surface())
+                    .unwrap_or(0)
             } else {
                 // Releasing must work after the focus moved elsewhere.
-                graphics.as_ref().and_then(|gfx| gfx.pointer_lock_surface()).unwrap_or(0)
+                graphics
+                    .as_ref()
+                    .and_then(|gfx| gfx.pointer_lock_surface())
+                    .unwrap_or(0)
             };
             if !locked && surface_id == 0 {
                 // Nothing is locked: the release is already true.
                 return (Some(Message::Ack), vec![], false);
             }
-            let owned = daemon.surface_owner.lock().unwrap().get(&surface_id).copied() == Some(peer.pid);
-            let ok = owned && graphics.as_mut().is_some_and(|gfx| gfx.set_pointer_lock(surface_id, locked));
-            if ok { (Some(Message::Ack), vec![], false) } else {
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                == Some(peer.pid);
+            let ok = owned
+                && graphics
+                    .as_mut()
+                    .is_some_and(|gfx| gfx.set_pointer_lock(surface_id, locked));
+            if ok {
+                (Some(Message::Ack), vec![], false)
+            } else {
                 (Some(Message::Error { code: -95, message: "the pointer cannot be locked: the surface is not this process's, or the compositor lacks pointer-constraints/relative-pointer".into() }), vec![], false)
             }
         }
 
-        Message::SetImeState { surface_id, visible } => {
-            let owned = daemon.surface_owner.lock().unwrap().get(&surface_id).copied() == Some(peer.pid);
+        Message::SetImeState {
+            surface_id,
+            visible,
+        } => {
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                == Some(peer.pid);
             if !owned {
-                return (Some(Message::Error {
-                    code: -22,
-                    message: "IME state requested for another process's surface".into(),
-                }), vec![], false);
+                return (
+                    Some(Message::Error {
+                        code: -22,
+                        message: "IME state requested for another process's surface".into(),
+                    }),
+                    vec![],
+                    false,
+                );
             }
-            let result = daemon.graphics.lock().unwrap().as_mut()
+            let result = daemon
+                .graphics
+                .lock()
+                .unwrap()
+                .as_mut()
                 .ok_or_else(|| "graphics unavailable".to_string())
                 .and_then(|gfx| gfx.set_ime_state(surface_id, visible));
             match result {
@@ -1109,9 +1696,19 @@ fn handle(
         }
 
         Message::ClipboardSet { surface_id, text } => {
-            let owned = daemon.surface_owner.lock().unwrap().get(&surface_id).copied() == Some(peer.pid);
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                == Some(peer.pid);
             let result = if owned {
-                daemon.graphics.lock().unwrap().as_mut()
+                daemon
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .as_mut()
                     .ok_or_else(|| "graphics unavailable".to_string())
                     .and_then(|gfx| gfx.clipboard_set(text))
             } else {
@@ -1123,9 +1720,19 @@ fn handle(
             }
         }
         Message::ClipboardGet { surface_id } => {
-            let owned = daemon.surface_owner.lock().unwrap().get(&surface_id).copied() == Some(peer.pid);
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                == Some(peer.pid);
             let result = if owned {
-                daemon.graphics.lock().unwrap().as_mut()
+                daemon
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .as_mut()
                     .ok_or_else(|| "graphics unavailable".to_string())
                     .and_then(|gfx| gfx.clipboard_read())
             } else {
@@ -1137,9 +1744,19 @@ fn handle(
             }
         }
         Message::ClipboardClear { surface_id } => {
-            let owned = daemon.surface_owner.lock().unwrap().get(&surface_id).copied() == Some(peer.pid);
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                == Some(peer.pid);
             let result = if owned {
-                daemon.graphics.lock().unwrap().as_mut()
+                daemon
+                    .graphics
+                    .lock()
+                    .unwrap()
+                    .as_mut()
                     .ok_or_else(|| "graphics unavailable".to_string())
                     .and_then(|gfx| gfx.clipboard_clear())
             } else {
@@ -1171,20 +1788,46 @@ fn handle(
             }
         }
 
+        Message::ReleaseSurfaceBuffers { surface_id } => {
+            // Only drop this window's cached buffers; the (early) Wayland
+            // surface stays owned by the daemon.
+            if let Some(gfx) = daemon.graphics.lock().unwrap().as_mut() {
+                gfx.release_wlegl_buffers(surface_id);
+            }
+            (Some(Message::Ack), Vec::new(), false)
+        }
         Message::DestroySurface { surface_id } => {
             let mut guard = daemon.graphics.lock().unwrap();
-            let destroyed = match guard.as_mut() {
-                Some(gfx) => gfx.destroy_surface(surface_id),
-                None => false,
+            let hidden = guard.as_mut().is_some_and(|gfx| {
+                gfx.is_subsurface(surface_id) && gfx.hide_subsurface(surface_id)
+            });
+            let destroyed = if hidden {
+                false
+            } else {
+                match guard.as_mut() {
+                    Some(gfx) => gfx.destroy_surface(surface_id),
+                    None => false,
+                }
             };
             // destroy_surface also retires descendants; don't leave their
             // ownership entries behind after an EGL window is replaced.
-            daemon.surface_owner.lock().unwrap().retain(|id, _| {
-                guard.as_ref().is_some_and(|gfx| gfx.contains_surface(*id))
-            });
-            if destroyed {
+            daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .retain(|id, _| guard.as_ref().is_some_and(|gfx| gfx.contains_surface(*id)));
+            daemon
+                .surface_creators
+                .lock()
+                .unwrap()
+                .retain(|id, _| guard.as_ref().is_some_and(|gfx| gfx.contains_surface(*id)));
+            if destroyed || hidden {
                 daemon.input_sinks.lock().unwrap().remove(&surface_id);
-                daemon.window_layers.lock().unwrap().retain(|_, layer| layer.surface_id != surface_id);
+                daemon
+                    .window_layers
+                    .lock()
+                    .unwrap()
+                    .retain(|_, layer| layer.surface_id != surface_id);
             }
             (Some(Message::Ack), vec![], false)
         }
@@ -1211,10 +1854,20 @@ fn handle(
             }
         }
 
-        Message::RegisterProc { pid, package, component, surface_id } => {
+        Message::RegisterProc {
+            pid,
+            package,
+            component,
+            surface_id,
+        } => {
             let mut procs = daemon.procs.lock().unwrap();
             procs.retain(|p| p.pid != pid);
-            procs.push(ProcInfo { pid, package, component, surface_id });
+            procs.push(ProcInfo {
+                pid,
+                package,
+                component,
+                surface_id,
+            });
             crate::info!("tracking guest pid {pid}");
             (Some(Message::Ack), vec![], false)
         }
@@ -1222,19 +1875,34 @@ fn handle(
         Message::UnregisterProc { pid } => {
             daemon.procs.lock().unwrap().retain(|p| p.pid != pid);
             let removed = daemon.services.lock().unwrap().remove_owned_by(pid);
-            crate::debug!("guest pid {pid} unregistered ({} service(s) dropped)", removed.len());
+            crate::debug!(
+                "guest pid {pid} unregistered ({} service(s) dropped)",
+                removed.len()
+            );
             (Some(Message::Ack), vec![], false)
         }
 
         Message::ListProcs => {
             let mut procs = daemon.procs.lock().unwrap();
             procs.retain(|p| pid_alive(p.pid));
-            (Some(Message::ProcList { procs: procs.clone() }), vec![], false)
+            (
+                Some(Message::ProcList {
+                    procs: procs.clone(),
+                }),
+                vec![],
+                false,
+            )
         }
 
-        Message::RunApk { path, component, args } => {
-            (Some(run_apk(daemon, &path, component, &args)), vec![], false)
-        }
+        Message::RunApk {
+            path,
+            component,
+            args,
+        } => (
+            Some(run_apk(daemon, &path, component, &args)),
+            vec![],
+            false,
+        ),
 
         Message::QueryRun { pid } => {
             let mut spawned = daemon.spawned.lock().unwrap();
@@ -1269,12 +1937,19 @@ fn handle(
             let (rate, channels, size) = daemon.audio.params();
             match daemon.audio.dup_ring_fd() {
                 Ok(fd) => (
-                    Some(Message::AudioRing { rate, channels, size }),
+                    Some(Message::AudioRing {
+                        rate,
+                        channels,
+                        size,
+                    }),
                     vec![fd],
                     false,
                 ),
                 Err(e) => (
-                    Some(Message::Error { code: -5, message: format!("audio ring fd: {e}") }),
+                    Some(Message::Error {
+                        code: -5,
+                        message: format!("audio ring fd: {e}"),
+                    }),
                     vec![],
                     false,
                 ),
@@ -1283,7 +1958,14 @@ fn handle(
 
         Message::AudioWrite { offset, len } => match daemon.audio.write_ring(offset, len) {
             Ok(()) => (Some(Message::Ack), vec![], false),
-            Err(e) => (Some(Message::Error { code: -5, message: e }), vec![], false),
+            Err(e) => (
+                Some(Message::Error {
+                    code: -5,
+                    message: e,
+                }),
+                vec![],
+                false,
+            ),
         },
 
         Message::Shutdown => {
@@ -1291,10 +1973,20 @@ fn handle(
             SHUTDOWN.store(true, Ordering::Relaxed);
             (Some(Message::Goodbye), vec![], true)
         }
-        Message::VideoDecoderOpen { .. } | Message::VideoPacket { .. }
-        | Message::VideoDecoderFlush | Message::VideoDecoderClose | Message::VideoDecoderPoll
-        | Message::VideoHeldOpen { .. } | Message::VideoHeldDecode { .. } | Message::VideoHeldPresent { .. } => (
-            Some(Message::Error { code: -22, message: "video decoding requires a connection-local session".into() }), vec![], false,
+        Message::VideoDecoderOpen { .. }
+        | Message::VideoPacket { .. }
+        | Message::VideoDecoderFlush
+        | Message::VideoDecoderClose
+        | Message::VideoDecoderPoll
+        | Message::VideoHeldOpen { .. }
+        | Message::VideoHeldDecode { .. }
+        | Message::VideoHeldPresent { .. } => (
+            Some(Message::Error {
+                code: -22,
+                message: "video decoding requires a connection-local session".into(),
+            }),
+            vec![],
+            false,
         ),
         Message::PresentDmabuf { .. } | Message::PresentShm { .. } => (
             Some(Message::Error {
@@ -1334,7 +2026,12 @@ fn handle(
 include!("server_forward.rs");
 
 /// Spawn `pengudroid __guest ...` for an APK, detached from the caller.
-fn run_apk(daemon: &Arc<Daemon>, path: &str, component: Option<String>, args: &[String]) -> Message {
+fn run_apk(
+    daemon: &Arc<Daemon>,
+    path: &str,
+    component: Option<String>,
+    args: &[String],
+) -> Message {
     let Some(cli) = daemon.cli_path.clone() else {
         return Message::Error {
             code: -2,
@@ -1346,7 +2043,10 @@ fn run_apk(daemon: &Arc<Daemon>, path: &str, component: Option<String>, args: &[
     // `pengudroid start --demo` addresses the built-in demo with a marker path.
     let demo = path == "-";
     if !demo && !std::path::Path::new(path).exists() {
-        return Message::Error { code: -2, message: format!("no such file: {path}") };
+        return Message::Error {
+            code: -2,
+            message: format!("no such file: {path}"),
+        };
     }
     let mut cmd = std::process::Command::new(&cli);
     if demo {
@@ -1383,7 +2083,12 @@ fn run_apk(daemon: &Arc<Daemon>, path: &str, component: Option<String>, args: &[
     }
     // A daemon started before the session existed (or from a cron job) still
     // hands the guest the session when the caller knows it.
-    for var in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DISPLAY", "PULSE_SERVER"] {
+    for var in [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "PULSE_SERVER",
+    ] {
         if std::env::var_os(var).is_some() {
             cmd.env(var, std::env::var_os(var).unwrap());
         }
@@ -1392,7 +2097,11 @@ fn run_apk(daemon: &Arc<Daemon>, path: &str, component: Option<String>, args: &[
     match cmd.spawn() {
         Ok(mut child) => {
             let pid = child.id() as i32;
-            daemon.spawned.lock().unwrap().push(SpawnedRun { pid, status: None, reported: false });
+            daemon.spawned.lock().unwrap().push(SpawnedRun {
+                pid,
+                status: None,
+                reported: false,
+            });
             crate::info!("RunApk: started guest pid {pid} for {path}");
             let d = Arc::clone(daemon);
             std::thread::spawn(move || {
@@ -1403,17 +2112,25 @@ fn run_apk(daemon: &Arc<Daemon>, path: &str, component: Option<String>, args: &[
             });
             // The package is known once the guest registers; the surface id is
             // reported by the guest in `pengudroid ps`/`ps` itself.
-            Message::RunStarted { pid, package: String::new(), surface_id: 0 }
+            Message::RunStarted {
+                pid,
+                package: String::new(),
+                surface_id: 0,
+            }
         }
-        Err(e) => {
-            Message::Error { code: -5, message: format!("cannot spawn `{}`: {e}", cli.display()) }
-        }
+        Err(e) => Message::Error {
+            code: -5,
+            message: format!("cannot spawn `{}`: {e}", cli.display()),
+        },
     }
 }
 
 fn decode_status(status: std::process::ExitStatus) -> RunExit {
     use std::os::unix::process::ExitStatusExt;
-    RunExit { code: status.code().unwrap_or(0), signal: status.signal().unwrap_or(0) }
+    RunExit {
+        code: status.code().unwrap_or(0),
+        signal: status.signal().unwrap_or(0),
+    }
 }
 
 /// Handle a `PresentDmabuf`: present a GPU-rendered buffer on an existing
@@ -1434,7 +2151,10 @@ fn handle_present_dmabuf(
     let mut fds = in_fds.into_iter();
     let Some(fd) = fds.next() else {
         return (
-            Some(Message::Error { code: -22, message: "PresentDmabuf: no fd attached".into() }),
+            Some(Message::Error {
+                code: -22,
+                message: "PresentDmabuf: no fd attached".into(),
+            }),
             vec![],
             false,
         );
@@ -1442,17 +2162,29 @@ fn handle_present_dmabuf(
     let mut guard = daemon.graphics.lock().unwrap();
     let Some(gfx) = guard.as_mut() else {
         return (
-            Some(Message::Error { code: -19, message: "graphics unavailable".into() }),
+            Some(Message::Error {
+                code: -19,
+                message: "graphics unavailable".into(),
+            }),
             vec![],
             false,
         );
     };
-    match gfx.present_dmabuf(surface_id, fd, width, height, stride, fourcc, modifier, offset, top_down) {
+    match gfx.present_dmabuf(
+        surface_id, fd, width, height, stride, fourcc, modifier, offset, top_down,
+    ) {
         Ok(()) => {
             crate::debug!("presented dmabuf on surface {surface_id} ({width}x{height})");
             (Some(Message::Ack), vec![], false)
         }
-        Err(e) => (Some(Message::Error { code: -5, message: e }), vec![], false),
+        Err(e) => (
+            Some(Message::Error {
+                code: -5,
+                message: e,
+            }),
+            vec![],
+            false,
+        ),
     }
 }
 
@@ -1490,7 +2222,11 @@ mod tests {
         (peer, tx)
     }
 
-    fn call(daemon: &Arc<Daemon>, peer: &Peer, m: Message) -> (Option<Message>, Vec<OwnedFd>, bool) {
+    fn call(
+        daemon: &Arc<Daemon>,
+        peer: &Peer,
+        m: Message,
+    ) -> (Option<Message>, Vec<OwnedFd>, bool) {
         let (tx, _rx) = std::sync::mpsc::channel();
         handle(daemon, peer, &tx, m)
     }
@@ -1504,12 +2240,22 @@ mod tests {
             let thread = std::thread::spawn(move || serve(daemon, Connection::from_stream(server)));
             let conn = Connection::from_stream(client);
             conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            conn.send_message(&Message::Hello { version, role: pengudroid_proto::Role::Guest,
-                pid: std::process::id() as i32 }, &[]).unwrap();
+            conn.send_message(
+                &Message::Hello {
+                    version,
+                    role: pengudroid_proto::Role::Guest,
+                    pid: std::process::id() as i32,
+                },
+                &[],
+            )
+            .unwrap();
             assert!(matches!(conn.recv_message().unwrap().0,
                 Message::Error { code, message } if code == -libc::EPROTO && message.contains("protocol")));
             thread.join().unwrap().unwrap();
-            assert!(conn.recv_message().is_err(), "a mismatched peer must not enter request dispatch");
+            assert!(
+                conn.recv_message().is_err(),
+                "a mismatched peer must not enter request dispatch"
+            );
         }
     }
 
@@ -1521,18 +2267,34 @@ mod tests {
             let thread = std::thread::spawn(move || serve(daemon, Connection::from_stream(server)));
             let conn = Connection::from_stream(client);
             conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            conn.send_message(&Message::Hello { version: PROTO_VERSION,
-                role: pengudroid_proto::Role::Guest, pid: std::process::id() as i32 }, &[]).unwrap();
-            assert!(matches!(conn.recv_message().unwrap().0, Message::Welcome { .. }));
+            conn.send_message(
+                &Message::Hello {
+                    version: PROTO_VERSION,
+                    role: pengudroid_proto::Role::Guest,
+                    pid: std::process::id() as i32,
+                },
+                &[],
+            )
+            .unwrap();
+            assert!(matches!(
+                conn.recv_message().unwrap().0,
+                Message::Welcome { .. }
+            ));
             (conn, thread)
         }
         fn subscribe(conn: &Connection) {
-            conn.send_message(&Message::SubscribeInput { surface_id: 77 }, &[]).unwrap();
+            conn.send_message(&Message::SubscribeInput { surface_id: 77 }, &[])
+                .unwrap();
             assert_eq!(conn.recv_message().unwrap().0, Message::Ack);
         }
         fn receive_key(conn: &Connection) {
-            let message = Message::InputEvent { surface_id: 77,
-                event: pengudroid_proto::InputKind::Key { keycode: 30, pressed: true } };
+            let message = Message::InputEvent {
+                surface_id: 77,
+                event: pengudroid_proto::InputKind::Key {
+                    keycode: 30,
+                    pressed: true,
+                },
+            };
             conn.send_message(&message, &[]).unwrap();
             assert_eq!(conn.recv_message().unwrap().0, Message::Ack);
             assert_eq!(conn.recv_message().unwrap().0, message);
@@ -1541,32 +2303,62 @@ mod tests {
         let (first, first_thread) = connect(&daemon);
         subscribe(&first);
         let (unrelated, unrelated_thread) = connect(&daemon);
-        drop(unrelated); unrelated_thread.join().unwrap().unwrap();
+        drop(unrelated);
+        unrelated_thread.join().unwrap().unwrap();
         receive_key(&first);
         // A replacement subscription has the same process id. Retiring its
         // predecessor must not erase the new connection's input routing.
         let (replacement, replacement_thread) = connect(&daemon);
         subscribe(&replacement);
-        drop(first); first_thread.join().unwrap().unwrap();
+        drop(first);
+        first_thread.join().unwrap().unwrap();
         receive_key(&replacement);
-        drop(replacement); replacement_thread.join().unwrap().unwrap();
+        drop(replacement);
+        replacement_thread.join().unwrap().unwrap();
         assert!(daemon.input_sinks.lock().unwrap().is_empty());
     }
 
     #[test]
     fn exited_guest_windows_are_retired_without_a_guest_destroy_message() {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() { return; }
-        let d = Arc::new(Daemon::new(std::env::temp_dir().join("pd-exit-test.sock"),
-            std::env::temp_dir().join("pd-exit-test.props"), true));
-        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let d = Arc::new(Daemon::new(
+            std::env::temp_dir().join("pd-exit-test.sock"),
+            std::env::temp_dir().join("pd-exit-test.props"),
+            true,
+        ));
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let (mut p, _tx) = peer(pengudroid_proto::Role::Guest);
         p.pid = child.id() as i32;
-        let (reply, fds, _) = call(&d, &p, Message::CreateSurface { width: 160, height: 120, title: "Guest exit cleanup".into() });
+        let (reply, fds, _) = call(
+            &d,
+            &p,
+            Message::CreateSurface {
+                width: 160,
+                height: 120,
+                title: "Guest exit cleanup".into(),
+            },
+        );
         drop(fds);
-        let Some(Message::SurfaceCreated { surface_id, .. }) = reply else { let _ = child.kill(); let _ = child.wait(); panic!("{reply:?}") };
-        child.kill().unwrap(); child.wait().unwrap();
+        let Some(Message::SurfaceCreated { surface_id, .. }) = reply else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{reply:?}")
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
         d.reap_surfaces();
-        assert!(!d.graphics.lock().unwrap().as_ref().unwrap().contains_surface(surface_id));
+        assert!(!d
+            .graphics
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains_surface(surface_id));
         assert!(!d.surface_owner.lock().unwrap().contains_key(&surface_id));
         assert!(!d.surface_processes.lock().unwrap().contains_key(&p.pid));
     }
@@ -1584,39 +2376,158 @@ mod tests {
     fn android_window_metadata_roundtrips_per_guest() {
         let d = test_daemon();
         let (p, _tx) = peer(pengudroid_proto::Role::Guest);
-        let (reply, _, _) = call(&d, &p, Message::RegisterWindowLayer {
-            native_window: 0x1234, root_id: 99, window_type: 1000, visible: true,
-        });
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::RegisterWindowLayer {
+                native_window: 0x1234,
+                root_id: 99,
+                window_type: 1000,
+                visible: true,
+            },
+        );
         assert_eq!(reply, Some(Message::Ack));
-        let (reply, _, _) = call(&d, &p, Message::ResolveWindowLayer { native_window: 0x1234 });
-        assert_eq!(reply, Some(Message::WindowLayer {
-            native_window: 0x1234, root_id: 99, window_type: 1000, visible: true,
-        }));
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::ResolveWindowLayer {
+                native_window: 0x1234,
+                presenter_serial: 1,
+            },
+        );
+        assert_eq!(
+            reply,
+            Some(Message::WindowLayer {
+                native_window: 0x1234,
+                root_id: 99,
+                window_type: 1000,
+                visible: true,
+            })
+        );
+        assert!(!d.stale_window_frame(0x1234, p.pid));
+        assert_eq!(d.retired_presenter_serial(0x1234, p.pid, 1), None);
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::ResolveWindowLayer {
+                native_window: 0x1234,
+                presenter_serial: 2,
+            },
+        );
+        assert_eq!(
+            reply,
+            Some(Message::WindowLayer {
+                native_window: 0x1234,
+                root_id: 99,
+                window_type: 1000,
+                visible: true,
+            })
+        );
+        assert_eq!(d.retired_presenter_serial(0x1234, p.pid, 2), None);
+        assert_eq!(d.retired_presenter_serial(0x1234, p.pid, 1), Some(2));
         assert!(!d.stale_window_frame(0x1234, p.pid));
         for native_window in [0x2000, 0x3000] {
-            let (reply, _, _) = call(&d, &p, Message::RegisterWindowLayer {
-                native_window, root_id: native_window, window_type: 1, visible: true,
-            });
+            let (reply, _, _) = call(
+                &d,
+                &p,
+                Message::RegisterWindowLayer {
+                    native_window,
+                    root_id: native_window,
+                    window_type: 1,
+                    visible: true,
+                },
+            );
             assert_eq!(reply, Some(Message::Ack));
         }
         assert!(d.stale_window_frame(0x2000, p.pid));
         assert!(!d.stale_window_frame(0x3000, p.pid));
-        let (reply, _, _) = call(&d, &p, Message::RegisterWindowLayer {
-            native_window: 0x3000, root_id: 0x3000, window_type: 1, visible: false,
-        });
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::RegisterWindowLayer {
+                native_window: 0x3000,
+                root_id: 0x3000,
+                window_type: 1,
+                visible: false,
+            },
+        );
         assert_eq!(reply, Some(Message::Ack));
         assert!(d.stale_window_frame(0x3000, p.pid));
-        let (reply, _, _) = call(&d, &p, Message::ResolveWindowLayer { native_window: 0x9999 });
-        assert_eq!(reply, Some(Message::WindowLayer {
-            native_window: 0x9999, root_id: 0, window_type: 0, visible: false,
-        }));
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::ResolveWindowLayer {
+                native_window: 0x9999,
+                presenter_serial: 1,
+            },
+        );
+        assert_eq!(
+            reply,
+            Some(Message::WindowLayer {
+                native_window: 0x9999,
+                root_id: 0,
+                window_type: 0,
+                visible: false,
+            })
+        );
+        assert!(
+            d.stale_window_frame(0x9999, p.pid),
+            "an unresolved root must not replace the visible main frame"
+        );
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::RegisterWindowLayer {
+                native_window: 0x9999,
+                root_id: 100,
+                window_type: 1,
+                visible: true,
+            },
+        );
+        assert_eq!(reply, Some(Message::Ack));
+        assert!(
+            !d.stale_window_frame(0x9999, p.pid),
+            "real ViewRoot metadata releases the pending presentation hold"
+        );
+
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::ResolveWindowLayer {
+                native_window: 0xa0a0,
+                presenter_serial: 1,
+            },
+        );
+        assert!(reply.is_some());
+        assert!(d.stale_window_frame(0xa0a0, p.pid));
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::RegisterWindowLayer {
+                native_window: 0xa090,
+                root_id: 101,
+                window_type: 1,
+                visible: true,
+            },
+        );
+        assert_eq!(reply, Some(Message::Ack));
+        assert!(
+            !d.stale_window_frame(0xa0a0, p.pid),
+            "the lower BLAST alias releases the upper ANativeWindow placeholder"
+        );
     }
 
     #[test]
     fn getprop_reports_sdk() {
         let d = test_daemon();
         let (p, _tx) = peer(pengudroid_proto::Role::Cli);
-        let (reply, _, _) = call(&d, &p, Message::GetProp { name: "ro.build.version.sdk".into() });
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::GetProp {
+                name: "ro.build.version.sdk".into(),
+            },
+        );
         assert_eq!(
             reply,
             Some(Message::PropValue {
@@ -1630,11 +2541,19 @@ mod tests {
     fn setprop_rejects_platform_identity_changes_over_the_protocol() {
         let d = test_daemon();
         let (p, _tx) = peer(pengudroid_proto::Role::Cli);
-        let (reply, _, _) = call(&d, &p, Message::SetProp {
-            name: "ro.build.version.sdk".into(), value: "33".into(),
-        });
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::SetProp {
+                name: "ro.build.version.sdk".into(),
+                value: "33".into(),
+            },
+        );
         assert!(matches!(reply, Some(Message::Error { code, .. }) if code == -libc::EPERM));
-        assert_eq!(d.props.lock().unwrap().get("ro.build.version.sdk"), Some("37"));
+        assert_eq!(
+            d.props.lock().unwrap().get("ro.build.version.sdk"),
+            Some("37")
+        );
     }
 
     #[test]
@@ -1671,7 +2590,15 @@ mod tests {
     fn guest_can_register_a_service() {
         let d = test_daemon();
         let (p, _tx) = peer(pengudroid_proto::Role::Guest);
-        let reply = call(&d, &p, Message::RegisterService { name: "com.x.Svc".into(), iface: "IX".into() }).0;
+        let reply = call(
+            &d,
+            &p,
+            Message::RegisterService {
+                name: "com.x.Svc".into(),
+                iface: "IX".into(),
+            },
+        )
+        .0;
         match reply {
             Some(Message::ServiceRegistered { handle }) => {
                 assert!(d.services.lock().unwrap().guest_owner(handle).is_some());
@@ -1679,7 +2606,15 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         // A guest may not shadow a platform service.
-        let reply = call(&d, &p, Message::RegisterService { name: "activity".into(), iface: "IX".into() }).0;
+        let reply = call(
+            &d,
+            &p,
+            Message::RegisterService {
+                name: "activity".into(),
+                iface: "IX".into(),
+            },
+        )
+        .0;
         assert!(matches!(reply, Some(Message::Error { code: -17, .. })));
     }
 
@@ -1687,7 +2622,14 @@ mod tests {
     fn alloc_shmem_returns_a_fd() {
         let d = test_daemon();
         let (p, _tx) = peer(pengudroid_proto::Role::Guest);
-        let (reply, fds, _) = call(&d, &p, Message::AllocShmem { name: "t".into(), size: 4096 });
+        let (reply, fds, _) = call(
+            &d,
+            &p,
+            Message::AllocShmem {
+                name: "t".into(),
+                size: 4096,
+            },
+        );
         assert!(matches!(reply, Some(Message::ShmemAllocd { .. })));
         assert_eq!(fds.len(), 1);
         assert!(fds[0].as_raw_fd() >= 0);
@@ -1697,8 +2639,15 @@ mod tests {
     fn create_surface_without_wayland_errors() {
         let d = test_daemon();
         let (p, _tx) = peer(pengudroid_proto::Role::Guest);
-        let (reply, fds, _) =
-            call(&d, &p, Message::CreateSurface { width: 100, height: 100, title: "x".into() });
+        let (reply, fds, _) = call(
+            &d,
+            &p,
+            Message::CreateSurface {
+                width: 100,
+                height: 100,
+                title: "x".into(),
+            },
+        );
         assert!(matches!(reply, Some(Message::Error { code: -19, .. })));
         assert!(fds.is_empty());
     }
@@ -1744,9 +2693,20 @@ mod tests {
         let (reply, _, _) = call(
             &d,
             &p,
-            Message::BinderTransact { handle: handle_id, code: 1, flags: 0, data: vec![] },
+            Message::BinderTransact {
+                handle: handle_id,
+                code: 1,
+                flags: 0,
+                data: vec![],
+            },
         );
-        assert_eq!(reply, Some(Message::BinderReply { status: 0, data: 0i32.to_le_bytes().to_vec() }));
+        assert_eq!(
+            reply,
+            Some(Message::BinderReply {
+                status: 0,
+                data: 0i32.to_le_bytes().to_vec()
+            })
+        );
     }
 
     #[test]
@@ -1756,9 +2716,20 @@ mod tests {
         let (reply, _, _) = call(
             &d,
             &p,
-            Message::BinderTransact { handle: 9999, code: 0, flags: 0, data: vec![] },
+            Message::BinderTransact {
+                handle: 9999,
+                code: 0,
+                flags: 0,
+                data: vec![],
+            },
         );
-        assert_eq!(reply, Some(Message::BinderReply { status: -22, data: vec![] }));
+        assert_eq!(
+            reply,
+            Some(Message::BinderReply {
+                status: -22,
+                data: vec![]
+            })
+        );
     }
 
     #[test]
@@ -1781,6 +2752,23 @@ mod tests {
     }
 
     #[test]
+    fn runtime_descendants_can_update_the_launchers_loading_surface() {
+        let pid = std::process::id() as i32;
+        assert!(same_process_or_descendant(pid, pid));
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let end = stat.rfind(')').unwrap();
+        let parent: i32 = stat[end + 1..]
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(same_process_or_descendant(pid, parent));
+        assert!(!same_process_or_descendant(pid, 999_999));
+        assert!(!same_process_or_descendant(0, pid));
+    }
+
+    #[test]
     fn run_apk_reports_missing_cli_and_missing_file() {
         let mut daemon = Daemon::new(
             std::env::temp_dir().join("pd-test.sock"),
@@ -1790,8 +2778,15 @@ mod tests {
         daemon.cli_path = None;
         let d = Arc::new(daemon);
         let (p, _tx) = peer(pengudroid_proto::Role::Cli);
-        let (reply, _, _) =
-            call(&d, &p, Message::RunApk { path: "/nonexistent.apk".into(), component: None, args: vec![] });
+        let (reply, _, _) = call(
+            &d,
+            &p,
+            Message::RunApk {
+                path: "/nonexistent.apk".into(),
+                component: None,
+                args: vec![],
+            },
+        );
         assert!(matches!(reply, Some(Message::Error { code: -2, .. })));
     }
 }

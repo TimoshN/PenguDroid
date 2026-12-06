@@ -63,9 +63,16 @@ pub(super) fn track_declarations() -> Vec<Declaration> {
 0112 native_write_short([SIIIZ)I
 0111 native_release()V
 ";
-    DEX.lines().filter(|line| !line.is_empty()).map(|line| {
-        let (flags, method) = line.split_once(' ').unwrap();
-        let (name, rest) = method.split_once('(').unwrap();
-        Declaration { name: name.into(), descriptor: format!("({rest}"), modifiers: i32::from_str_radix(flags, 16).unwrap() }
-    }).collect()
+    DEX.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (flags, method) = line.split_once(' ').unwrap();
+            let (name, rest) = method.split_once('(').unwrap();
+            Declaration {
+                name: name.into(),
+                descriptor: format!("({rest}"),
+                modifiers: i32::from_str_radix(flags, 16).unwrap(),
+            }
+        })
+        .collect()
 }

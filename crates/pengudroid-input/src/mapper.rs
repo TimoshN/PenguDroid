@@ -82,11 +82,12 @@ impl KeyMapper {
                 };
                 let mut owned = HashSet::<u16>::new();
                 while !stop.load(Ordering::Relaxed) {
-                    let (code, pressed) = match reader.read_key_timeout(std::time::Duration::from_millis(25)) {
-                        Ok(Some(key)) => key,
-                        Ok(None) => continue,
-                        Err(_) => break,
-                    };
+                    let (code, pressed) =
+                        match reader.read_key_timeout(std::time::Duration::from_millis(25)) {
+                            Ok(Some(key)) => key,
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        };
                     let map_snapshot = bindings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let Some(action) = map_snapshot.get(&code).cloned() else {
                         continue;
@@ -115,7 +116,10 @@ impl KeyMapper {
                         }
                         Action::Key(target) => {
                             if let Some(kb) = keyboard.as_ref() {
-                                let _ = kb.lock().unwrap_or_else(|e| e.into_inner()).key(target, pressed);
+                                let _ = kb
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .key(target, pressed);
                             }
                         }
                         Action::MouseLook { .. } => {}
@@ -131,7 +135,10 @@ impl KeyMapper {
                             rel_buttons.push((btn.linux_code(), false));
                         } else if let Some(Action::Key(target)) = map_snapshot.get(&code) {
                             if let Some(kb) = keyboard.as_ref() {
-                                let _ = kb.lock().unwrap_or_else(|e| e.into_inner()).key(*target, false);
+                                let _ = kb
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .key(*target, false);
                             }
                         }
                     }

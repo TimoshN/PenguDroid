@@ -29,12 +29,18 @@ impl Reply {
 
     /// `-ENOSYS`: the service exists but does not implement this transaction.
     pub fn unsupported() -> Reply {
-        Reply { status: -38, data: Vec::new() }
+        Reply {
+            status: -38,
+            data: Vec::new(),
+        }
     }
 
     /// `-EINVAL`: malformed request.
     pub fn invalid() -> Reply {
-        Reply { status: -22, data: Vec::new() }
+        Reply {
+            status: -22,
+            data: Vec::new(),
+        }
     }
 }
 
@@ -75,7 +81,10 @@ pub struct ServiceTable {
 
 impl ServiceTable {
     pub fn new() -> ServiceTable {
-        ServiceTable { next: 1, ..Default::default() }
+        ServiceTable {
+            next: 1,
+            ..Default::default()
+        }
     }
 
     /// Pre-register the platform services that apps expect to find. These are
@@ -130,14 +139,17 @@ impl ServiceTable {
         let handle = self.next;
         self.next = self.next.wrapping_add(1).max(1);
         self.by_name.insert(name.to_string(), handle);
-        self.by_handle.insert(handle, Service {
-            name: name.to_string(),
-            iface: iface.to_string(),
+        self.by_handle.insert(
             handle,
-            kind,
-            owner,
-            owner_pid,
-        });
+            Service {
+                name: name.to_string(),
+                iface: iface.to_string(),
+                handle,
+                kind,
+                owner,
+                owner_pid,
+            },
+        );
         handle
     }
 
@@ -184,8 +196,11 @@ impl ServiceTable {
 
     /// Every service as `(name, interface, handle)`, ordered by handle.
     pub fn list(&self) -> Vec<(&str, &str, u32)> {
-        let mut v: Vec<_> =
-            self.by_handle.values().map(|s| (s.name.as_str(), s.iface.as_str(), s.handle)).collect();
+        let mut v: Vec<_> = self
+            .by_handle
+            .values()
+            .map(|s| (s.name.as_str(), s.iface.as_str(), s.handle))
+            .collect();
         v.sort_by_key(|(_, _, h)| *h);
         v
     }
@@ -194,7 +209,10 @@ impl ServiceTable {
     /// handled here; the server forwards those through [`Self::guest_owner`].
     pub fn transact(&self, handle: u32, code: u32, _flags: u32, data: &[u8]) -> Reply {
         let Some(svc) = self.by_handle.get(&handle) else {
-            return Reply { status: -22, data: Vec::new() };
+            return Reply {
+                status: -22,
+                data: Vec::new(),
+            };
         };
         match svc.kind {
             ServiceKind::Telephony => stubs::telephony_transact(code, data),
@@ -258,7 +276,9 @@ mod tests {
         assert_eq!(t.get(h).unwrap().owner_pid, 42);
 
         // Re-registering the same name keeps the handle and refreshes the owner.
-        let again = t.register_guest("com.example.iface", "com.example.IFoo", tx, 43).unwrap();
+        let again = t
+            .register_guest("com.example.iface", "com.example.IFoo", tx, 43)
+            .unwrap();
         assert_eq!(again, h);
         assert_eq!(t.get(h).unwrap().owner_pid, 43);
 

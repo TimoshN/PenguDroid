@@ -58,14 +58,14 @@ fn bbr2_preset() -> Keymap {
         ("DOWN", Action::Dpad(Dir::Down)),
         ("LEFT", Action::Dpad(Dir::Left)),
         ("RIGHT", Action::Dpad(Dir::Right)),
-        ("SPACE", Action::Pad(GamepadButton::South)),     // A: Powerup / Boost / Select
-        ("E", Action::Pad(GamepadButton::Tr2)),           // RT: Gas / Throttle
-        ("Q", Action::Pad(GamepadButton::Tl2)),           // LT: Brake / Reverse
+        ("SPACE", Action::Pad(GamepadButton::South)), // A: Powerup / Boost / Select
+        ("E", Action::Pad(GamepadButton::Tr2)),       // RT: Gas / Throttle
+        ("Q", Action::Pad(GamepadButton::Tl2)),       // LT: Brake / Reverse
         ("LEFTSHIFT", Action::Pad(GamepadButton::North)), // X: Drift / Powerup 2
-        ("F", Action::Pad(GamepadButton::West)),          // Y: Special Ability
-        ("R", Action::Pad(GamepadButton::East)),          // B: Back / Cancel
-        ("ENTER", Action::Pad(GamepadButton::Start)),     // Start: Pause
-        ("TAB", Action::Pad(GamepadButton::Select)),      // Back: Camera / HUD
+        ("F", Action::Pad(GamepadButton::West)),      // Y: Special Ability
+        ("R", Action::Pad(GamepadButton::East)),      // B: Back / Cancel
+        ("ENTER", Action::Pad(GamepadButton::Start)), // Start: Pause
+        ("TAB", Action::Pad(GamepadButton::Select)),  // Back: Camera / HUD
         ("MOUSE_RIGHT", Action::Pad(GamepadButton::North)),
     ])
 }
@@ -112,12 +112,24 @@ mod tests {
     #[test]
     fn bbr2_and_genshin_presets_map_to_xbox_gamepad() {
         let bbr2 = for_package("com.vectorunit.cobalt.googleplay", 1280.0, 720.0).expect("preset");
-        assert_eq!(bbr2.action_for(keycode("A").unwrap()), Some(&Action::LeftStick(Dir::Left)));
-        assert_eq!(bbr2.action_for(keycode("E").unwrap()), Some(&Action::Pad(GamepadButton::Tr2)));
+        assert_eq!(
+            bbr2.action_for(keycode("A").unwrap()),
+            Some(&Action::LeftStick(Dir::Left))
+        );
+        assert_eq!(
+            bbr2.action_for(keycode("E").unwrap()),
+            Some(&Action::Pad(GamepadButton::Tr2))
+        );
 
         let genshin = for_package("com.miHoYo.GenshinImpact", 1920.0, 1080.0).expect("preset");
-        assert_eq!(genshin.action_for(keycode("W").unwrap()), Some(&Action::LeftStick(Dir::Up)));
-        assert_eq!(genshin.action_for(keycode("SPACE").unwrap()), Some(&Action::Pad(GamepadButton::South)));
+        assert_eq!(
+            genshin.action_for(keycode("W").unwrap()),
+            Some(&Action::LeftStick(Dir::Up))
+        );
+        assert_eq!(
+            genshin.action_for(keycode("SPACE").unwrap()),
+            Some(&Action::Pad(GamepadButton::South))
+        );
     }
 
     #[test]

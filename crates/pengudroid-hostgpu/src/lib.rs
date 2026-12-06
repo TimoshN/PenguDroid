@@ -43,9 +43,7 @@ pub mod video;
 
 use std::os::fd::OwnedFd;
 
-use ffi::{
-    EGL_EXTENSIONS, EGL_VENDOR, EGL_VERSION, GL_RENDERER, GL_VENDOR, GL_VERSION,
-};
+use ffi::{EGL_EXTENSIONS, EGL_VENDOR, EGL_VERSION, GL_RENDERER, GL_VENDOR, GL_VERSION};
 
 /// Capabilities of the host graphics stack.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -104,9 +102,7 @@ pub fn info() -> Result<GpuInfo, String> {
     // Platform/platform-display extensions are *client* extensions and only
     // appear in the string queried with `EGL_NO_DISPLAY`.
     let client_extensions = query_string(egl, ffi::EGL_NO_DISPLAY, EGL_EXTENSIONS);
-    let has_extension = |name: &str| {
-        extensions.contains(name) || client_extensions.contains(name)
-    };
+    let has_extension = |name: &str| extensions.contains(name) || client_extensions.contains(name);
 
     // A current context is required for `glGetString`.
     let context = create_es2_context(egl, display)?;
@@ -264,18 +260,18 @@ impl Offscreen {
     /// Export the render target as a dma-buf (zero-copy hand-off to Wayland).
     pub fn export_dmabuf(&self) -> Result<Dmabuf, String> {
         let egl = self.egl;
-        let create_image = egl.create_image_khr.ok_or_else(|| {
-            "EGL_KHR_image_base (eglCreateImageKHR) is not available".to_string()
-        })?;
+        let create_image = egl
+            .create_image_khr
+            .ok_or_else(|| "EGL_KHR_image_base (eglCreateImageKHR) is not available".to_string())?;
         let destroy_image = egl.destroy_image_khr.ok_or_else(|| {
             "EGL_KHR_image_base (eglDestroyImageKHR) is not available".to_string()
         })?;
-        let query_image = egl.export_dmabuf_query.ok_or_else(|| {
-            "EGL_MESA_image_dma_buf_export (query) is not available".to_string()
-        })?;
-        let export_image = egl.export_dmabuf_export.ok_or_else(|| {
-            "EGL_MESA_image_dma_buf_export (export) is not available".to_string()
-        })?;
+        let query_image = egl
+            .export_dmabuf_query
+            .ok_or_else(|| "EGL_MESA_image_dma_buf_export (query) is not available".to_string())?;
+        let export_image = egl
+            .export_dmabuf_export
+            .ok_or_else(|| "EGL_MESA_image_dma_buf_export (export) is not available".to_string())?;
 
         // Keep the texture storage alive for the duration of the export. The
         // dmabuf itself outlives the EGLImage, so it is fine to destroy the
@@ -297,10 +293,7 @@ impl Offscreen {
             )
         };
         if image.is_null() {
-            return Err(format!(
-                "eglCreateImageKHR failed: {}",
-                egl_error(egl)
-            ));
+            return Err(format!("eglCreateImageKHR failed: {}", egl_error(egl)));
         }
 
         let result = export_plane0(egl, self, image, query_image, export_image);
@@ -781,14 +774,8 @@ fn create_es2_context(
     }
 
     // SAFETY: a surfaceless context needs no draw/read surface.
-    if unsafe {
-        (egl.make_current)(
-            display,
-            ffi::EGL_NO_SURFACE,
-            ffi::EGL_NO_SURFACE,
-            context,
-        )
-    } != ffi::EGL_TRUE
+    if unsafe { (egl.make_current)(display, ffi::EGL_NO_SURFACE, ffi::EGL_NO_SURFACE, context) }
+        != ffi::EGL_TRUE
     {
         let err = egl_error(egl);
         // SAFETY: `context` was created above and is not current.
@@ -949,25 +936,15 @@ mod ffi {
     pub type EglGetDisplay = unsafe extern "C" fn(*mut c_void) -> EGLDisplay;
     pub type EglGetPlatformDisplayEXT =
         unsafe extern "C" fn(u32, *mut c_void, *const c_int) -> EGLDisplay;
-    pub type EglInitialize =
-        unsafe extern "C" fn(EGLDisplay, *mut c_int, *mut c_int) -> u32;
+    pub type EglInitialize = unsafe extern "C" fn(EGLDisplay, *mut c_int, *mut c_int) -> u32;
     #[allow(dead_code)]
     pub type EglTerminate = unsafe extern "C" fn(EGLDisplay) -> u32;
     pub type EglQueryString = unsafe extern "C" fn(EGLDisplay, c_int) -> *const c_char;
     pub type EglGetError = unsafe extern "C" fn() -> c_int;
-    pub type EglChooseConfig = unsafe extern "C" fn(
-        EGLDisplay,
-        *const c_int,
-        *mut EGLConfig,
-        c_int,
-        *mut c_int,
-    ) -> u32;
-    pub type EglCreateContext = unsafe extern "C" fn(
-        EGLDisplay,
-        EGLConfig,
-        EGLContext,
-        *const c_int,
-    ) -> EGLContext;
+    pub type EglChooseConfig =
+        unsafe extern "C" fn(EGLDisplay, *const c_int, *mut EGLConfig, c_int, *mut c_int) -> u32;
+    pub type EglCreateContext =
+        unsafe extern "C" fn(EGLDisplay, EGLConfig, EGLContext, *const c_int) -> EGLContext;
     pub type EglMakeCurrent =
         unsafe extern "C" fn(EGLDisplay, *mut c_void, *mut c_void, EGLContext) -> u32;
     pub type EglDestroyContext = unsafe extern "C" fn(EGLDisplay, EGLContext) -> u32;
@@ -980,20 +957,10 @@ mod ffi {
         *const c_int,
     ) -> EGLImageKHR;
     pub type EglDestroyImageKHR = unsafe extern "C" fn(EGLDisplay, EGLImageKHR) -> u32;
-    pub type EglExportDMABUFImageQueryMESA = unsafe extern "C" fn(
-        EGLDisplay,
-        EGLImageKHR,
-        *mut c_int,
-        *mut c_int,
-        *mut u64,
-    ) -> u32;
-    pub type EglExportDMABUFImageMESA = unsafe extern "C" fn(
-        EGLDisplay,
-        EGLImageKHR,
-        *mut c_int,
-        *mut c_int,
-        *mut c_int,
-    ) -> u32;
+    pub type EglExportDMABUFImageQueryMESA =
+        unsafe extern "C" fn(EGLDisplay, EGLImageKHR, *mut c_int, *mut c_int, *mut u64) -> u32;
+    pub type EglExportDMABUFImageMESA =
+        unsafe extern "C" fn(EGLDisplay, EGLImageKHR, *mut c_int, *mut c_int, *mut c_int) -> u32;
 
     // -- GLES2 ---------------------------------------------------------------
 
@@ -1007,22 +974,12 @@ mod ffi {
     pub type GlFramebufferTexture2D = unsafe extern "C" fn(u32, u32, u32, u32, c_int);
     pub type GlGenTextures = unsafe extern "C" fn(c_int, *mut u32);
     pub type GlBindTexture = unsafe extern "C" fn(u32, u32);
-    pub type GlTexImage2D = unsafe extern "C" fn(
-        u32,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        c_int,
-        u32,
-        u32,
-        *const c_void,
-    );
+    pub type GlTexImage2D =
+        unsafe extern "C" fn(u32, c_int, c_int, c_int, c_int, c_int, u32, u32, *const c_void);
     pub type GlTexParameteri = unsafe extern "C" fn(u32, u32, c_int);
     pub type GlCheckFramebufferStatus = unsafe extern "C" fn(u32) -> u32;
     pub type GlCreateShader = unsafe extern "C" fn(u32) -> u32;
-    pub type GlShaderSource =
-        unsafe extern "C" fn(u32, c_int, *const *const c_char, *const c_int);
+    pub type GlShaderSource = unsafe extern "C" fn(u32, c_int, *const *const c_char, *const c_int);
     pub type GlCompileShader = unsafe extern "C" fn(u32);
     pub type GlGetShaderiv = unsafe extern "C" fn(u32, u32, *mut c_int);
     pub type GlGetShaderInfoLog = unsafe extern "C" fn(u32, c_int, *mut c_int, *mut c_char);
@@ -1095,8 +1052,7 @@ mod ffi {
             Ok(EglLib {
                 get_proc_address,
                 get_display: core(handle, "eglGetDisplay")?,
-                get_platform_display_ext: proc_or_sym("eglGetPlatformDisplayEXT")
-                    .and_then(cast_fn),
+                get_platform_display_ext: proc_or_sym("eglGetPlatformDisplayEXT").and_then(cast_fn),
                 initialize: core(handle, "eglInitialize")?,
                 query_string: core(handle, "eglQueryString")?,
                 get_error: core(handle, "eglGetError")?,
@@ -1107,8 +1063,7 @@ mod ffi {
                 bind_api: core(handle, "eglBindAPI")?,
                 create_image_khr: proc_or_sym("eglCreateImageKHR").and_then(cast_fn),
                 destroy_image_khr: proc_or_sym("eglDestroyImageKHR").and_then(cast_fn),
-                export_dmabuf_query: proc_or_sym("eglExportDMABUFImageQueryMESA")
-                    .and_then(cast_fn),
+                export_dmabuf_query: proc_or_sym("eglExportDMABUFImageQueryMESA").and_then(cast_fn),
                 export_dmabuf_export: proc_or_sym("eglExportDMABUFImageMESA").and_then(cast_fn),
             })
         }
@@ -1211,9 +1166,8 @@ mod ffi {
         for name in names {
             if let Ok(c_name) = CString::new(*name) {
                 // SAFETY: `c_name` is a valid NUL-terminated soname.
-                let handle = unsafe {
-                    libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
-                };
+                let handle =
+                    unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
                 if !handle.is_null() {
                     return Some(handle);
                 }
@@ -1258,10 +1212,7 @@ mod ffi {
         if ptr.is_null() {
             return None;
         }
-        debug_assert_eq!(
-            std::mem::size_of::<T>(),
-            std::mem::size_of::<*mut c_void>()
-        );
+        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
         // SAFETY: `T` is one of the `unsafe extern "C" fn` types declared in
         // this module and matches the symbol it was looked up under. Function
         // pointers and data pointers have the same size on Linux; the caller
@@ -1293,11 +1244,7 @@ mod tests {
         );
         println!(
             "EGL vendor: {} / EGL {} / GL: {} ({}) / GL version {}",
-            info.egl_vendor,
-            info.egl_version,
-            info.gl_renderer,
-            info.gl_vendor,
-            info.gl_version,
+            info.egl_vendor, info.egl_version, info.gl_renderer, info.gl_vendor, info.gl_version,
         );
     }
 

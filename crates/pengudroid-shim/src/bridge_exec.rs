@@ -57,7 +57,9 @@ pub unsafe extern "C" fn create(output: *mut c_void, requested_size: usize) -> *
         fail(b"pengudroid-shim: bridge ExecRegion Create has a null hidden result pointer\n");
     }
     if requested_size > ELF_REGION_CAPACITY {
-        fail(b"pengudroid-shim: bridge ELF ExecRegion request exceeds its fixed 512 KiB capacity\n");
+        fail(
+            b"pengudroid-shim: bridge ELF ExecRegion request exceeds its fixed 512 KiB capacity\n",
+        );
     }
     // Resolve at the call, not at shim initialization: the translator is loaded
     // later. Do not fall back to the ELF implementation or an empty region.

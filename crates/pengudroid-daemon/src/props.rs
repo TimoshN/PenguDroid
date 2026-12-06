@@ -5,11 +5,11 @@
 //! pre-connection use). Values are seeded with Android 17 defaults so that
 //! `Build.VERSION.SDK_INT` and friends report what guests expect.
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use pengudroid_proto::abi::{
     validate_platform_property_override, ANDROID_API_LEVEL, ANDROID_RELEASE, HOST_CPU_ABI,
 };
+use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Default properties advertised to guests. Runtime identity is immutable;
 /// ordinary configuration properties remain writable.
@@ -17,10 +17,19 @@ pub fn defaults() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     let pairs = [
         ("ro.build.version.sdk", ANDROID_API_LEVEL.to_string()),
-        ("ro.build.version.sdk_full", format!("{ANDROID_API_LEVEL}.0")),
+        (
+            "ro.build.version.sdk_full",
+            format!("{ANDROID_API_LEVEL}.0"),
+        ),
         ("ro.build.version.release", ANDROID_RELEASE.to_string()),
-        ("ro.build.version.release_or_codename", ANDROID_RELEASE.to_string()),
-        ("ro.build.version.release_or_preview_display", ANDROID_RELEASE.to_string()),
+        (
+            "ro.build.version.release_or_codename",
+            ANDROID_RELEASE.to_string(),
+        ),
+        (
+            "ro.build.version.release_or_preview_display",
+            ANDROID_RELEASE.to_string(),
+        ),
         ("ro.product.cpu.abi", HOST_CPU_ABI.to_string()),
         ("ro.product.cpu.abilist", HOST_CPU_ABI.to_string()),
         ("ro.product.cpu.abilist64", HOST_CPU_ABI.to_string()),
@@ -38,9 +47,15 @@ pub fn defaults() -> BTreeMap<String, String> {
         // Hybris must see SDR-only defaults before its EGL static initializer
         // queries configstore. Keep them in the application-owned broker, not
         // in the device-global property service or a manual SSH setprop step.
-        ("ro.surface_flinger.has_wide_color_display", "false".to_string()),
+        (
+            "ro.surface_flinger.has_wide_color_display",
+            "false".to_string(),
+        ),
         ("ro.surface_flinger.has_HDR_display", "false".to_string()),
-        ("ro.surface_flinger.use_context_priority", "false".to_string()),
+        (
+            "ro.surface_flinger.use_context_priority",
+            "false".to_string(),
+        ),
     ];
     for (k, v) in pairs {
         m.insert(k.to_string(), v);
@@ -70,7 +85,10 @@ pub struct Props {
 
 impl Props {
     pub fn new() -> Props {
-        Props { map: defaults(), serial: 0 }
+        Props {
+            map: defaults(),
+            serial: 0,
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -120,8 +138,12 @@ impl Props {
             for line in text.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match validate_platform_property_override(k, v, self.get(k)) {
-                        Ok(()) => { self.map.insert(k.to_string(), v.to_string()); }
-                        Err(error) => crate::warn!("{}: rejected persisted property: {error}", path.display()),
+                        Ok(()) => {
+                            self.map.insert(k.to_string(), v.to_string());
+                        }
+                        Err(error) => {
+                            crate::warn!("{}: rejected persisted property: {error}", path.display())
+                        }
                     }
                 }
             }
@@ -141,16 +163,23 @@ mod tests {
         assert_eq!(p.get("ro.build.version.release"), Some("17"));
         assert_eq!(p.get("ro.product.cpu.abilist"), Some(HOST_CPU_ABI));
         assert_eq!(p.get("ro.product.cpu.abilist32"), Some(""));
-        assert_eq!(p.get("ro.surface_flinger.has_wide_color_display"), Some("false"));
+        assert_eq!(
+            p.get("ro.surface_flinger.has_wide_color_display"),
+            Some("false")
+        );
         assert_eq!(p.get("ro.surface_flinger.has_HDR_display"), Some("false"));
-        assert_eq!(p.get("ro.surface_flinger.use_context_priority"), Some("false"));
+        assert_eq!(
+            p.get("ro.surface_flinger.use_context_priority"),
+            Some("false")
+        );
     }
 
     #[test]
     fn platform_cannot_be_downgraded_by_a_property_write() {
         let mut p = Props::new();
         for (name, value) in [
-            ("ro.build.version.sdk", "33"), ("ro.build.version.release", "16"),
+            ("ro.build.version.sdk", "33"),
+            ("ro.build.version.release", "16"),
             ("ro.product.cpu.abilist32", "x86"),
             ("ro.appcompat_override.ro.build.version.sdk", "33"),
         ] {

@@ -179,28 +179,32 @@ unsafe fn init_host_gl_forwarders(
 }
 
 fn build_arm_forwarders(out: &PathBuf) {
-    let mut assembly = String::from(
-        ".syntax unified\n.arch armv7-a\n.fpu vfpv3-d16\n.arm\n.text\n",
-    );
+    let mut assembly =
+        String::from(".syntax unified\n.arch armv7-a\n.fpu vfpv3-d16\n.arm\n.text\n");
     let mut rust = String::from("static GL_FORWARDER_NAMES: &[&str] = &[\n");
     let mut dynamic_list = String::from("{\n");
     let mut table_index = 0usize;
 
     for line in include_str!("gl_exports.txt").lines() {
         let name = line.trim();
-        if name.is_empty() { continue; }
+        if name.is_empty() {
+            continue;
+        }
         // On ARM the scalar-float Rust implementation would itself use the
         // wrong (hard-float) caller ABI, so glClearColor uses the assembly
         // boundary too. The other reserved functions have integer-only APIs.
         let arm_clear_color = name == "glClearColor";
-        if RESERVED.contains(&name) && !arm_clear_color { continue; }
+        if RESERVED.contains(&name) && !arm_clear_color {
+            continue;
+        }
         writeln!(rust, "    \"{name}\",").unwrap();
         writeln!(dynamic_list, "    {name};").unwrap();
         let internal = format!("__pd_forward_{name}");
         writeln!(
             assembly,
             ".globl {internal}\n.type {internal}, %function\n{internal}:"
-        ).unwrap();
+        )
+        .unwrap();
 
         let signature = arm_gl_signatures::signature(name);
         let supported = signature.map_or(true, |signature| {
@@ -213,13 +217,10 @@ fn build_arm_forwarders(out: &PathBuf) {
             // Fail closed rather than jumping with a partially translated ABI.
             assembly.push_str("    mov r0, #0\n    bx lr\n");
         } else {
-            assembly.push_str(
-                "    sub sp, sp, #24\n    stmia sp, {r0-r3}\n    str lr, [sp, #16]\n",
-            );
+            assembly
+                .push_str("    sub sp, sp, #24\n    stmia sp, {r0-r3}\n    str lr, [sp, #16]\n");
             writeln!(assembly, "    movw r0, #{table_index}").unwrap();
-            assembly.push_str(
-                "    blx __pd_arm_lookup\n    mov r12, r0\n",
-            );
+            assembly.push_str("    blx __pd_arm_lookup\n    mov r12, r0\n");
             if let Some(signature) = signature {
                 let mut soft_core = 0usize;
                 let mut soft_stack = 0usize;
@@ -229,14 +230,18 @@ fn build_arm_forwarders(out: &PathBuf) {
                 let mut hard_double = 0usize;
                 for kind in signature.chars() {
                     let words = if kind == 'd' { 2 } else { 1 };
-                    if kind == 'd' && soft_core % 2 != 0 { soft_core += 1; }
+                    if kind == 'd' && soft_core % 2 != 0 {
+                        soft_core += 1;
+                    }
                     let source = if !spilled && soft_core + words <= 4 {
                         let source = soft_core * 4;
                         soft_core += words;
                         source
                     } else {
                         spilled = true;
-                        if kind == 'd' && soft_stack % 8 != 0 { soft_stack += 4; }
+                        if kind == 'd' && soft_stack % 8 != 0 {
+                            soft_stack += 4;
+                        }
                         let source = 24 + soft_stack;
                         soft_stack += words * 4;
                         source
@@ -312,9 +317,16 @@ unsafe fn init_host_gl_forwarders(
     std::fs::write(
         &version_path,
         "LIBGLESV2 { global: __pd_forward_*; __pd_arm_lookup; };\n",
-    ).expect("write ARM GL version script");
-    println!("cargo:rustc-cdylib-link-arg=-Wl,--dynamic-list={}", dynamic_path.display());
-    println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={}", version_path.display());
+    )
+    .expect("write ARM GL version script");
+    println!(
+        "cargo:rustc-cdylib-link-arg=-Wl,--dynamic-list={}",
+        dynamic_path.display()
+    );
+    println!(
+        "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
+        version_path.display()
+    );
     cc::Build::new()
         .file(out.join("gl_forwarders.S"))
         .compile("pengudroid_gl_forwarders");

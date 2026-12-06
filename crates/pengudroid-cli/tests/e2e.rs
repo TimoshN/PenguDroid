@@ -30,9 +30,17 @@ impl Drop for Daemon {
 
 fn binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("test exe path");
-    let profile = exe.parent().expect("deps dir").parent().expect("profile dir");
+    let profile = exe
+        .parent()
+        .expect("deps dir")
+        .parent()
+        .expect("profile dir");
     let path = profile.join(name);
-    assert!(path.exists(), "{} is missing; build the workspace first", path.display());
+    assert!(
+        path.exists(),
+        "{} is missing; build the workspace first",
+        path.display()
+    );
     path
 }
 
@@ -51,9 +59,18 @@ fn workdir(tag: &str) -> PathBuf {
 }
 
 fn handshake(endpoint: &Path) -> bool {
-    let Ok(conn) = Connection::connect_endpoint(endpoint) else { return false };
+    let Ok(conn) = Connection::connect_endpoint(endpoint) else {
+        return false;
+    };
     if conn
-        .send_message(&Message::Hello { version: PROTO_VERSION, role: Role::Cli, pid: 1 }, &[])
+        .send_message(
+            &Message::Hello {
+                version: PROTO_VERSION,
+                role: Role::Cli,
+                pid: 1,
+            },
+            &[],
+        )
         .is_err()
     {
         return false;
@@ -71,7 +88,8 @@ fn start_daemon(tag: &str) -> (Daemon, PathBuf, PathBuf) {
         .arg("--socket")
         .arg(&socket)
         .arg("--no-wayland")
-        .env("XDG_RUNTIME_DIR", &runtime).env_remove("PENGUDROID_SOCKET")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("PENGUDROID_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -89,7 +107,10 @@ fn start_daemon(tag: &str) -> (Daemon, PathBuf, PathBuf) {
             }
             panic!("daemon exited during startup ({status}):\n{detail}");
         }
-        assert!(Instant::now() < deadline, "daemon never accepted a connection");
+        assert!(
+            Instant::now() < deadline,
+            "daemon never accepted a connection"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     (daemon, runtime, socket)
@@ -98,7 +119,8 @@ fn start_daemon(tag: &str) -> (Daemon, PathBuf, PathBuf) {
 fn cli(runtime: &Path, args: &[&str]) -> Output {
     Command::new(binary("pengudroid"))
         .args(args)
-        .env("XDG_RUNTIME_DIR", runtime).env_remove("PENGUDROID_SOCKET")
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env_remove("PENGUDROID_SOCKET")
         .env("PENGUDROID_DAEMON", binary("pengudroid-daemon"))
         .output()
         .expect("run cli")
@@ -119,9 +141,16 @@ fn cli_drives_a_real_daemon() {
     // status: daemon, protocol, services, guests.
     let status = cli(&runtime, &["status"]);
     let out = stdout(&status);
-    assert!(status.status.success(), "status failed:\n{out}{}", stderr(&status));
+    assert!(
+        status.status.success(),
+        "status failed:\n{out}{}",
+        stderr(&status)
+    );
     assert!(out.contains("daemon: running"), "{out}");
-    assert!(out.contains(&format!("protocol: v{PROTO_VERSION}")), "{out}");
+    assert!(
+        out.contains(&format!("protocol: v{PROTO_VERSION}")),
+        "{out}"
+    );
     assert!(out.contains("guests:   0"), "{out}");
     assert!(out.contains("services: 8"), "{out}");
 
@@ -129,9 +158,15 @@ fn cli_drives_a_real_daemon() {
     let one = cli(&runtime, &["getprop", "ro.build.version.sdk"]);
     assert_eq!(stdout(&one).trim(), "[ro.build.version.sdk]: [37]");
     let downgrade = cli(&runtime, &["setprop", "ro.build.version.sdk", "33"]);
-    assert!(!downgrade.status.success(), "platform downgrade must be rejected");
+    assert!(
+        !downgrade.status.success(),
+        "platform downgrade must be rejected"
+    );
     let still_current = cli(&runtime, &["getprop", "ro.build.version.sdk"]);
-    assert_eq!(stdout(&still_current).trim(), "[ro.build.version.sdk]: [37]");
+    assert_eq!(
+        stdout(&still_current).trim(),
+        "[ro.build.version.sdk]: [37]"
+    );
 
     let all = cli(&runtime, &["getprop"]);
     let text = stdout(&all);
@@ -140,7 +175,9 @@ fn cli_drives_a_real_daemon() {
     assert!(text.contains("[ro.debuggable]: [0]"), "{text}");
     assert!(text.contains("[ro.secure]: [1]"), "{text}");
 
-    assert!(cli(&runtime, &["setprop", "debug.e2e", "yes"]).status.success());
+    assert!(cli(&runtime, &["setprop", "debug.e2e", "yes"])
+        .status
+        .success());
     let read = cli(&runtime, &["getprop", "debug.e2e"]);
     assert_eq!(stdout(&read).trim(), "[debug.e2e]: [yes]");
 
@@ -148,23 +185,40 @@ fn cli_drives_a_real_daemon() {
     let services = cli(&runtime, &["services"]);
     let text = stdout(&services);
     assert!(text.starts_with("HANDLE"), "{text}");
-    assert!(text.contains("SurfaceFlinger") && text.contains("media.camera"), "{text}");
+    assert!(
+        text.contains("SurfaceFlinger") && text.contains("media.camera"),
+        "{text}"
+    );
 
     // No guests yet.
     let ps = cli(&runtime, &["ps"]);
-    assert!(stdout(&ps).contains("no guest processes running"), "{}", stdout(&ps));
+    assert!(
+        stdout(&ps).contains("no guest processes running"),
+        "{}",
+        stdout(&ps)
+    );
 
     // A missing APK is an error, not a pretend launch.
     let missing = cli(&runtime, &["run", "/definitely/not/here.apk"]);
     assert!(!missing.status.success());
-    assert!(stderr(&missing).contains("cannot read"), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("cannot read"),
+        "{}",
+        stderr(&missing)
+    );
 
     // `demo` starts a guest; this daemon has no graphics, so the guest exits and
     // the CLI reports the diagnostics instead of claiming success.
     let demo = cli(&runtime, &["demo"]);
     let err = stderr(&demo);
-    assert!(!demo.status.success(), "demo should fail without graphics:\n{err}");
-    assert!(err.contains("wayland-selftest"), "the hint should name the diagnostic:\n{err}");
+    assert!(
+        !demo.status.success(),
+        "demo should fail without graphics:\n{err}"
+    );
+    assert!(
+        err.contains("wayland-selftest"),
+        "the hint should name the diagnostic:\n{err}"
+    );
 
     // stop: acknowledged, waits for the socket, leaves no daemon behind.
     let stop = cli(&runtime, &["stop"]);
@@ -174,7 +228,11 @@ fn cli_drives_a_real_daemon() {
 
     let status = cli(&runtime, &["status"]);
     assert!(!status.status.success());
-    assert!(stdout(&status).contains("daemon: not running"), "{}", stdout(&status));
+    assert!(
+        stdout(&status).contains("daemon: not running"),
+        "{}",
+        stdout(&status)
+    );
 }
 
 #[test]
@@ -185,8 +243,16 @@ fn stop_then_start_is_race_free() {
     // must succeed rather than collide with a dying process.
     assert!(cli(&runtime, &["stop"]).status.success());
     let daemon = cli(&runtime, &["daemon"]);
-    assert!(daemon.status.success(), "restart failed: {}", stderr(&daemon));
-    assert!(stdout(&daemon).contains("daemon running on"), "{}", stdout(&daemon));
+    assert!(
+        daemon.status.success(),
+        "restart failed: {}",
+        stderr(&daemon)
+    );
+    assert!(
+        stdout(&daemon).contains("daemon running on"),
+        "{}",
+        stdout(&daemon)
+    );
 
     let status = cli(&runtime, &["status"]);
     assert!(status.status.success());
@@ -201,12 +267,26 @@ fn idle_input_subscriber_receives_every_key_in_order() {
 
     let (_daemon, runtime, socket) = start_daemon("keys");
     let subscriber = Connection::connect_endpoint(&socket).expect("connect subscriber");
-    subscriber.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    subscriber.send_message(&Message::Hello {
-        version: PROTO_VERSION, role: Role::Guest, pid: 424242,
-    }, &[]).unwrap();
-    assert!(matches!(subscriber.recv_message().unwrap().0, Message::Welcome { .. }));
-    subscriber.send_message(&Message::SubscribeInput { surface_id: 71 }, &[]).unwrap();
+    subscriber
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    subscriber
+        .send_message(
+            &Message::Hello {
+                version: PROTO_VERSION,
+                role: Role::Guest,
+                pid: 424242,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        subscriber.recv_message().unwrap().0,
+        Message::Welcome { .. }
+    ));
+    subscriber
+        .send_message(&Message::SubscribeInput { surface_id: 71 }, &[])
+        .unwrap();
     assert_eq!(subscriber.recv_message().unwrap().0, Message::Ack);
 
     // Each CLI is a different socket. The subscription's serving thread is
@@ -218,18 +298,38 @@ fn idle_input_subscriber_receives_every_key_in_order() {
         assert!(sent.status.success(), "{}", stderr(&sent));
         for pressed in [true, false] {
             let received = subscriber.recv_message().expect("input event was lost").0;
-            assert_eq!(received, Message::InputEvent {
-                surface_id: 71, event: InputKind::Key { keycode: code, pressed },
-            });
+            assert_eq!(
+                received,
+                Message::InputEvent {
+                    surface_id: 71,
+                    event: InputKind::Key {
+                        keycode: code,
+                        pressed
+                    },
+                }
+            );
         }
     }
     for (state, pressed) in [("down", true), ("up", false)] {
         assert!(cli(&runtime, &["key", "42", state]).status.success());
-        assert_eq!(subscriber.recv_message().unwrap().0, Message::InputEvent {
-            surface_id: 71, event: InputKind::Key { keycode: 42, pressed },
-        });
+        assert_eq!(
+            subscriber.recv_message().unwrap().0,
+            Message::InputEvent {
+                surface_id: 71,
+                event: InputKind::Key {
+                    keycode: 42,
+                    pressed
+                },
+            }
+        );
     }
-    for invalid in [&[][..], &["-1"][..], &["768"][..], &["30", "invalid"][..], &["30", "up", "extra"][..]] {
+    for invalid in [
+        &[][..],
+        &["-1"][..],
+        &["768"][..],
+        &["30", "invalid"][..],
+        &["30", "up", "extra"][..],
+    ] {
         let mut args = vec!["key"];
         args.extend_from_slice(invalid);
         assert_eq!(cli(&runtime, &args).status.code(), Some(2));

@@ -36,7 +36,9 @@ pub fn signature(name: &str) -> Option<&'static str> {
         "glPointAlongPathNV" => "iiifiiii",
         "glPolygonOffset" => "ff",
         "glPolygonOffsetClampEXT" => "fff",
-        "glPrimitiveBoundingBox" | "glPrimitiveBoundingBoxEXT" | "glPrimitiveBoundingBoxOES" => "ffffffff",
+        "glPrimitiveBoundingBox" | "glPrimitiveBoundingBoxEXT" | "glPrimitiveBoundingBoxOES" => {
+            "ffffffff"
+        }
         "glProgramUniform1f" | "glProgramUniform1fEXT" => "iif",
         "glProgramUniform2f" | "glProgramUniform2fEXT" => "iiff",
         "glProgramUniform3f" | "glProgramUniform3fEXT" => "iifff",

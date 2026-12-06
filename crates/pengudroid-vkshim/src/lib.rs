@@ -24,12 +24,12 @@
 #![allow(non_camel_case_types, non_snake_case, clippy::missing_safety_doc)]
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use pengudroid_proto::{default_socket_path, Message, PROTO_VERSION, Role};
+use pengudroid_proto::{default_socket_path, Message, Role, PROTO_VERSION};
 use pengudroid_socket::Connection;
 
 // ---------------------------------------------------------------------------
@@ -368,10 +368,8 @@ struct VkSubmitInfo {
 // Host Vulkan Loader FFI
 // ---------------------------------------------------------------------------
 
-type PfnGetInstanceProcAddr =
-    unsafe extern "C" fn(VkInstance, *const c_char) -> PFN_vkVoidFunction;
-type PfnGetDeviceProcAddr =
-    unsafe extern "C" fn(VkDevice, *const c_char) -> PFN_vkVoidFunction;
+type PfnGetInstanceProcAddr = unsafe extern "C" fn(VkInstance, *const c_char) -> PFN_vkVoidFunction;
+type PfnGetDeviceProcAddr = unsafe extern "C" fn(VkDevice, *const c_char) -> PFN_vkVoidFunction;
 type PfnEnumerateInstanceExtensionProperties =
     unsafe extern "C" fn(*const c_char, *mut u32, *mut VkExtensionProperties) -> VkResult;
 type PfnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(
@@ -396,8 +394,12 @@ type PfnQueueWaitIdle = unsafe extern "C" fn(VkQueue) -> VkResult;
 type PfnDeviceWaitIdle = unsafe extern "C" fn(VkDevice) -> VkResult;
 type PfnGetPhysicalDeviceMemoryProperties =
     unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
-type PfnCreateImage =
-    unsafe extern "C" fn(VkDevice, *const VkImageCreateInfo, *const c_void, *mut VkImage) -> VkResult;
+type PfnCreateImage = unsafe extern "C" fn(
+    VkDevice,
+    *const VkImageCreateInfo,
+    *const c_void,
+    *mut VkImage,
+) -> VkResult;
 type PfnDestroyImage = unsafe extern "C" fn(VkDevice, VkImage, *const c_void);
 type PfnGetImageMemoryRequirements =
     unsafe extern "C" fn(VkDevice, VkImage, *mut VkMemoryRequirements);
@@ -435,7 +437,10 @@ fn trace_enabled() -> bool {
 fn host() -> Result<&'static HostLoader, String> {
     HOST.get_or_init(|| unsafe {
         let name = b"libvulkan.so.1\0";
-        let handle = libc::dlopen(name.as_ptr() as *const c_char, libc::RTLD_NOW | libc::RTLD_LOCAL);
+        let handle = libc::dlopen(
+            name.as_ptr() as *const c_char,
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
         if handle.is_null() {
             return Err("dlopen(libvulkan.so.1) failed".into());
         }
@@ -536,7 +541,10 @@ struct VkState {
 static STATE: OnceLock<Mutex<VkState>> = OnceLock::new();
 
 fn lock_state() -> std::sync::MutexGuard<'static, VkState> {
-    STATE.get_or_init(|| Mutex::new(VkState::default())).lock().unwrap()
+    STATE
+        .get_or_init(|| Mutex::new(VkState::default()))
+        .lock()
+        .unwrap()
 }
 
 unsafe fn query_native_window_size(window: *mut c_void) -> (u32, u32) {
@@ -550,8 +558,12 @@ unsafe fn query_native_window_size(window: *mut c_void) -> (u32, u32) {
                 Some(std::mem::transmute::<*mut c_void, GetDim>(sym))
             }
         };
-        let w = resolve(b"ANativeWindow_getWidth\0").map(|f| f(window)).unwrap_or(0);
-        let h = resolve(b"ANativeWindow_getHeight\0").map(|f| f(window)).unwrap_or(0);
+        let w = resolve(b"ANativeWindow_getWidth\0")
+            .map(|f| f(window))
+            .unwrap_or(0);
+        let h = resolve(b"ANativeWindow_getHeight\0")
+            .map(|f| f(window))
+            .unwrap_or(0);
         if w > 0 && h > 0 {
             return (w as u32, h as u32);
         }
@@ -813,7 +825,11 @@ pub unsafe extern "C" fn vkCreateInstance(
             }
         }
     }
-    if need_surface && !filtered_exts.iter().any(|s| s.as_bytes() == b"VK_KHR_surface") {
+    if need_surface
+        && !filtered_exts
+            .iter()
+            .any(|s| s.as_bytes() == b"VK_KHR_surface")
+    {
         filtered_exts.push(CString::new("VK_KHR_surface").unwrap());
     }
     let ext_ptrs: Vec<*const c_char> = filtered_exts.iter().map(|s| s.as_ptr()).collect();
@@ -836,7 +852,10 @@ pub unsafe extern "C" fn vkCreateInstance(
         eprintln!(
             "[vkshim] vkCreateInstance res={res} instance={:p} exts={:?}",
             *pInstance,
-            filtered_exts.iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>()
+            filtered_exts
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
         );
     }
     if res == VK_SUCCESS && !(*pInstance).is_null() {
@@ -870,7 +889,12 @@ pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let mut host_count = 0u32;
-    let res = f(physicalDevice, pLayerName, &mut host_count, std::ptr::null_mut());
+    let res = f(
+        physicalDevice,
+        pLayerName,
+        &mut host_count,
+        std::ptr::null_mut(),
+    );
     if res != VK_SUCCESS {
         return res;
     }
@@ -882,7 +906,12 @@ pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
         host_count as usize
     ];
     if host_count > 0 {
-        let res = f(physicalDevice, pLayerName, &mut host_count, list.as_mut_ptr());
+        let res = f(
+            physicalDevice,
+            pLayerName,
+            &mut host_count,
+            list.as_mut_ptr(),
+        );
         if res < 0 {
             return res;
         }
@@ -904,7 +933,11 @@ pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
     let copy_n = cap.min(list.len());
     std::ptr::copy_nonoverlapping(list.as_ptr(), pProperties, copy_n);
     *pPropertyCount = copy_n as u32;
-    if copy_n < list.len() { 5 } else { VK_SUCCESS }
+    if copy_n < list.len() {
+        5
+    } else {
+        VK_SUCCESS
+    }
 }
 
 #[no_mangle]
@@ -931,7 +964,12 @@ pub unsafe extern "C" fn vkCreateDevice(
     {
         let enum_dev = h.enum_device_exts;
         let mut cnt = 0u32;
-        if enum_dev(physicalDevice, std::ptr::null(), &mut cnt, std::ptr::null_mut()) == VK_SUCCESS
+        if enum_dev(
+            physicalDevice,
+            std::ptr::null(),
+            &mut cnt,
+            std::ptr::null_mut(),
+        ) == VK_SUCCESS
             && cnt > 0
         {
             let mut props = vec![
@@ -941,7 +979,13 @@ pub unsafe extern "C" fn vkCreateDevice(
                 };
                 cnt as usize
             ];
-            if enum_dev(physicalDevice, std::ptr::null(), &mut cnt, props.as_mut_ptr()) >= 0 {
+            if enum_dev(
+                physicalDevice,
+                std::ptr::null(),
+                &mut cnt,
+                props.as_mut_ptr(),
+            ) >= 0
+            {
                 for p in props.iter().take(cnt as usize) {
                     supported.insert(ext_name(p).to_string());
                 }
@@ -1137,10 +1181,10 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
             height: 16384,
         },
         maxImageArrayLayers: 1,
-        supportedTransforms: 0x1,      // IDENTITY
-        currentTransform: 0x1,         // IDENTITY
-        supportedCompositeAlpha: 0x9,  // OPAQUE | INHERIT
-        supportedUsageFlags: 0x1F,     // TRANSFER_SRC | TRANSFER_DST | SAMPLED | STORAGE | COLOR_ATTACHMENT
+        supportedTransforms: 0x1,     // IDENTITY
+        currentTransform: 0x1,        // IDENTITY
+        supportedCompositeAlpha: 0x9, // OPAQUE | INHERIT
+        supportedUsageFlags: 0x1F, // TRANSFER_SRC | TRANSFER_DST | SAMPLED | STORAGE | COLOR_ATTACHMENT
     };
     VK_SUCCESS
 }
@@ -1205,7 +1249,11 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
     let n = cap.min(formats.len());
     std::ptr::copy_nonoverlapping(formats.as_ptr(), pSurfaceFormats, n);
     *pSurfaceFormatCount = n as u32;
-    if n < formats.len() { 5 } else { VK_SUCCESS }
+    if n < formats.len() {
+        5
+    } else {
+        VK_SUCCESS
+    }
 }
 
 #[no_mangle]
@@ -1266,7 +1314,11 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     let n = cap.min(modes.len());
     std::ptr::copy_nonoverlapping(modes.as_ptr(), pPresentModes, n);
     *pPresentModeCount = n as u32;
-    if n < modes.len() { 5 } else { VK_SUCCESS }
+    if n < modes.len() {
+        5
+    } else {
+        VK_SUCCESS
+    }
 }
 
 unsafe fn find_memory_type(
@@ -1328,7 +1380,10 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
     }
     let create_image = dev_fn!("vkCreateImage", PfnCreateImage);
     let destroy_image = dev_fn!("vkDestroyImage", PfnDestroyImage);
-    let get_img_reqs = dev_fn!("vkGetImageMemoryRequirements", PfnGetImageMemoryRequirements);
+    let get_img_reqs = dev_fn!(
+        "vkGetImageMemoryRequirements",
+        PfnGetImageMemoryRequirements
+    );
     let alloc_mem = dev_fn!("vkAllocateMemory", PfnAllocateMemory);
     let free_mem = dev_fn!("vkFreeMemory", PfnFreeMemory);
     let bind_img_mem = dev_fn!("vkBindImageMemory", PfnBindImageMemory);
@@ -1476,7 +1531,9 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
     );
     *pSwapchain = handle;
     if trace_enabled() {
-        eprintln!("[vkshim] vkCreateSwapchainKHR -> 0x{handle:x} ({width}x{height}, {count} images)");
+        eprintln!(
+            "[vkshim] vkCreateSwapchainKHR -> 0x{handle:x} ({width}x{height}, {count} images)"
+        );
     }
     VK_SUCCESS
 }
@@ -1530,7 +1587,11 @@ pub unsafe extern "C" fn vkGetSwapchainImagesKHR(
         *pSwapchainImages.add(i) = img.image;
     }
     *pSwapchainImageCount = n as u32;
-    if n < sc.images.len() { 5 } else { VK_SUCCESS }
+    if n < sc.images.len() {
+        5
+    } else {
+        VK_SUCCESS
+    }
 }
 
 #[no_mangle]
@@ -1622,20 +1683,19 @@ pub unsafe extern "C" fn vkQueuePresentKHR(
     // Ensure GPU rendering into the presented image(s) has completed.
     if let Some(device) = {
         let st = lock_state();
-        info.swapchainCount
-            .checked_sub(1)
-            .and_then(|_| {
-                if !info.pSwapchains.is_null() {
-                    st.swapchains.get(&*info.pSwapchains).map(|s| s.device)
-                } else {
-                    None
-                }
-            })
+        info.swapchainCount.checked_sub(1).and_then(|_| {
+            if !info.pSwapchains.is_null() {
+                st.swapchains.get(&*info.pSwapchains).map(|s| s.device)
+            } else {
+                None
+            }
+        })
     } {
         if info.waitSemaphoreCount > 0 && !info.pWaitSemaphores.is_null() {
             if let Some(qs) = host_device_fn(device, b"vkQueueSubmit\0") {
                 let queue_submit: PfnQueueSubmit = std::mem::transmute(qs);
-                let stages = vec![VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT; info.waitSemaphoreCount as usize];
+                let stages =
+                    vec![VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT; info.waitSemaphoreCount as usize];
                 let submit = VkSubmitInfo {
                     sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
                     pNext: std::ptr::null(),
@@ -1768,7 +1828,12 @@ pub unsafe extern "C" fn vkGetInstanceProcAddr(
         _ => std::ptr::null(),
     };
     if !intercepted.is_null() {
-        if trace_enabled() && (name == "vkCreateInstance" || name == "vkCreateAndroidSurfaceKHR" || name == "vkCreateSwapchainKHR" || name == "vkEnumerateInstanceExtensionProperties") {
+        if trace_enabled()
+            && (name == "vkCreateInstance"
+                || name == "vkCreateAndroidSurfaceKHR"
+                || name == "vkCreateSwapchainKHR"
+                || name == "vkEnumerateInstanceExtensionProperties")
+        {
             eprintln!("[vkshim] vkGetInstanceProcAddr({instance:p}, {name}) -> intercepted");
         }
         return Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn()>(intercepted));

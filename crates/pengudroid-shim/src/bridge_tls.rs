@@ -157,8 +157,12 @@ unsafe fn initialize() -> Result<*mut State, c_int> {
     }
     let top = (stack as usize).checked_add(size).ok_or(libc::EOVERFLOW)?;
     let allocation = libc::mmap(
-        ptr::null_mut(), size_of::<State>(), libc::PROT_READ | libc::PROT_WRITE,
-        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0,
+        ptr::null_mut(),
+        size_of::<State>(),
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        -1,
+        0,
     );
     if allocation == libc::MAP_FAILED {
         return Err(libc::ENOMEM);
@@ -166,21 +170,43 @@ unsafe fn initialize() -> Result<*mut State, c_int> {
     let state = allocation.cast::<State>();
     (*state).host_pthread = host as usize;
     let pthread = ptr::addr_of_mut!((*state).pthread.0).cast::<u8>();
-    HANDLES.write().unwrap_or_else(|e| e.into_inner()).insert(pthread as usize, host as usize);
+    HANDLES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pthread as usize, host as usize);
     let tls = ptr::addr_of_mut!((*state).tls.0).cast::<u8>();
     let libgen = ptr::addr_of_mut!((*state).libgen.0).cast::<u8>();
     store(pthread, PTHREAD_BIONIC_TLS, tls);
     store(tls, TLS_LIBGEN_BUFFERS, libgen);
     // Bionic attr flag values are from pthread_internal.h, not glibc enums.
-    let flags: u32 = (if detached == libc::PTHREAD_CREATE_DETACHED { 1 } else { 0 })
-        | (if inherit == libc::PTHREAD_INHERIT_SCHED { 4 } else { 8 });
+    let flags: u32 = (if detached == libc::PTHREAD_CREATE_DETACHED {
+        1
+    } else {
+        0
+    }) | (if inherit == libc::PTHREAD_INHERIT_SCHED {
+        4
+    } else {
+        8
+    });
     store(pthread, PTHREAD_ATTR, flags);
     store(pthread, PTHREAD_ATTR + 8, stack);
     store(pthread, PTHREAD_ATTR + 16, size);
     store(pthread, PTHREAD_ATTR + 24, guard);
     store(pthread, PTHREAD_ATTR + 32, policy);
-    store(pthread, PTHREAD_ATTR + 36, sched.assume_init().sched_priority);
-    store(pthread, PTHREAD_JOIN_STATE, if detached == libc::PTHREAD_CREATE_DETACHED { 3i32 } else { 0 });
+    store(
+        pthread,
+        PTHREAD_ATTR + 36,
+        sched.assume_init().sched_priority,
+    );
+    store(
+        pthread,
+        PTHREAD_JOIN_STATE,
+        if detached == libc::PTHREAD_CREATE_DETACHED {
+            3i32
+        } else {
+            0
+        },
+    );
     store(pthread, PTHREAD_STACK_TOP, top);
     store(pthread, PTHREAD_STACK_BOTTOM, stack as usize);
     Ok(state)
@@ -227,8 +253,10 @@ pub unsafe extern "C" fn pengudroid_bridge_tls_v1(
     if !enabled() {
         return libc::ENOTSUP;
     }
-    if (!guest_tp.is_null() && ((guest_tp as usize) < GUEST_TCB_NEGATIVE_BYTES
-        || (guest_tp as usize) & 7 != 0)) || (guest_tp.is_null() && !guest_state.is_null()) {
+    if (!guest_tp.is_null()
+        && ((guest_tp as usize) < GUEST_TCB_NEGATIVE_BYTES || (guest_tp as usize) & 7 != 0))
+        || (guest_tp.is_null() && !guest_state.is_null())
+    {
         return libc::EINVAL;
     }
     let state = match get_state() {
@@ -252,13 +280,23 @@ pub unsafe extern "C" fn pengudroid_bridge_tls_v1(
     if !guest_tp.is_null() {
         (*state).guest_tp = guest_tp;
         (*state).guest_state = guest_state;
-        store(pthread, PTHREAD_BIONIC_TCB,
-              (guest_tp as *mut u8).sub(GUEST_TCB_NEGATIVE_BYTES));
+        store(
+            pthread,
+            PTHREAD_BIONIC_TCB,
+            (guest_tp as *mut u8).sub(GUEST_TCB_NEGATIVE_BYTES),
+        );
     }
-    ptr::write(out, BridgeTlsView {
-        guest_pthread: pthread.cast(), bionic_tls: ptr::addr_of_mut!((*state).tls.0).cast(),
-        host_pthread: host, tid, pid, guest_state: (*state).guest_state,
-    });
+    ptr::write(
+        out,
+        BridgeTlsView {
+            guest_pthread: pthread.cast(),
+            bionic_tls: ptr::addr_of_mut!((*state).tls.0).cast(),
+            host_pthread: host,
+            tid,
+            pid,
+            guest_state: (*state).guest_state,
+        },
+    );
     0
 }
 
@@ -271,7 +309,10 @@ mod tests {
         unsafe {
             let record = Box::into_raw(Box::new([0u8; PTHREAD_SIZE]));
             ptr::write((record as *mut u8).add(PTHREAD_TID).cast::<i32>(), 4242);
-            HANDLES.write().unwrap().insert(record as usize, 0x1234_5000);
+            HANDLES
+                .write()
+                .unwrap()
+                .insert(record as usize, 0x1234_5000);
             assert_eq!(host_handle(record as usize), 0x1234_5000);
             assert_eq!(guest_record_tid(record as usize), Some(4242));
             assert_eq!(host_handle(0x7777_0000), 0x7777_0000);
@@ -283,7 +324,10 @@ mod tests {
 
     unsafe fn view(tp: *mut c_void, storage: *mut c_void) -> BridgeTlsView {
         let mut out = MaybeUninit::<BridgeTlsView>::uninit();
-        assert_eq!(pengudroid_bridge_tls_v1(LAYOUT_COOKIE, 40, tp, storage, out.as_mut_ptr()), 0);
+        assert_eq!(
+            pengudroid_bridge_tls_v1(LAYOUT_COOKIE, 40, tp, storage, out.as_mut_ptr()),
+            0
+        );
         out.assume_init()
     }
 
@@ -293,9 +337,21 @@ mod tests {
         unsafe {
             std::env::remove_var("PENGUDROID_BRIDGE_TLS");
             let mut out = MaybeUninit::<BridgeTlsView>::uninit();
-            assert_eq!(pengudroid_bridge_tls_v1(LAYOUT_COOKIE, 40, ptr::null_mut(), ptr::null_mut(), out.as_mut_ptr()), libc::ENOTSUP);
+            assert_eq!(
+                pengudroid_bridge_tls_v1(
+                    LAYOUT_COOKIE,
+                    40,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    out.as_mut_ptr()
+                ),
+                libc::ENOTSUP
+            );
             std::env::set_var("PENGUDROID_BRIDGE_TLS", "1");
-            assert_eq!(pengudroid_bridge_tls_v1(0, 40, ptr::null_mut(), ptr::null_mut(), out.as_mut_ptr()), libc::EINVAL);
+            assert_eq!(
+                pengudroid_bridge_tls_v1(0, 40, ptr::null_mut(), ptr::null_mut(), out.as_mut_ptr()),
+                libc::EINVAL
+            );
             let host = libc::pthread_self() as usize;
             let first = view(ptr::null_mut(), ptr::null_mut());
             assert_eq!(first.host_pthread, host);
@@ -303,8 +359,18 @@ mod tests {
             assert_eq!(first.tid, libc::syscall(libc::SYS_gettid) as i32);
             assert_eq!(first.pid, libc::getpid());
             let pthread = first.guest_pthread.cast::<u8>();
-            assert_eq!(ptr::read(pthread.add(PTHREAD_BIONIC_TLS).cast::<*mut c_void>()), first.bionic_tls);
-            assert!(!ptr::read(first.bionic_tls.cast::<u8>().add(TLS_LIBGEN_BUFFERS).cast::<*mut c_void>()).is_null());
+            assert_eq!(
+                ptr::read(pthread.add(PTHREAD_BIONIC_TLS).cast::<*mut c_void>()),
+                first.bionic_tls
+            );
+            assert!(!ptr::read(
+                first
+                    .bionic_tls
+                    .cast::<u8>()
+                    .add(TLS_LIBGEN_BUFFERS)
+                    .cast::<*mut c_void>()
+            )
+            .is_null());
             assert_eq!(*first.bionic_tls.cast::<u8>().add(0xfa9), 0);
             let mut tcb = [0usize; 11];
             let tp = tcb.as_mut_ptr().add(3).cast();
@@ -312,14 +378,22 @@ mod tests {
             let bound = view(tp, storage);
             assert_eq!(bound.guest_pthread, first.guest_pthread);
             assert_eq!(bound.guest_state, storage);
-            assert_eq!(ptr::read(pthread.add(PTHREAD_BIONIC_TCB).cast::<*mut usize>()), tcb.as_mut_ptr());
-            assert!(tcb.iter().all(|&slot| slot == 0), "helper must not write guest or host TCB slots");
+            assert_eq!(
+                ptr::read(pthread.add(PTHREAD_BIONIC_TCB).cast::<*mut usize>()),
+                tcb.as_mut_ptr()
+            );
+            assert!(
+                tcb.iter().all(|&slot| slot == 0),
+                "helper must not write guest or host TCB slots"
+            );
             assert_eq!(libc::pthread_self() as usize, host);
             let child = std::thread::spawn(|| {
                 let other = view(ptr::null_mut(), ptr::null_mut());
                 assert_eq!(other.host_pthread, libc::pthread_self() as usize);
                 (other.guest_pthread as usize, other.tid)
-            }).join().unwrap();
+            })
+            .join()
+            .unwrap();
             assert_ne!(child.0, first.guest_pthread as usize);
             assert_ne!(child.1, first.tid);
             // Retained storage remains readable after host TLS destruction.

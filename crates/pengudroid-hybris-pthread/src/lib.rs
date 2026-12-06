@@ -132,7 +132,10 @@ unsafe fn record_key_owner(key: u32, caller: *mut c_void) {
     // Trace each allocation live: a vendor library that issues binder calls
     // right after creating its TLS key can abort before any later snapshot.
     if std::env::var_os("PENGUDROID_HYBRIS_TLS_BRIDGE").is_some() {
-        let lib_end = library.iter().position(|&c| c == 0).unwrap_or(library.len());
+        let lib_end = library
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(library.len());
         let sym_end = symbol.iter().position(|&c| c == 0).unwrap_or(symbol.len());
         let line = format!(
             "[pthread-bridge] key={key} created by {}!{} caller={:#x}\n",
@@ -255,7 +258,9 @@ pub unsafe extern "C" fn pengudroid_hybris_once(
 fn return_address() -> *mut c_void {
     let lr: usize;
     #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    { lr = 0; }
+    {
+        lr = 0;
+    }
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     unsafe {
         #[cfg(target_arch = "aarch64")]

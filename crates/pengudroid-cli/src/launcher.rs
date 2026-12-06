@@ -373,6 +373,7 @@ pub fn launch(args: &[String]) -> i32 {
         }
     }
     configure_aurora_user_dirs();
+    ensure_hybris_static_tls_surplus();
     let Some(apk_path) = apk_path.map(expand_user_path).map(resolve_package_apk_path) else {
         eprintln!(
             "usage: pengudroid launch <app.apk> [--backend auto|native|art] [--prefix DIR] \
@@ -525,6 +526,7 @@ pub fn launch(args: &[String]) -> i32 {
             run_child(cmd)
         }
         Backend::Art => {
+            report_launch_stage("1/25 LOCATING ANDROID RUNTIME...");
             let Some(sysroot) = art_sysroot(sysroot_arg.as_deref()).or_else(offer_runtime_install) else {
                 eprintln!(
                     "pengudroid launch: this app needs ART; run `pengudroid runtime --download` \
@@ -532,10 +534,44 @@ pub fn launch(args: &[String]) -> i32 {
                 );
                 return 1;
             };
-            if let Err(error) = crate::runner::ensure_daemon(&pengudroid_proto::default_socket_path()) {
-                eprintln!("pengudroid launch: {error}");
-                return 1;
+            // One broker per Android package, served by threads of this
+            // process instead of a forked `__daemon` child: the standalone
+            // desktop process already owns the window, so the control socket
+            // simply loops back into it. An explicit PENGUDROID_SOCKET (test
+            // isolation, wrapper scripts) keeps overriding the location.
+            if std::env::var_os("PENGUDROID_SOCKET").is_none() {
+                let socket = crate::broker::socket_path_for(&info.package);
+                // SAFETY: no thread has been started yet; the broker thread
+                // and the ART helper below inherit this environment.
+                unsafe { std::env::set_var("PENGUDROID_SOCKET", &socket) };
             }
+            // The old __daemon child inherited the launcher's environment.
+            // Keep that contract for package-level broker/presenter settings
+            // now that the broker is in-process; without this an opt-in such
+            // as PENGUDROID_WLEGL_EGL in pengudroid.env would reach only ART.
+            crate::broker::apply_configured_environment(&env);
+            // Give the broker's Wayland toplevel the desktop file id so Lipstick
+            // can attribute the window to this application: an anonymous window
+            // makes runtime-manager kill the "failed" launch a few seconds in.
+            if std::env::var_os("PENGUDROID_DESKTOP_ID").is_none() {
+                if let Some(desktop_id) = aurora_package_name() {
+                    // SAFETY: same condition as above — no thread yet.
+                    unsafe { std::env::set_var("PENGUDROID_DESKTOP_ID", desktop_id) };
+                }
+            }
+            report_launch_stage("2/25 STARTING RUNTIME BROKER...");
+            let mut broker =
+                match crate::broker::Broker::start(&pengudroid_proto::default_socket_path()) {
+                    Ok(broker) => broker,
+                    Err(error) => {
+                        eprintln!("pengudroid launch: {error}");
+                        return 1;
+                    }
+                };
+            // After the broker is up, a stop signal unwinds the whole
+            // application (broker, guests, window) in order instead of
+            // relying on the sandbox to reap the tree.
+            crate::broker::install_signal_handlers();
             let mut surface_size = (width.unwrap_or(720), height.unwrap_or(1280));
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap_or_default());
             cmd.arg("art-test")
@@ -628,6 +664,7 @@ pub fn launch(args: &[String]) -> i32 {
                 requested_size.0, requested_size.1, &info.package,
             ) {
                 Ok((client, id, output_size)) => {
+                    report_launch_stage_to(id, "3/25 APPLICATION WINDOW READY...");
                     if use_wayland_output {
                         cmd.env(crate::display::SURFACE_W_ENV, output_size.0.to_string());
                         cmd.env(crate::display::SURFACE_H_ENV, output_size.1.to_string());
@@ -783,8 +820,12 @@ pub fn launch(args: &[String]) -> i32 {
             if let Some(dir) = asset_root(&app_path, &prefix, &split_paths) {
                 cmd.current_dir(dir);
             }
-            let status = run_child(cmd);
+            inherit_launch_timings(&mut cmd);
+            let status = crate::broker::supervise(cmd);
             finish_art_application(status, &_loading_surface);
+            // Join the broker thread so the process cannot exit while the
+            // compositor still holds buffers published by it.
+            broker.shutdown();
             status
         }
     }
@@ -792,23 +833,58 @@ pub fn launch(args: &[String]) -> i32 {
 
 /// ART owns the Android lifecycle. Once it exits, do not leave the early
 /// Wayland surface (or a last black buffer) looking like a live application.
-/// Standalone Aurora packages own their daemon, so terminate that process too;
-/// on a regular shared desktop daemon only this application's surface is
-/// destroyed.
+/// The caller then shuts down and joins the in-process broker; an externally
+/// supplied daemon remains owned by its harness.
 fn finish_art_application(
     status: i32,
     loading_surface: &Option<(crate::Client, u32, (u32, u32))>,
 ) {
     eprintln!("pengudroid launch: ART exited; closing the application (status {status})");
     let Some((client, surface_id, _)) = loading_surface else { return };
+    let signal = (129..=192).contains(&status).then_some(status - 128);
+    let abnormal = !matches!(signal, Some(9 | 15));
+    if status != 0 && abnormal {
+        let reason = match signal {
+            Some(4) => "SIGILL (4)".to_string(),
+            Some(6) => "SIGABRT (6)".to_string(),
+            Some(7) => "SIGBUS (7)".to_string(),
+            Some(11) => "SIGSEGV (11)".to_string(),
+            Some(signal) => format!("SIGNAL {signal}"),
+            None => format!("EXIT {status}"),
+        };
+        let text = format!("ART CRASH: {reason} - SEE LAUNCH LOG");
+        // The broker returns the early surface to its living launcher when
+        // ART dies, so the existing foreground window becomes the error page.
+        let mut shown = false;
+        for attempt in 0..40 {
+            match client.request(&pengudroid_proto::Message::SetSurfaceStatus {
+                surface_id: *surface_id,
+                status: text.clone(),
+            }) {
+                Ok((pengudroid_proto::Message::Ack, _)) => {
+                    shown = true;
+                    break;
+                }
+                Ok((_reply, _)) if attempt < 39 => {
+                    // Wait for reap_surfaces to return ownership from ART.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok((reply, _)) => {
+                    eprintln!("pengudroid launch: cannot show ART crash status: {reply:?}");
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("pengudroid launch: cannot show ART crash status: {error}");
+                    break;
+                }
+            }
+        }
+        if shown {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    }
     if let Err(error) = client.request(&pengudroid_proto::Message::DestroySurface { surface_id: *surface_id }) {
         eprintln!("pengudroid launch: cannot destroy ART surface: {error}");
-        return;
-    }
-    if aurora_package_data_dir().is_some() {
-        if let Err(error) = crate::client::stop() {
-            eprintln!("pengudroid launch: cannot stop application daemon: {error}");
-        }
     }
 }
 
@@ -1074,6 +1150,47 @@ fn aurora_hybris_host() -> bool {
     Path::new("/usr/lib/libhybris-common.so.1").is_file() && Path::new(egl).is_file()
 }
 
+/// glibc reserves a small static TLS surplus for libraries `dlopen`ed after
+/// startup. Host Hybris (`libhybris-common`) is built with an initial-exec TLS
+/// segment, and its size is stack-specific: the tetris VM ships
+/// `/opt/libhybris-tetris` with a 4240-byte block where Dialog-S needs 128
+/// bytes. A process that has already mapped the Android libraries no longer
+/// has that much surplus left, so `dlmopen`/`dlopen` of the host `libEGL`
+/// fails with "cannot allocate memory in static TLS block"; `eglGetDisplay`
+/// then returns `EGL_NO_DISPLAY` and HWUI aborts (the guest) or the broker
+/// reports "libEGL.so.1 unavailable" for its presenter. Reserve the surplus in
+/// this process so the broker thread and the ART helper inherit it.
+const HYBRIS_STATIC_TLS_TUNABLE: &str = "glibc.rtld.optional_static_tls=32768";
+
+/// Append the surplus tunable unless the caller already tuned it explicitly.
+fn add_static_tls_surplus(tunables: &str) -> Option<String> {
+    if tunables.split(':').any(|entry| {
+        entry.trim_start().starts_with("glibc.rtld.optional_static_tls=")
+    }) {
+        return None;
+    }
+    let mut merged = tunables.to_string();
+    if !merged.is_empty() {
+        merged.push(':');
+    }
+    merged.push_str(HYBRIS_STATIC_TLS_TUNABLE);
+    Some(merged)
+}
+
+fn ensure_hybris_static_tls_surplus() {
+    if !cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+        return;
+    }
+    if !aurora_hybris_host() {
+        return;
+    }
+    let current = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
+    let Some(merged) = add_static_tls_surplus(&current) else { return };
+    // SAFETY: option parsing has finished and no thread has started yet; the
+    // daemon and the ART helper are spawned from this process later.
+    unsafe { std::env::set_var("GLIBC_TUNABLES", merged) };
+}
+
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
     package: &str,
@@ -1090,9 +1207,40 @@ fn apply_aurora_package_env(
         std::env::var_os(name).is_some()
             || configured_env.iter().any(|(key, _)| key == name)
     };
+    let flagged = |name: &str| -> bool {
+        std::env::var(name)
+            .ok()
+            .or_else(|| configured_env.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone()))
+            .is_some_and(|value| {
+                let value = value.trim();
+                value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+            })
+    };
     cmd.env("PENGUDROID_ART_LIBS", &lib);
+    if !overridden("PENGUDROID_ANDROID_LAYERS") {
+        // Dialogs and popup menus are real ViewRoots with their own Surface.
+        // Resolve their type and present them as ARGB subsurfaces instead of
+        // replacing the Activity's main surface with an opaque full-screen
+        // popup (black background behind Calls -> menu). Explicit 0 retains
+        // the old single-surface behavior for comparison.
+        cmd.env("PENGUDROID_ANDROID_LAYERS", "1");
+    }
     let hybris = aurora_hybris_host();
     if hybris {
+        // The daemon already inherited the surplus from this process; merge an
+        // application-configured value so an explicit GLIBC_TUNABLES is
+        // extended, never replaced or lost.
+        if let Some(merged) = std::env::var("GLIBC_TUNABLES").ok()
+            .or_else(|| configured_env.iter()
+                .find(|(key, _)| key == "GLIBC_TUNABLES")
+                .map(|(_, value)| value.clone()))
+            .as_deref()
+            .and_then(add_static_tls_surplus)
+        {
+            cmd.env("GLIBC_TUNABLES", merged);
+        }
         if !overridden("PENGUDROID_VSYNC_ON_PRESENT") {
             // Hosted IDisplayEventConnection.requestNextVsync is now a real
             // one-shot scheduler operation. Do not also emit a second pulse
@@ -1134,17 +1282,24 @@ fn apply_aurora_package_env(
         }
         // The daemon's WLEGL path imports guest gralloc buffers as EGLImages
         // and presents through its own EGLSurface/eglSwapBuffers. Use it by
-        // default on Hybris; PENGUDROID_GRALLOC_WLEGL=0 restores wl_shm.
+        // default on Hybris; PENGUDROID_GRALLOC_WLEGL=0 disables the native
+        // transport (wl_shm is deprecated and no longer a fallback).
         if cfg!(any(target_arch = "aarch64", target_arch = "arm"))
             && !overridden("PENGUDROID_GRALLOC_WLEGL")
         {
-            // Complete on AArch64 since e660dda. On ARM32 the daemon uses the
-            // manual android_wlegl wl_buffer transport, falls back to
-            // hybris_gralloc_retain when hybris_gralloc_import_buffer is
-            // missing, and loads the libgralloc/eglplatformcommon graph as a
-            // set; the guest still lands on wl_shm if any of this fails.
+            // Complete on AArch64 since e660dda. ARM32 uses the manual
+            // android_wlegl client-buffer transport; on AArch64 the verified
+            // default is the daemon's EGLSurface/eglSwapBuffers presenter.
+            // PENGUDROID_WLEGL_CLIENT=1 selects the manual transport for
+            // diagnostics; PENGUDROID_WLEGL_EGL=1 explicitly overrides it.
             cmd.env("PENGUDROID_GRALLOC_WLEGL", "1");
-            if cfg!(target_arch = "arm") {
+            let manual = cfg!(target_arch = "arm")
+                || (flagged("PENGUDROID_WLEGL_CLIENT") && !flagged("PENGUDROID_WLEGL_EGL"));
+            if !manual {
+                if !overridden("PENGUDROID_WLEGL_BUFFER") {
+                    cmd.env("PENGUDROID_WLEGL_BUFFER", "0");
+                }
+            } else if !overridden("PENGUDROID_WLEGL_BUFFER") {
                 // The daemon attaches the buffer to Lipstick directly; the
                 // guest has to deliver it upright (GPU Y-flip).
                 cmd.env("PENGUDROID_WLEGL_BUFFER", "1");
@@ -1464,6 +1619,172 @@ fn asset_root(apk: &str, prefix: &Path, splits: &[String]) -> Option<PathBuf> {
     }
     let _ = splits;
     Some(root)
+}
+
+#[derive(Clone)]
+struct LaunchStageTiming {
+    name: String,
+    started_ms: u128,
+}
+
+struct LaunchTimingState {
+    /// CLOCK_MONONOTONIC is shared by the launcher and both runtime helpers.
+    origin_ms: u128,
+    stages: Vec<LaunchStageTiming>,
+    completed: bool,
+}
+
+fn launch_monotonic_ms() -> u128 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` points to writable memory and CLOCK_MONOTONIC is always
+    // available on the supported Linux/Aurora hosts.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000
+}
+
+fn launch_timing_state() -> &'static std::sync::Mutex<LaunchTimingState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<LaunchTimingState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        let origin_ms = std::env::var("PENGUDROID_LAUNCH_STARTED_MS")
+            .ok()
+            .and_then(|value| value.parse::<u128>().ok())
+            .unwrap_or_else(launch_monotonic_ms);
+        // The launcher, art-test and __art are separate processes. Pass their
+        // linear history through the child environment so every duration uses
+        // one origin and no stage is lost at a process boundary.
+        let stages = std::env::var("PENGUDROID_LAUNCH_HISTORY")
+            .ok()
+            .map(|history| {
+                history
+                    .split(';')
+                    .filter_map(|entry| entry.split_once(':'))
+                    .filter_map(|(started, name)| {
+                        Some(LaunchStageTiming {
+                            started_ms: started.parse::<u128>().ok()?,
+                            name: name.to_string(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        std::sync::Mutex::new(LaunchTimingState {
+            origin_ms,
+            stages,
+            completed: false,
+        })
+    })
+}
+
+/// Pass the common monotonic origin and all preceding stages to a runtime
+/// helper immediately before spawning it.
+pub fn inherit_launch_timings(cmd: &mut std::process::Command) {
+    let state = launch_timing_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let history = state
+        .stages
+        .iter()
+        .map(|stage| format!("{}:{}", stage.started_ms, stage.name))
+        .collect::<Vec<_>>()
+        .join(";");
+    cmd.env("PENGUDROID_LAUNCH_STARTED_MS", state.origin_ms.to_string())
+        .env("PENGUDROID_LAUNCH_HISTORY", history);
+}
+
+fn record_launch_stage(stage: &str) {
+    let (previous, elapsed) = {
+        let mut state = launch_timing_state()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let elapsed = launch_monotonic_ms().saturating_sub(state.origin_ms);
+        let previous = state.stages.last().cloned();
+        state.stages.push(LaunchStageTiming {
+            name: stage.to_string(),
+            started_ms: elapsed,
+        });
+        (previous, elapsed)
+    };
+    if let Some(previous) = previous {
+        println!(
+            "pengudroid launch timing: {} took {} ms",
+            previous.name,
+            elapsed.saturating_sub(previous.started_ms)
+        );
+    }
+    println!("pengudroid launch stage: {stage} (at {elapsed} ms)");
+}
+
+/// Print the final per-stage timing table when the initial Activity has been
+/// created, started, resumed and made visible.
+pub fn report_launch_complete() {
+    let (stages, elapsed) = {
+        let mut state = launch_timing_state()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.completed || state.stages.is_empty() {
+            return;
+        }
+        state.completed = true;
+        (
+            state.stages.clone(),
+            launch_monotonic_ms().saturating_sub(state.origin_ms),
+        )
+    };
+    println!("pengudroid launch timing report:");
+    println!("  {:<48} {:>12}", "STAGE", "DURATION");
+    for (index, stage) in stages.iter().enumerate() {
+        let end = stages
+            .get(index + 1)
+            .map(|next| next.started_ms)
+            .unwrap_or(elapsed);
+        println!(
+            "  {:<48} {:>8} ms",
+            stage.name,
+            end.saturating_sub(stage.started_ms)
+        );
+    }
+    println!("  {:<48} {:>8} ms", "TOTAL", elapsed);
+}
+
+/// Report a real runtime bring-up milestone to both the launch log and the
+/// early Wayland surface. ART is a descendant of the launcher, so it can update
+/// the placeholder through the same per-application broker socket. Status is
+/// best-effort: probes without a surface still run normally.
+pub fn report_launch_stage(stage: &str) {
+    record_launch_stage(stage);
+    let surface_id = std::env::var("PENGUDROID_SURFACE_ID")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u32>().ok());
+    if let Some(surface_id) = surface_id {
+        send_launch_stage(surface_id, stage);
+    }
+}
+
+fn report_launch_stage_to(surface_id: u32, stage: &str) {
+    record_launch_stage(stage);
+    send_launch_stage(surface_id, stage);
+}
+
+fn send_launch_stage(surface_id: u32, stage: &str) {
+    use pengudroid_proto::{Message, Role};
+
+    let socket = pengudroid_proto::default_socket_path();
+    let Ok(client) = crate::client::Client::connect_to(&socket) else {
+        return;
+    };
+    if client.handshake(Role::Cli).is_err() {
+        return;
+    }
+    let _ = client.request(&Message::SetSurfaceStatus {
+        surface_id,
+        status: stage.to_string(),
+    });
+    let _ = client.send(&Message::Goodbye);
 }
 
 /// Create the visible loading window before starting ART. Keep the returned

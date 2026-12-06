@@ -3,18 +3,16 @@
 //! This backend never handles EGL_MESA/EXT dma-buf export; that independent
 //! implementation lives in `dmabuf.rs`.
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::RawFd;
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use pengudroid_proto::abi::{ANDROID_RGBA_8888, HAL_BGRA_8888,
-    NATIVE_FD_FLAG, WLEGL_FD_FLAG};
+use pengudroid_proto::abi::{ANDROID_RGBA_8888, HAL_BGRA_8888, NATIVE_FD_FLAG, WLEGL_FD_FLAG};
 use pengudroid_proto::{BufferCrop, Message};
 use pengudroid_socket::Connection;
 
-/// `PresentShm`'s `native_window` field carries an Android native handle for
-/// `android_wlegl` rather than a window id when it carries this marker.
-const WLEGL_MAGIC: u64 = 0x776c_6567_6c00_0000;
+/// WLEGL shares `PresentShm`'s native window identity with the other
+/// transports; protocol v14 carries the allocation id in its own field.
 
 /// `android_wlegl` needs the whole `native_handle_t`, not just one mmap-able
 /// fd: `create_handle(num_fds, ints)` plus one `add_fd` per descriptor.
@@ -75,19 +73,21 @@ pub(super) fn wlegl_buffer_requested() -> bool {
 /// WLEGL uses fenced async presentation by default. The legacy SHM path keeps
 /// its historical opt-in; an explicit 0/false disables either async path.
 pub(super) fn async_requested() -> bool {
-    std::env::var("PENGUDROID_GRALLOC_ASYNC").map(|value| {
-        let value = value.trim();
-        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-    }).unwrap_or_else(|_| wlegl_requested())
+    std::env::var("PENGUDROID_GRALLOC_ASYNC")
+        .map(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or_else(|_| wlegl_requested())
 }
 
 use super::{
-    CURRENT_CONTEXT, EGL_CONDITION_SATISFIED_KHR, EGLClientBuffer, EGLDisplay, EGLSurface, EGLSync,
-    FRAME_TRACE_STATE, GL_COLOR_ATTACHMENT0, GL_COLOR_BUFFER_BIT, GL_FRAMEBUFFER,
-    GL_FRAMEBUFFER_COMPLETE, GL_NEAREST, GL_SCISSOR_TEST, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-    GL_TEXTURE_MIN_FILTER, Host, SurfaceRec, cast_fn, close_fds, context_info, ensure_surface_id,
-    env_truthy, host, host_error, host_get_integer, hybris_host, hybris_tls, input_trace_now_ms,
-    lock_state, notify_frame_presented_vsync, pace_swap, sym_ptr,
+    cast_fn, close_fds, context_info, ensure_surface_id, env_truthy, host, host_error,
+    host_get_integer, hybris_host, hybris_tls, input_trace_now_ms, lock_state,
+    notify_frame_presented_vsync, pace_swap, sym_ptr, EGLClientBuffer, EGLDisplay, EGLSurface,
+    EGLSync, Host, SurfaceRec, CURRENT_CONTEXT, EGL_CONDITION_SATISFIED_KHR, FRAME_TRACE_STATE,
+    GL_COLOR_ATTACHMENT0, GL_COLOR_BUFFER_BIT, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_NEAREST,
+    GL_SCISSOR_TEST, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
 };
 
 pub(super) struct GrallocTarget {
@@ -98,9 +98,43 @@ pub(super) struct GrallocTarget {
     wlegl: Option<WleglHandle>,
 }
 
+impl Drop for GrallocTarget {
+    fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        // GL textures/FBOs are deleted by eglDestroySurface before this point.
+        // Releasing the native handle closes its fds and drops our allocation
+        // reference; compositor imports and queued async frames own their own.
+        unsafe {
+            match host().and_then(|host| gralloc_api(host)) {
+                Ok(api) => {
+                    let rc = (api.release)(self.handle, 1);
+                    (api.deinitialize)();
+                    let survived = libc::fcntl(self.fd, libc::F_GETFD) != -1;
+                    eprintln!(
+                        "[gleshim:gralloc] released fd={} handle={:p} rc={rc} fd_closed={}",
+                        self.fd, self.handle, !survived
+                    );
+                }
+                Err(error) => eprintln!(
+                    "[gleshim:gralloc] cannot release handle={:p}: {error}",
+                    self.handle
+                ),
+            }
+        }
+    }
+}
+
 pub(super) struct GrallocFlipBuffer {
     pub(super) target: GrallocTarget,
     pub(super) fbo: u32,
+    /// The imported texture backing this flip buffer's FBO. It owns the GL
+    /// driver's dmabuf import of the plane; deleting the FBO alone leaks that
+    /// reference (measured: +3 gralloc fds per screen switch).
+    pub(super) texture: u32,
+    /// FBOs are context-local even when their texture belongs to a share group.
+    pub(super) owner: u64,
 }
 
 pub(super) struct GrallocFlip {
@@ -406,8 +440,8 @@ pub(super) unsafe fn flip_gralloc_surface(surface: EGLSurface, host: &Host) {
     let mut flipped = false;
     // WLEGL async uses this pass only to select/copy into an alternate output
     // buffer. The source is already upright, so a flipping shader is wrong.
-    let shader_flip = std::env::var_os("PENGUDROID_GRALLOC_SHADER_FLIP").is_some()
-        && !wlegl_requested();
+    let shader_flip =
+        std::env::var_os("PENGUDROID_GRALLOC_SHADER_FLIP").is_some() && !wlegl_requested();
     if shader_flip {
         flipped = shader_flip_draw(host, info.serial, target.tex, rec.w, rec.h);
     }
@@ -516,12 +550,7 @@ pub(super) unsafe fn present_gralloc(surface: EGLSurface) -> Result<(), String> 
 /// present at import time, so a GPU-rendered guest appears frozen while its
 /// FBO content keeps changing. The CPU paint path did this implicitly, which
 /// is why the probe worked and the guest did not.
-unsafe fn sync_gralloc_for_present(
-    host: &Host,
-    target: &GrallocTarget,
-    width: u32,
-    height: u32,
-) {
+unsafe fn sync_gralloc_for_present(host: &Host, target: &GrallocTarget, width: u32, height: u32) {
     let Ok(api) = gralloc_api(host) else {
         return;
     };
@@ -569,6 +598,7 @@ fn present_gralloc_fd(
         stride,
         fd,
         native_window,
+        rec.presenter_serial,
         wlegl,
     );
     if result.is_err() {
@@ -588,6 +618,7 @@ fn present_gralloc_metadata(
     stride: u32,
     fd: RawFd,
     native_window: u64,
+    presenter_serial: u64,
     wlegl: Option<&WleglHandle>,
 ) -> Result<(), String> {
     let mut st = lock_state();
@@ -603,6 +634,7 @@ fn present_gralloc_metadata(
         stride,
         fd,
         native_window,
+        presenter_serial,
         wlegl,
     );
     if result.is_err() {
@@ -622,6 +654,7 @@ fn transmit_gralloc(
     stride: u32,
     fd: RawFd,
     native_window: u64,
+    presenter_serial: u64,
     wlegl: Option<&WleglHandle>,
 ) -> Result<(), String> {
     let use_wlegl = wlegl_requested();
@@ -629,7 +662,11 @@ fn transmit_gralloc(
     REPORTED.call_once(|| {
         eprintln!(
             "[gleshim:gralloc] presentation transport: {}",
-            if use_wlegl && wlegl.is_some() { "android_wlegl" } else { "wl_shm" }
+            if use_wlegl && wlegl.is_some() {
+                "android_wlegl"
+            } else {
+                "wl_shm"
+            }
         );
     });
     match wlegl.filter(|_| use_wlegl) {
@@ -643,9 +680,9 @@ fn transmit_gralloc(
                 height,
                 stride,
                 format: HAL_BGRA_8888 as u32 | NATIVE_FD_FLAG | WLEGL_FD_FLAG,
-                native_window: WLEGL_MAGIC
-                    | ((handle.alloc_id as u64 & 0xffff) << 16)
-                    | handle.ints.len() as u64,
+                native_window,
+                alloc_id: handle.alloc_id,
+                presenter_serial,
                 crop: BufferCrop::full(width as i32, height as i32),
             };
             conn.send_message(&message, &handle.fds)
@@ -661,6 +698,15 @@ fn transmit_gralloc(
                 .map_err(|e| format!("android_wlegl native ints send failed: {e}"))?;
         }
         None => {
+            // wl_shm presentation of gralloc buffers is deprecated and stays
+            // disabled: android_wlegl is the only supported transport. The
+            // legacy branch remains reachable only behind an explicit opt-in.
+            if !env_truthy("PENGUDROID_DEPRECATED_WLSHM") {
+                return Err(
+                    "android_wlegl unavailable for this allocation; wl_shm gralloc presentation is disabled"
+                        .to_string(),
+                );
+            }
             let message = Message::PresentShm {
                 surface_id,
                 width,
@@ -668,6 +714,8 @@ fn transmit_gralloc(
                 stride,
                 format: ANDROID_RGBA_8888 | NATIVE_FD_FLAG,
                 native_window,
+                alloc_id: 0,
+                presenter_serial,
                 crop: BufferCrop::full(width as i32, height as i32),
             };
             conn.send_message(&message, &[fd])
@@ -687,7 +735,18 @@ fn transmit_gralloc(
     }
 }
 
+fn close_wlegl_fds(handle: &Option<WleglHandle>) {
+    if let Some(handle) = handle {
+        for &fd in &handle.fds {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 struct PendingGrallocFrame {
+    sequence: u64,
     surface: usize,
     surface_id: u32,
     width: u32,
@@ -695,6 +754,7 @@ struct PendingGrallocFrame {
     stride: u32,
     fd: RawFd,
     native_window: u64,
+    presenter_serial: u64,
     wlegl: Option<WleglHandle>,
     display: usize,
     sync: usize,
@@ -703,6 +763,8 @@ struct PendingGrallocFrame {
     touch_kind: &'static str,
     touch_recv_ms: u64,
 }
+
+static NEXT_PRESENT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 struct AsyncOutstanding {
@@ -735,17 +797,36 @@ fn async_presenter() -> &'static std::sync::mpsc::Sender<PendingGrallocFrame> {
                         unsafe { destroy(frame.display as EGLDisplay, frame.sync as EGLSync); }
                     }
                     let present_started = std::time::Instant::now();
+                    let trace = std::env::var_os("PENGUDROID_TRACE_WLEGL_FRAMES").is_some();
+                    if trace {
+                        eprintln!(
+                            "[gleshim:wlegl] present begin seq={} surface={:x} surface_id={} native={:#x} alloc={} {}x{}",
+                            frame.sequence, frame.surface, frame.surface_id, frame.native_window,
+                            frame.wlegl.as_ref().map(|handle| handle.alloc_id).unwrap_or(0),
+                            frame.width, frame.height,
+                        );
+                    }
                     let result = if waited == Some(EGL_CONDITION_SATISFIED_KHR) {
                         present_gralloc_metadata(
                             frame.surface_id, frame.width, frame.height, frame.stride, frame.fd,
                             frame.native_window,
+                            frame.presenter_serial,
                             frame.wlegl.as_ref(),
                         )
                     } else {
                         Err(format!("async GPU fence did not signal: {waited:?}"))
                     };
                     let present_elapsed = present_started.elapsed();
+                    if trace {
+                        eprintln!(
+                            "[gleshim:wlegl] present end seq={} surface_id={} native={:#x} success={}",
+                            frame.sequence, frame.surface_id, frame.native_window, result.is_ok(),
+                        );
+                    }
                     unsafe { libc::close(frame.fd); }
+                    // queue_gralloc_async duplicated every native-handle fd:
+                    // the EGL surface may already have released its allocation.
+                    close_wlegl_fds(&frame.wlegl);
                     if result.is_ok() {
                         notify_frame_presented_vsync();
                     }
@@ -826,13 +907,39 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
         ));
     }
     let (width, height, stride) = (rec.w, rec.h, output.stride * 4);
-    // The async worker owns its own copy of the native handle description; the
-    // fds themselves are duplicated by SCM_RIGHTS on every present.
-    let wlegl = output.wlegl.clone();
+    // The async worker must not borrow the target's fds: eglDestroySurface can
+    // release the gralloc handle as soon as this frame is queued. Duplicate the
+    // complete handle, not only the wl_shm fd used by the other transport.
+    let wlegl = match output.wlegl.as_ref() {
+        Some(source) => {
+            let mut fds = Vec::with_capacity(source.fds.len());
+            for &source_fd in &source.fds {
+                let duplicate = libc::dup(source_fd);
+                if duplicate < 0 {
+                    for owned in fds {
+                        libc::close(owned);
+                    }
+                    libc::close(fd);
+                    return Err(format!(
+                        "cannot duplicate async native handle: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                fds.push(duplicate);
+            }
+            Some(WleglHandle {
+                fds,
+                ints: source.ints.clone(),
+                alloc_id: source.alloc_id,
+            })
+        }
+        None => None,
+    };
     let display = lock_state().display;
     let sync = create(display as EGLDisplay, 0x30F9, std::ptr::null()); // EGL_SYNC_FENCE_KHR
     if sync.is_null() {
         libc::close(fd);
+        close_wlegl_fds(&wlegl);
         return Err(format!("async eglCreateSync failed: {}", host_error(host)));
     }
     if let Some(flush) = host.gl_flush {
@@ -847,6 +954,7 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
                 destroy(display as EGLDisplay, sync);
             }
             libc::close(fd);
+            close_wlegl_fds(&wlegl);
             return Err(error);
         }
     };
@@ -861,6 +969,7 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
         )
     };
     let pending = PendingGrallocFrame {
+        sequence: NEXT_PRESENT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         surface: surface as usize,
         surface_id,
         width,
@@ -872,6 +981,7 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
         } else {
             0
         },
+        presenter_serial: rec.presenter_serial,
         wlegl,
         display,
         sync: sync as usize,
@@ -899,6 +1009,7 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
             destroy(pending.display as EGLDisplay, pending.sync as EGLSync);
         }
         libc::close(pending.fd);
+        close_wlegl_fds(&pending.wlegl);
         let mut outstanding = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = outstanding.counts.get_mut(&(surface as usize)) {
             *count = count.saturating_sub(1);
@@ -1002,7 +1113,7 @@ struct ProbeNativeWindowBuffer {
 type GrallocInitialize = unsafe extern "C" fn(c_int);
 type GrallocAllocate =
     unsafe extern "C" fn(u32, u32, c_int, u32, *mut *mut c_void, *mut u32) -> c_int;
-type GrallocRelease = unsafe extern "C" fn(*mut c_void, c_int);
+type GrallocRelease = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type GrallocDeinitialize = unsafe extern "C" fn();
 type GrallocLock =
     unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, *mut *mut c_void) -> i32;
@@ -1098,7 +1209,9 @@ pub(super) unsafe fn log_hybris_ipc_state() {
     }
     let Ok(host) = host() else { return };
     let report = |label: &str, library: &str| {
-        let Ok(name) = CString::new(library) else { return };
+        let Ok(name) = CString::new(library) else {
+            return;
+        };
         // The library is already mapped in the isolated Hybris namespace; NOLOAD
         // only hands back its handle, it must not pull anything new in.
         let handle = libc::dlmopen(
@@ -1129,7 +1242,11 @@ pub(super) unsafe fn log_hybris_ipc_state() {
             process.map_or("n/a".to_string(), |p| format!("{p:p}")),
         );
     };
-    let libdir = if cfg!(target_arch = "arm") { "lib" } else { "lib64" };
+    let libdir = if cfg!(target_arch = "arm") {
+        "lib"
+    } else {
+        "lib64"
+    };
     let hidl = format!("/usr/libexec/droid-hybris/system/{libdir}/libhidlbase.so");
     let binder = format!("/usr/libexec/droid-hybris/system/{libdir}/libbinder.so");
     report("hybris-hidl", &hidl);
@@ -1298,6 +1415,12 @@ unsafe fn allocate_gralloc(host: &Host, width: u32, height: u32) -> Result<Grall
         return Err("gralloc handle contains no file descriptor".into());
     }
     let mut fd = *header.add(3);
+    {
+        let first = *header.add(3);
+        let target = std::io::Error::last_os_error();
+        let kind = std::fs::read_link(format!("/proc/self/fd/{first}")).unwrap_or_default();
+        eprintln!("[gleshim:gralloc] allocated handle={handle:p} {width}x{height} fd={first} link={kind:?}");
+    }
     if std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some() {
         let length = stride as usize * height as usize * 4;
         let mut selected = None;
@@ -1348,7 +1471,12 @@ unsafe fn allocate_gralloc(host: &Host, width: u32, height: u32) -> Result<Grall
         (api.deinitialize)();
         return Err("gralloc handle has an invalid file descriptor".into());
     }
-    Ok(GrallocTarget { handle, fd, stride, wlegl: wlegl_handle(handle) })
+    Ok(GrallocTarget {
+        handle,
+        fd,
+        stride,
+        wlegl: wlegl_handle(handle),
+    })
 }
 
 fn native_window_buffer(
@@ -1481,7 +1609,17 @@ pub(super) unsafe fn create_gralloc_flip_buffer(
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(GrallocFlipBuffer { target, fbo })
+    let current = host
+        .get_current_context
+        .map(|f| f() as usize)
+        .filter(|context| *context != 0)
+        .unwrap_or_else(|| CURRENT_CONTEXT.with(|context| context.get()));
+    Ok(GrallocFlipBuffer {
+        target,
+        fbo,
+        texture,
+        owner: context_info(current).serial,
+    })
 }
 
 pub(super) unsafe fn create_gralloc_flip(

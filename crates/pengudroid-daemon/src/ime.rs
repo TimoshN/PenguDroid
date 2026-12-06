@@ -4,7 +4,10 @@
 //! are deliberately not logged: they can contain passwords or PIN codes.
 
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use zbus::blocking::{connection::Builder as ConnectionBuilder, Proxy};
 use zbus::zvariant::Value;
@@ -28,7 +31,13 @@ struct InputContext {
 #[zbus::interface(name = "com.meego.inputmethod.inputcontext1")]
 impl InputContext {
     #[zbus(name = "commitString")]
-    fn commit_string(&self, string: String, replace_start: i32, replace_length: i32, cursor_pos: i32) {
+    fn commit_string(
+        &self,
+        string: String,
+        replace_start: i32,
+        replace_length: i32,
+        cursor_pos: i32,
+    ) {
         let _ = (replace_start, replace_length, cursor_pos);
         let _ = self.events.send(ImeEvent::Commit(string));
     }
@@ -59,7 +68,8 @@ impl InputContext {
         request_type: u8,
     ) {
         let _ = (modifiers, auto_repeat, count, request_type);
-        if event_type == 6 { // QEvent::KeyPress; do not commit release twice.
+        if event_type == 6 {
+            // QEvent::KeyPress; do not commit release twice.
             let _ = self.events.send(ImeEvent::Key { key, text });
         }
     }
@@ -86,8 +96,7 @@ pub struct Maliit {
 
 impl Maliit {
     pub fn connect() -> Result<Self, String> {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-            .ok_or("XDG_RUNTIME_DIR is unset")?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
         let address = format!(
             "unix:path={}/maliit-server/dbus-socket",
             std::path::PathBuf::from(runtime).display(),
@@ -97,16 +106,29 @@ impl Maliit {
         let connection = ConnectionBuilder::address(address.as_str())
             .map_err(|e| format!("invalid Maliit address: {e}"))?
             .p2p()
-            .serve_at(CONTEXT_PATH, InputContext {
-                hidden: Arc::clone(&hidden),
-                events: event_tx,
-            })
+            .serve_at(
+                CONTEXT_PATH,
+                InputContext {
+                    hidden: Arc::clone(&hidden),
+                    events: event_tx,
+                },
+            )
             .map_err(|e| format!("cannot register Maliit input context: {e}"))?
             .build()
             .map_err(|e| format!("cannot connect to Maliit: {e}"))?;
-        let proxy = Proxy::new(&connection, "org.maliit.server", SERVER_PATH, SERVER_INTERFACE)
-            .map_err(|e| format!("cannot create Maliit proxy: {e}"))?;
-        Ok(Self { proxy, visible: false, hidden, events: event_rx })
+        let proxy = Proxy::new(
+            &connection,
+            "org.maliit.server",
+            SERVER_PATH,
+            SERVER_INTERFACE,
+        )
+        .map_err(|e| format!("cannot create Maliit proxy: {e}"))?;
+        Ok(Self {
+            proxy,
+            visible: false,
+            hidden,
+            events: event_rx,
+        })
     }
 
     pub fn drain_events(&self) -> Vec<ImeEvent> {
@@ -122,7 +144,9 @@ impl Maliit {
             return Ok(());
         }
         if visible {
-            let _: () = self.proxy.call("activateContext", &())
+            let _: () = self
+                .proxy
+                .call("activateContext", &())
                 .map_err(|e| format!("activateContext: {e}"))?;
             self.send_orientation(0)?;
             let mut state = HashMap::new();
@@ -130,13 +154,19 @@ impl Maliit {
             state.insert("contentType", Value::from(0i32));
             state.insert("predictionEnabled", Value::from(false));
             state.insert("correctionEnabled", Value::from(false));
-            let _: () = self.proxy.call("updateWidgetInformation", &(state, true))
+            let _: () = self
+                .proxy
+                .call("updateWidgetInformation", &(state, true))
                 .map_err(|e| format!("updateWidgetInformation: {e}"))?;
-            let _: () = self.proxy.call("showInputMethod", &())
+            let _: () = self
+                .proxy
+                .call("showInputMethod", &())
                 .map_err(|e| format!("showInputMethod: {e}"))?;
             self.send_orientation(0)?;
         } else {
-            let _: () = self.proxy.call("hideInputMethod", &())
+            let _: () = self
+                .proxy
+                .call("hideInputMethod", &())
                 .map_err(|e| format!("hideInputMethod: {e}"))?;
         }
         self.visible = visible;
@@ -145,9 +175,13 @@ impl Maliit {
     }
 
     fn send_orientation(&self, angle: i32) -> Result<(), String> {
-        let _: () = self.proxy.call("appOrientationAboutToChange", &(angle,))
+        let _: () = self
+            .proxy
+            .call("appOrientationAboutToChange", &(angle,))
             .map_err(|e| format!("appOrientationAboutToChange: {e}"))?;
-        let _: () = self.proxy.call("appOrientationChanged", &(angle,))
+        let _: () = self
+            .proxy
+            .call("appOrientationChanged", &(angle,))
             .map_err(|e| format!("appOrientationChanged: {e}"))?;
         Ok(())
     }

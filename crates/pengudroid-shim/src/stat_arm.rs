@@ -45,7 +45,9 @@ const _: () = {
 };
 
 unsafe fn convert(host: *const libc::stat, guest: *mut BionicStat) {
-    if guest.is_null() { return; }
+    if guest.is_null() {
+        return;
+    }
     let host = &*host;
     let out = &mut *guest;
     std::ptr::write_bytes(out, 0, 1);
@@ -59,14 +61,25 @@ unsafe fn convert(host: *const libc::stat, guest: *mut BionicStat) {
     out.st_size = i64::from(host.st_size);
     out.st_blksize = host.st_blksize as u32;
     out.st_blocks = host.st_blocks as u64;
-    out.st_atim = BionicTimespec { tv_sec: host.st_atime as i32, tv_nsec: host.st_atime_nsec as i32 };
-    out.st_mtim = BionicTimespec { tv_sec: host.st_mtime as i32, tv_nsec: host.st_mtime_nsec as i32 };
-    out.st_ctim = BionicTimespec { tv_sec: host.st_ctime as i32, tv_nsec: host.st_ctime_nsec as i32 };
+    out.st_atim = BionicTimespec {
+        tv_sec: host.st_atime as i32,
+        tv_nsec: host.st_atime_nsec as i32,
+    };
+    out.st_mtim = BionicTimespec {
+        tv_sec: host.st_mtime as i32,
+        tv_nsec: host.st_mtime_nsec as i32,
+    };
+    out.st_ctim = BionicTimespec {
+        tv_sec: host.st_ctime as i32,
+        tv_nsec: host.st_ctime_nsec as i32,
+    };
     out.st_ino = host.st_ino as u64;
 }
 
-unsafe fn mapped_path(path: *const c_char) -> ( *const c_char, Option<CString> ) {
-    if path.is_null() { return (path, None); }
+unsafe fn mapped_path(path: *const c_char) -> (*const c_char, Option<CString>) {
+    if path.is_null() {
+        return (path, None);
+    }
     let bytes = CStr::from_ptr(path).to_bytes();
     match super::rootfs::map_bytes(bytes).and_then(|path| CString::new(path).ok()) {
         Some(mapped) => (mapped.as_ptr(), Some(mapped)),
@@ -87,7 +100,9 @@ macro_rules! path_stat {
             let (path, _mapped) = mapped_path(path);
             let mut host: libc::stat = std::mem::zeroed();
             let result = real(path, &mut host);
-            if result == 0 { convert(&host, guest); }
+            if result == 0 {
+                convert(&host, guest);
+            }
             result
         }
     };
@@ -116,7 +131,9 @@ pub unsafe extern "C" fn fstat(fd: c_int, guest: *mut BionicStat) -> c_int {
     };
     let mut host: libc::stat = std::mem::zeroed();
     let result = real(fd, &mut host);
-    if result == 0 { convert(&host, guest); }
+    if result == 0 {
+        convert(&host, guest);
+    }
     result
 }
 
@@ -141,7 +158,9 @@ pub unsafe extern "C" fn fstatat(
     let (path, _mapped) = mapped_path(path);
     let mut host: libc::stat = std::mem::zeroed();
     let result = real(fd, path, &mut host, flags);
-    if result == 0 { convert(&host, guest); }
+    if result == 0 {
+        convert(&host, guest);
+    }
     result
 }
 

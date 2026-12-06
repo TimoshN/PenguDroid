@@ -41,38 +41,47 @@ pub struct SurfaceInfo {
 mod imp {
     use super::SurfaceInfo;
     use crate::ashmem::AshmemRegion;
-    use std::num::NonZeroU32;
-    use std::sync::Arc;
     use sctk_adwaita::{AdwaitaFrame, FrameConfig};
-    use smithay_client_toolkit::{compositor::{CompositorState, SurfaceData},
-        subcompositor::SubcompositorState, shm::Shm, shell::WaylandSurface};
-    use smithay_client_toolkit::reexports::csd_frame::{DecorationsFrame, FrameAction, FrameClick, WindowState, CursorIcon, WindowManagerCapabilities};
-    use wayland_protocols::wp::viewporter::client::{wp_viewporter, wp_viewport};
-    use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
-    use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_manager_v1, wp_cursor_shape_device_v1};
+    use smithay_client_toolkit::reexports::csd_frame::{
+        CursorIcon, DecorationsFrame, FrameAction, FrameClick, WindowManagerCapabilities,
+        WindowState,
+    };
+    use smithay_client_toolkit::{
+        compositor::{CompositorState, SurfaceData},
+        shell::WaylandSurface,
+        shm::Shm,
+        subcompositor::SubcompositorState,
+    };
+    use std::collections::HashMap;
+    use std::num::NonZeroU32;
+    use std::os::fd::AsFd;
+    use std::sync::Arc;
+    use wayland_protocols::wp::cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+    };
     use wayland_protocols::wp::pointer_constraints::zv1::client::{
         zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
     };
     use wayland_protocols::wp::relative_pointer::zv1::client::{
         zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
     };
-    use std::collections::HashMap;
-    use std::os::fd::AsFd;
+    use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+    use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
-    use pengudroid_proto::{abi, BufferCrop};
-    use pengudroid_proto::vsync_input_event;
+    use crate::qt_extended_surface::imp::{qt_extended_surface, qt_surface_extension};
     use crate::wlegl::protocol::imp::android_wlegl::AndroidWlegl;
     use crate::wlegl::protocol::imp::android_wlegl_handle::AndroidWleglHandle;
+    use pengudroid_proto::vsync_input_event;
+    use pengudroid_proto::{abi, BufferCrop};
+    use std::ffi::c_void;
     use std::time::Instant;
     use wayland_client::globals::{registry_queue_init, GlobalListContents};
     use wayland_client::protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
-        wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_region,
-        wl_touch,
-        wl_seat, wl_shell, wl_shell_surface, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shell, wl_shell_surface, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
+        wl_surface, wl_touch,
     };
-    use crate::qt_extended_surface::imp::{qt_extended_surface, qt_surface_extension};
-    use std::ffi::c_void;
     use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
     use wayland_protocols::wp::linux_dmabuf::zv1::client::{
         zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
@@ -196,7 +205,9 @@ mod imp {
     fn fit_window(source: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
         let (w, h) = (source.0.max(1), source.1.max(1));
         let (max_w, max_h) = (bounds.0.max(1), bounds.1.max(1));
-        if w <= max_w && h <= max_h { return (w, h); }
+        if w <= max_w && h <= max_h {
+            return (w, h);
+        }
         if (w as u64 * max_h as u64) > (h as u64 * max_w as u64) {
             (max_w, (h as u64 * max_w as u64 / w as u64).max(1) as u32)
         } else {
@@ -206,7 +217,9 @@ mod imp {
 
     struct FrameSurface(wl_surface::WlSurface);
     impl WaylandSurface for FrameSurface {
-        fn wl_surface(&self) -> &wl_surface::WlSurface { &self.0 }
+        fn wl_surface(&self) -> &wl_surface::WlSurface {
+            &self.0
+        }
     }
 
     pub struct State {
@@ -401,7 +414,10 @@ mod imp {
         /// Send a compositor-timed vsync pulse to the surface's subscribers.
         /// The compositor's frame edge, on CLOCK_MONOTONIC.
         pub fn monotonic_ns() -> i64 {
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
             ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
         }
@@ -469,16 +485,27 @@ mod imp {
         }
 
         fn keyboard_key(&mut self, keycode: u32, pressed: bool) {
-            if pressed { self.held_keys.insert(keycode); } else { self.held_keys.remove(&keycode); }
+            if pressed {
+                self.held_keys.insert(keycode);
+            } else {
+                self.held_keys.remove(&keycode);
+            }
             if let Some(id) = self.keyboard_focus {
-                self.input.push((id, pengudroid_proto::InputKind::Key { keycode, pressed }));
+                self.input
+                    .push((id, pengudroid_proto::InputKind::Key { keycode, pressed }));
             }
         }
 
         fn release_keyboard(&mut self) {
             if let Some(id) = self.keyboard_focus {
                 for keycode in self.held_keys.drain() {
-                    self.input.push((id, pengudroid_proto::InputKind::Key { keycode, pressed: false }));
+                    self.input.push((
+                        id,
+                        pengudroid_proto::InputKind::Key {
+                            keycode,
+                            pressed: false,
+                        },
+                    ));
                 }
             }
             self.held_keys.clear();
@@ -486,14 +513,17 @@ mod imp {
         }
 
         fn hide_ime_surface(&mut self, id: u32, reason: &'static str) {
-            if self.ime_surface != Some(id) { return; }
+            if self.ime_surface != Some(id) {
+                return;
+            }
             if let Some(maliit) = self.maliit.as_mut() {
                 let _ = maliit.set_visible(false);
             }
             self.ime_surface = None;
             // Also clear the guest's actual-panel state. Android editor focus
             // deliberately remains intact and must not reopen it by itself.
-            self.input.push((id, pengudroid_proto::InputKind::FinishComposing));
+            self.input
+                .push((id, pengudroid_proto::InputKind::FinishComposing));
             crate::info!("surface {id} IME visible=false ({reason})");
         }
 
@@ -508,28 +538,50 @@ mod imp {
 
         fn redraw_frame(&mut self, id: u32) {
             if let Some(frame) = self.frames.get_mut(&id) {
-                if frame.is_dirty() { frame.draw(); }
+                if frame.is_dirty() {
+                    frame.draw();
+                }
             }
-            if let Some(surface) = self.surfaces.get(&id) { surface.wl_surface.commit(); }
+            if let Some(surface) = self.surfaces.get(&id) {
+                surface.wl_surface.commit();
+            }
         }
 
         fn scale_children(&mut self, parent: u32) {
-            let Some(root) = self.surfaces.get(&parent) else { return };
-            let (source, display) = ((root.width, root.height), (root.display_width, root.display_height));
-            for surface in self.surfaces.values_mut().filter(|s| s.parent_id == Some(parent)) {
+            let Some(root) = self.surfaces.get(&parent) else {
+                return;
+            };
+            let (source, display) = (
+                (root.width, root.height),
+                (root.display_width, root.display_height),
+            );
+            for surface in self
+                .surfaces
+                .values_mut()
+                .filter(|s| s.parent_id == Some(parent))
+            {
                 let scale = |value: u32, axis: usize| -> u32 {
-                    let (from, to) = if axis == 0 { (source.0, display.0) } else { (source.1, display.1) };
+                    let (from, to) = if axis == 0 {
+                        (source.0, display.0)
+                    } else {
+                        (source.1, display.1)
+                    };
                     ((value as u64 * to as u64) / from.max(1) as u64).max(1) as u32
                 };
                 surface.display_width = scale(surface.width, 0);
                 surface.display_height = scale(surface.height, 1);
                 if let Some(viewport) = &surface.viewport {
-                    viewport.set_destination(surface.display_width as i32, surface.display_height as i32);
+                    viewport.set_destination(
+                        surface.display_width as i32,
+                        surface.display_height as i32,
+                    );
                 }
                 if let Some(sub) = &surface.subsurface {
                     sub.set_position(
-                        (surface.position.0 as i64 * display.0 as i64 / source.0.max(1) as i64) as i32,
-                        (surface.position.1 as i64 * display.1 as i64 / source.1.max(1) as i64) as i32,
+                        (surface.position.0 as i64 * display.0 as i64 / source.0.max(1) as i64)
+                            as i32,
+                        (surface.position.1 as i64 * display.1 as i64 / source.1.max(1) as i64)
+                            as i32,
                     );
                 }
                 surface.wl_surface.commit();
@@ -537,18 +589,41 @@ mod imp {
         }
 
         fn configure_window(&mut self, id: u32, qh: &QueueHandle<Self>) {
-            let (width, height, flags) = self.configured.remove(&id).unwrap_or((0, 0, WindowState::empty()));
-            let Some(surface) = self.surfaces.get(&id) else { return };
+            let (width, height, flags) =
+                self.configured
+                    .remove(&id)
+                    .unwrap_or((0, 0, WindowState::empty()));
+            let Some(surface) = self.surfaces.get(&id) else {
+                return;
+            };
             if self.client_decorated.contains(&id) && !self.frames.contains_key(&id) {
-                if let (Some(shm), Some(compositor), Some(subcompositor)) =
-                    (&self.frame_shm, &self.frame_compositor, &self.frame_subcompositor) {
-                    match AdwaitaFrame::new(&FrameSurface(surface.wl_surface.clone()), shm,
-                        Arc::clone(compositor), Arc::clone(subcompositor), qh.clone(), FrameConfig::auto()) {
+                if let (Some(shm), Some(compositor), Some(subcompositor)) = (
+                    &self.frame_shm,
+                    &self.frame_compositor,
+                    &self.frame_subcompositor,
+                ) {
+                    match AdwaitaFrame::new(
+                        &FrameSurface(surface.wl_surface.clone()),
+                        shm,
+                        Arc::clone(compositor),
+                        Arc::clone(subcompositor),
+                        qh.clone(),
+                        FrameConfig::auto(),
+                    ) {
                         Ok(mut frame) => {
                             frame.set_title(surface.title.clone());
                             frame.set_resizable(self.viewporter.is_some());
-                            let mut capabilities = self.wm_capabilities.get(&id).copied().unwrap_or(WindowManagerCapabilities::all());
-                            if self.viewporter.is_none() { capabilities.remove(WindowManagerCapabilities::MAXIMIZE | WindowManagerCapabilities::FULLSCREEN); }
+                            let mut capabilities = self
+                                .wm_capabilities
+                                .get(&id)
+                                .copied()
+                                .unwrap_or(WindowManagerCapabilities::all());
+                            if self.viewporter.is_none() {
+                                capabilities.remove(
+                                    WindowManagerCapabilities::MAXIMIZE
+                                        | WindowManagerCapabilities::FULLSCREEN,
+                                );
+                            }
                             frame.update_wm_capabilities(capabilities);
                             self.frames.insert(id, frame);
                             crate::info!("host client-side frame created for surface {id}");
@@ -560,39 +635,85 @@ mod imp {
             let (mut content_w, mut content_h) = (surface.display_width, surface.display_height);
             // Start portrait Android windows inside the desktop instead of
             // putting their bottom controls below the monitor's visible area.
-            if !surface.desktop_configured && surface.viewport.is_some() && width <= 0 && height <= 0 {
-                let logical: Vec<_> = self.outputs.values().filter_map(|output| {
-                    if let Some(size) = output.logical { return Some(size); }
-                    let (w, h) = if output.rotated { (output.pixels.1, output.pixels.0) } else { output.pixels };
-                    (w > 0 && h > 0).then_some((w / output.scale.max(1), h / output.scale.max(1)))
-                }).collect();
-                if let (Some(max_w), Some(max_h)) = (logical.iter().map(|(w, _)| *w).min(), logical.iter().map(|(_, h)| *h).min()) {
-                    let header = self.frames.get(&id).map(|frame| frame.add_borders(0, 0).1).unwrap_or(0);
-                    (content_w, content_h) = fit_window((content_w, content_h),
-                        ((max_w * 85 / 100).max(1), (max_h * 85 / 100).saturating_sub(header).max(1)));
+            if !surface.desktop_configured
+                && surface.viewport.is_some()
+                && width <= 0
+                && height <= 0
+            {
+                let logical: Vec<_> = self
+                    .outputs
+                    .values()
+                    .filter_map(|output| {
+                        if let Some(size) = output.logical {
+                            return Some(size);
+                        }
+                        let (w, h) = if output.rotated {
+                            (output.pixels.1, output.pixels.0)
+                        } else {
+                            output.pixels
+                        };
+                        (w > 0 && h > 0)
+                            .then_some((w / output.scale.max(1), h / output.scale.max(1)))
+                    })
+                    .collect();
+                if let (Some(max_w), Some(max_h)) = (
+                    logical.iter().map(|(w, _)| *w).min(),
+                    logical.iter().map(|(_, h)| *h).min(),
+                ) {
+                    let header = self
+                        .frames
+                        .get(&id)
+                        .map(|frame| frame.add_borders(0, 0).1)
+                        .unwrap_or(0);
+                    (content_w, content_h) = fit_window(
+                        (content_w, content_h),
+                        (
+                            (max_w * 85 / 100).max(1),
+                            (max_h * 85 / 100).saturating_sub(header).max(1),
+                        ),
+                    );
                 }
             }
             if let Some(frame) = self.frames.get_mut(&id) {
                 frame.update_state(flags);
                 frame.set_hidden(flags.contains(WindowState::FULLSCREEN));
-                if let (Some(w), Some(h)) = (NonZeroU32::new(width.max(0) as u32), NonZeroU32::new(height.max(0) as u32)) {
+                if let (Some(w), Some(h)) = (
+                    NonZeroU32::new(width.max(0) as u32),
+                    NonZeroU32::new(height.max(0) as u32),
+                ) {
                     let (w, h) = frame.subtract_borders(w, h);
-                    if let Some(w) = w { content_w = w.get(); }
-                    if let Some(h) = h { content_h = h.get(); }
+                    if let Some(w) = w {
+                        content_w = w.get();
+                    }
+                    if let Some(h) = h {
+                        content_h = h.get();
+                    }
                 } else {
-                    if width > 0 { content_w = width as u32; }
+                    if width > 0 {
+                        content_w = width as u32;
+                    }
                     if height > 0 {
                         let header = frame.add_borders(0, 0).1;
                         content_h = (height as u32).saturating_sub(header).max(1);
                     }
                 }
-                if surface.viewport.is_none() { content_w = surface.width; content_h = surface.height; }
+                if surface.viewport.is_none() {
+                    content_w = surface.width;
+                    content_h = surface.height;
+                }
                 if !frame.is_hidden() {
-                    frame.resize(NonZeroU32::new(content_w.max(1)).unwrap(), NonZeroU32::new(content_h.max(1)).unwrap());
+                    frame.resize(
+                        NonZeroU32::new(content_w.max(1)).unwrap(),
+                        NonZeroU32::new(content_h.max(1)).unwrap(),
+                    );
                 }
             } else {
-                if width > 0 { content_w = width as u32; }
-                if height > 0 { content_h = height as u32; }
+                if width > 0 {
+                    content_w = width as u32;
+                }
+                if height > 0 {
+                    content_h = height as u32;
+                }
             }
             let surface = self.surfaces.get_mut(&id).unwrap();
             surface.window_state = flags;
@@ -600,7 +721,8 @@ mod imp {
             if let Some(viewport) = &surface.viewport {
                 surface.display_width = content_w.max(1);
                 surface.display_height = content_h.max(1);
-                viewport.set_destination(surface.display_width as i32, surface.display_height as i32);
+                viewport
+                    .set_destination(surface.display_width as i32, surface.display_height as i32);
             }
             let (x, y, w, h) = match self.frames.get(&id) {
                 Some(frame) => {
@@ -610,10 +732,13 @@ mod imp {
                 }
                 None => (0, 0, surface.display_width, surface.display_height),
             };
-            if let Some(xdg) = &surface.xdg_surface { xdg.set_window_geometry(x, y, w as i32, h as i32); }
+            if let Some(xdg) = &surface.xdg_surface {
+                xdg.set_window_geometry(x, y, w as i32, h as i32);
+            }
             if surface.viewport.is_none() {
                 if let Some(top) = &surface.xdg_toplevel {
-                    top.set_min_size(w as i32, h as i32); top.set_max_size(w as i32, h as i32);
+                    top.set_min_size(w as i32, h as i32);
+                    top.set_max_size(w as i32, h as i32);
                 }
             }
             self.scale_children(id);
@@ -621,39 +746,58 @@ mod imp {
         }
 
         fn guest_coordinates(&self, id: u32, x: f64, y: f64) -> (f32, f32) {
-            let Some(surface) = self.surfaces.get(&id) else { return (x as f32, y as f32) };
-            (x as f32 * surface.width as f32 / surface.display_width.max(1) as f32,
-             y as f32 * surface.height as f32 / surface.display_height.max(1) as f32)
+            let Some(surface) = self.surfaces.get(&id) else {
+                return (x as f32, y as f32);
+            };
+            (
+                x as f32 * surface.width as f32 / surface.display_width.max(1) as f32,
+                y as f32 * surface.height as f32 / surface.display_height.max(1) as f32,
+            )
         }
 
         fn set_cursor(&self, icon: CursorIcon) {
             use wp_cursor_shape_device_v1::Shape as S;
             use CursorIcon as C;
             let shape = match icon {
-                C::NResize => S::NResize, C::SResize => S::SResize,
-                C::EResize => S::EResize, C::WResize => S::WResize,
-                C::NeResize => S::NeResize, C::NwResize => S::NwResize,
-                C::SeResize => S::SeResize, C::SwResize => S::SwResize,
-                C::EwResize => S::EwResize, C::NsResize => S::NsResize,
-                C::NeswResize => S::NeswResize, C::NwseResize => S::NwseResize,
+                C::NResize => S::NResize,
+                C::SResize => S::SResize,
+                C::EResize => S::EResize,
+                C::WResize => S::WResize,
+                C::NeResize => S::NeResize,
+                C::NwResize => S::NwResize,
+                C::SeResize => S::SeResize,
+                C::SwResize => S::SwResize,
+                C::EwResize => S::EwResize,
+                C::NsResize => S::NsResize,
+                C::NeswResize => S::NeswResize,
+                C::NwseResize => S::NwseResize,
                 _ => S::Default,
             };
-            if let Some(cursor) = &self.cursor { cursor.set_shape(self.pointer_serial, shape); }
+            if let Some(cursor) = &self.cursor {
+                cursor.set_shape(self.pointer_serial, shape);
+            }
         }
 
         fn update_frame_title(&mut self, id: u32, title: String) {
             if let Some(surface) = self.surfaces.get(&id) {
-                if let Some(top) = &surface.xdg_toplevel { top.set_title(title.clone()); }
+                if let Some(top) = &surface.xdg_toplevel {
+                    top.set_title(title.clone());
+                }
             }
-            if let Some(frame) = self.frames.get_mut(&id) { frame.set_title(title); }
+            if let Some(frame) = self.frames.get_mut(&id) {
+                frame.set_title(title);
+            }
             self.redraw_frame(id);
         }
 
         fn frame_enter(&mut self, surface: &wl_surface::WlSurface, x: f64, y: f64) -> bool {
             let mut found = None;
             for (id, frame) in &mut self.frames {
-                if let Some(cursor) = frame.click_point_moved(std::time::Duration::ZERO, &surface.id(), x, y) {
-                    found = Some((*id, cursor)); break;
+                if let Some(cursor) =
+                    frame.click_point_moved(std::time::Duration::ZERO, &surface.id(), x, y)
+                {
+                    found = Some((*id, cursor));
+                    break;
                 }
             }
             if let Some((id, cursor)) = found {
@@ -661,27 +805,51 @@ mod imp {
                 self.frame_focus = Some((id, surface.id()));
                 self.redraw_frame(id);
                 true
-            } else { false }
+            } else {
+                false
+            }
         }
 
         fn frame_motion(&mut self, time: u32, x: f64, y: f64) -> bool {
-            let Some((id, surface)) = self.frame_focus.clone() else { return false };
-            let cursor = self.frames.get_mut(&id).and_then(|frame|
-                frame.click_point_moved(std::time::Duration::from_millis(time as u64), &surface, x, y));
-            if let Some(cursor) = cursor { self.set_cursor(cursor); }
+            let Some((id, surface)) = self.frame_focus.clone() else {
+                return false;
+            };
+            let cursor = self.frames.get_mut(&id).and_then(|frame| {
+                frame.click_point_moved(
+                    std::time::Duration::from_millis(time as u64),
+                    &surface,
+                    x,
+                    y,
+                )
+            });
+            if let Some(cursor) = cursor {
+                self.set_cursor(cursor);
+            }
             self.redraw_frame(id);
             true
         }
 
         fn frame_button(&mut self, button: u32, pressed: bool, time: u32, serial: u32) -> bool {
-            let Some((id, _)) = &self.frame_focus else { return false };
+            let Some((id, _)) = &self.frame_focus else {
+                return false;
+            };
             let id = *id;
-            let click = match button { 0x110 => FrameClick::Normal, 0x111 => FrameClick::Alternate, _ => return true };
-            let action = self.frames.get_mut(&id).and_then(|frame|
-                frame.on_click(std::time::Duration::from_millis(time as u64), click, pressed));
+            let click = match button {
+                0x110 => FrameClick::Normal,
+                0x111 => FrameClick::Alternate,
+                _ => return true,
+            };
+            let action = self.frames.get_mut(&id).and_then(|frame| {
+                frame.on_click(
+                    std::time::Duration::from_millis(time as u64),
+                    click,
+                    pressed,
+                )
+            });
             if let Some(action) = action {
-                if matches!(action, FrameAction::Close) { self.request_close(id); }
-                else if let (Some(surface), Some(seat)) = (self.surfaces.get(&id), &self.seat) {
+                if matches!(action, FrameAction::Close) {
+                    self.request_close(id);
+                } else if let (Some(surface), Some(seat)) = (self.surfaces.get(&id), &self.seat) {
                     if let Some(top) = &surface.xdg_toplevel {
                         match action {
                             FrameAction::Move => top._move(seat, serial),
@@ -692,10 +860,14 @@ mod imp {
                             FrameAction::Resize(edge) => {
                                 use smithay_client_toolkit::reexports::csd_frame::ResizeEdge as E;
                                 let edge = match edge {
-                                    E::Top => xdg_toplevel::ResizeEdge::Top, E::Bottom => xdg_toplevel::ResizeEdge::Bottom,
-                                    E::Left => xdg_toplevel::ResizeEdge::Left, E::Right => xdg_toplevel::ResizeEdge::Right,
-                                    E::TopLeft => xdg_toplevel::ResizeEdge::TopLeft, E::TopRight => xdg_toplevel::ResizeEdge::TopRight,
-                                    E::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft, E::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
+                                    E::Top => xdg_toplevel::ResizeEdge::Top,
+                                    E::Bottom => xdg_toplevel::ResizeEdge::Bottom,
+                                    E::Left => xdg_toplevel::ResizeEdge::Left,
+                                    E::Right => xdg_toplevel::ResizeEdge::Right,
+                                    E::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
+                                    E::TopRight => xdg_toplevel::ResizeEdge::TopRight,
+                                    E::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft,
+                                    E::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
                                     _ => xdg_toplevel::ResizeEdge::None,
                                 };
                                 top.resize(seat, serial, edge);
@@ -711,9 +883,13 @@ mod imp {
 
         fn pump_maliit(&mut self) {
             use pengudroid_proto::InputKind;
-            let Some(maliit) = self.maliit.as_mut() else { return };
+            let Some(maliit) = self.maliit.as_mut() else {
+                return;
+            };
             let events = maliit.drain_events();
-            let Some(surface) = self.ime_surface else { return };
+            let Some(surface) = self.ime_surface else {
+                return;
+            };
             let mut deactivated = false;
             for event in events {
                 match event {
@@ -738,52 +914,68 @@ mod imp {
                             _ => None,
                         };
                         if let Some(action) = clipboard {
-                            self.input.push((surface, InputKind::ClipboardAction { action }));
+                            self.input
+                                .push((surface, InputKind::ClipboardAction { action }));
                             continue;
                         }
                         // Special keys take precedence even when Qt also
                         // supplies a control character as text (e.g. "\b").
                         let linux = match key as u32 {
-                            0x01000000 => Some(1),   // Escape
-                            0x01000001 => Some(15),  // Tab
-                            0x01000003 => Some(14),  // Backspace
+                            0x01000000 => Some(1),               // Escape
+                            0x01000001 => Some(15),              // Tab
+                            0x01000003 => Some(14),              // Backspace
                             0x01000004 | 0x01000005 => Some(28), // Return/Enter
-                            0x01000007 => Some(111), // Delete
-                            0x01000012 => Some(105), // Left
-                            0x01000013 => Some(103), // Up
-                            0x01000014 => Some(106), // Right
-                            0x01000015 => Some(108), // Down
+                            0x01000007 => Some(111),             // Delete
+                            0x01000012 => Some(105),             // Left
+                            0x01000013 => Some(103),             // Up
+                            0x01000014 => Some(106),             // Right
+                            0x01000015 => Some(108),             // Down
                             _ => None,
                         };
                         if let Some(keycode) = linux {
-                            self.input.push((surface, InputKind::Key { keycode, pressed: true }));
-                            self.input.push((surface, InputKind::Key { keycode, pressed: false }));
+                            self.input.push((
+                                surface,
+                                InputKind::Key {
+                                    keycode,
+                                    pressed: true,
+                                },
+                            ));
+                            self.input.push((
+                                surface,
+                                InputKind::Key {
+                                    keycode,
+                                    pressed: false,
+                                },
+                            ));
                         } else if !text.is_empty() {
                             self.input.push((surface, InputKind::CommitText { text }));
                         }
                     }
                 }
             }
-            if deactivated { self.ime_surface = None; }
+            if deactivated {
+                self.ime_surface = None;
+            }
         }
 
         /// Repaint the black loading screen with the current status text.
         /// Replaces the old spinner: the user sees the current boot stage or
         /// the error that stopped the launch.
         fn repaint_loading(&mut self) {
-            // On AArch64 Aurora the EGL-presented surface receives no wl_shm
-            // content at all. Older ARM32 Lipstick builds close a window that
-            // never commits, so there the wl_shm loading screen stays alive
-            // until the first native-buffer frame (surface.loading clears then).
-            if self.wlegl_enabled && !cfg!(target_arch = "arm") {
-                return; // no wl_shm loading buffer on the EGL-presented surface
-            }
+            // Paint the shared CPU image on every transport. AArch64 EGL skips
+            // only the incompatible wl_shm attach; Graphics presents this same
+            // image with eglSwapBuffers below.
+            let egl_loading = self.wlegl_enabled && !cfg!(target_arch = "arm");
             let status = self.loading_status.clone();
-            let ids: Vec<u32> = self.surfaces.iter()
+            let ids: Vec<u32> = self
+                .surfaces
+                .iter()
                 .filter_map(|(id, s)| (s.loading && s.configured && !s.closed).then_some(*id))
                 .collect();
             for id in ids {
-                let Some(surface) = self.surfaces.get_mut(&id) else { continue };
+                let Some(surface) = self.surfaces.get_mut(&id) else {
+                    continue;
+                };
                 let (w, h, stride) = (surface.width, surface.height, (surface.width * 4) as i32);
                 if let Ok(mut map) = surface.region.map_mut() {
                     crate::window::paint_status(
@@ -795,15 +987,19 @@ mod imp {
                         [200, 200, 200],
                     );
                 }
-                surface.wl_surface.attach(Some(&surface.buffer), 0, 0);
-                surface.wl_surface.damage(0, 0, w as i32, h as i32);
-                surface.wl_surface.commit();
+                if !egl_loading {
+                    surface.wl_surface.attach(Some(&surface.buffer), 0, 0);
+                    surface.wl_surface.damage(0, 0, w as i32, h as i32);
+                    surface.wl_surface.commit();
+                }
             }
         }
 
         /// Update the loading-stage or error text and repaint the placeholder.
         pub(crate) fn set_loading_status(&mut self, text: String) {
-            if self.loading_status == text { return; }
+            if self.loading_status == text {
+                return;
+            }
             self.loading_status = text;
             self.repaint_loading();
         }
@@ -854,8 +1050,6 @@ mod imp {
             );
             pool.destroy();
 
-
-
             if !self.wlegl_enabled || cfg!(target_arch = "arm") {
                 p.wl_surface.attach(Some(&buffer), 0, 0);
                 p.wl_surface.damage(0, 0, p.width as i32, p.height as i32);
@@ -887,7 +1081,10 @@ mod imp {
                     title: p.title,
                     display_width: p.width,
                     display_height: p.height,
-                    viewport: self.viewporter.as_ref().map(|v| v.get_viewport(&p.wl_surface, qh, ())),
+                    viewport: self
+                        .viewporter
+                        .as_ref()
+                        .map(|v| v.get_viewport(&p.wl_surface, qh, ())),
                     position: (0, 0),
                     window_state: WindowState::empty(),
                     desktop_configured: false,
@@ -913,11 +1110,17 @@ mod imp {
             self.state.client_decorated.remove(&id);
             self.state.configured.remove(&id);
             self.state.wm_capabilities.remove(&id);
-            if let Some(decoration) = self.state.decorations.remove(&id) { decoration.destroy(); }
-            if let Some(t) = self.state.toplevels.remove(&id) { t.destroy(); }
+            if let Some(decoration) = self.state.decorations.remove(&id) {
+                decoration.destroy();
+            }
+            if let Some(t) = self.state.toplevels.remove(&id) {
+                t.destroy();
+            }
             if let Some(pos) = self.state.pending.iter().position(|p| p.id == id) {
                 let p = self.state.pending.remove(pos);
-                if let Some(xdg) = p.xdg_surface { xdg.destroy(); }
+                if let Some(xdg) = p.xdg_surface {
+                    xdg.destroy();
+                }
                 // wl_shell_surface has no destroy request; dropping the proxy
                 // together with wl_surface releases the legacy role.
                 p.wl_surface.destroy();
@@ -931,7 +1134,9 @@ mod imp {
         /// switches so an unverified transport never silently becomes the only
         /// path: the launcher opts in, and wl_shm remains available.
         fn env_enabled(name: &str) -> bool {
-            std::env::var(name).ok().is_some_and(|v| v != "0" && !v.is_empty())
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| v != "0" && !v.is_empty())
         }
 
         fn hybris_host() -> bool {
@@ -987,8 +1192,7 @@ mod imp {
             state.wlegl_enabled = match std::env::var("PENGUDROID_GRALLOC_WLEGL") {
                 Ok(_) => Self::env_enabled("PENGUDROID_GRALLOC_WLEGL"),
                 Err(_) => {
-                    cfg!(any(target_arch = "aarch64", target_arch = "arm"))
-                        && Self::hybris_host()
+                    cfg!(any(target_arch = "aarch64", target_arch = "arm")) && Self::hybris_host()
                 }
             };
             state.vsync_enabled = match std::env::var("PENGUDROID_VSYNC_COMPOSITOR") {
@@ -1011,12 +1215,20 @@ mod imp {
             state.relative_manager = globals.bind(&qh, 1..=1, ()).ok();
             state.frame_compositor = CompositorState::bind(&globals, &qh).ok().map(Arc::new);
             if let Some(compositor) = state.frame_compositor.as_ref() {
-                state.frame_subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok().map(Arc::new);
+                state.frame_subcompositor =
+                    SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh)
+                        .ok()
+                        .map(Arc::new);
             }
             state.frame_shm = state.shm.clone().map(Shm::from);
             state.output_manager = globals.bind(&qh, 1..=3, ()).ok();
             globals.contents().with_list(|list| {
-                for name in ["wl_drm", "zwp_linux_dmabuf_v1", "qt_surface_extension", "android_wlegl"] {
+                for name in [
+                    "wl_drm",
+                    "zwp_linux_dmabuf_v1",
+                    "qt_surface_extension",
+                    "android_wlegl",
+                ] {
                     if let Some(global) = list.iter().find(|global| global.interface == name) {
                         crate::info!("Wayland global {name} v{}", global.version);
                     }
@@ -1027,7 +1239,11 @@ mod imp {
                 state.wlegl = Some(wlegl);
                 crate::info!(
                     "android_wlegl available; guest native-buffer transport {}",
-                    if state.wlegl_enabled { "enabled" } else { "available but disabled" }
+                    if state.wlegl_enabled {
+                        "enabled"
+                    } else {
+                        "available but disabled"
+                    }
                 );
             } else if state.wlegl_enabled {
                 crate::warn!("compositor lacks android_wlegl; using wl_shm");
@@ -1035,8 +1251,16 @@ mod imp {
             }
             globals.contents().with_list(|list| {
                 for global in list.iter().filter(|global| global.interface == "wl_output") {
-                    let output: wl_output::WlOutput = globals.registry().bind(global.name, global.version.min(4), &qh, global.name);
-                    let logical = state.output_manager.as_ref().map(|manager| manager.get_xdg_output(&output, &qh, global.name));
+                    let output: wl_output::WlOutput = globals.registry().bind(
+                        global.name,
+                        global.version.min(4),
+                        &qh,
+                        global.name,
+                    );
+                    let logical = state
+                        .output_manager
+                        .as_ref()
+                        .map(|manager| manager.get_xdg_output(&output, &qh, global.name));
                     state.outputs.insert(global.name, OutputSize::default());
                     state.output_proxies.insert(global.name, (output, logical));
                 }
@@ -1045,7 +1269,9 @@ mod imp {
             // forwarded to whichever guest owns the surface under the cursor.
             state.seat = globals.bind(&qh, 1..=7, ()).ok();
             state.data_device_manager = globals.bind(&qh, 1..=1, ()).ok();
-            if let (Some(manager), Some(seat)) = (state.data_device_manager.as_ref(), state.seat.as_ref()) {
+            if let (Some(manager), Some(seat)) =
+                (state.data_device_manager.as_ref(), state.seat.as_ref())
+            {
                 state.data_device = Some(manager.get_data_device(seat, &qh, ()));
                 crate::info!("Wayland clipboard data-device enabled");
             }
@@ -1053,8 +1279,10 @@ mod imp {
                 crate::warn!("Wayland roundtrip failed");
                 return None;
             }
-            if state.compositor.is_none() || state.shm.is_none()
-                || (state.wm_base.is_none() && state.shell.is_none()) {
+            if state.compositor.is_none()
+                || state.shm.is_none()
+                || (state.wm_base.is_none() && state.shell.is_none())
+            {
                 crate::warn!(
                     "Wayland missing globals (compositor={}, shm={}, xdg_wm_base={}, wl_shell={})",
                     state.compositor.is_some(),
@@ -1103,26 +1331,34 @@ mod imp {
         }
 
         fn queue_vsync(&mut self, id: u32) {
-            if !self.vsync_enabled_now() { return; }
+            if !self.vsync_enabled_now() {
+                return;
+            }
             let qh = self.queue.handle();
             let Some((wl_surface, entry)) = (|| {
                 let surface = self.state.surfaces.get(&id)?;
                 let wl_surface = surface.wl_surface.clone();
                 Some((wl_surface, id))
-            })() else { return };
+            })() else {
+                return;
+            };
             let state = self.state.vsync.entry(entry).or_insert_with(|| VsyncState {
                 callback: None,
                 last_ns: 0,
                 last_present_ns: 0,
                 frames: 0,
             });
-            if state.callback.is_some() { return; }
+            if state.callback.is_some() {
+                return;
+            }
             state.callback = Some(wl_surface.frame(&qh, ()));
         }
 
         /// Record one present and ask the compositor for the next frame edge.
         fn vsync_note_present(&mut self, id: u32) {
-            if !self.vsync_enabled_now() { return; }
+            if !self.vsync_enabled_now() {
+                return;
+            }
             self.queue_vsync(id);
         }
 
@@ -1182,10 +1418,14 @@ mod imp {
         /// request a fixed size. Logical desktop sizes are deliberately not
         /// used: Android density is derived independently from the theme.
         pub fn output_surface_size(&self) -> Option<(u32, u32)> {
-            self.state.outputs.values()
+            self.state
+                .outputs
+                .values()
                 .filter_map(|output| {
                     let (mut w, mut h) = output.pixels;
-                    if output.rotated { std::mem::swap(&mut w, &mut h); }
+                    if output.rotated {
+                        std::mem::swap(&mut w, &mut h);
+                    }
                     (w > 0 && h > 0).then_some((w, h))
                 })
                 .max_by_key(|(w, h)| *w as u64 * *h as u64)
@@ -1234,6 +1474,17 @@ mod imp {
                 decoration,
                 extended,
             } = parts;
+            // Lipstick associates a mapped window with the launched application
+            // through the toplevel's app_id — the desktop file id, e.g.
+            // io.github.denizomer10.MaxNext. The launcher exports the id for
+            // exactly this match; plain desktop runs leave it unset.
+            if let Some(toplevel) = &xdg_toplevel {
+                if let Ok(app_id) = std::env::var("PENGUDROID_DESKTOP_ID") {
+                    if !app_id.is_empty() {
+                        toplevel.set_app_id(app_id);
+                    }
+                }
+            }
             let legacy_shell = shell_surface.is_some();
 
             if let Some(toplevel) = xdg_toplevel {
@@ -1282,13 +1533,17 @@ mod imp {
             // wl_shell_surface.set_toplevel (or xdg_surface.get_toplevel).
             if let Some(extended) = self.state.extended_surfaces.get(&id) {
                 extended.raise();
-                crate::info!("surface {id} requested qt_extended_surface.raise after toplevel mapping");
+                crate::info!(
+                    "surface {id} requested qt_extended_surface.raise after toplevel mapping"
+                );
                 if let Err(e) = self.queue.roundtrip(&mut self.state) {
                     crate::warn!("roundtrip after toplevel raise failed: {e}");
                 }
             }
 
-            if let Some(surface) = self.state.surfaces.get_mut(&id) { surface.title = title.to_owned(); }
+            if let Some(surface) = self.state.surfaces.get_mut(&id) {
+                surface.title = title.to_owned();
+            }
             let info = SurfaceInfo {
                 id,
                 shm_name: self
@@ -1308,6 +1563,7 @@ mod imp {
                 self.abandon_pending(id);
                 return None;
             }
+            self.repaint_loading_egl();
             Some(info)
         }
 
@@ -1315,11 +1571,20 @@ mod imp {
             if text.len() > 16 * 1024 * 1024 {
                 return Err("clipboard text exceeds 16 MiB".into());
             }
-            let serial = self.state.clipboard_selection_serial
+            let serial = self
+                .state
+                .clipboard_selection_serial
                 .ok_or("clipboard copy has no touch/pointer/keyboard selection serial")?;
-            let manager = self.state.data_device_manager.as_ref()
+            let manager = self
+                .state
+                .data_device_manager
+                .as_ref()
                 .ok_or("compositor has no wl_data_device_manager")?;
-            let data_device = self.state.data_device.as_ref().ok_or("no clipboard data device")?;
+            let data_device = self
+                .state
+                .data_device
+                .as_ref()
+                .ok_or("no clipboard data device")?;
             let qh = self.queue.handle();
             let source = manager.create_data_source(&qh, ());
             for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
@@ -1328,9 +1593,13 @@ mod imp {
             source.offer(format!("pid/{}", std::process::id()));
             self.state.clipboard_contents = Some(text.clone());
             self.state.clipboard_read_cache = Some(text.clone());
-            self.state.clipboard_sources.insert(source.id(), ClipboardSource {
-                proxy: source.clone(), text,
-            });
+            self.state.clipboard_sources.insert(
+                source.id(),
+                ClipboardSource {
+                    proxy: source.clone(),
+                    text,
+                },
+            );
             data_device.set_selection(Some(&source), serial);
             self.conn.flush().map_err(|e| e.to_string())?;
             crate::info!("clipboard source selected ({} MIME entries)", 4);
@@ -1338,9 +1607,15 @@ mod imp {
         }
 
         pub fn clipboard_clear(&mut self) -> Result<(), String> {
-            let serial = self.state.clipboard_selection_serial
+            let serial = self
+                .state
+                .clipboard_selection_serial
                 .ok_or("clipboard clear has no selection serial")?;
-            let data_device = self.state.data_device.as_ref().ok_or("no clipboard data device")?;
+            let data_device = self
+                .state
+                .data_device
+                .as_ref()
+                .ok_or("no clipboard data device")?;
             self.state.clipboard_contents = None;
             self.state.clipboard_read_cache = None;
             data_device.set_selection(None, serial);
@@ -1355,22 +1630,42 @@ mod imp {
                 return Ok(cached.clone());
             }
             let Some(offer_id) = self.state.clipboard_offer.clone() else {
-                return self.state.clipboard_contents.clone().ok_or_else(|| "clipboard is empty".to_string());
+                return self
+                    .state
+                    .clipboard_contents
+                    .clone()
+                    .ok_or_else(|| "clipboard is empty".to_string());
             };
-            let offer = self.state.clipboard_offers.get(&offer_id).ok_or("clipboard offer disappeared")?;
+            let offer = self
+                .state
+                .clipboard_offers
+                .get(&offer_id)
+                .ok_or("clipboard offer disappeared")?;
             let own_mime = format!("pid/{}", std::process::id());
             if offer.mime_types.iter().any(|mime| mime == &own_mime) {
-                return self.state.clipboard_contents.clone().ok_or_else(|| "own clipboard is empty".to_string());
+                return self
+                    .state
+                    .clipboard_contents
+                    .clone()
+                    .ok_or_else(|| "own clipboard is empty".to_string());
             }
             let mime = ["text/plain", "text/plain;charset=utf-8", "UTF8_STRING"]
-                .iter().find(|mime| offer.mime_types.iter().any(|offered| offered == *mime))
-                .ok_or("clipboard offer has no supported text MIME")?.to_string();
+                .iter()
+                .find(|mime| offer.mime_types.iter().any(|offered| offered == *mime))
+                .ok_or("clipboard offer has no supported text MIME")?
+                .to_string();
             let mut fds = [0i32; 2];
             if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-                return Err(format!("clipboard pipe: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "clipboard pipe: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let (read_fd, write_fd) = unsafe {
-                (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1]))
+                (
+                    std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                    std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+                )
             };
             offer.proxy.receive(mime, write_fd.as_fd());
             self.conn.flush().map_err(|e| e.to_string())?;
@@ -1385,7 +1680,11 @@ mod imp {
             loop {
                 let mut chunk = [0u8; 8192];
                 let count = unsafe {
-                    libc::read(read_fd.as_raw_fd(), chunk.as_mut_ptr() as *mut c_void, chunk.len())
+                    libc::read(
+                        read_fd.as_raw_fd(),
+                        chunk.as_mut_ptr() as *mut c_void,
+                        chunk.len(),
+                    )
                 };
                 if count > 0 {
                     bytes.extend_from_slice(&chunk[..count as usize]);
@@ -1394,7 +1693,9 @@ mod imp {
                     }
                     continue;
                 }
-                if count == 0 { break; }
+                if count == 0 {
+                    break;
+                }
                 let error = std::io::Error::last_os_error();
                 if error.kind() != std::io::ErrorKind::WouldBlock {
                     return Err(format!("clipboard read: {error}"));
@@ -1402,10 +1703,15 @@ mod imp {
                 if started.elapsed() >= std::time::Duration::from_millis(500) {
                     return Err("clipboard read timed out".into());
                 }
-                let mut poll = libc::pollfd { fd: read_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let mut poll = libc::pollfd {
+                    fd: read_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 unsafe { libc::poll(&mut poll, 1, 20) };
             }
-            let text = String::from_utf8(bytes).map_err(|_| "clipboard is not valid UTF-8".to_string())?
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "clipboard is not valid UTF-8".to_string())?
                 .replace("\r\n", "\n");
             self.state.clipboard_read_cache = Some(text.clone());
             Ok(text)
@@ -1442,14 +1748,19 @@ mod imp {
             // surface (or asked to close it) since the guest's last frame, and a
             // request to a dead object is a protocol error.
             self.poll();
-            if let Some(s) = self.state.surfaces.get_mut(&id) { s.loading = false; }
-            let Some(s) = self.state.surfaces.get(&id) else { return false };
+            if let Some(s) = self.state.surfaces.get_mut(&id) {
+                s.loading = false;
+            }
+            let Some(s) = self.state.surfaces.get(&id) else {
+                return false;
+            };
             if s.closed || s.width == 0 || s.height == 0 {
                 return false;
             }
             s.wl_surface.attach(Some(&s.buffer), 0, 0);
             // A zero-area damage rect is a protocol violation.
-            s.wl_surface.damage(0, 0, s.display_width as i32, s.display_height as i32);
+            s.wl_surface
+                .damage(0, 0, s.display_width as i32, s.display_height as i32);
             s.wl_surface.commit();
             // Flush errors mean the compositor is gone; report the frame as lost
             // rather than pretending it was shown.
@@ -1475,6 +1786,32 @@ mod imp {
             width: u32,
             height: u32,
         ) -> Option<u32> {
+            // Popup EGL teardown on Mali/Dialog-S jumps through a null/corrupt
+            // driver pointer, even after eglDestroySurface returns. Keep one
+            // hidden child per parent and reuse it for the next popup instead
+            // of churning wl_egl_window/EGLSurface objects on every menu.
+            self.drain_wayland();
+            let reusable = self.state.surfaces.iter().find_map(|(id, surface)| {
+                (surface.parent_id == Some(parent)
+                    && surface.subsurface.is_some()
+                    && surface.closed)
+                    .then_some(*id)
+            });
+            if let Some(id) = reusable {
+                let surface = self.state.surfaces.get_mut(&id)?;
+                surface.closed = false;
+                surface.position = (x, y);
+                surface.width = width.max(1);
+                surface.height = height.max(1);
+                surface.display_width = width.max(1);
+                surface.display_height = height.max(1);
+                if let Some(subsurface) = &surface.subsurface {
+                    subsurface.set_position(x, y);
+                }
+                surface.wl_surface.commit();
+                crate::info!("reused subsurface {id} of {parent} at {x},{y} size={width}x{height}");
+                return Some(id);
+            }
             let subcompositor = self.state.subcompositor.clone()?;
             let compositor = self.state.compositor.clone()?;
             let shm = self.state.shm.clone()?;
@@ -1506,15 +1843,7 @@ mod imp {
             };
             let dup = region.try_clone_fd().ok()?;
             let pool = shm.create_pool(dup.as_fd(), region.size() as i32, &qh, ());
-            let buffer = pool.create_buffer(
-                0,
-                1,
-                1,
-                4,
-                wl_shm::Format::Argb8888,
-                &qh,
-                (),
-            );
+            let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
             pool.destroy();
             wl_surface.attach(Some(&buffer), 0, 0);
             wl_surface.damage(0, 0, 1, 1);
@@ -1542,7 +1871,11 @@ mod imp {
                     title: String::new(),
                     display_width: width.max(1),
                     display_height: height.max(1),
-                    viewport: self.state.viewporter.as_ref().map(|v| v.get_viewport(&wl_surface, &qh, ())),
+                    viewport: self
+                        .state
+                        .viewporter
+                        .as_ref()
+                        .map(|v| v.get_viewport(&wl_surface, &qh, ())),
                     position: (x, y),
                     window_state: WindowState::empty(),
                     desktop_configured: true,
@@ -1555,14 +1888,45 @@ mod imp {
             Some(id)
         }
 
+        /// Hide a popup without destroying its EGL/Wayland driver objects.
+        /// The next `create_subsurface` for this parent reuses it. Actual
+        /// application teardown still calls `destroy_surface` recursively.
+        pub fn hide_subsurface(&mut self, id: u32) -> bool {
+            let Some(surface) = self.state.surfaces.get_mut(&id) else {
+                return false;
+            };
+            if surface.subsurface.is_none() {
+                return false;
+            }
+            if !surface.closed {
+                surface.closed = true;
+                surface.wl_surface.attach(None, 0, 0);
+                surface.wl_surface.commit();
+                let _ = self.conn.flush();
+                crate::info!("hid Android popup subsurface {id}");
+            }
+            true
+        }
+
         /// Move an existing subsurface inside its parent.
         pub fn set_subsurface_position(&mut self, id: u32, x: i32, y: i32) -> bool {
-            let Some(s) = self.state.surfaces.get_mut(&id) else { return false };
-            if s.subsurface.is_none() { return false; }
+            let Some(s) = self.state.surfaces.get_mut(&id) else {
+                return false;
+            };
+            if s.subsurface.is_none() {
+                return false;
+            }
             s.position = (x, y);
-            let Some(parent) = s.parent_id else { return false };
+            let Some(parent) = s.parent_id else {
+                return false;
+            };
             self.state.scale_children(parent);
-            self.state.surfaces.get(&parent).unwrap().wl_surface.commit();
+            self.state
+                .surfaces
+                .get(&parent)
+                .unwrap()
+                .wl_surface
+                .commit();
             let _ = self.conn.flush();
             true
         }
@@ -1573,9 +1937,10 @@ mod imp {
         /// deliberately leaves alone; the second is the size the compositor
         /// scales it into.
         pub fn surface_geometry(&mut self, id: u32) -> Option<(u32, u32, u32, u32)> {
-            self.state.surfaces.get(&id).map(|s| {
-                (s.width, s.height, s.display_width, s.display_height)
-            })
+            self.state
+                .surfaces
+                .get(&id)
+                .map(|s| (s.width, s.height, s.display_width, s.display_height))
         }
 
         /// Maximize, fullscreen, or return a window to normal. The compositor
@@ -1583,7 +1948,12 @@ mod imp {
         /// `display_width`/`display_height`; the guest buffer keeps its own
         /// size either way.
         pub fn set_window_state(&mut self, id: u32, state: u32) -> bool {
-            let Some(top) = self.state.surfaces.get(&id).and_then(|s| s.xdg_toplevel.clone()) else {
+            let Some(top) = self
+                .state
+                .surfaces
+                .get(&id)
+                .and_then(|s| s.xdg_toplevel.clone())
+            else {
                 return false;
             };
             if state & pengudroid_proto::WINDOW_FULLSCREEN != 0 {
@@ -1619,13 +1989,23 @@ mod imp {
             if !locked {
                 // Releasing a lock that is not held (or not ours) is a no-op,
                 // not an error: the guest is only stating what it wants.
-                if self.state.pointer_lock.as_ref().is_some_and(|(owner, _)| *owner == id) {
+                if self
+                    .state
+                    .pointer_lock
+                    .as_ref()
+                    .is_some_and(|(owner, _)| *owner == id)
+                {
                     self.state.release_pointer_lock();
                     let _ = self.conn.flush();
                 }
                 return true;
             }
-            if self.state.pointer_lock.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            if self
+                .state
+                .pointer_lock
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == id)
+            {
                 return true;
             }
             let qh = self.queue.handle();
@@ -1661,10 +2041,81 @@ mod imp {
         /// Forward a loading-stage or error message to the placeholder screen.
         pub fn set_loading_status(&mut self, text: String) {
             self.state.set_loading_status(text);
+            self.repaint_loading_egl();
+        }
+
+        /// Replace one live guest surface with a fatal/loading status frame.
+        pub fn set_surface_status(&mut self, id: u32, text: String) -> bool {
+            let Some(surface) = self.state.surfaces.get_mut(&id) else {
+                return false;
+            };
+            if surface.closed {
+                return false;
+            }
+            surface.loading = true;
+            self.state.loading_status = text;
+            self.state.repaint_loading();
+            self.repaint_loading_egl();
+            true
+        }
+
+        /// AArch64 cannot attach the placeholder's wl_shm buffer to an
+        /// EGL-owned wl_surface. Upload the same pixels and swap through EGL.
+        fn repaint_loading_egl(&mut self) {
+            if !self.state.wlegl_enabled || cfg!(target_arch = "arm") || manual_wlegl_transport() {
+                return;
+            }
+            let ids: Vec<u32> = self
+                .state
+                .surfaces
+                .iter()
+                .filter_map(|(id, surface)| {
+                    (surface.loading && surface.configured && !surface.closed).then_some(*id)
+                })
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            if self.state.egl_presenter.is_none() {
+                let display = self.conn.backend().display_ptr() as *mut std::ffi::c_void;
+                match crate::egl::Presenter::new(display) {
+                    Ok(presenter) => self.state.egl_presenter = Some(presenter),
+                    Err(error) => {
+                        crate::warn!("cannot initialize EGL loading screen: {error}");
+                        return;
+                    }
+                }
+            }
+            for id in ids {
+                let state = &mut self.state;
+                let Some(surface) = state.surfaces.get_mut(&id) else {
+                    continue;
+                };
+                let wl_surface = surface.wl_surface.clone();
+                let (width, height, stride) = (surface.width, surface.height, surface.width * 4);
+                let presenter = state.egl_presenter.as_mut().unwrap();
+                if let Err(error) = presenter.create_surface(id, &wl_surface, width, height) {
+                    crate::warn!("cannot create EGL loading surface {id}: {error}");
+                    continue;
+                }
+                match surface.region.map_mut() {
+                    Ok(mut map) => {
+                        if let Err(error) =
+                            presenter.present_status(id, map.as_mut_slice(), stride, width, height)
+                        {
+                            crate::warn!("cannot present EGL loading surface {id}: {error}");
+                        }
+                    }
+                    Err(error) => crate::warn!("cannot map loading surface {id}: {error}"),
+                }
+            }
+            let _ = self.conn.flush();
         }
 
         pub fn set_surface_options(&mut self, id: u32, enabled: bool) -> bool {
-            let Some(surface) = self.state.surfaces.get_mut(&id) else { return false };
+            let Some(surface) = self.state.surfaces.get_mut(&id) else {
+                return false;
+            };
             surface.fps_meter = enabled;
             let title = surface.title.clone();
             self.state.update_frame_title(id, title);
@@ -1673,22 +2124,37 @@ mod imp {
         }
 
         fn record_frame(&mut self, id: u32) {
-            let Some(surface) = self.state.surfaces.get(&id) else { return };
+            let Some(surface) = self.state.surfaces.get(&id) else {
+                return;
+            };
             let parent = surface.parent_id.unwrap_or(id);
-            let Some(root) = self.state.surfaces.get(&parent) else { return };
+            let Some(root) = self.state.surfaces.get(&parent) else {
+                return;
+            };
             static LOG_FPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let log_fps = *LOG_FPS.get_or_init(|| Self::env_enabled("PENGUDROID_FPS_LOG"));
-            if !root.fps_meter && !log_fps { return; }
+            if !root.fps_meter && !log_fps {
+                return;
+            }
             // If video has a separate child layer, count decoder frames rather
             // than summing UI swaps with video frames.
-            if id == parent && self.state.surfaces.values().any(|s| s.parent_id == Some(parent)) { return; }
+            if id == parent
+                && self
+                    .state
+                    .surfaces
+                    .values()
+                    .any(|s| s.parent_id == Some(parent))
+            {
+                return;
+            }
             let now = std::time::Instant::now();
             let entry = self.state.fps.entry(id).or_insert((0, now));
             entry.0 += 1;
             let elapsed = now.duration_since(entry.1).as_secs_f32();
             if elapsed >= 1.0 {
                 let fps = entry.0 as f32 / elapsed;
-                entry.0 = 0; entry.1 = now;
+                entry.0 = 0;
+                entry.1 = now;
                 if log_fps {
                     // Count only frames whose present completed. Unlike the
                     // guest overlay, this adds no GL work to the measured path.
@@ -1703,24 +2169,70 @@ mod imp {
 
         pub fn is_toplevel(&self, id: u32) -> bool {
             // Lipstick uses wl_shell rather than xdg_toplevel.
-            self.state.surfaces.get(&id)
+            self.state
+                .surfaces
+                .get(&id)
                 .is_some_and(|s| s.parent_id.is_none() && !s.closed)
+        }
+
+        pub fn is_subsurface(&self, id: u32) -> bool {
+            self.state
+                .surfaces
+                .get(&id)
+                .is_some_and(|s| s.subsurface.is_some())
         }
 
         /// Destroy a surface and its Wayland objects (the compositor closed the
         /// window, or the guest went away). Idempotent.
+        /// Drop this window's cached android_wlegl buffers without destroying
+        /// the Wayland surface (an early/shared surface belongs to the daemon).
+        /// Their fd duplicates kept every guest allocation alive after the
+        /// surface's last frame — one full-screen gralloc chain per window swap.
+        pub fn release_wlegl_buffers(&mut self, id: u32) -> usize {
+            let mut retired = 0usize;
+            self.state
+                .wlegl_buffers
+                .retain(|(surface_id, _), (buffer, _fds)| {
+                    if *surface_id == id {
+                        if buffer.is_alive() {
+                            buffer.destroy();
+                        }
+                        retired += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            if retired != 0 {
+                crate::info!("wlegl: released {retired} cached buffer(s) of surface {id}");
+            }
+            retired
+        }
+
         pub fn destroy_surface(&mut self, id: u32) -> bool {
             // Retire children before their parent. Otherwise their commits are
             // still Acked even though Wayland can no longer display them.
-            let children: Vec<u32> = self.state.surfaces.iter()
+            let children: Vec<u32> = self
+                .state
+                .surfaces
+                .iter()
                 .filter_map(|(child, s)| (s.parent_id == Some(id)).then_some(*child))
                 .collect();
             for child in children {
                 self.destroy_surface(child);
             }
-            if self.state.keyboard_focus == Some(id) { self.state.release_keyboard(); }
-            if self.state.pointer_focus == Some(id) { self.state.pointer_focus = None; }
-            if self.state.pointer_lock.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            if self.state.keyboard_focus == Some(id) {
+                self.state.release_keyboard();
+            }
+            if self.state.pointer_focus == Some(id) {
+                self.state.pointer_focus = None;
+            }
+            if self
+                .state
+                .pointer_lock
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == id)
+            {
                 self.state.release_pointer_lock();
             }
             self.state.fps.remove(&id);
@@ -1728,8 +2240,17 @@ mod imp {
             self.state.client_decorated.remove(&id);
             self.state.configured.remove(&id);
             self.state.wm_capabilities.remove(&id);
-            if self.state.frame_focus.as_ref().is_some_and(|(owner, _)| *owner == id) { self.state.frame_focus = None; }
-            if let Some(decoration) = self.state.decorations.remove(&id) { decoration.destroy(); }
+            if self
+                .state
+                .frame_focus
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == id)
+            {
+                self.state.frame_focus = None;
+            }
+            if let Some(decoration) = self.state.decorations.remove(&id) {
+                decoration.destroy();
+            }
             // Extended surface belongs to this wl_surface; drop it first.
             self.state.extended_surfaces.remove(&id);
             if let Some(maliit) = self.state.maliit.as_mut() {
@@ -1742,7 +2263,14 @@ mod imp {
                 // wl_egl_window must be destroyed before its wl_surface.
                 presenter.destroy_surface(id);
             }
-            let Some(surface) = self.state.surfaces.remove(&id) else { return false };
+            // Drop the cached android_wlegl buffers of this surface. Their
+            // fd duplicates kept every guest allocation alive after the
+            // surface's last frame (one full-screen gralloc chain per
+            // screen switch); the compositor owns its own imports.
+            self.release_wlegl_buffers(id);
+            let Some(surface) = self.state.surfaces.remove(&id) else {
+                return false;
+            };
             if let Some(t) = surface.xdg_toplevel {
                 t.destroy();
             }
@@ -1756,11 +2284,17 @@ mod imp {
                 // A leased decode surface cannot be recycled until the real
                 // compositor release, even after its wl_surface is destroyed.
                 let buffer = frame.buffer;
-                let leased = buffer.data::<FrameBuffer>().is_some_and(|data| data.released.is_some());
-                if buffer.is_alive() && !leased { buffer.destroy(); }
+                let leased = buffer
+                    .data::<FrameBuffer>()
+                    .is_some_and(|data| data.released.is_some());
+                if buffer.is_alive() && !leased {
+                    buffer.destroy();
+                }
             }
             surface.buffer.destroy();
-            if let Some(viewport) = surface.viewport { viewport.destroy(); }
+            if let Some(viewport) = surface.viewport {
+                viewport.destroy();
+            }
             surface.wl_surface.destroy();
             let _ = self.conn.flush();
             crate::debug!("destroyed surface {id}");
@@ -1779,13 +2313,20 @@ mod imp {
         }
 
         pub fn surface_close_requested(&self, id: u32) -> bool {
-            self.state.surfaces.get(&id).map(|s| s.closed).unwrap_or(false)
+            self.state
+                .surfaces
+                .get(&id)
+                .map(|s| s.closed)
+                .unwrap_or(false)
         }
 
         /// Duplicate the backing memory fd for a surface so it can be sent to a
         /// guest (which mmaps it to render directly into the compositor's view).
         pub fn surface_fd(&self, id: u32) -> Option<std::os::fd::OwnedFd> {
-            self.state.surfaces.get(&id).and_then(|s| s.region.try_clone_fd().ok())
+            self.state
+                .surfaces
+                .get(&id)
+                .and_then(|s| s.region.try_clone_fd().ok())
         }
 
         /// Whether the compositor advertises `zwp_linux_dmabuf_v1` (v3+).
@@ -1890,26 +2431,39 @@ mod imp {
         // Keep compositor backpressure bounded, including when a window is hidden.
         fn frame_slot_available(&mut self, id: u32) -> Result<bool, String> {
             self.drain_wayland();
-            let surface = self.state.surfaces.get_mut(&id).ok_or_else(|| format!("unknown surface {id}"))?;
+            let surface = self
+                .state
+                .surfaces
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown surface {id}"))?;
             // wl_shm buffers are destroyed on release; reusable android_wlegl
             // buffers only flag it, so drop those pending frames here.
             surface.pending_frames.retain(|frame| {
                 frame.buffer.is_alive()
-                    && !frame.buffer.data::<WleglBuffer>().is_some_and(|data| data.released.load(std::sync::atomic::Ordering::Acquire))
+                    && !frame.buffer.data::<WleglBuffer>().is_some_and(|data| {
+                        data.released.load(std::sync::atomic::Ordering::Acquire)
+                    })
             });
             Ok(surface.pending_frames.len() < 3)
         }
 
         fn profile_native_import(duration: std::time::Duration) {
-            static PROFILE: std::sync::Mutex<(u32, Option<std::time::Instant>, std::time::Duration)> =
-                std::sync::Mutex::new((0, None, std::time::Duration::ZERO));
+            static PROFILE: std::sync::Mutex<(
+                u32,
+                Option<std::time::Instant>,
+                std::time::Duration,
+            )> = std::sync::Mutex::new((0, None, std::time::Duration::ZERO));
             let mut profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
             profile.0 += 1;
             profile.2 += duration;
             let elapsed = profile.1.map(|since| since.elapsed()).unwrap_or_default();
             if profile.1.is_none() || elapsed >= std::time::Duration::from_secs(1) {
                 let count = profile.0.max(1) as f64;
-                let fps = if elapsed.is_zero() { 0.0 } else { profile.0 as f64 / elapsed.as_secs_f64() };
+                let fps = if elapsed.is_zero() {
+                    0.0
+                } else {
+                    profile.0 as f64 / elapsed.as_secs_f64()
+                };
                 crate::info!(
                     "native wl_shm import: fps={fps:.1} pool+buffer+commit={:.2}ms",
                     profile.2.as_secs_f64() * 1000.0 / count,
@@ -1935,27 +2489,52 @@ mod imp {
             let profile_started = std::time::Instant::now();
             let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
             if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
-                return Err(format!("PresentShm fstat: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "PresentShm fstat: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let required = stride as i64 * height as i64;
             // dma-buf commonly reports size 0 through fstat. wl_shm still
             // needs an explicit mapping size, which is known from the layout.
-            let pool_size = if stat.st_size == 0 { required } else { stat.st_size as i64 };
+            let pool_size = if stat.st_size == 0 {
+                required
+            } else {
+                stat.st_size as i64
+            };
             if pool_size < required {
-                return Err(format!("PresentShm: fd is {} bytes, need {required}", stat.st_size));
+                return Err(format!(
+                    "PresentShm: fd is {} bytes, need {required}",
+                    stat.st_size
+                ));
             }
             let shm = self.state.shm.as_ref().ok_or("no wl_shm")?;
             let qh = self.queue.handle();
             let pool = shm.create_pool(fd.as_fd(), pool_size as i32, &qh, ());
-            let is_subsurface = self.state.surfaces.get(&id)
+            let is_subsurface = self
+                .state
+                .surfaces
+                .get(&id)
                 .is_some_and(|surface| surface.subsurface.is_some());
             let buffer = pool.create_buffer(
-                0, width as i32, height as i32, stride as i32,
-                if is_subsurface { wl_shm::Format::Argb8888 } else { wl_shm::Format::Xrgb8888 },
-                &qh, FrameBuffer::default(),
+                0,
+                width as i32,
+                height as i32,
+                stride as i32,
+                if is_subsurface {
+                    wl_shm::Format::Argb8888
+                } else {
+                    wl_shm::Format::Xrgb8888
+                },
+                &qh,
+                FrameBuffer::default(),
             );
             pool.destroy();
-            let surface = self.state.surfaces.get_mut(&id).ok_or("surface disappeared")?;
+            let surface = self
+                .state
+                .surfaces
+                .get_mut(&id)
+                .ok_or("surface disappeared")?;
             surface.loading = false;
             surface.wl_surface.set_buffer_transform(
                 if native_gpu_buffer && surface.subsurface.is_none() {
@@ -1965,9 +2544,18 @@ mod imp {
                 },
             );
             surface.wl_surface.attach(Some(&buffer), 0, 0);
-            surface.wl_surface.damage(0, 0, surface.display_width as i32, surface.display_height as i32);
+            surface.wl_surface.damage(
+                0,
+                0,
+                surface.display_width as i32,
+                surface.display_height as i32,
+            );
             surface.wl_surface.commit();
-            surface.pending_frames.push(PendingFrame { buffer, _fd: Some(fd), _native_fds: Vec::new() });
+            surface.pending_frames.push(PendingFrame {
+                buffer,
+                _fd: Some(fd),
+                _native_fds: Vec::new(),
+            });
             self.conn.flush().map_err(|e| e.to_string())?;
             self.record_frame(id);
             self.vsync_note_present(id);
@@ -1994,17 +2582,32 @@ mod imp {
             usage: i32,
             alloc_id: u32,
         ) -> Result<(), String> {
+            if self
+                .state
+                .surfaces
+                .get(&id)
+                .is_some_and(|surface| surface.closed)
+            {
+                return Ok(());
+            }
             if !self.state.wlegl_enabled {
                 return Err("android_wlegl presentation is disabled".into());
             }
-            if cfg!(target_arch = "arm") {
-                // ARM32 default: hand the native buffer to Lipstick as a
-                // wl_buffer directly. The Hybris Wayland EGL platform would
-                // create a second event queue and dispatch it on this same
-                // wl_display from eglCreateWindowSurface, racing the Rust
-                // client's own dispatcher; on the tested ARM32/MediaTek
-                // device that crashed the daemon on the first surface.
-                return self.present_wlegl_buffer(id, fds, ints, width, height, stride, format, usage, alloc_id);
+            // ARM32 always uses the manual transport: the Hybris Wayland EGL
+            // platform would create a second event queue and dispatch it on
+            // this same wl_display from eglCreateWindowSurface, racing the Rust
+            // client's own dispatcher; on the tested ARM32/MediaTek device that
+            // crashed the daemon on the first surface.
+            //
+            // AArch64 uses the EGL presenter. Dialog-S (.110) sustains
+            // continuous swaps and buffer releases with the current lifetime
+            // fixes. The manual client-buffer transport remains available as
+            // PENGUDROID_WLEGL_CLIENT=1 for comparison, but this compositor
+            // unmaps that window and RuntimeManager then terminates the app.
+            if cfg!(target_arch = "arm") || manual_wlegl_transport() {
+                return self.present_wlegl_buffer(
+                    id, fds, ints, width, height, stride, format, usage, alloc_id,
+                );
             }
             // AArch64: the daemon owns a real EGLSurface on the guest's
             // wl_surface and presents through eglSwapBuffers, so the Wayland
@@ -2017,15 +2620,32 @@ mod imp {
                     Err(error) => return Err(format!("EGL presenter init failed: {error}")),
                 }
             }
-            let wl_surface = self.state.surfaces.get(&id)
-                .ok_or("surface disappeared")?.wl_surface.clone();
+            let wl_surface = self
+                .state
+                .surfaces
+                .get(&id)
+                .ok_or("surface disappeared")?
+                .wl_surface
+                .clone();
             let presenter = self.state.egl_presenter.as_mut().unwrap();
             presenter.create_surface(id, &wl_surface, width, height)?;
-            presenter.present(id, &fds, &ints, width, height, stride / 4, format, usage)?;
+            presenter.present(
+                id,
+                &fds,
+                &ints,
+                width,
+                height,
+                stride / 4,
+                format,
+                usage,
+                alloc_id,
+            )?;
             // eglSwapBuffers issues attach/commit on this same connection.
             // Flush immediately; otherwise a new UI frame can sit queued until
             // an unrelated compositor event wakes the daemon.
-            self.conn.flush().map_err(|e| format!("Wayland flush after EGL swap: {e}"))?;
+            self.conn
+                .flush()
+                .map_err(|e| format!("Wayland flush after EGL swap: {e}"))?;
             if let Some(surface) = self.state.surfaces.get_mut(&id) {
                 surface.loading = false;
             }
@@ -2055,8 +2675,13 @@ mod imp {
             usage: i32,
             alloc_id: u32,
         ) -> Result<(), String> {
-            if !self.frame_slot_available(id)? { return Ok(()); }
-            let wlegl = self.state.wlegl.clone()
+            if !self.frame_slot_available(id)? {
+                return Ok(());
+            }
+            let wlegl = self
+                .state
+                .wlegl
+                .clone()
                 .ok_or("android_wlegl is not advertised by the compositor")?;
             // One native handle -> one wl_buffer for the whole surface's life.
             // Key the wl_buffer by the guest's allocation id, with the fd
@@ -2071,7 +2696,8 @@ mod imp {
             } else {
                 fds.first().and_then(|fd| {
                     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-                    (unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(fd), stat.as_mut_ptr()) } == 0)
+                    (unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(fd), stat.as_mut_ptr()) }
+                        == 0)
                         .then(|| unsafe {
                             let stat = stat.assume_init();
                             (stat.st_dev as u64) << 32 ^ stat.st_ino as u64
@@ -2095,8 +2721,16 @@ mod imp {
                 }
                 // stride is in pixels for Android native buffers, not bytes.
                 let buffer = wlegl.create_buffer(
-                    width as i32, height as i32, (stride / 4) as i32, format, usage, &handle, &qh,
-                    WleglBuffer { released: Arc::new(std::sync::atomic::AtomicBool::new(false)) },
+                    width as i32,
+                    height as i32,
+                    (stride / 4) as i32,
+                    format,
+                    usage,
+                    &handle,
+                    &qh,
+                    WleglBuffer {
+                        released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    },
                 );
                 handle.destroy();
                 self.state.wlegl_buffers.insert(key, (buffer.clone(), fds));
@@ -2105,15 +2739,27 @@ mod imp {
             // The compositor releases this buffer once per attach; a fresh
             // frame re-arms the flag before the slot is reused.
             if let Some(data) = buffer.data::<WleglBuffer>() {
-                data.released.store(false, std::sync::atomic::Ordering::Release);
+                data.released
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
-            let surface = self.state.surfaces.get_mut(&id).ok_or("surface disappeared")?;
+            let surface = self
+                .state
+                .surfaces
+                .get_mut(&id)
+                .ok_or("surface disappeared")?;
             surface.loading = false;
             // Lipstick ignores wl_surface buffer transforms; the guest already
             // flipped this buffer on the GPU before presenting it.
-            surface.wl_surface.set_buffer_transform(wl_output::Transform::Normal);
+            surface
+                .wl_surface
+                .set_buffer_transform(wl_output::Transform::Normal);
             surface.wl_surface.attach(Some(&buffer), 0, 0);
-            surface.wl_surface.damage(0, 0, surface.display_width as i32, surface.display_height as i32);
+            surface.wl_surface.damage(
+                0,
+                0,
+                surface.display_width as i32,
+                surface.display_height as i32,
+            );
             surface.wl_surface.commit();
             surface.pending_frames.push(PendingFrame {
                 buffer,
@@ -2132,19 +2778,44 @@ mod imp {
 
         /// Snapshot decoder-owned CPU memory and submit it through wl_shm.
         /// Every frame has separate storage until the compositor releases it.
-        pub fn present_shm(&mut self, id: u32, fd: std::os::fd::OwnedFd,
-            width: u32, height: u32, stride: u32, format: u32, crop: BufferCrop) -> Result<(), String> {
+        pub fn present_shm(
+            &mut self,
+            id: u32,
+            fd: std::os::fd::OwnedFd,
+            width: u32,
+            height: u32,
+            stride: u32,
+            format: u32,
+            crop: BufferCrop,
+        ) -> Result<(), String> {
             let source_size = crop.dimensions(width, height)?;
-            if !self.frame_slot_available(id)? { return Ok(()); }
+            if !self.frame_slot_available(id)? {
+                return Ok(());
+            }
             let native_gpu_buffer = format & abi::NATIVE_FD_FLAG != 0;
+            // wl_shm is deprecated for gralloc buffers: android_wlegl is the
+            // only supported transport. The import code stays, but native-fd
+            // frames are rejected unless the deprecated path is opted in.
+            if native_gpu_buffer
+                && !std::env::var("PENGUDROID_DEPRECATED_WLSHM")
+                    .map(|value| value != "0" && !value.is_empty())
+                    .unwrap_or(false)
+            {
+                return Err(
+                    "wl_shm import of gralloc buffers is disabled; android_wlegl is required"
+                        .into(),
+                );
+            }
             let direct = format & !abi::NATIVE_FD_FLAG == abi::ANDROID_RGBA_8888
                 && crop == BufferCrop::full(width as i32, height as i32)
                 && stride >= width * 4
-                && self.state.surfaces.get(&id).is_some_and(|surface|
+                && self.state.surfaces.get(&id).is_some_and(|surface| {
                     surface.subsurface.is_none()
                         || surface.viewport.is_some()
-                        || (width, height) == (surface.width, surface.height));
-            static LOGGED_SHM_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        || (width, height) == (surface.width, surface.height)
+                });
+            static LOGGED_SHM_INPUT: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_SHM_INPUT.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 crate::info!(
                     "SHM input {width}x{height} stride={stride} format={format:#x} crop={crop:?} direct={direct}"
@@ -2159,13 +2830,16 @@ mod imp {
             // path without a viewport needs a CPU-resized snapshot.
             let (width, height) = if surface.subsurface.is_some() && surface.viewport.is_none() {
                 (surface.width, surface.height)
-            } else { source_size };
-            let pixels = crate::software::resize(pixels, source_size.0, source_size.1, width, height)?;
+            } else {
+                source_size
+            };
+            let pixels =
+                crate::software::resize(pixels, source_size.0, source_size.1, width, height)?;
             if let Ok(dir) = std::env::var("PENGUDROID_DUMP_PRESENT") {
                 // Diagnostic: proves what the compositor is about to attach,
                 // including a YUV video frame after the CPU conversion.
-                let path = std::path::Path::new(&dir)
-                    .join(format!("present-{id}-{width}x{height}.ppm"));
+                let path =
+                    std::path::Path::new(&dir).join(format!("present-{id}-{width}x{height}.ppm"));
                 if std::fs::metadata(&path).is_err() {
                     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
                     for pixel in pixels.chunks_exact(4) {
@@ -2176,21 +2850,38 @@ mod imp {
             }
             let region = AshmemRegion::create("pengudroid-video-snapshot", pixels.len() as u64)
                 .map_err(|e| e.to_string())?;
-            region.map_mut().map_err(|e| e.to_string())?.as_mut_slice().copy_from_slice(&pixels);
+            region
+                .map_mut()
+                .map_err(|e| e.to_string())?
+                .as_mut_slice()
+                .copy_from_slice(&pixels);
             let shm = self.state.shm.as_ref().ok_or("no wl_shm")?;
             let qh = self.queue.handle();
             let duplicate = region.try_clone_fd().map_err(|e| e.to_string())?;
             let pool = shm.create_pool(duplicate.as_fd(), pixels.len() as i32, &qh, ());
-            let buffer = pool.create_buffer(0, width as i32, height as i32,
-                (width * 4) as i32, wl_shm::Format::Xrgb8888, &qh, FrameBuffer::default());
+            let buffer = pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                (width * 4) as i32,
+                wl_shm::Format::Xrgb8888,
+                &qh,
+                FrameBuffer::default(),
+            );
             pool.destroy();
             let s = self.state.surfaces.get_mut(&id).unwrap();
             s.loading = false;
-            s.wl_surface.set_buffer_transform(wl_output::Transform::Normal);
+            s.wl_surface
+                .set_buffer_transform(wl_output::Transform::Normal);
             s.wl_surface.attach(Some(&buffer), 0, 0);
-            s.wl_surface.damage(0, 0, s.display_width as i32, s.display_height as i32);
+            s.wl_surface
+                .damage(0, 0, s.display_width as i32, s.display_height as i32);
             s.wl_surface.commit();
-            s.pending_frames.push(PendingFrame { buffer, _fd: None, _native_fds: Vec::new() });
+            s.pending_frames.push(PendingFrame {
+                buffer,
+                _fd: None,
+                _native_fds: Vec::new(),
+            });
             // The pool request sends its own fd. Wayland retains the snapshot
             // independently of the Android buffer, which may now be recycled.
             self.conn.flush().map_err(|e| e.to_string())?;
@@ -2201,32 +2892,77 @@ mod imp {
         /// Import a synchronized, top-down multi-plane video frame without CPU
         /// conversion. Keep the source HardwareFrame until the returned flag is
         /// true (wl_buffer.release). None means dropped before import.
-        pub fn present_video_dmabuf(&mut self, id: u32, frame: pengudroid_hostgpu::video::ExportedFrame)
-            -> Result<Option<Arc<std::sync::atomic::AtomicBool>>, String> {
+        pub fn present_video_dmabuf(
+            &mut self,
+            id: u32,
+            frame: pengudroid_hostgpu::video::ExportedFrame,
+        ) -> Result<Option<Arc<std::sync::atomic::AtomicBool>>, String> {
             frame.validate()?;
-            if !self.frame_slot_available(id)? { return Ok(None); }
+            if !self.frame_slot_available(id)? {
+                return Ok(None);
+            }
             for plane in &frame.planes {
-                if !self.state.dmabuf_supported.contains(&(frame.fourcc, plane.modifier)) {
-                    return Err(format!("compositor did not advertise video format {:#x} modifier {:#x}", frame.fourcc, plane.modifier));
+                if !self
+                    .state
+                    .dmabuf_supported
+                    .contains(&(frame.fourcc, plane.modifier))
+                {
+                    return Err(format!(
+                        "compositor did not advertise video format {:#x} modifier {:#x}",
+                        frame.fourcc, plane.modifier
+                    ));
                 }
             }
-            let dmabuf = self.state.dmabuf.as_ref().ok_or("compositor lacks linux-dmabuf")?;
+            let dmabuf = self
+                .state
+                .dmabuf
+                .as_ref()
+                .ok_or("compositor lacks linux-dmabuf")?;
             let qh = self.queue.handle();
             let params = dmabuf.create_params(&qh, ());
             for (index, plane) in frame.planes.iter().enumerate() {
-                params.add(frame.objects[plane.object_index as usize].as_fd(), index as u32,
-                    plane.offset, plane.stride, (plane.modifier >> 32) as u32, plane.modifier as u32);
+                params.add(
+                    frame.objects[plane.object_index as usize].as_fd(),
+                    index as u32,
+                    plane.offset,
+                    plane.stride,
+                    (plane.modifier >> 32) as u32,
+                    plane.modifier as u32,
+                );
             }
             let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let buffer = params.create_immed(frame.width as i32, frame.height as i32, frame.fourcc,
-                zwp_linux_buffer_params_v1::Flags::empty(), &qh, FrameBuffer { released: Some(released.clone()) });
+            let buffer = params.create_immed(
+                frame.width as i32,
+                frame.height as i32,
+                frame.fourcc,
+                zwp_linux_buffer_params_v1::Flags::empty(),
+                &qh,
+                FrameBuffer {
+                    released: Some(released.clone()),
+                },
+            );
             params.destroy();
-            let surface = self.state.surfaces.get_mut(&id).ok_or("video surface disappeared")?;
-            surface.wl_surface.set_buffer_transform(wl_output::Transform::Normal);
+            let surface = self
+                .state
+                .surfaces
+                .get_mut(&id)
+                .ok_or("video surface disappeared")?;
+            surface
+                .wl_surface
+                .set_buffer_transform(wl_output::Transform::Normal);
             surface.wl_surface.attach(Some(&buffer), 0, 0);
-            surface.wl_surface.damage(0, 0, surface.display_width as i32, surface.display_height as i32);
+            surface.wl_surface.damage(
+                0,
+                0,
+                surface.display_width as i32,
+                surface.display_height as i32,
+            );
             surface.wl_surface.commit();
-            surface.pending_frames.push(PendingFrame { buffer, _fd: None, _native_fds: Vec::new() });
+            surface.pending_frames.push(PendingFrame {
+                buffer,
+                _fd: None,
+                _native_fds: Vec::new(),
+            });
             self.conn.flush().map_err(|e| e.to_string())?;
             self.record_frame(id);
             Ok(Some(released))
@@ -2249,7 +2985,9 @@ mod imp {
             offset: u32,
             top_down: bool,
         ) -> Result<(), String> {
-            if !self.frame_slot_available(id)? { return Ok(()); }
+            if !self.frame_slot_available(id)? {
+                return Ok(());
+            }
             let advertised = self.state.dmabuf_supported.contains(&(fourcc, modifier));
             if !advertised {
                 crate::debug!(
@@ -2266,7 +3004,8 @@ mod imp {
             let Some(s) = self.state.surfaces.get_mut(&id) else {
                 return Err(format!("no such surface {id}"));
             };
-            static LOGGED_DMABUF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static LOGGED_DMABUF: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_DMABUF.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 crate::info!(
                     "first dma-buf present surface={id} {width}x{height} stride={stride} fourcc={fourcc:#x} modifier={modifier:#x}"
@@ -2308,17 +3047,23 @@ mod imp {
             // A subsurface is fed by a decoder writing rows top-down, so it must
             // not be flipped.
             if s.subsurface.is_none() {
-                let transform = if !top_down && std::env::var_os("PENGUDROID_NO_PRESENT_FLIP").is_none() {
-                    wl_output::Transform::Flipped180
-                } else {
-                    wl_output::Transform::Normal
-                };
+                let transform =
+                    if !top_down && std::env::var_os("PENGUDROID_NO_PRESENT_FLIP").is_none() {
+                        wl_output::Transform::Flipped180
+                    } else {
+                        wl_output::Transform::Normal
+                    };
                 s.wl_surface.set_buffer_transform(transform);
             }
             s.wl_surface.attach(Some(&buffer), 0, 0);
-            s.wl_surface.damage(0, 0, s.display_width as i32, s.display_height as i32);
+            s.wl_surface
+                .damage(0, 0, s.display_width as i32, s.display_height as i32);
             s.wl_surface.commit();
-            s.pending_frames.push(PendingFrame { buffer, _fd: None, _native_fds: Vec::new() });
+            s.pending_frames.push(PendingFrame {
+                buffer,
+                _fd: None,
+                _native_fds: Vec::new(),
+            });
             s.dmabuf_fd = Some(fd);
             let _ = self.conn.flush();
 
@@ -2343,7 +3088,11 @@ mod imp {
                         state.dmabuf_supported.push((format, 0));
                     }
                 }
-                zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } => {
+                zwp_linux_dmabuf_v1::Event::Modifier {
+                    format,
+                    modifier_hi,
+                    modifier_lo,
+                } => {
                     state.dmabuf_formats = state.dmabuf_formats.saturating_add(1);
                     let modifier = ((modifier_hi as u64) << 32) | modifier_lo as u64;
                     if !state.dmabuf_supported.contains(&(format, modifier)) {
@@ -2375,13 +3124,27 @@ mod imp {
     // --- Dispatch implementations -------------------------------------------
 
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
-        fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event,
-            _: &GlobalListContents, _: &Connection, qh: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
             match event {
-                wl_registry::Event::Global { name, interface, version } if interface == "wl_output" => {
+                wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } if interface == "wl_output" => {
                     if !state.output_proxies.contains_key(&name) {
-                        let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, name);
-                        let logical = state.output_manager.as_ref().map(|manager| manager.get_xdg_output(&output, qh, name));
+                        let output: wl_output::WlOutput =
+                            registry.bind(name, version.min(4), qh, name);
+                        let logical = state
+                            .output_manager
+                            .as_ref()
+                            .map(|manager| manager.get_xdg_output(&output, qh, name));
                         state.outputs.insert(name, OutputSize::default());
                         state.output_proxies.insert(name, (output, logical));
                     }
@@ -2389,13 +3152,35 @@ mod imp {
                 wl_registry::Event::GlobalRemove { name } => {
                     state.outputs.remove(&name);
                     if let Some((output, logical)) = state.output_proxies.remove(&name) {
-                        if let Some(logical) = logical { logical.destroy(); }
-                        if output.version() >= 3 { output.release(); }
+                        if let Some(logical) = logical {
+                            logical.destroy();
+                        }
+                        if output.version() >= 3 {
+                            output.release();
+                        }
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Pick the manual `android_wlegl` client-buffer transport instead of the
+    /// Hybris EGL presenter. It remains the ARM32 default and an opt-in
+    /// diagnostic on AArch64; EGL is the verified continuous-present path on
+    /// Dialog-S. The guest agrees through `PENGUDROID_WLEGL_BUFFER`, which the
+    /// launcher sets for Hybris and which also selects who flips the guest
+    /// texture in `pengudroid-gleshim`.
+    fn manual_wlegl_transport() -> bool {
+        cfg!(target_arch = "arm")
+            || (env_flag("PENGUDROID_WLEGL_CLIENT") && !env_flag("PENGUDROID_WLEGL_EGL"))
+    }
+
+    fn env_flag(name: &str) -> bool {
+        std::env::var(name).is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
     }
 
     macro_rules! ignore_events {
@@ -2416,27 +3201,46 @@ mod imp {
 
     /// Per-frame imports are retired only after wl_buffer.release.
     #[derive(Default)]
-    struct FrameBuffer { released: Option<Arc<std::sync::atomic::AtomicBool>> }
+    struct FrameBuffer {
+        released: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
 
     /// A reusable `android_wlegl` buffer. Unlike `wl_shm` buffers these are
     /// re-attached for every frame of the same guest allocation, so `release`
     /// must not destroy them; it only clears the pending-frame slot so the
     /// next frame of that surface is accepted.
-    struct WleglBuffer { released: Arc<std::sync::atomic::AtomicBool> }
+    struct WleglBuffer {
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
 
     impl Dispatch<wl_buffer::WlBuffer, WleglBuffer> for State {
-        fn event(_: &mut Self, _buffer: &wl_buffer::WlBuffer, event: wl_buffer::Event,
-            data: &WleglBuffer, _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            _: &mut Self,
+            _buffer: &wl_buffer::WlBuffer,
+            event: wl_buffer::Event,
+            data: &WleglBuffer,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let wl_buffer::Event::Release = event {
-                data.released.store(true, std::sync::atomic::Ordering::Release);
+                data.released
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
     impl Dispatch<wl_buffer::WlBuffer, FrameBuffer> for State {
-        fn event(_: &mut Self, buffer: &wl_buffer::WlBuffer, event: wl_buffer::Event,
-            data: &FrameBuffer, _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            _: &mut Self,
+            buffer: &wl_buffer::WlBuffer,
+            event: wl_buffer::Event,
+            data: &FrameBuffer,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let wl_buffer::Event::Release = event {
-                if let Some(released) = &data.released { released.store(true, std::sync::atomic::Ordering::Release); }
+                if let Some(released) = &data.released {
+                    released.store(true, std::sync::atomic::Ordering::Release);
+                }
                 buffer.destroy();
             }
         }
@@ -2444,30 +3248,57 @@ mod imp {
 
     ignore_events!(zxdg_output_manager_v1::ZxdgOutputManagerV1, ());
     impl Dispatch<wl_output::WlOutput, u32> for State {
-        fn event(state: &mut Self, _: &wl_output::WlOutput, event: wl_output::Event,
-            id: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            id: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             let output = state.outputs.entry(*id).or_default();
             match event {
-                wl_output::Event::Mode { flags, width, height, .. } => {
-                    if matches!(flags, wayland_client::WEnum::Value(flags) if flags.contains(wl_output::Mode::Current)) {
+                wl_output::Event::Mode {
+                    flags,
+                    width,
+                    height,
+                    ..
+                } => {
+                    if matches!(flags, wayland_client::WEnum::Value(flags) if flags.contains(wl_output::Mode::Current))
+                    {
                         output.pixels = (width.max(0) as u32, height.max(0) as u32);
                     }
                 }
                 wl_output::Event::Scale { factor } => output.scale = factor.max(1) as u32,
                 wl_output::Event::Geometry { transform, .. } => {
-                    output.rotated = matches!(transform, wayland_client::WEnum::Value(
-                        wl_output::Transform::_90 | wl_output::Transform::_270 |
-                        wl_output::Transform::Flipped90 | wl_output::Transform::Flipped270));
+                    output.rotated = matches!(
+                        transform,
+                        wayland_client::WEnum::Value(
+                            wl_output::Transform::_90
+                                | wl_output::Transform::_270
+                                | wl_output::Transform::Flipped90
+                                | wl_output::Transform::Flipped270
+                        )
+                    );
                 }
                 _ => {}
             }
         }
     }
     impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for State {
-        fn event(state: &mut Self, _: &zxdg_output_v1::ZxdgOutputV1, event: zxdg_output_v1::Event,
-            id: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            _: &zxdg_output_v1::ZxdgOutputV1,
+            event: zxdg_output_v1::Event,
+            id: &u32,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let zxdg_output_v1::Event::LogicalSize { width, height } = event {
-                if width > 0 && height > 0 { state.outputs.entry(*id).or_default().logical = Some((width as u32, height as u32)); }
+                if width > 0 && height > 0 {
+                    state.outputs.entry(*id).or_default().logical =
+                        Some((width as u32, height as u32));
+                }
             }
         }
     }
@@ -2476,14 +3307,25 @@ mod imp {
     ignore_events!(wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ());
     ignore_events!(wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, ());
     ignore_events!(wp_viewport::WpViewport, ());
-    ignore_events!(wl_compositor::WlCompositor, smithay_client_toolkit::globals::GlobalData);
+    ignore_events!(
+        wl_compositor::WlCompositor,
+        smithay_client_toolkit::globals::GlobalData
+    );
     smithay_client_toolkit::delegate_subcompositor!(State);
     impl Dispatch<wl_surface::WlSurface, SurfaceData> for State {
-        fn event(state: &mut Self, surface: &wl_surface::WlSurface, event: wl_surface::Event,
-            _: &SurfaceData, _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            surface: &wl_surface::WlSurface,
+            event: wl_surface::Event,
+            _: &SurfaceData,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let wl_surface::Event::PreferredBufferScale { factor } = event {
                 if let Some(id) = state.surface_id_of(surface) {
-                    if let Some(frame) = state.frames.get_mut(&id) { frame.set_scaling_factor(factor as f64); }
+                    if let Some(frame) = state.frames.get_mut(&id) {
+                        frame.set_scaling_factor(factor as f64);
+                    }
                     state.redraw_frame(id);
                 }
             }
@@ -2498,17 +3340,25 @@ mod imp {
     ignore_events!(wl_region::WlRegion, ());
     // The compositor's frame callback is the guest's display clock.
     impl Dispatch<wl_callback::WlCallback, ()> for State {
-        fn event(state: &mut Self, callback: &wl_callback::WlCallback,
+        fn event(
+            state: &mut Self,
+            callback: &wl_callback::WlCallback,
             event: <wl_callback::WlCallback as wayland_client::Proxy>::Event,
-            _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let wl_callback::Event::Done { callback_data } = event {
-            let id = state.vsync.iter()
-                .find_map(|(id, entry)| {
-                    entry.callback.as_ref().is_some_and(|c| c == callback).then_some(*id)
+                let id = state.vsync.iter().find_map(|(id, entry)| {
+                    entry
+                        .callback
+                        .as_ref()
+                        .is_some_and(|c| c == callback)
+                        .then_some(*id)
                 });
-            if let Some(id) = id {
-                state_on_vsync(state, id, callback_data);
-            }
+                if let Some(id) = id {
+                    state_on_vsync(state, id, callback_data);
+                }
             }
         }
     }
@@ -2537,7 +3387,10 @@ mod imp {
                 let has = |c: Capability| matches!(capabilities, WEnum::Value(v) if v.contains(c));
                 if has(Capability::Pointer) && state.pointer.is_none() {
                     let pointer = seat.get_pointer(qh, ());
-                    state.cursor = state.cursor_manager.as_ref().map(|manager| manager.get_pointer(&pointer, qh, ()));
+                    state.cursor = state
+                        .cursor_manager
+                        .as_ref()
+                        .map(|manager| manager.get_pointer(&pointer, qh, ()));
                     state.pointer = Some(pointer);
                     crate::info!("seat: pointer available");
                 }
@@ -2554,7 +3407,10 @@ mod imp {
     }
 
     ignore_events!(zwp_pointer_constraints_v1::ZwpPointerConstraintsV1, ());
-    ignore_events!(zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1, ());
+    ignore_events!(
+        zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+        ()
+    );
     // `locked`/`unlocked` only report activation; with a persistent lifetime
     // the compositor re-locks on its own, so there is nothing to do for them.
     ignore_events!(zwp_locked_pointer_v1::ZwpLockedPointerV1, ());
@@ -2574,7 +3430,10 @@ mod imp {
                 if let Some((id, _)) = &state.pointer_lock {
                     state.input.push((
                         *id,
-                        pengudroid_proto::InputKind::PointerRelative { dx: dx as f32, dy: dy as f32 },
+                        pengudroid_proto::InputKind::PointerRelative {
+                            dx: dx as f32,
+                            dy: dy as f32,
+                        },
                     ));
                 }
             }
@@ -2588,14 +3447,19 @@ mod imp {
             state: &mut Self,
             _: &wl_data_device::WlDataDevice,
             event: wl_data_device::Event,
-            _: &(), _: &Connection, _: &QueueHandle<Self>,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
         ) {
             match event {
                 wl_data_device::Event::DataOffer { id } => {
-                    state.clipboard_offers.insert(id.id(), ClipboardOffer {
-                        proxy: id,
-                        mime_types: Vec::new(),
-                    });
+                    state.clipboard_offers.insert(
+                        id.id(),
+                        ClipboardOffer {
+                            proxy: id,
+                            mime_types: Vec::new(),
+                        },
+                    );
                 }
                 wl_data_device::Event::Selection { id } => {
                     state.clipboard_offer = id.map(|offer| offer.id());
@@ -2615,7 +3479,9 @@ mod imp {
             state: &mut Self,
             proxy: &wl_data_offer::WlDataOffer,
             event: wl_data_offer::Event,
-            _: &(), _: &Connection, _: &QueueHandle<Self>,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
         ) {
             if let wl_data_offer::Event::Offer { mime_type } = event {
                 if let Some(offer) = state.clipboard_offers.get_mut(&proxy.id()) {
@@ -2630,26 +3496,46 @@ mod imp {
             state: &mut Self,
             proxy: &wl_data_source::WlDataSource,
             event: wl_data_source::Event,
-            _: &(), _: &Connection, _: &QueueHandle<Self>,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
         ) {
             match event {
                 wl_data_source::Event::Send { mime_type: _, fd } => {
                     use std::os::fd::AsRawFd;
-                    let Some(source) = state.clipboard_sources.get(&proxy.id()) else { return };
+                    let Some(source) = state.clipboard_sources.get(&proxy.id()) else {
+                        return;
+                    };
                     let bytes = source.text.as_bytes();
                     let started = std::time::Instant::now();
                     let mut written = 0usize;
                     while written < bytes.len() {
                         let result = unsafe {
-                            libc::write(fd.as_raw_fd(), bytes[written..].as_ptr() as *const c_void,
-                                bytes.len() - written)
+                            libc::write(
+                                fd.as_raw_fd(),
+                                bytes[written..].as_ptr() as *const c_void,
+                                bytes.len() - written,
+                            )
                         };
-                        if result > 0 { written += result as usize; continue; }
-                        if result == 0 { break; }
+                        if result > 0 {
+                            written += result as usize;
+                            continue;
+                        }
+                        if result == 0 {
+                            break;
+                        }
                         let error = std::io::Error::last_os_error();
-                        if error.kind() != std::io::ErrorKind::WouldBlock { break; }
-                        if started.elapsed() >= std::time::Duration::from_millis(500) { break; }
-                        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                        if error.kind() != std::io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        if started.elapsed() >= std::time::Duration::from_millis(500) {
+                            break;
+                        }
+                        let mut poll = libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
                         unsafe { libc::poll(&mut poll, 1, 20) };
                     }
                     crate::debug!("clipboard source sent {} bytes", written);
@@ -2681,12 +3567,12 @@ mod imp {
                     state.request_close(id.0);
                 }
                 qt_extended_surface::Event::OnscreenVisibility { visible } => {
-                    crate::info!(
-                        "surface {} onscreen visibility={}", id.0, visible != 0,
-                    );
+                    crate::info!("surface {} onscreen visibility={}", id.0, visible != 0,);
                     state.input.push((
                         id.0,
-                        pengudroid_proto::InputKind::WindowVisibility { visible: visible != 0 },
+                        pengudroid_proto::InputKind::WindowVisibility {
+                            visible: visible != 0,
+                        },
                     ));
                     if visible != 0 {
                         if let Some(extended) = state.extended_surfaces.get(&id.0) {
@@ -2702,7 +3588,9 @@ mod imp {
                 qt_extended_surface::Event::SetGenericProperty { name, value } => {
                     crate::debug!(
                         "surface {} generic property {} ({} bytes)",
-                        id.0, name, value.len(),
+                        id.0,
+                        name,
+                        value.len(),
                     );
                 }
             }
@@ -2720,9 +3608,18 @@ mod imp {
         ) {
             use pengudroid_proto::InputKind;
             match event {
-                wl_touch::Event::Down { surface, x, y, id, serial, .. } => {
+                wl_touch::Event::Down {
+                    surface,
+                    x,
+                    y,
+                    id,
+                    serial,
+                    ..
+                } => {
                     state.clipboard_selection_serial = Some(serial);
-                    let Some(surface_id) = state.surface_id_of(&surface) else { return };
+                    let Some(surface_id) = state.surface_id_of(&surface) else {
+                        return;
+                    };
                     crate::info!("touch down id={id} surface={surface_id} at {x:.0},{y:.0}");
                     state.touch_points.insert(id, surface_id);
                     state.pointer_focus = Some(surface_id);
@@ -2730,23 +3627,33 @@ mod imp {
                     let (gx, gy) = state.guest_coordinates(surface_id, x, y);
                     state.push_input(InputKind::PointerEnter { x: gx, y: gy });
                     state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                    state.push_input(InputKind::PointerButton { button: 0x110, pressed: true });
+                    state.push_input(InputKind::PointerButton {
+                        button: 0x110,
+                        pressed: true,
+                    });
                 }
                 wl_touch::Event::Motion { x, y, id, .. } => {
-                    let Some(surface_id) = state.touch_points.get(&id).copied() else { return };
+                    let Some(surface_id) = state.touch_points.get(&id).copied() else {
+                        return;
+                    };
                     state.pointer_focus = Some(surface_id);
                     state.pointer_pos = (x, y);
                     let (gx, gy) = state.guest_coordinates(surface_id, x, y);
                     state.push_input(InputKind::PointerMotion { x: gx, y: gy });
                 }
                 wl_touch::Event::Up { id, .. } => {
-                    let Some(surface_id) = state.touch_points.remove(&id) else { return };
+                    let Some(surface_id) = state.touch_points.remove(&id) else {
+                        return;
+                    };
                     crate::info!("touch up id={id} surface={surface_id}");
                     state.pointer_focus = Some(surface_id);
                     let (x, y) = state.pointer_pos;
                     let (gx, gy) = state.guest_coordinates(surface_id, x, y);
                     state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                    state.push_input(InputKind::PointerButton { button: 0x110, pressed: false });
+                    state.push_input(InputKind::PointerButton {
+                        button: 0x110,
+                        pressed: false,
+                    });
                     if state.touch_points.is_empty() {
                         state.push_input(InputKind::PointerLeave);
                         state.pointer_focus = None;
@@ -2757,7 +3664,10 @@ mod imp {
                     for id in ids {
                         if let Some(surface_id) = state.touch_points.remove(&id) {
                             state.pointer_focus = Some(surface_id);
-                            state.push_input(InputKind::PointerButton { button: 0x110, pressed: false });
+                            state.push_input(InputKind::PointerButton {
+                                button: 0x110,
+                                pressed: false,
+                            });
                         }
                     }
                     state.push_input(InputKind::PointerLeave);
@@ -2779,7 +3689,12 @@ mod imp {
         ) {
             use pengudroid_proto::InputKind;
             match event {
-                wl_pointer::Event::Enter { surface, surface_x, surface_y, serial } => {
+                wl_pointer::Event::Enter {
+                    surface,
+                    surface_x,
+                    surface_y,
+                    serial,
+                } => {
                     state.pointer_serial = serial;
                     state.set_cursor(CursorIcon::Default);
                     state.frame_focus = None;
@@ -2793,38 +3708,63 @@ mod imp {
                         "pointer entered surface {:?} at {surface_x:.0},{surface_y:.0}",
                         state.pointer_focus
                     );
-                    let (x, y) = state.pointer_focus.map(|id| state.guest_coordinates(id, surface_x, surface_y))
+                    let (x, y) = state
+                        .pointer_focus
+                        .map(|id| state.guest_coordinates(id, surface_x, surface_y))
                         .unwrap_or((surface_x as f32, surface_y as f32));
                     state.push_input(InputKind::PointerEnter { x, y });
                 }
                 wl_pointer::Event::Leave { .. } => {
                     if let Some((id, _)) = state.frame_focus.take() {
-                        if let Some(frame) = state.frames.get_mut(&id) { frame.click_point_left(); }
+                        if let Some(frame) = state.frames.get_mut(&id) {
+                            frame.click_point_left();
+                        }
                         state.redraw_frame(id);
                     }
                     state.push_input(InputKind::PointerLeave);
                     state.pointer_focus = None;
                 }
-                wl_pointer::Event::Motion { surface_x, surface_y, time } => {
-                    if state.frame_motion(time, surface_x, surface_y) { return; }
+                wl_pointer::Event::Motion {
+                    surface_x,
+                    surface_y,
+                    time,
+                } => {
+                    if state.frame_motion(time, surface_x, surface_y) {
+                        return;
+                    }
                     state.pointer_pos = (surface_x, surface_y);
-                    let (x, y) = state.pointer_focus.map(|id| state.guest_coordinates(id, surface_x, surface_y))
+                    let (x, y) = state
+                        .pointer_focus
+                        .map(|id| state.guest_coordinates(id, surface_x, surface_y))
                         .unwrap_or((surface_x as f32, surface_y as f32));
                     state.push_input(InputKind::PointerMotion { x, y });
                 }
-                wl_pointer::Event::Button { button, state: button_state, time, serial } => {
+                wl_pointer::Event::Button {
+                    button,
+                    state: button_state,
+                    time,
+                    serial,
+                } => {
                     use wayland_client::protocol::wl_pointer::ButtonState;
                     use wayland_client::WEnum;
                     let pressed = matches!(button_state, WEnum::Value(ButtonState::Pressed));
-                    if pressed { state.clipboard_selection_serial = Some(serial); }
-                    if state.frame_button(button, pressed, time, serial) { return; }
+                    if pressed {
+                        state.clipboard_selection_serial = Some(serial);
+                    }
+                    if state.frame_button(button, pressed, time, serial) {
+                        return;
+                    }
                     state.push_input(InputKind::PointerButton { button, pressed });
                 }
                 wl_pointer::Event::Axis { axis, value, .. } => {
                     use wayland_client::protocol::wl_pointer::Axis;
                     use wayland_client::WEnum;
                     state.push_input(InputKind::PointerAxis {
-                        axis: if matches!(axis, WEnum::Value(Axis::VerticalScroll)) { 0 } else { 1 },
+                        axis: if matches!(axis, WEnum::Value(Axis::VerticalScroll)) {
+                            0
+                        } else {
+                            1
+                        },
                         value: value as f32,
                     });
                 }
@@ -2841,7 +3781,14 @@ mod imp {
         }
         // SAFETY: a private read-only mapping of the compositor's keymap fd.
         unsafe {
-            let map = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0);
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd.as_raw_fd(),
+                0,
+            );
             if map == libc::MAP_FAILED {
                 return None;
             }
@@ -2875,7 +3822,13 @@ mod imp {
                         for key in keys.chunks_exact(4) {
                             let keycode = u32::from_ne_bytes(key.try_into().unwrap());
                             state.held_keys.insert(keycode);
-                            state.input.push((id, InputKind::Key { keycode, pressed: true }));
+                            state.input.push((
+                                id,
+                                InputKind::Key {
+                                    keycode,
+                                    pressed: true,
+                                },
+                            ));
                         }
                     }
                 }
@@ -2885,11 +3838,20 @@ mod imp {
                     // focus must not leave Maliit or its touch filter active.
                     let id = state.surface_id_of(&surface);
                     state.release_keyboard();
-                    if let Some(id) = id { state.hide_ime_surface(id, "keyboard leave"); }
+                    if let Some(id) = id {
+                        state.hide_ime_surface(id, "keyboard leave");
+                    }
                 }
-                wl_keyboard::Event::Key { key, state: key_state, serial, .. } => {
+                wl_keyboard::Event::Key {
+                    key,
+                    state: key_state,
+                    serial,
+                    ..
+                } => {
                     let pressed = matches!(key_state, WEnum::Value(KeyState::Pressed));
-                    if pressed { state.clipboard_selection_serial = Some(serial); }
+                    if pressed {
+                        state.clipboard_selection_serial = Some(serial);
+                    }
                     state.keyboard_key(key, pressed);
                 }
                 wl_keyboard::Event::Keymap { format, fd, size } => {
@@ -2900,7 +3862,8 @@ mod imp {
                     let written = matches!(format, WEnum::Value(KeymapFormat::XkbV1))
                         && read_keymap(fd, size as usize).is_some_and(|text| {
                             let temp = path.with_extension("keymap.tmp");
-                            std::fs::write(&temp, text.as_bytes()).is_ok() && std::fs::rename(&temp, &path).is_ok()
+                            std::fs::write(&temp, text.as_bytes()).is_ok()
+                                && std::fs::rename(&temp, &path).is_ok()
                         });
                     if written {
                         crate::info!("keyboard layout published at {}", path.display());
@@ -2922,7 +3885,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
 
     impl Dispatch<wl_shell_surface::WlShellSurface, SurfaceId> for State {
@@ -2934,11 +3898,15 @@ mod imp {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            let Some(id) = proxy.data::<SurfaceId>().map(|data| data.0) else { return };
+            let Some(id) = proxy.data::<SurfaceId>().map(|data| data.0) else {
+                return;
+            };
             match event {
                 wl_shell_surface::Event::Ping { serial } => proxy.pong(serial),
                 wl_shell_surface::Event::Configure { width, height, .. } => {
-                    state.configured.insert(id, (width, height, WindowState::empty()));
+                    state
+                        .configured
+                        .insert(id, (width, height, WindowState::empty()));
                 }
                 _ => {}
             }
@@ -2972,13 +3940,18 @@ mod imp {
         ) {
             if let xdg_surface::Event::Configure { serial } = event {
                 proxy.ack_configure(serial);
-                if let Some(id) = state.pending.iter().find_map(|p| {
-                    (p.xdg_surface.as_ref() == Some(proxy)).then_some(p.id)
-                }) {
+                if let Some(id) = state
+                    .pending
+                    .iter()
+                    .find_map(|p| (p.xdg_surface.as_ref() == Some(proxy)).then_some(p.id))
+                {
                     state.finalize_surface(id, qh);
                 }
-                if let Some(id) = state.surfaces.iter().find_map(|(id, s)|
-                    (s.xdg_surface.as_ref() == Some(proxy)).then_some(*id)) {
+                if let Some(id) = state
+                    .surfaces
+                    .iter()
+                    .find_map(|(id, s)| (s.xdg_surface.as_ref() == Some(proxy)).then_some(*id))
+                {
                     state.configure_window(id, qh);
                 }
             }
@@ -2999,13 +3972,24 @@ mod imp {
     }
 
     impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, SurfaceId> for State {
-        fn event(state: &mut Self, _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
-            event: zxdg_toplevel_decoration_v1::Event, id: &SurfaceId, _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+            event: zxdg_toplevel_decoration_v1::Event,
+            id: &SurfaceId,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
-                if matches!(mode, wayland_client::WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide)) {
+                if matches!(
+                    mode,
+                    wayland_client::WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide)
+                ) {
                     state.client_decorated.remove(&id.0);
                     state.frames.remove(&id.0);
-                } else { state.client_decorated.insert(id.0); }
+                } else {
+                    state.client_decorated.insert(id.0);
+                }
             }
         }
     }
@@ -3019,17 +4003,27 @@ mod imp {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            let Some(id) = proxy.data::<SurfaceId>().map(|data| data.0) else { return };
+            let Some(id) = proxy.data::<SurfaceId>().map(|data| data.0) else {
+                return;
+            };
             match event {
                 xdg_toplevel::Event::Close => state.request_close(id),
-                xdg_toplevel::Event::Configure { width, height, states } => {
+                xdg_toplevel::Event::Configure {
+                    width,
+                    height,
+                    states,
+                } => {
                     let mut flags = WindowState::empty();
                     for value in states.chunks_exact(4) {
                         flags |= match u32::from_ne_bytes(value.try_into().unwrap()) {
-                            1 => WindowState::MAXIMIZED, 2 => WindowState::FULLSCREEN,
-                            3 => WindowState::RESIZING, 4 => WindowState::ACTIVATED,
-                            5 => WindowState::TILED_LEFT, 6 => WindowState::TILED_RIGHT,
-                            7 => WindowState::TILED_TOP, 8 => WindowState::TILED_BOTTOM,
+                            1 => WindowState::MAXIMIZED,
+                            2 => WindowState::FULLSCREEN,
+                            3 => WindowState::RESIZING,
+                            4 => WindowState::ACTIVATED,
+                            5 => WindowState::TILED_LEFT,
+                            6 => WindowState::TILED_RIGHT,
+                            7 => WindowState::TILED_TOP,
+                            8 => WindowState::TILED_BOTTOM,
                             _ => WindowState::empty(),
                         };
                     }
@@ -3046,9 +4040,16 @@ mod imp {
                             _ => WindowManagerCapabilities::empty(),
                         };
                     }
-                    if state.viewporter.is_none() { flags.remove(WindowManagerCapabilities::MAXIMIZE | WindowManagerCapabilities::FULLSCREEN); }
+                    if state.viewporter.is_none() {
+                        flags.remove(
+                            WindowManagerCapabilities::MAXIMIZE
+                                | WindowManagerCapabilities::FULLSCREEN,
+                        );
+                    }
                     state.wm_capabilities.insert(id, flags);
-                    if let Some(frame) = state.frames.get_mut(&id) { frame.update_wm_capabilities(flags); }
+                    if let Some(frame) = state.frames.get_mut(&id) {
+                        frame.update_wm_capabilities(flags);
+                    }
                     state.redraw_frame(id);
                 }
                 _ => {}
@@ -3070,39 +4071,73 @@ mod imp {
         fn hardware_video_import_preserves_planes_and_waits_for_release() {
             use pengudroid_hostgpu::video::{Decoder, ReceiveStatus, SendStatus};
             use std::sync::atomic::Ordering;
-            let (Some(plugin), Some(fixture)) = (std::env::var_os("PENGUDROID_TEST_VIDEO_BRIDGE"),
-                std::env::var_os("PENGUDROID_TEST_VIDEO_FIXTURE")) else { return; };
+            let (Some(plugin), Some(fixture)) = (
+                std::env::var_os("PENGUDROID_TEST_VIDEO_BRIDGE"),
+                std::env::var_os("PENGUDROID_TEST_VIDEO_FIXTURE"),
+            ) else {
+                return;
+            };
             let bytes = std::fs::read(fixture).unwrap();
-            let device = std::env::var_os("PENGUDROID_TEST_VIDEO_DEVICE").unwrap_or_else(|| "/dev/dri/renderD128".into());
-            let mut decoder = Decoder::open_plugin(std::path::Path::new(&plugin), "h264", std::path::Path::new(&device), &[]).unwrap();
-            let mut graphics = Graphics::connect().expect("real compositor required for GPU video import test");
+            let device = std::env::var_os("PENGUDROID_TEST_VIDEO_DEVICE")
+                .unwrap_or_else(|| "/dev/dri/renderD128".into());
+            let mut decoder = Decoder::open_plugin(
+                std::path::Path::new(&plugin),
+                "h264",
+                std::path::Path::new(&device),
+                &[],
+            )
+            .unwrap();
+            let mut graphics =
+                Graphics::connect().expect("real compositor required for GPU video import test");
             graphics.refresh();
-            let id = graphics.create_toplevel(128, 128, "PenguDroid hardware video test").unwrap().id;
+            let id = graphics
+                .create_toplevel(128, 128, "PenguDroid hardware video test")
+                .unwrap()
+                .id;
             for pts in 0..32 {
                 decoder.flush();
                 assert_eq!(decoder.send(&bytes, pts).unwrap(), SendStatus::Accepted);
                 assert_eq!(decoder.end_of_stream().unwrap(), SendStatus::Accepted);
                 let frame = match decoder.receive().unwrap() {
-                    ReceiveStatus::Frame(frame) => frame, _ => panic!("no hardware frame"),
+                    ReceiveStatus::Frame(frame) => frame,
+                    _ => panic!("no hardware frame"),
                 };
                 let export = frame.export().unwrap();
                 // VA-API hands over the decode surface (NV12, two planes); the
                 // Vulkan Video backend hands over one RGBA plane.
                 if export.fourcc == u32::from_le_bytes(*b"NV12") {
-                    assert_eq!(export.planes.len(), 2, "NV12 planes must reach the compositor unchanged");
+                    assert_eq!(
+                        export.planes.len(),
+                        2,
+                        "NV12 planes must reach the compositor unchanged"
+                    );
                 } else {
-                    assert_eq!((export.fourcc, export.planes.len()), (u32::from_le_bytes(*b"XB24"), 1));
+                    assert_eq!(
+                        (export.fourcc, export.planes.len()),
+                        (u32::from_le_bytes(*b"XB24"), 1)
+                    );
                 }
-                let released = graphics.present_video_dmabuf(id, export).unwrap().expect("frame slot available");
+                let released = graphics
+                    .present_video_dmabuf(id, export)
+                    .unwrap()
+                    .expect("frame slot available");
                 graphics.refresh();
-                if pts == 31 { assert!(graphics.destroy_surface(id)); }
-                else { assert!(graphics.present(id)); } // detach the video buffer
+                if pts == 31 {
+                    assert!(graphics.destroy_surface(id));
+                } else {
+                    assert!(graphics.present(id));
+                } // detach the video buffer
                 for _ in 0..100 {
                     graphics.refresh();
-                    if released.load(Ordering::Acquire) { break; }
+                    if released.load(Ordering::Acquire) {
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                assert!(released.load(Ordering::Acquire), "source surface cannot be recycled before wl_buffer.release");
+                assert!(
+                    released.load(Ordering::Acquire),
+                    "source surface cannot be recycled before wl_buffer.release"
+                );
                 drop(frame);
             }
             graphics.destroy_surface(id);
@@ -3111,21 +4146,47 @@ mod imp {
 
         #[test]
         fn software_frames_remain_bounded_and_release_wayland_objects() {
-            if std::env::var_os("WAYLAND_DISPLAY").is_none() { return; }
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return;
+            }
             let mut graphics = Graphics::connect().expect("desktop compositor");
-            let id = graphics.create_toplevel(64, 64, "PenguDroid frame lifetime test").unwrap().id;
+            let id = graphics
+                .create_toplevel(64, 64, "PenguDroid frame lifetime test")
+                .unwrap()
+                .id;
             let source = AshmemRegion::create("pd-frame-lifetime", 128 * 72 * 4).unwrap();
             let original = graphics.state.surfaces[&id].buffer.id();
             for _ in 0..1000 {
-                graphics.present_shm(id, source.try_clone_fd().unwrap(), 128, 72, 512, 1, BufferCrop::full(128, 72)).unwrap();
+                graphics
+                    .present_shm(
+                        id,
+                        source.try_clone_fd().unwrap(),
+                        128,
+                        72,
+                        512,
+                        1,
+                        BufferCrop::full(128, 72),
+                    )
+                    .unwrap();
                 assert!(graphics.state.surfaces[&id].pending_frames.len() <= 3);
             }
             graphics.queue.roundtrip(&mut graphics.state).unwrap();
             let surface = &graphics.state.surfaces[&id];
-            assert_eq!(surface.buffer.id(), original, "fallback buffer remains owned separately");
+            assert_eq!(
+                surface.buffer.id(),
+                original,
+                "fallback buffer remains owned separately"
+            );
             // At most the currently attached buffer may still be retained once
             // the compositor has processed and released superseded commits.
-            assert!(surface.pending_frames.iter().filter(|frame| frame.buffer.is_alive()).count() <= 1);
+            assert!(
+                surface
+                    .pending_frames
+                    .iter()
+                    .filter(|frame| frame.buffer.is_alive())
+                    .count()
+                    <= 1
+            );
             graphics.destroy_surface(id);
             graphics.queue.roundtrip(&mut graphics.state).unwrap();
         }
@@ -3133,28 +4194,49 @@ mod imp {
         #[test]
         fn native_frame_resize_maximize_and_close_keep_video_and_input_aligned() {
             if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-                eprintln!("skipping: no Wayland compositor"); return;
+                eprintln!("skipping: no Wayland compositor");
+                return;
             }
             let mut graphics = Graphics::connect().expect("connect to desktop compositor");
             if graphics.state.viewporter.is_none() {
-                eprintln!("skipping: compositor does not provide wp_viewporter"); return;
+                eprintln!("skipping: compositor does not provide wp_viewporter");
+                return;
             }
-            let info = graphics.create_toplevel(320, 240, "PenguDroid desktop lifecycle test").unwrap();
+            let info = graphics
+                .create_toplevel(320, 240, "PenguDroid desktop lifecycle test")
+                .unwrap();
             let id = info.id;
             if let Some(decoration) = graphics.state.decorations.get(&id) {
                 decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
                 graphics.queue.roundtrip(&mut graphics.state).unwrap();
             }
             graphics.state.client_decorated.insert(id);
-            graphics.state.configured.insert(id, (640, 480, WindowState::ACTIVATED));
-            graphics.state.configure_window(id, &graphics.queue.handle());
+            graphics
+                .state
+                .configured
+                .insert(id, (640, 480, WindowState::ACTIVATED));
+            graphics
+                .state
+                .configure_window(id, &graphics.queue.handle());
             graphics.queue.roundtrip(&mut graphics.state).unwrap();
-            assert!(graphics.state.frames.contains_key(&id), "desktop frame must exist");
+            assert!(
+                graphics.state.frames.contains_key(&id),
+                "desktop frame must exist"
+            );
             let header = graphics.state.frames[&id].add_borders(0, 0).1;
             let root = &graphics.state.surfaces[&id];
-            assert_eq!((root.width, root.height), (320, 240), "guest buffer remains valid");
-            assert_eq!((root.display_width, root.display_height), (640, 480 - header));
-            let (x, y) = graphics.state.guest_coordinates(id, 320., (480 - header) as f64 / 2.);
+            assert_eq!(
+                (root.width, root.height),
+                (320, 240),
+                "guest buffer remains valid"
+            );
+            assert_eq!(
+                (root.display_width, root.display_height),
+                (640, 480 - header)
+            );
+            let (x, y) = graphics
+                .state
+                .guest_coordinates(id, 320., (480 - header) as f64 / 2.);
             assert!((x - 160.).abs() < 0.001 && (y - 120.).abs() < 0.001);
             let video = graphics.create_subsurface(id, 16, 20, 160, 90).unwrap();
             let child = &graphics.state.surfaces[&video];
@@ -3162,19 +4244,35 @@ mod imp {
             assert_eq!(child.display_height, (90 * (480 - header) / 240).max(1));
             let top = graphics.state.surfaces[&id].xdg_toplevel.clone().unwrap();
             for maximized in [true, false] {
-                if maximized { top.set_maximized(); } else { top.unset_maximized(); }
+                if maximized {
+                    top.set_maximized();
+                } else {
+                    top.unset_maximized();
+                }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 loop {
                     graphics.queue.roundtrip(&mut graphics.state).unwrap();
-                    if graphics.state.surfaces[&id].window_state.contains(WindowState::MAXIMIZED) == maximized { break; }
-                    assert!(std::time::Instant::now() < deadline, "compositor did not configure maximize={maximized}");
+                    if graphics.state.surfaces[&id]
+                        .window_state
+                        .contains(WindowState::MAXIMIZED)
+                        == maximized
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "compositor did not configure maximize={maximized}"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
             graphics.state.request_close(id);
             graphics.state.request_close(id);
             assert_eq!(graphics.close_requests(), vec![id]);
-            assert!(!graphics.present(id), "closed windows reject new guest frames");
+            assert!(
+                !graphics.present(id),
+                "closed windows reject new guest frames"
+            );
             graphics.destroy_surface(id);
             assert!(!graphics.state.frames.contains_key(&id));
             assert!(!graphics.contains_surface(video));
@@ -3192,13 +4290,19 @@ mod imp {
             state.input.clear();
             state.release_keyboard();
             assert_eq!(state.input.len(), 2);
-            assert!(state.input.iter().all(|(id, event)| *id == 20 && matches!(event, InputKind::Key { pressed: false, .. })));
+            assert!(state
+                .input
+                .iter()
+                .all(|(id, event)| *id == 20
+                    && matches!(event, InputKind::Key { pressed: false, .. })));
             state.input.clear();
             state.keyboard_key(48, true);
-            assert!(state.input.is_empty(), "no input after keyboard focus leaves");
+            assert!(
+                state.input.is_empty(),
+                "no input after keyboard focus leaves"
+            );
         }
     }
-
 }
 
 #[cfg(feature = "wayland")]
@@ -3233,13 +4337,33 @@ mod imp {
         pub fn focused_surface(&self) -> Option<u32> {
             None
         }
-        pub fn set_surface_options(&mut self, _id: u32, _enabled: bool) -> bool { false }
-        pub fn set_window_state(&mut self, _id: u32, _state: u32) -> bool { false }
-        pub fn surface_geometry(&mut self, _id: u32) -> Option<(u32, u32, u32, u32)> { None }
-        pub fn set_pointer_lock(&mut self, _id: u32, _locked: bool) -> bool { false }
-        pub fn pointer_lock_surface(&self) -> Option<u32> { None }
-        pub fn contains_surface(&self, _id: u32) -> bool { false }
-        pub fn is_toplevel(&self, _id: u32) -> bool { false }
+        pub fn set_surface_options(&mut self, _id: u32, _enabled: bool) -> bool {
+            false
+        }
+        pub fn set_window_state(&mut self, _id: u32, _state: u32) -> bool {
+            false
+        }
+        pub fn surface_geometry(&mut self, _id: u32) -> Option<(u32, u32, u32, u32)> {
+            None
+        }
+        pub fn set_pointer_lock(&mut self, _id: u32, _locked: bool) -> bool {
+            false
+        }
+        pub fn pointer_lock_surface(&self) -> Option<u32> {
+            None
+        }
+        pub fn contains_surface(&self, _id: u32) -> bool {
+            false
+        }
+        pub fn is_toplevel(&self, _id: u32) -> bool {
+            false
+        }
+        pub fn is_subsurface(&self, _id: u32) -> bool {
+            false
+        }
+        pub fn hide_subsurface(&mut self, _id: u32) -> bool {
+            false
+        }
         pub fn destroy_surface(&mut self, _id: u32) -> bool {
             false
         }
@@ -3283,12 +4407,23 @@ mod imp {
             Err("graphics built without the `wayland` feature".into())
         }
         #[allow(clippy::too_many_arguments)]
-        pub fn present_shm(&mut self, _id: u32, _fd: std::os::fd::OwnedFd,
-            _width: u32, _height: u32, _stride: u32, _format: u32, _crop: pengudroid_proto::BufferCrop) -> Result<(), String> {
+        pub fn present_shm(
+            &mut self,
+            _id: u32,
+            _fd: std::os::fd::OwnedFd,
+            _width: u32,
+            _height: u32,
+            _stride: u32,
+            _format: u32,
+            _crop: pengudroid_proto::BufferCrop,
+        ) -> Result<(), String> {
             Err("graphics built without the `wayland` feature".into())
         }
-        pub fn present_video_dmabuf(&mut self, _id: u32, _frame: pengudroid_hostgpu::video::ExportedFrame)
-            -> Result<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, String> {
+        pub fn present_video_dmabuf(
+            &mut self,
+            _id: u32,
+            _frame: pengudroid_hostgpu::video::ExportedFrame,
+        ) -> Result<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, String> {
             Err("graphics built without the wayland feature".into())
         }
         #[allow(clippy::too_many_arguments)]

@@ -141,13 +141,8 @@ impl Registry {
         let label = resolved_label.or(label);
         // The manifest's own label is what the user recognises ("NewPipe", not
         // "newpipe"); fall back to the last package segment when it is absent.
-        let label = label.unwrap_or_else(|| {
-            package
-                .rsplit('.')
-                .next()
-                .unwrap_or(&package)
-                .to_string()
-        });
+        let label =
+            label.unwrap_or_else(|| package.rsplit('.').next().unwrap_or(&package).to_string());
         let entry = Entry {
             package: package.clone(),
             label,
@@ -186,7 +181,10 @@ impl Registry {
         if self.entries.len() == before {
             return Err(format!("{package} is not installed"));
         }
-        if let Err(e) = self.save() { self.entries = backup; return Err(e); }
+        if let Err(e) = self.save() {
+            self.entries = backup;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -218,16 +216,32 @@ impl Registry {
         let attempts: [(&str, &[&str]); 3] = [
             (
                 "zenity",
-                &["--file-selection", "--multiple", "--separator=\n",
-                  "--title=Install an Android package", "--file-filter=Android packages | *.apk *.apkm *.xapk *.apks"],
+                &[
+                    "--file-selection",
+                    "--multiple",
+                    "--separator=\n",
+                    "--title=Install an Android package",
+                    "--file-filter=Android packages | *.apk *.apkm *.xapk *.apks",
+                ],
             ),
             (
                 "kdialog",
-                &["--getopenfilename", ".", "*.apk *.apkm *.xapk *.apks", "--multiple", "--separate-output"],
+                &[
+                    "--getopenfilename",
+                    ".",
+                    "*.apk *.apkm *.xapk *.apks",
+                    "--multiple",
+                    "--separate-output",
+                ],
             ),
             (
                 "yad",
-                &["--file-selection", "--multiple", "--separator=\n", "--file-filter=Android packages | *.apk *.apkm *.xapk *.apks"],
+                &[
+                    "--file-selection",
+                    "--multiple",
+                    "--separator=\n",
+                    "--file-filter=Android packages | *.apk *.apkm *.xapk *.apks",
+                ],
             ),
         ];
         let _ = filter;
@@ -252,12 +266,12 @@ impl Registry {
         }
         None
     }
-
-
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temporary, text).map_err(|e| e.to_string())?;
     std::fs::rename(&temporary, path).map_err(|e| e.to_string())
@@ -299,7 +313,9 @@ fn describe(apk: &Path) -> Result<(String, String, Option<String>), String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let (mut package, mut activity, mut label) = (None, None, None);
     for line in text.lines() {
-        let Some((key, value)) = line.split_once('\t') else { continue };
+        let Some((key, value)) = line.split_once('\t') else {
+            continue;
+        };
         let value = value.trim();
         if value.is_empty() {
             continue;
@@ -346,9 +362,15 @@ mod tests {
     fn per_app_preferences_survive_reload_without_bleeding_into_other_apps() {
         let dir = std::env::temp_dir().join(format!("pd-app-preferences-{}", std::process::id()));
         let mut registry = Registry::load_from(&dir);
-        registry.set_app_setting("org.example.first", "fps_meter", true).unwrap();
-        registry.set_app_setting("org.example.second", "fps_meter", false).unwrap();
-        registry.set_app_setting("org.example.second", "keymapper", true).unwrap();
+        registry
+            .set_app_setting("org.example.first", "fps_meter", true)
+            .unwrap();
+        registry
+            .set_app_setting("org.example.second", "fps_meter", false)
+            .unwrap();
+        registry
+            .set_app_setting("org.example.second", "keymapper", true)
+            .unwrap();
         let restored = Registry::load_from(&dir);
         assert!(restored.app_setting("org.example.first", "fps_meter", false));
         assert!(!restored.app_setting("org.example.second", "fps_meter", true));
@@ -364,43 +386,57 @@ mod tests {
         // `merge_installed` is the path a worker's install result takes; it is
         // what actually populates the launcher list, so exercise it directly
         // rather than re-running `pengudroid info`.
-        registry.merge_installed(Entry {
-            package: "org.example.one".into(),
-            label: "One".into(),
-            activity: "org.example.one.Main".into(),
-            apk: PathBuf::from("/tmp/one.apk"),
-            running: true,
-            pid: Some(1234),
-        })
-        .unwrap();
-        registry.merge_installed(Entry {
-            package: "org.example.two".into(),
-            label: "Two".into(),
-            activity: "org.example.two.Main".into(),
-            apk: PathBuf::from("/tmp/two.apk"),
-            running: false,
-            pid: None,
-        })
-        .unwrap();
+        registry
+            .merge_installed(Entry {
+                package: "org.example.one".into(),
+                label: "One".into(),
+                activity: "org.example.one.Main".into(),
+                apk: PathBuf::from("/tmp/one.apk"),
+                running: true,
+                pid: Some(1234),
+            })
+            .unwrap();
+        registry
+            .merge_installed(Entry {
+                package: "org.example.two".into(),
+                label: "Two".into(),
+                activity: "org.example.two.Main".into(),
+                apk: PathBuf::from("/tmp/two.apk"),
+                running: false,
+                pid: None,
+            })
+            .unwrap();
         assert_eq!(registry.apps().len(), 2);
 
         // Reinstalling the same package replaces the entry and keeps the live
         // process state instead of dropping it.
-        registry.merge_installed(Entry {
-            package: "org.example.one".into(),
-            label: "One (updated)".into(),
-            activity: "org.example.one.Main".into(),
-            apk: PathBuf::from("/tmp/one-v2.apk"),
-            running: false,
-            pid: None,
-        })
-        .unwrap();
-        let live = registry.apps().iter().find(|e| e.package == "org.example.one").unwrap();
-        assert!(live.running, "a replace must not forget that the app is running");
+        registry
+            .merge_installed(Entry {
+                package: "org.example.one".into(),
+                label: "One (updated)".into(),
+                activity: "org.example.one.Main".into(),
+                apk: PathBuf::from("/tmp/one-v2.apk"),
+                running: false,
+                pid: None,
+            })
+            .unwrap();
+        let live = registry
+            .apps()
+            .iter()
+            .find(|e| e.package == "org.example.one")
+            .unwrap();
+        assert!(
+            live.running,
+            "a replace must not forget that the app is running"
+        );
         assert_eq!(live.pid, Some(1234));
         let reloaded = Registry::load_from(&dir);
         assert_eq!(reloaded.apps().len(), 2);
-        let one = reloaded.apps().iter().find(|e| e.package == "org.example.one").unwrap();
+        let one = reloaded
+            .apps()
+            .iter()
+            .find(|e| e.package == "org.example.one")
+            .unwrap();
         assert_eq!(one.label, "One (updated)");
         assert_eq!(one.apk, PathBuf::from("/tmp/one-v2.apk"));
         // Running state is intentionally not persisted: a pid from a previous
@@ -410,7 +446,10 @@ mod tests {
 
         let mut registry = reloaded;
         registry.uninstall("org.example.one").unwrap();
-        assert!(registry.apps().iter().all(|e| e.package != "org.example.one"));
+        assert!(registry
+            .apps()
+            .iter()
+            .all(|e| e.package != "org.example.one"));
         assert_eq!(Registry::load_from(&dir).apps().len(), 1);
         // Removing something that is not installed is an error, not a silent
         // success, so the UI can tell the user why nothing happened.
@@ -479,17 +518,33 @@ pub fn icon_path(package: &str) -> PathBuf {
 fn aapt_binary() -> Option<PathBuf> {
     let mut roots = Vec::new();
     for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(root) = std::env::var_os(name) { roots.push(PathBuf::from(root)); }
+        if let Some(root) = std::env::var_os(name) {
+            roots.push(PathBuf::from(root));
+        }
     }
-    if let Some(home) = std::env::var_os("HOME") { roots.push(PathBuf::from(home).join("Android/Sdk")); }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Android/Sdk"));
+    }
     for root in roots {
-        let Ok(dirs) = std::fs::read_dir(root.join("build-tools")) else { continue };
-        let mut paths: Vec<_> = dirs.flatten().map(|entry| entry.path().join("aapt")).filter(|path| path.is_file()).collect();
+        let Ok(dirs) = std::fs::read_dir(root.join("build-tools")) else {
+            continue;
+        };
+        let mut paths: Vec<_> = dirs
+            .flatten()
+            .map(|entry| entry.path().join("aapt"))
+            .filter(|path| path.is_file())
+            .collect();
         paths.sort();
-        if let Some(path) = paths.pop() { return Some(path); }
+        if let Some(path) = paths.pop() {
+            return Some(path);
+        }
     }
-    std::process::Command::new("aapt").arg("version").output().ok()
-        .filter(|out| out.status.success()).map(|_| PathBuf::from("aapt"))
+    std::process::Command::new("aapt")
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|_| PathBuf::from("aapt"))
 }
 
 /// Resolve resource-backed names and launcher icons with the optional Android
@@ -500,12 +555,27 @@ fn cache_metadata(apk: &Path, package: &str) -> Option<String> {
     let cache = data_dir().join("icons");
     std::fs::create_dir_all(&cache).ok()?;
     let mut base = None;
-    let apk = if apk.extension().and_then(|e| e.to_str()) == Some("apk") { apk } else {
-        let listing = std::process::Command::new("unzip").args(["-Z1"]).arg(apk).output().ok()?;
+    let apk = if apk.extension().and_then(|e| e.to_str()) == Some("apk") {
+        apk
+    } else {
+        let listing = std::process::Command::new("unzip")
+            .args(["-Z1"])
+            .arg(apk)
+            .output()
+            .ok()?;
         let listing = String::from_utf8_lossy(&listing.stdout);
-        let entry = listing.lines().find(|line| *line == "base.apk" || line.ends_with("/base.apk"))?;
-        let bytes = std::process::Command::new("unzip").arg("-p").arg(apk).arg(entry).output().ok()?;
-        if !bytes.status.success() { return None; }
+        let entry = listing
+            .lines()
+            .find(|line| *line == "base.apk" || line.ends_with("/base.apk"))?;
+        let bytes = std::process::Command::new("unzip")
+            .arg("-p")
+            .arg(apk)
+            .arg(entry)
+            .output()
+            .ok()?;
+        if !bytes.status.success() {
+            return None;
+        }
         let path = cache.join(format!("{package}.base.apk"));
         std::fs::write(&path, bytes.stdout).ok()?;
         base = Some(path);
@@ -514,33 +584,58 @@ fn cache_metadata(apk: &Path, package: &str) -> Option<String> {
     let dump = |kind: &str, extra: Option<&str>| -> Option<String> {
         let mut command = std::process::Command::new(&aapt);
         command.arg("dump");
-        if kind == "resources" { command.arg("--values"); }
+        if kind == "resources" {
+            command.arg("--values");
+        }
         command.arg(kind).arg(apk);
-        if let Some(extra) = extra { command.arg(extra); }
+        if let Some(extra) = extra {
+            command.arg(extra);
+        }
         let out = command.output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let badging = dump("badging", None)?;
-    let label = badging.lines().find_map(|line| line.strip_prefix("application-label:'")?.strip_suffix("'").map(str::to_owned));
-    let mut icon = badging.lines().filter_map(|line| {
-        if !line.starts_with("application-icon-") { return None; }
-        let (_, value) = line.split_once(":'")?;
-        let path = value.strip_suffix("'")?;
-        path.ends_with(".png").then(|| path.to_owned())
-    }).last();
+    let label = badging.lines().find_map(|line| {
+        line.strip_prefix("application-label:'")?
+            .strip_suffix("'")
+            .map(str::to_owned)
+    });
+    let mut icon = badging
+        .lines()
+        .filter_map(|line| {
+            if !line.starts_with("application-icon-") {
+                return None;
+            }
+            let (_, value) = line.split_once(":'")?;
+            let path = value.strip_suffix("'")?;
+            path.ends_with(".png").then(|| path.to_owned())
+        })
+        .last();
     if icon.is_none() {
         if let Some(manifest) = dump("xmltree", Some("AndroidManifest.xml")) {
             if let Some(resource) = manifest.lines().find_map(|line| {
-                if !line.contains("android:icon(") { return None; }
+                if !line.contains("android:icon(") {
+                    return None;
+                }
                 line.split_once("=@").map(|(_, id)| id.trim().to_owned())
             }) {
                 if let Some(resources) = dump("resources", None) {
                     let mut matching = false;
                     for line in resources.lines() {
                         let trimmed = line.trim();
-                        if trimmed.starts_with("resource ") { matching = trimmed.starts_with(&format!("resource {resource} ")); }
+                        if trimmed.starts_with("resource ") {
+                            matching = trimmed.starts_with(&format!("resource {resource} "));
+                        }
                         if matching && trimmed.starts_with("(string8)") {
-                            if let Some(value) = trimmed.split('"').nth(1).filter(|value| value.ends_with(".png")) { icon = Some(value.to_owned()); }
+                            if let Some(value) = trimmed
+                                .split('"')
+                                .nth(1)
+                                .filter(|value| value.ends_with(".png"))
+                            {
+                                icon = Some(value.to_owned());
+                            }
                         }
                     }
                 }
@@ -548,12 +643,22 @@ fn cache_metadata(apk: &Path, package: &str) -> Option<String> {
         }
     }
     if let Some(icon) = icon {
-        if let Ok(out) = std::process::Command::new("unzip").arg("-p").arg(apk).arg(icon).output() {
-            if out.status.success() && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") && out.stdout.len() < 4 * 1024 * 1024 {
+        if let Ok(out) = std::process::Command::new("unzip")
+            .arg("-p")
+            .arg(apk)
+            .arg(icon)
+            .output()
+        {
+            if out.status.success()
+                && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
+                && out.stdout.len() < 4 * 1024 * 1024
+            {
                 let _ = std::fs::write(icon_path(package), out.stdout);
             }
         }
     }
-    if let Some(path) = base { let _ = std::fs::remove_file(path); }
+    if let Some(path) = base {
+        let _ = std::fs::remove_file(path);
+    }
     label
 }

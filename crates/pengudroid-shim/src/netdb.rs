@@ -29,8 +29,12 @@ use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
 
 unsafe extern "C" {
-    fn inet_ntop(family: c_int, source: *const c_void, output: *mut c_char, size: socklen_t)
-        -> *mut c_char;
+    fn inet_ntop(
+        family: c_int,
+        source: *const c_void,
+        output: *mut c_char,
+        size: socklen_t,
+    ) -> *mut c_char;
 }
 
 /// glibc's `getaddrinfo`, looked up past the shim's own interposition.
@@ -46,8 +50,13 @@ type GetaddrinfoFn = unsafe extern "C" fn(
 ) -> c_int;
 type FreeaddrinfoFn = unsafe extern "C" fn(*mut libc::addrinfo);
 type GetnameinfoFn = unsafe extern "C" fn(
-    *const sockaddr, socklen_t, *mut c_char, socklen_t,
-    *mut c_char, socklen_t, c_int,
+    *const sockaddr,
+    socklen_t,
+    *mut c_char,
+    socklen_t,
+    *mut c_char,
+    socklen_t,
+    c_int,
 ) -> c_int;
 
 static REAL_GETADDRINFO: OnceLock<usize> = OnceLock::new();
@@ -231,10 +240,8 @@ pub fn gai_strerror_text(code: c_int) -> &'static CStr {
         _ => "unknown error",
     };
     // Every arm is a NUL-terminated literal, so this cannot fail.
-    CStr::from_bytes_with_nul(unsafe {
-        std::slice::from_raw_parts(s.as_ptr(), s.len() + 1)
-    })
-    .unwrap_or(c"unknown error")
+    CStr::from_bytes_with_nul(unsafe { std::slice::from_raw_parts(s.as_ptr(), s.len() + 1) })
+        .unwrap_or(c"unknown error")
 }
 
 /// Copy a Bionic `hints` structure into the glibc layout.
@@ -357,6 +364,17 @@ pub unsafe fn resolve(
         return EAI_FAIL;
     }
     *res = std::ptr::null_mut();
+    if std::env::var_os("PENGUDROID_TRACE_NETWORK_HOSTS").is_some() {
+        let host = if hostname.is_null() {
+            "<numeric>".into()
+        } else {
+            unsafe { CStr::from_ptr(hostname) }.to_string_lossy()
+        };
+        let mut name = [0 as c_char; 16];
+        unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len()) };
+        let thread = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy();
+        eprintln!("[network-host] tid={} thread={thread} host={host}", unsafe { libc::gettid() });
+    }
     let gh = hints_to_glibc(hints);
     let hints_ptr = match &gh {
         Some(h) => h as *const libc::addrinfo,
@@ -403,10 +421,14 @@ pub unsafe fn resolve_name(
     let numeric_service = flags & libc::NI_NUMERICSERV != 0;
     if numeric_host && !host.is_null() && host_len > 0 {
         let source = match family {
-            libc::AF_INET => (unsafe { &(*(address as *const libc::sockaddr_in)).sin_addr })
-                as *const libc::in_addr as *const c_void,
-            libc::AF_INET6 => (unsafe { &(*(address as *const libc::sockaddr_in6)).sin6_addr })
-                as *const libc::in6_addr as *const c_void,
+            libc::AF_INET => {
+                (unsafe { &(*(address as *const libc::sockaddr_in)).sin_addr })
+                    as *const libc::in_addr as *const c_void
+            }
+            libc::AF_INET6 => {
+                (unsafe { &(*(address as *const libc::sockaddr_in6)).sin6_addr })
+                    as *const libc::in6_addr as *const c_void
+            }
             _ => return EAI_FAMILY,
         };
         if unsafe { inet_ntop(family, source, host, host_len) }.is_null() {
@@ -415,13 +437,16 @@ pub unsafe fn resolve_name(
     }
     if numeric_service && !service.is_null() && service_len > 0 {
         let port = match family {
-            libc::AF_INET => u16::from_be(unsafe { (*(address as *const libc::sockaddr_in)).sin_port }),
-            libc::AF_INET6 => u16::from_be(unsafe { (*(address as *const libc::sockaddr_in6)).sin6_port }),
+            libc::AF_INET => {
+                u16::from_be(unsafe { (*(address as *const libc::sockaddr_in)).sin_port })
+            }
+            libc::AF_INET6 => {
+                u16::from_be(unsafe { (*(address as *const libc::sockaddr_in6)).sin6_port })
+            }
             _ => return EAI_FAMILY,
         };
-        let written = unsafe {
-            libc::snprintf(service, service_len as usize, c"%u".as_ptr(), port as c_int)
-        };
+        let written =
+            unsafe { libc::snprintf(service, service_len as usize, c"%u".as_ptr(), port as c_int) };
         if written < 0 || written as socklen_t >= service_len {
             return EAI_OVERFLOW;
         }
@@ -431,8 +456,18 @@ pub unsafe fn resolve_name(
     {
         return 0;
     }
-    let Some(resolve) = real_getnameinfo() else { return EAI_SYSTEM };
-    let rc = resolve(address, address_len, host, host_len, service, service_len, flags);
+    let Some(resolve) = real_getnameinfo() else {
+        return EAI_SYSTEM;
+    };
+    let rc = resolve(
+        address,
+        address_len,
+        host,
+        host_len,
+        service,
+        service_len,
+        flags,
+    );
     glibc_to_bionic_eai(rc)
 }
 
@@ -492,7 +527,10 @@ mod tests {
         unsafe {
             let node = &*res;
             assert_eq!(node.ai_family, libc::AF_INET);
-            assert_eq!(node.ai_addrlen as usize, std::mem::size_of::<libc::sockaddr_in>());
+            assert_eq!(
+                node.ai_addrlen as usize,
+                std::mem::size_of::<libc::sockaddr_in>()
+            );
             // The address must be readable through the *Bionic* offset.
             assert!(!node.ai_addr.is_null());
             let sin = &*(node.ai_addr as *const libc::sockaddr_in);
@@ -514,14 +552,24 @@ mod tests {
             resolve_name(
                 &address as *const _ as *const sockaddr,
                 std::mem::size_of_val(&address) as socklen_t,
-                host.as_mut_ptr(), host.len() as socklen_t,
-                service.as_mut_ptr(), service.len() as socklen_t,
+                host.as_mut_ptr(),
+                host.len() as socklen_t,
+                service.as_mut_ptr(),
+                service.len() as socklen_t,
                 libc::NI_NUMERICHOST | libc::NI_NUMERICSERV,
             )
         };
         assert_eq!(rc, 0);
-        assert_eq!(unsafe { CStr::from_ptr(host.as_ptr()) }.to_str().unwrap(), "127.0.0.1");
-        assert_eq!(unsafe { CStr::from_ptr(service.as_ptr()) }.to_str().unwrap(), "12345");
+        assert_eq!(
+            unsafe { CStr::from_ptr(host.as_ptr()) }.to_str().unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(service.as_ptr()) }
+                .to_str()
+                .unwrap(),
+            "12345"
+        );
     }
 
     #[test]

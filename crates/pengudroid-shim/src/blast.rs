@@ -53,14 +53,27 @@ use crate::audiotrack::{jni_find_class, jni_slot, NativeMethod};
 // ---------------------------------------------------------------------------
 
 const SLOT_NEW_GLOBAL_REF: usize = 21;
+const SLOT_DELETE_GLOBAL_REF: usize = 22;
 const SLOT_NEW_OBJECT_A: usize = 30;
 const SLOT_GET_METHOD_ID: usize = 33;
+const SLOT_CALL_VOID_METHOD_A: usize = 63;
+const SLOT_CALL_INT_METHOD_A: usize = 51;
+const SLOT_GET_FIELD_ID: usize = 94;
+const SLOT_GET_OBJECT_FIELD: usize = 95;
+const SLOT_GET_BOOLEAN_FIELD: usize = 96;
+const SLOT_GET_INT_FIELD: usize = 100;
+const SLOT_GET_LONG_FIELD: usize = 101;
+const SLOT_GET_STATIC_METHOD_ID: usize = 113;
+const SLOT_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
+const SLOT_CALL_STATIC_INT_METHOD_A: usize = 131;
+const SLOT_EXCEPTION_CLEAR: usize = 17;
 
 /// `jvalue`: a union of every JNI argument type, 8 bytes wide.
 #[repr(C)]
 #[derive(Clone, Copy)]
 union JValue {
     j: i64,
+    i: i32,
     l: *mut c_void,
 }
 
@@ -68,6 +81,32 @@ unsafe fn jni_new_global_ref(env: *mut c_void, obj: *mut c_void) -> *mut c_void 
     let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
         std::mem::transmute(jni_slot(env, SLOT_NEW_GLOBAL_REF));
     f(env, obj)
+}
+
+unsafe fn jni_delete_global_ref(env: *mut c_void, obj: *mut c_void) {
+    if env.is_null() || obj.is_null() {
+        return;
+    }
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+        std::mem::transmute(jni_slot(env, SLOT_DELETE_GLOBAL_REF));
+    f(env, obj)
+}
+
+unsafe fn release_java_surface(env: *mut c_void, surface: *mut c_void) {
+    if env.is_null() || surface.is_null() {
+        return;
+    }
+    let class = jni_find_class(env, c"android/view/Surface");
+    if class.is_null() {
+        return;
+    }
+    let release = jni_get_method_id(env, class, c"release", c"()V");
+    if release.is_null() {
+        return;
+    }
+    let call: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const JValue) =
+        std::mem::transmute(jni_slot(env, SLOT_CALL_VOID_METHOD_A));
+    call(env, surface, release, std::ptr::null());
 }
 
 unsafe fn jni_get_method_id(
@@ -98,6 +137,104 @@ unsafe fn jni_new_object(
         *const JValue,
     ) -> *mut c_void = std::mem::transmute(jni_slot(env, SLOT_NEW_OBJECT_A));
     f(env, class, method, args.as_ptr())
+}
+
+unsafe fn jni_field_id(
+    env: *mut c_void,
+    class: *mut c_void,
+    name: &CStr,
+    signature: &CStr,
+) -> *mut c_void {
+    let f: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_char,
+        *const c_char,
+    ) -> *mut c_void = std::mem::transmute(jni_slot(env, SLOT_GET_FIELD_ID));
+    f(env, class, name.as_ptr(), signature.as_ptr())
+}
+
+unsafe fn jni_object_field(env: *mut c_void, obj: *mut c_void, field: *mut c_void) -> *mut c_void {
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+        std::mem::transmute(jni_slot(env, SLOT_GET_OBJECT_FIELD));
+    f(env, obj, field)
+}
+
+unsafe fn jni_long_field(env: *mut c_void, obj: *mut c_void, field: *mut c_void) -> i64 {
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i64 =
+        std::mem::transmute(jni_slot(env, SLOT_GET_LONG_FIELD));
+    f(env, obj, field)
+}
+
+unsafe fn jni_int_field(env: *mut c_void, obj: *mut c_void, field: *mut c_void) -> i32 {
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+        std::mem::transmute(jni_slot(env, SLOT_GET_INT_FIELD));
+    f(env, obj, field)
+}
+
+unsafe fn jni_bool_field(env: *mut c_void, obj: *mut c_void, field: *mut c_void) -> bool {
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8 =
+        std::mem::transmute(jni_slot(env, SLOT_GET_BOOLEAN_FIELD));
+    f(env, obj, field) != 0
+}
+
+unsafe fn jni_call_int(env: *mut c_void, obj: *mut c_void, method: *mut c_void) -> i32 {
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const JValue) -> i32 =
+        std::mem::transmute(jni_slot(env, SLOT_CALL_INT_METHOD_A));
+    f(env, obj, method, std::ptr::null())
+}
+
+unsafe fn jni_static_object(
+    env: *mut c_void,
+    class: *mut c_void,
+    name: &CStr,
+    signature: &CStr,
+) -> *mut c_void {
+    let get: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_char,
+        *const c_char,
+    ) -> *mut c_void = std::mem::transmute(jni_slot(env, SLOT_GET_STATIC_METHOD_ID));
+    let method = get(env, class, name.as_ptr(), signature.as_ptr());
+    if method.is_null() {
+        return std::ptr::null_mut();
+    }
+    let f: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const JValue,
+    ) -> *mut c_void = std::mem::transmute(jni_slot(env, SLOT_CALL_STATIC_OBJECT_METHOD_A));
+    f(env, class, method, std::ptr::null())
+}
+
+unsafe fn jni_static_int(
+    env: *mut c_void,
+    class: *mut c_void,
+    name: &CStr,
+    signature: &CStr,
+    obj: *mut c_void,
+) -> i32 {
+    let get: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_char,
+        *const c_char,
+    ) -> *mut c_void = std::mem::transmute(jni_slot(env, SLOT_GET_STATIC_METHOD_ID));
+    let method = get(env, class, name.as_ptr(), signature.as_ptr());
+    if method.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const JValue) -> i32 =
+        std::mem::transmute(jni_slot(env, SLOT_CALL_STATIC_INT_METHOD_A));
+    f(env, class, method, &JValue { l: obj })
+}
+
+unsafe fn jni_clear_exception(env: *mut c_void) {
+    let f: unsafe extern "C" fn(*mut c_void) =
+        std::mem::transmute(jni_slot(env, SLOT_EXCEPTION_CLEAR));
+    f(env);
 }
 
 // ---------------------------------------------------------------------------
@@ -180,15 +317,16 @@ type SetDefaultFormat = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type SetConsumerUsage = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type SetMaxAcquired = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 /// `Surface(const sp<IGraphicBufferProducer>&, bool, const sp<IBinder>&)`.
-type SurfaceCtor =
-    unsafe extern "C" fn(*mut c_void, *const [usize; 2], bool, *const [usize; 2]);
+type SurfaceCtor = unsafe extern "C" fn(*mut c_void, *const [usize; 2], bool, *const [usize; 2]);
 type SurfaceIntSetter = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type SurfaceDimsSetter = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
 
 #[cfg(target_pointer_width = "64")]
-const ITEM_CONSUMER_CTOR_SYMBOL: &[u8] = b"_ZN7android18BufferItemConsumerC1ERKNS_2spINS_22IGraphicBufferConsumerEEEmib\0";
+const ITEM_CONSUMER_CTOR_SYMBOL: &[u8] =
+    b"_ZN7android18BufferItemConsumerC1ERKNS_2spINS_22IGraphicBufferConsumerEEEmib\0";
 #[cfg(target_pointer_width = "32")]
-const ITEM_CONSUMER_CTOR_SYMBOL: &[u8] = b"_ZN7android18BufferItemConsumerC1ERKNS_2spINS_22IGraphicBufferConsumerEEEyib\0";
+const ITEM_CONSUMER_CTOR_SYMBOL: &[u8] =
+    b"_ZN7android18BufferItemConsumerC1ERKNS_2spINS_22IGraphicBufferConsumerEEEyib\0";
 #[cfg(target_pointer_width = "64")]
 const ACQUIRE_BUFFER_SYMBOL: &[u8] = b"_ZN7android18BufferItemConsumer13acquireBufferEPNS_10BufferItemElbNSt3__18optionalINS3_8functionIFvRKNS_2spINS_13GraphicBufferEEEEEEEE\0";
 #[cfg(target_pointer_width = "32")]
@@ -207,8 +345,14 @@ type BbqUpdate = unsafe extern "C" fn(*mut c_void, *const *mut c_void, u32, u32,
 /// and an all-zero short-string is a valid empty string, so the name is passed
 /// as 24 zeroed bytes.
 type BbqCtor = unsafe extern "C" fn(*mut c_void, *const [u8; 24], bool);
-/// `RefBase::incStrong(const void*) const`.
+/// `RefBase::incStrong/decStrong(const void*) const`.
 type IncStrong = unsafe extern "C" fn(*mut c_void, *const c_void);
+type DecStrong = unsafe extern "C" fn(*mut c_void, *const c_void);
+type GetStrongCount = unsafe extern "C" fn(*mut c_void) -> i32;
+/// `BufferQueueConsumer::disconnect()` drops every queued/free slot buffer.
+type ConsumerDisconnect = unsafe extern "C" fn(*mut c_void) -> i32;
+/// Producer-side disconnect also clears buffers when HWUI still owns Surface.
+type ProducerDisconnect = unsafe extern "C" fn(*mut c_void, i32, i32) -> i32;
 
 /// Resolve a symbol from a guest library (bypassing our own interpositions).
 unsafe fn guest_sym(soname: &[u8], name: &[u8]) -> *mut c_void {
@@ -238,6 +382,10 @@ struct Gui {
     set_buffers_format: SurfaceIntSetter,
     set_user_dimensions: SurfaceDimsSetter,
     inc_strong: IncStrong,
+    dec_strong: DecStrong,
+    get_strong_count: GetStrongCount,
+    consumer_disconnect: ConsumerDisconnect,
+    producer_disconnect: ProducerDisconnect,
     bbq_ctor: BbqCtor,
     bbq_update: BbqUpdate,
     /// `android::Fence::NO_FENCE` — the `sp<Fence>` `releaseBuffer` expects.
@@ -293,6 +441,16 @@ fn gui() -> Option<&'static Gui> {
             b"_ZN7android7Surface24setBuffersUserDimensionsEjj\0",
         );
         let inc_strong = guest_sym(b"libutils.so\0", b"_ZNK7android7RefBase9incStrongEPKv\0");
+        let dec_strong = guest_sym(b"libutils.so\0", b"_ZNK7android7RefBase9decStrongEPKv\0");
+        let get_strong_count = guest_sym(b"libutils.so\0", b"_ZNK7android7RefBase14getStrongCountEv\0");
+        let consumer_disconnect = guest_sym(
+            b"libgui.so\0",
+            b"_ZN7android19BufferQueueConsumer10disconnectEv\0",
+        );
+        let producer_disconnect = guest_sym(
+            b"libgui.so\0",
+            b"_ZN7android19BufferQueueProducer10disconnectEiNS_22IGraphicBufferProducer14DisconnectModeE\0",
+        );
         let bbq_ctor = guest_sym(
             b"libgui.so\0",
             b"_ZN7android16BLASTBufferQueueC1ERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb\0",
@@ -315,6 +473,10 @@ fn gui() -> Option<&'static Gui> {
             || set_buffers_format.is_null()
             || set_user_dimensions.is_null()
             || inc_strong.is_null()
+            || dec_strong.is_null()
+            || get_strong_count.is_null()
+            || consumer_disconnect.is_null()
+            || producer_disconnect.is_null()
             || bbq_ctor.is_null()
             || bbq_update.is_null()
         {
@@ -337,6 +499,10 @@ fn gui() -> Option<&'static Gui> {
             set_buffers_format: std::mem::transmute(set_buffers_format),
             set_user_dimensions: std::mem::transmute(set_user_dimensions),
             inc_strong: std::mem::transmute(inc_strong),
+            dec_strong: std::mem::transmute(dec_strong),
+            get_strong_count: std::mem::transmute(get_strong_count),
+            consumer_disconnect: std::mem::transmute(consumer_disconnect),
+            producer_disconnect: std::mem::transmute(producer_disconnect),
             bbq_ctor: std::mem::transmute(bbq_ctor),
             bbq_update: std::mem::transmute(bbq_update),
             no_fence: guest_sym(b"libui.so\0", b"_ZN7android5Fence8NO_FENCEE\0") as usize,
@@ -380,11 +546,20 @@ struct Blast {
     /// Global reference to that Java `Surface`, created on first request.
     java_state: Mutex<JavaState>,
     stopped: std::sync::atomic::AtomicBool,
+    /// Set on every consumer exit, including connection/setup failures.
+    consumer_done: std::sync::atomic::AtomicBool,
+    /// References taken by keep_alive in native_create (bits below).
+    owned_refs: u8,
+    /// Outstanding Java/native Surface handouts, separate from our owner ref.
+    surface_refs: std::sync::atomic::AtomicUsize,
     /// The daemon surface the consumer thread presents frames on (0 until the
     /// first frame).
     video_surface: std::sync::atomic::AtomicU32,
     /// SurfaceView layout size, independent of the decoder's buffer dimensions.
     display_size: std::sync::atomic::AtomicU64,
+    /// Gralloc fds already open when this queue was created. fds from this set
+    /// that still exist at teardown belong to older screens and mark the leak.
+    fds_at_create: std::sync::Mutex<Vec<i32>>,
 }
 
 // JNI metadata is serialized; the consumer reads only immutable native
@@ -402,6 +577,16 @@ struct JavaState {
 /// handle to the separately allocated Rust state used by the consumer thread.
 static BLASTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+const REF_ITEM_CONSUMER: u8 = 1;
+const REF_SURFACE: u8 = 2;
+const REF_BBQ: u8 = 4;
+
+/// Find the queue for a Java-held pointer, newest first. Freed `calloc`
+/// blocks are address-reused by later queues (measured: surface/bbq/producer
+/// recycled after a teardown), and retired entries leave the registry only
+/// when the reaper frees them, so the newest matching entry is the live one.
+/// A stale stopped entry answering instead made `nativeGetSurface` return
+/// null — ViewRootImpl then failed with `Surface.transferFrom(null)`.
 unsafe fn blast_at(ptr: i64) -> Option<&'static Blast> {
     if ptr == 0 {
         return None;
@@ -410,7 +595,21 @@ unsafe fn blast_at(ptr: i64) -> Option<&'static Blast> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
+        .rev()
         .find_map(|&(native, state)| (native == ptr as usize).then_some(state))?;
+    Some(&*(state as *const Blast))
+}
+
+unsafe fn blast_at_surface(surface: i64) -> Option<&'static Blast> {
+    let state = BLASTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find_map(|&(_, state)| {
+            let blast = &*(state as *const Blast);
+            (blast.surface as i64 == surface).then_some(state)
+        })?;
     Some(&*(state as *const Blast))
 }
 
@@ -446,9 +645,9 @@ unsafe extern "C" fn native_create(
     // USAGE_HW_COMPOSER` is what SurfaceFlinger would ask for; the allocator
     // ignores it, but the decoder reads it back.
     let usage: u64 = 0x100 | 0x200; // GRALLOC_USAGE_HW_TEXTURE | HW_COMPOSER
-    // These are C++ objects whose real sizes are not exported. Over-allocating
-    // is the only safe option: an undersized block corrupts the heap when the
-    // constructor writes past it (measured: `sysmalloc: assertion failed`).
+                                    // These are C++ objects whose real sizes are not exported. Over-allocating
+                                    // is the only safe option: an undersized block corrupts the heap when the
+                                    // constructor writes past it (measured: `sysmalloc: assertion failed`).
     let item_consumer = libc::calloc(1, OBJECT_SIZE);
     if item_consumer.is_null() {
         return 0;
@@ -459,7 +658,10 @@ unsafe extern "C" fn native_create(
     // leave `Blast::item_consumer` dangling (measured: SIGSEGV inside
     // `BufferItemConsumer::acquireBuffer`, jumping into `main_arena`). Take a
     // reference of our own so the object outlives every consumer of it.
-    keep_alive(gui, "item_consumer", item_consumer, None);
+    let mut owned_refs = 0;
+    if keep_alive(gui, "item_consumer", item_consumer, None) {
+        owned_refs |= REF_ITEM_CONSUMER;
+    }
     if std::env::var_os("PENGUDROID_TRACE_VIDEO").is_some() {
         // The vtable pointer is the cheapest proof that the constructor really
         // ran: `BufferItemConsumer::acquireBuffer` calls through it, and a
@@ -484,7 +686,9 @@ unsafe extern "C" fn native_create(
     // Same reason as `item_consumer`: `Surface` is a `RefBase`, so the last
     // `decStrong` would `delete this` on a `calloc` block. The reference we take
     // here is the one `Blast::surface` relies on.
-    keep_alive(gui, "surface", surface, Some(0));
+    if keep_alive(gui, "surface", surface, Some(0)) {
+        owned_refs |= REF_SURFACE;
+    }
     (gui.set_buffers_format)(surface, format);
     (gui.set_user_dimensions)(surface, width, height);
 
@@ -507,6 +711,7 @@ unsafe extern "C" fn native_create(
         eprintln!("[blast] BLASTBufferQueue is not refcounted as expected");
         return 0;
     }
+    owned_refs |= REF_BBQ;
 
     let blast = Box::new(Blast {
         producer,
@@ -514,10 +719,25 @@ unsafe extern "C" fn native_create(
         item_consumer,
         surface,
         bbq,
-        java_state: Mutex::new(JavaState { java_surface: 0, width, height, format }),
+        java_state: Mutex::new(JavaState {
+            java_surface: 0,
+            width,
+            height,
+            format,
+        }),
         stopped: std::sync::atomic::AtomicBool::new(false),
+        consumer_done: std::sync::atomic::AtomicBool::new(false),
+        owned_refs,
+        surface_refs: std::sync::atomic::AtomicUsize::new(0),
         video_surface: std::sync::atomic::AtomicU32::new(0),
         display_size: std::sync::atomic::AtomicU64::new(((width as u64) << 32) | height as u64),
+        fds_at_create: std::sync::Mutex::new(
+            if std::env::var_os("PENGUDROID_TRACE_BLAST_LEAKS").is_some() {
+                gralloc_fd_list()
+            } else {
+                Vec::new()
+            },
+        ),
     });
     let ptr = Box::into_raw(blast);
     // Keyed by the value Java (and therefore hwui) holds: the real queue.
@@ -531,6 +751,142 @@ unsafe extern "C" fn native_create(
     );
     start_consumer(ptr);
     bbq as i64
+}
+
+/// Publish ViewRoot metadata at the exact point where Android has assigned
+/// mBlastBufferQueue but has not created HWUI's EGLSurface yet. Waiting for the
+/// next main-Looper pass lets the first transparent popup frame go to main.
+unsafe fn publish_window_layer(env: *mut c_void, queue_ptr: i64, native_surface: *mut c_void) {
+    use pengudroid_proto::{default_socket_path, Message, Role, PROTO_VERSION};
+    use pengudroid_socket::Connection;
+
+    let _ = (|| -> Option<()> {
+        let wmg = jni_find_class(env, c"android/view/WindowManagerGlobal");
+        let roots = {
+            let instance = jni_static_object(
+                env,
+                wmg,
+                c"getInstance",
+                c"()Landroid/view/WindowManagerGlobal;",
+            );
+            if instance.is_null() {
+                return None;
+            }
+            let field = jni_field_id(env, wmg, c"mRoots", c"Ljava/util/ArrayList;");
+            (!field.is_null()).then(|| jni_object_field(env, instance, field))?
+        };
+        let list = jni_find_class(env, c"java/util/ArrayList");
+        let size = jni_get_method_id(env, list, c"size", c"()I");
+        let get = jni_get_method_id(env, list, c"get", c"(I)Ljava/lang/Object;");
+        if size.is_null() || get.is_null() {
+            return None;
+        }
+        let root_class = jni_find_class(env, c"android/view/ViewRootImpl");
+        let queue_field = jni_field_id(
+            env,
+            root_class,
+            c"mBlastBufferQueue",
+            c"Landroid/graphics/BLASTBufferQueue;",
+        );
+        let params_field = jni_field_id(
+            env,
+            root_class,
+            c"mWindowAttributes",
+            c"Landroid/view/WindowManager$LayoutParams;",
+        );
+        let added_field = jni_field_id(env, root_class, c"mAdded", c"Z");
+        let stopped_field = jni_field_id(env, root_class, c"mStopped", c"Z");
+        let view_field = jni_field_id(env, root_class, c"mView", c"Landroid/view/View;");
+        if queue_field.is_null() || params_field.is_null() {
+            jni_clear_exception(env);
+            return None;
+        }
+        let queue_class = jni_find_class(env, c"android/graphics/BLASTBufferQueue");
+        let native_field = jni_field_id(env, queue_class, c"mNativeObject", c"J");
+        let params_class = jni_find_class(env, c"android/view/WindowManager$LayoutParams");
+        let type_field = jni_field_id(env, params_class, c"type", c"I");
+        let view_class = jni_find_class(env, c"android/view/View");
+        let visibility = jni_get_method_id(env, view_class, c"getVisibility", c"()I");
+        let system = jni_find_class(env, c"java/lang/System");
+        let count = jni_call_int(env, roots, size);
+        for index in 0..count {
+            let root = jni_call_object(env, roots, get, &[JValue { i: index }]);
+            if root.is_null() {
+                continue;
+            }
+            let queue = jni_object_field(env, root, queue_field);
+            if queue.is_null() || jni_long_field(env, queue, native_field) != queue_ptr {
+                continue;
+            }
+            let params = jni_object_field(env, root, params_field);
+            if params.is_null() {
+                return None;
+            }
+            let window_type = jni_int_field(env, params, type_field);
+            let view = jni_object_field(env, root, view_field);
+            let visible = jni_bool_field(env, root, added_field)
+                && !jni_bool_field(env, root, stopped_field)
+                && !view.is_null()
+                && (visibility.is_null() || jni_call_int(env, view, visibility) == 0);
+            let root_id = jni_static_int(
+                env,
+                system,
+                c"identityHashCode",
+                c"(Ljava/lang/Object;)I",
+                root,
+            ) as u32 as u64;
+            let message = Message::RegisterWindowLayer {
+                native_window: native_surface as u64,
+                root_id,
+                window_type,
+                visible,
+            };
+            static CLIENT: Mutex<Option<Connection>> = Mutex::new(None);
+            let mut slot = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                let conn = Connection::connect_endpoint(&default_socket_path()).ok()?;
+                let _ = conn.set_read_timeout(Some(std::time::Duration::from_millis(2000)));
+                conn.send_message(
+                    &Message::Hello {
+                        version: PROTO_VERSION,
+                        role: Role::Guest,
+                        pid: std::process::id() as i32,
+                    },
+                    &[],
+                )
+                .ok()?;
+                let (reply, fds) = conn.recv_message().ok()?;
+                for fd in fds {
+                    libc::close(fd);
+                }
+                if !matches!(reply, Message::Welcome { version, .. } if version == PROTO_VERSION) {
+                    return None;
+                }
+                *slot = Some(conn);
+            }
+            let result = (|| -> Result<(), String> {
+                let conn = slot.as_ref().unwrap();
+                conn.send_message(&message, &[])
+                    .map_err(|e| e.to_string())?;
+                let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
+                for fd in fds {
+                    libc::close(fd);
+                }
+                if matches!(reply, Message::Ack) {
+                    Ok(())
+                } else {
+                    Err(format!("register layer reply: {reply:?}"))
+                }
+            })();
+            if result.is_err() {
+                *slot = None;
+                return None;
+            }
+            eprintln!("[blast] published layer native={:#x} root={root_id} type={window_type} visible={visible}", native_surface as usize);
+            return Some(());
+        }
+        None
+    })();
 }
 
 /// `BLASTBufferQueue.nativeGetSurface(long ptr, boolean includeHandle)` →
@@ -566,7 +922,11 @@ unsafe extern "C" fn native_get_surface(
     }
     // `Surface(long)` does not take a reference; the Java object owns one.
     if let Some(gui) = gui() {
-        keep_alive(gui, "surface(handout)", blast.surface, Some(0));
+        if keep_alive(gui, "surface(handout)", blast.surface, Some(0)) {
+            blast
+                .surface_refs
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
     let args = [JValue {
         j: blast.surface as i64,
@@ -577,7 +937,11 @@ unsafe extern "C" fn native_get_surface(
         return std::ptr::null_mut();
     }
     state.java_surface = jni_new_global_ref(env, local) as usize;
-    eprintln!("[blast] handed out a Surface for {:#x}", blast.surface as usize);
+    publish_window_layer(env, ptr, blast.surface);
+    eprintln!(
+        "[blast] handed out a Surface for {:#x}",
+        blast.surface as usize
+    );
     state.java_surface as *mut c_void
 }
 
@@ -605,7 +969,9 @@ unsafe extern "C" fn native_update(
     };
     eprintln!("[blast] update: enter ptr={ptr:#x} sc={surface_control:#x} {width}x{height} fmt={format:#x}");
     let mut state = blast.java_state.lock().unwrap_or_else(|e| e.into_inner());
-    if blast.stopped.load(std::sync::atomic::Ordering::Acquire) { return; }
+    if blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let (w, h) = (width.max(1) as u32, height.max(1) as u32);
 
     // Drive the real queue too: hwui reads its geometry back and uses it for the
@@ -630,19 +996,134 @@ unsafe extern "C" fn native_update(
         state.width = w;
         state.height = h;
     }
-    blast.display_size.store(((w as u64) << 32) | h as u64, std::sync::atomic::Ordering::Release);
+    blast.display_size.store(
+        ((w as u64) << 32) | h as u64,
+        std::sync::atomic::Ordering::Release,
+    );
     eprintln!("[blast] update {w}x{h} fmt={format:#x}");
 }
 
 /// `BLASTBufferQueue.nativeDestroy(long ptr)`.
 ///
-/// Keep native storage alive while Java may hold its Surface, but stop polling
-/// and retire the daemon layer. The consumer owns layer cleanup, so destruction
-/// never races a pending present or blocks the Java UI thread on IPC.
-unsafe extern "C" fn native_destroy(_env: *mut c_void, _class: *mut c_void, ptr: i64) {
-    if let Some(blast) = blast_at(ptr) {
-        let _state = blast.java_state.lock().unwrap_or_else(|e| e.into_inner());
-        blast.stopped.store(true, std::sync::atomic::Ordering::Release);
+/// Keep the small native wrappers alive while Java may still hold a Surface,
+/// but disconnect the real queue: that is what releases its gralloc slots.
+/// `BufferQueueConsumer::disconnect` is internally locked and wakes the
+/// consumer, so it is safe to pair with the atomic stop without joining the
+/// consumer on Android's UI thread.
+unsafe extern "C" fn native_destroy(env: *mut c_void, _class: *mut c_void, ptr: i64) {
+    let Some(blast) = blast_at(ptr) else { return };
+    if blast
+        .stopped
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let java_surface = {
+        let mut state = blast.java_state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.java_surface)
+    };
+    // DeleteGlobalRef alone waits for GC and leaves native handout references
+    // alive indefinitely while an old ViewRoot is reachable. The queue is
+    // stopped now, so release its Java Surface explicitly before dropping it.
+    release_java_surface(env, java_surface as *mut c_void);
+    jni_delete_global_ref(env, java_surface as *mut c_void);
+    let before_disconnect = gralloc_fd_count();
+    let disconnected = if blast.consumer[0] == 0 {
+        false
+    } else if let Some(gui) = gui() {
+        let rc = (gui.consumer_disconnect)(blast.consumer[0] as *mut c_void);
+        if rc != 0 {
+            eprintln!("[blast] queue disconnect failed: {rc}");
+        }
+        rc == 0
+    } else {
+        false
+    };
+    if blast.producer[0] != 0 {
+        if let Some(gui) = gui() {
+            // CURRENTLY_CONNECTED_API / DisconnectMode::All. Consumer disconnect
+            // alone cannot release core while HWUI retains its native Surface.
+            let rc = (gui.producer_disconnect)(blast.producer[0] as *mut c_void, -1, 0);
+            if rc != 0 {
+                eprintln!("[blast] producer disconnect failed: {rc}");
+            }
+        }
+    }
+    // The real BLASTBufferQueue destructor applies pending transactions and
+    // calls back into Java. Do it on this attached thread, not on the reaper.
+    if blast.owned_refs & REF_BBQ != 0 {
+        if let Some(gui) = gui() {
+            release_strong(gui, blast.bbq, None);
+        }
+    }
+    eprintln!("[blast] destroyed queue={ptr:#x} disconnected={disconnected}; gralloc_fds={before_disconnect}->{}", gralloc_fd_count());
+    let addr = blast as *const Blast as usize;
+    let reaped = std::thread::Builder::new()
+        .name("pengudroid-blast-gc".into())
+        .spawn(move || {
+            for _ in 0..400 {
+                let blast = unsafe { &*(addr as *const Blast) };
+                if blast
+                    .consumer_done
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    // nativeDestroy runs before the RenderThread's final EGL
+                    // surface/Surface release. Let that asynchronous teardown
+                    // finish before balancing our permanent native references.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    unsafe { release_native(blast) };
+                    // Heap-wide pointer/fd scans are expensive diagnostics and
+                    // perturb both ART timing and the native allocator. Never
+                    // run them in a normal launch.
+                    if std::env::var_os("PENGUDROID_TRACE_BLAST_LEAKS").is_some() {
+                        scan_for_pointer(
+                            blast.surface as usize,
+                            blast as *const Blast as usize,
+                            "surface",
+                        );
+                        scan_for_pointer(
+                            blast.producer[0],
+                            blast as *const Blast as usize,
+                            "producer",
+                        );
+                        let now = gralloc_fd_list();
+                        let old: Vec<i32> = blast
+                            .fds_at_create
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .copied()
+                            .filter(|fd| now.contains(fd))
+                            .collect();
+                        if !old.is_empty() {
+                            eprintln!(
+                                "[blast] {} pre-existing gralloc fd(s) survived: {:?}",
+                                old.len(),
+                                old
+                            );
+                            for fd in old.iter().take(3) {
+                                scan_for_fd_value(*fd);
+                            }
+                        }
+                    }
+                    // The registry entry stays: a late Surface.nativeRelease for
+                    // this pointer must still find the zeroed handout count
+                    // instead of decStrong-ing freed storage.
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            eprintln!("[blast] consumer did not stop; retaining native queue {addr:#x}");
+        })
+        .is_ok();
+    if !reaped {
+        eprintln!("[blast] reaper spawn failed; releasing inline");
+        if blast
+            .consumer_done
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            unsafe { release_native(blast) };
+        }
     }
 }
 
@@ -668,6 +1149,33 @@ unsafe extern "C" fn native_zero(
     0
 }
 
+/// `android.view.Surface.nativeRelease(long)` balances the native handout.
+/// Surface.nativeRelease is a plain RefBase::decStrong for every native
+/// Surface; hosted instances additionally update their outstanding-ref count.
+unsafe extern "C" fn surface_native_release(_env: *mut c_void, _class: *mut c_void, surface: i64) {
+    if surface == 0 {
+        return;
+    }
+    if let Some(blast) = blast_at_surface(surface) {
+        let previous = blast
+            .surface_refs
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |count| count.checked_sub(1),
+            )
+            .unwrap_or(0);
+        // native_destroy may already have bulk-released the handouts. A stale
+        // Java finalizer after that point must not decStrong freed storage.
+        if previous == 0 {
+            return;
+        }
+    }
+    if let Some(gui) = gui() {
+        release_strong(gui, surface as *mut c_void, Some(0));
+    }
+}
+
 /// `android.view.Surface.nativeGetFromBlastBufferQueue(long surfacePtr, long
 /// queuePtr)` → `long`.
 ///
@@ -686,11 +1194,17 @@ unsafe extern "C" fn surface_from_blast(
         eprintln!("[blast] nativeGetFromBlastBufferQueue: unknown queue {queue_ptr:#x}");
         return 0;
     };
-    if blast.stopped.load(std::sync::atomic::Ordering::Acquire) { return 0; }
+    if blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
     // The Java `Surface` takes ownership of this reference and releases it in
     // `nativeRelease`, so hand out a new one.
     if let Some(gui) = gui() {
-        keep_alive(gui, "surface(copyFrom)", blast.surface, Some(0));
+        if keep_alive(gui, "surface(copyFrom)", blast.surface, Some(0)) {
+            blast
+                .surface_refs
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
     eprintln!(
         "[blast] Surface.copyFrom(queue) -> {:#x}",
@@ -759,7 +1273,331 @@ unsafe fn keep_alive(gui: &Gui, what: &str, obj: *mut c_void, fixed_offset: Opti
     true
 }
 
+/// Drop one reference previously taken by `keep_alive`. The last decStrong may
+/// destroy the C++ object; that is safe here because native_destroy has already
+/// rejected new users and the consumer has exited.
+unsafe fn release_strong(gui: &Gui, obj: *mut c_void, fixed_offset: Option<i32>) {
+    if obj.is_null() {
+        return;
+    }
+    let rb = match fixed_offset {
+        Some(offset) => (obj as *mut u8).offset(offset as isize) as *mut c_void,
+        None => refbase_of(obj),
+    };
+    let before = (gui.get_strong_count)(rb);
+    (gui.dec_strong)(rb, &OWNER_ID as *const u8 as *const c_void);
+    let after = if before > 1 {
+        (gui.get_strong_count)(rb)
+    } else {
+        0
+    };
+    eprintln!("[blast] decStrong refbase={rb:p} strong={before}->{after}");
+}
 
+fn gralloc_fd_count() -> usize {
+    gralloc_fd_list().len()
+}
+
+fn gralloc_fd_list() -> Vec<i32> {
+    std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            std::fs::read_link(entry.path())
+                .is_ok_and(|target| target.to_string_lossy().contains("Gralloc"))
+        })
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<i32>().ok())
+        .collect()
+}
+
+/// Diagnostic: log every writable mapping that still stores the 4-byte value
+/// `value`. Gralloc `native_handle_t` blocks hold their descriptors as inline
+/// i32 words, so a surviving fd value inside the heap identifies the holder of
+/// an unreleased gralloc allocation.
+fn scan_for_fd_value(value: i32) {
+    use std::os::unix::fs::FileExt;
+    eprintln!("[blast] fd scan begin for {value}");
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        eprintln!("[blast] fd scan: cannot read maps");
+        return;
+    };
+    let Ok(mem) = std::fs::File::open("/proc/self/mem") else {
+        eprintln!("[blast] fd scan: cannot open /proc/self/mem");
+        return;
+    };
+    let needle = (value as u32).to_le_bytes();
+    let mut hits = 0usize;
+    let chunk_size = 512 * 1024;
+    let mut buf = vec![0u8; chunk_size];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    for line in maps.lines() {
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        if !perms.starts_with("rw") || perms.as_bytes().get(3) == Some(&b's') {
+            continue;
+        }
+        let path = line.rsplit_once(' ').map(|(_, p)| p).unwrap_or("");
+        if path.starts_with("/dev/") || path.starts_with("/dmabuf") || path.contains("memfd") {
+            continue;
+        }
+        if !path.is_empty() && !path.starts_with('[') && !path.ends_with(".so") {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(mut start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+        let size = end.wrapping_sub(start);
+        if size > 96 * 1024 * 1024 {
+            continue;
+        }
+        let mut offset = 0usize;
+        while start + offset < end {
+            let len = chunk_size.min(end - start - offset).max(8);
+            let read = mem
+                .read_at(&mut buf[..len], (start + offset) as u64)
+                .unwrap_or(0);
+            if read < 4 {
+                break;
+            }
+            let mut i = 0;
+            while i + 4 <= read {
+                if buf[i..i + 4] == needle {
+                    let addr = start + offset + i;
+                    if hits < 10 {
+                        let base = addr.saturating_sub(56) & !7;
+                        let mut ctx = [0u8; 168];
+                        let n = mem.read_at(&mut ctx, base as u64).unwrap_or(0);
+                        let words: Vec<String> = (0..n / 8)
+                            .map(|k| {
+                                format!(
+                                    "{:#x}",
+                                    u64::from_le_bytes(ctx[k * 8..k * 8 + 8].try_into().unwrap())
+                                )
+                            })
+                            .collect();
+                        eprintln!(
+                            "[blast] fd {value} retained at {addr:#x} [{path}] near {words:?}"
+                        );
+                    }
+                    hits += 1;
+                }
+                i += 4;
+            }
+            if read < len {
+                break;
+            }
+            offset += read;
+        }
+    }
+    eprintln!("[blast] fd {value}: {hits} occurrence(s)");
+}
+
+/// Diagnostic: log every writable mapping that still stores the 8-byte pointer
+/// `ptr`. The last holder of a retired Surface's strong reference can be
+/// identified by which live object still contains its address. Pointers are
+/// 8-aligned, so the scan walks each mapping with an 8-byte stride.
+fn scan_for_pointer(ptr: usize, skip: usize, label: &str) {
+    use std::os::unix::fs::FileExt;
+    if ptr == 0 {
+        eprintln!("[blast] {label} scan: nothing to scan");
+        return;
+    }
+    eprintln!("[blast] {label} scan begin");
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        eprintln!("[blast] {label} scan: cannot read maps");
+        return;
+    };
+    eprintln!(
+        "[blast] {label} scan: maps has {} lines",
+        maps.lines().count()
+    );
+    let Ok(mem) = std::fs::File::open("/proc/self/mem") else {
+        eprintln!(
+            "[blast] {label} scan: cannot open /proc/self/mem: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    };
+    eprintln!("[blast] {label} scan: mem fd opened");
+    let needle = (ptr as u64).to_le_bytes();
+    let skip_start = skip & !7;
+    let skip_end = skip_start + std::mem::size_of::<Blast>();
+    let mut hits = 0usize;
+    let chunk_size = 512 * 1024;
+    let mut buf = vec![0u8; chunk_size];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut regions = 0usize;
+    for line in maps.lines() {
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        if !perms.starts_with("rw") || perms.as_bytes().get(3) == Some(&b's') {
+            continue;
+        }
+        // Anonymous memory, [heap] and library .data/.bss segments. Device
+        // mappings such as /dev/mali0 are rw-p too, and reading them through
+        // /proc/self/mem can block forever inside the GPU driver.
+        let path = line.rsplit_once(' ').map(|(_, p)| p).unwrap_or("");
+        if path.starts_with("/dev/") || path.starts_with("/dmabuf") || path.contains("memfd") {
+            continue;
+        }
+        if !path.is_empty() && !path.starts_with('[') && !path.ends_with(".so") {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(mut start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+        let size = end.wrapping_sub(start);
+        if size > 96 * 1024 * 1024 {
+            continue;
+        }
+        regions += 1;
+        if regions <= 3 {
+            eprintln!("[blast] {label} scan: region {start:#x}-{end:#x} {path}");
+        }
+        let mut offset = 0usize;
+        while start + offset < end {
+            let len = chunk_size.min(end - start - offset).max(8);
+            let read = mem
+                .read_at(&mut buf[..len], (start + offset) as u64)
+                .unwrap_or(0);
+            if read < 8 {
+                break;
+            }
+            let mut i = 0;
+            while i + 8 <= read {
+                if buf[i..i + 8] == needle {
+                    let addr = start + offset + i;
+                    if !(skip_start..skip_end).contains(&addr) {
+                        hits += 1;
+                        if hits <= 12 {
+                            let base = addr.saturating_sub(192) & !7;
+                            let mut ctx = [0u8; 248];
+                            let n = mem.read_at(&mut ctx, base as u64).unwrap_or(0);
+                            let words: Vec<String> = (0..n / 8)
+                                .map(|k| {
+                                    format!(
+                                        "{:#x}",
+                                        u64::from_le_bytes(
+                                            ctx[k * 8..k * 8 + 8].try_into().unwrap()
+                                        )
+                                    )
+                                })
+                                .collect();
+                            eprintln!("[blast] {label} {ptr:#x} retained at {addr:#x} [{path}] near {words:?}");
+                        }
+                    }
+                }
+                i += 8;
+            }
+            if read < len {
+                break;
+            }
+            // Pointers are 8-aligned and region starts are page-aligned, so
+            // full chunk advances never straddle an aligned needle.
+            offset += read;
+        }
+    }
+    eprintln!("[blast] {label} {ptr:#x}: {hits} retained pointer(s)");
+}
+
+/// Real `ANativeWindow` refcounting for the interposed NDK entry points.
+///
+/// `ANativeWindow*` handles from `android_view_Surface_getNativeWindow` point
+/// at the `ANativeWindow` base subobject, which libgui's `Surface` layout
+/// places 0x10 bytes into the object (verified against libandroid.so's
+/// `ANativeWindow_toSurface`: `sub x0, x1, #0x10`). The `RefBase` — vtable at
+/// +0, `mRefs` at +8 — therefore sits at `window - 0x10`. The mRefs guard
+/// matches [`keep_alive`]: a zero slot means this is not a Surface window.
+pub(crate) unsafe fn anw_acquire(window: *mut c_void) {
+    let Some(gui) = gui() else { return };
+    let surface = (window as *mut u8).offset(-0x10) as *mut c_void;
+    let refs = *(surface.add(std::mem::size_of::<usize>()) as *const usize);
+    if refs == 0 {
+        eprintln!("[anw] acquire: no mRefs behind {window:p}; skipping");
+        return;
+    }
+    (gui.inc_strong)(surface, &OWNER_ID as *const u8 as *const c_void);
+}
+
+/// Drop one strong reference previously taken by [`anw_acquire`] (or by the
+/// real `ANativeWindow_fromSurface`). The last release runs the real Surface
+/// destructor on the thread that drops it — the same pattern the queue's own
+/// teardown already uses for the item consumer.
+pub(crate) unsafe fn anw_release(window: *mut c_void) {
+    let Some(gui) = gui() else { return };
+    let surface = (window as *mut u8).offset(-0x10) as *mut c_void;
+    let refs = *(surface.add(std::mem::size_of::<usize>()) as *const usize);
+    if refs == 0 {
+        eprintln!("[anw] release: no mRefs behind {window:p}; skipping");
+        return;
+    }
+    let before = (gui.get_strong_count)(surface);
+    (gui.dec_strong)(surface, &OWNER_ID as *const u8 as *const c_void);
+    let after = if before > 1 {
+        (gui.get_strong_count)(surface)
+    } else {
+        0
+    };
+    eprintln!("[anw] release {surface:p} strong={before}->{after}");
+}
+
+unsafe fn release_native(blast: &Blast) {
+    let Some(gui) = gui() else { return };
+    let handouts = blast
+        .surface_refs
+        .swap(0, std::sync::atomic::Ordering::AcqRel);
+    for _ in 0..handouts {
+        release_strong(gui, blast.surface, Some(0));
+    }
+    eprintln!("[blast] released {handouts} outstanding Surface handouts");
+    if blast.owned_refs & REF_SURFACE != 0 {
+        eprintln!("[blast] release surface={:#x}", blast.surface as usize);
+        release_strong(gui, blast.surface, Some(0));
+    }
+    if blast.owned_refs & REF_ITEM_CONSUMER != 0 {
+        eprintln!(
+            "[blast] release item_consumer={:#x}",
+            blast.item_consumer as usize
+        );
+        release_strong(gui, blast.item_consumer, None);
+    }
+    // Match BufferQueue::createBufferQueue in the target libgui: producer's
+    // RefBase is virtual (v[-3]); BufferQueueConsumer's is at offset zero.
+    // These are the owning sp<> references returned to native_create.
+    if blast.producer[0] != 0 {
+        release_strong(gui, blast.producer[0] as *mut c_void, None);
+    }
+    if blast.consumer[0] != 0 {
+        release_strong(gui, blast.consumer[0] as *mut c_void, Some(0));
+    }
+    eprintln!(
+        "[blast] native references released for queue={:#x}; gralloc_fds={}",
+        blast.bbq as usize,
+        gralloc_fd_count()
+    );
+}
 
 // ---------------------------------------------------------------------------
 // Frame consumer → daemon
@@ -770,10 +1608,10 @@ unsafe fn keep_alive(gui: &Gui, what: &str, obj: *mut c_void, fixed_offset: Opti
 /// to describe the byte order the decoder actually wrote.
 fn fourcc_for(format: i32) -> (u32, u32) {
     match format {
-        4 => (0x3631_4752, 2),          // RGB_565  -> DRM_FORMAT_RGB565
-        1 => (0x3432_4241, 4),          // RGBA_8888 -> DRM_FORMAT_ABGR8888
-        0x22 => (0x3432_4258, 4),       // RGBX_8888 -> DRM_FORMAT_XBGR8888
-        0x16 => (0x4834_4241, 8),       // RGBA_F16 -> DRM_FORMAT_ABGR16161616F
+        4 => (0x3631_4752, 2),    // RGB_565  -> DRM_FORMAT_RGB565
+        1 => (0x3432_4241, 4),    // RGBA_8888 -> DRM_FORMAT_ABGR8888
+        0x22 => (0x3432_4258, 4), // RGBX_8888 -> DRM_FORMAT_XBGR8888
+        0x16 => (0x4834_4241, 8), // RGBA_F16 -> DRM_FORMAT_ABGR16161616F
         // Software decoders write YUV 4:2:0 into this buffer. The stride in
         // `PresentShm` is a *byte* stride, so these formats must not be scaled
         // by an RGB bytes-per-pixel value.
@@ -805,29 +1643,57 @@ struct VideoLayer {
 impl VideoLayer {
     fn retire(&mut self, conn: &pengudroid_socket::Connection) -> Result<(), String> {
         use pengudroid_proto::Message;
-        if self.id == 0 { return Ok(()); }
-        conn.send_message(&Message::DestroySurface { surface_id: self.id }, &[])
-            .map_err(|e| e.to_string())?;
+        if self.id == 0 {
+            return Ok(());
+        }
+        conn.send_message(
+            &Message::DestroySurface {
+                surface_id: self.id,
+            },
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         match conn.recv_message().map_err(|e| e.to_string())?.0 {
-            Message::Ack => { self.id = 0; Ok(()) }
+            Message::Ack => {
+                self.id = 0;
+                Ok(())
+            }
             reply => Err(format!("DestroySurface: {reply:?}")),
         }
     }
 
-    fn ensure(&mut self, conn: &pengudroid_socket::Connection,
-        layout: (u32, u32), x: i32, y: i32) -> Result<(), String> {
+    fn ensure(
+        &mut self,
+        conn: &pengudroid_socket::Connection,
+        layout: (u32, u32),
+        x: i32,
+        y: i32,
+    ) -> Result<(), String> {
         use pengudroid_proto::Message;
-        if self.id != 0 && self.layout == layout { return Ok(()); }
+        if self.id != 0 && self.layout == layout {
+            return Ok(());
+        }
         self.retire(conn)?;
-        conn.send_message(&Message::CreateSubsurface {
-            parent_pid: std::process::id() as i32, x, y,
-            width: layout.0, height: layout.1, native_window: 0,
-        }, &[]).map_err(|e| e.to_string())?;
+        conn.send_message(
+            &Message::CreateSubsurface {
+                parent_pid: std::process::id() as i32,
+                x,
+                y,
+                width: layout.0,
+                height: layout.1,
+                native_window: 0,
+            },
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         match conn.recv_message().map_err(|e| e.to_string())?.0 {
             Message::SubsurfaceCreated { surface_id } => {
                 self.id = surface_id;
                 self.layout = layout;
-                eprintln!("[blast] video surface {surface_id} at {x},{y} layout={}x{}", layout.0, layout.1);
+                eprintln!(
+                    "[blast] video surface {surface_id} at {x},{y} layout={}x{}",
+                    layout.0, layout.1
+                );
                 Ok(())
             }
             reply => Err(format!("CreateSubsurface: {reply:?}")),
@@ -835,13 +1701,27 @@ impl VideoLayer {
     }
 }
 
+struct ConsumerDoneGuard(*const Blast);
+impl Drop for ConsumerDoneGuard {
+    fn drop(&mut self) {
+        unsafe { &*self.0 }
+            .consumer_done
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Start the thread that drains the queue and presents to the daemon.
 unsafe fn start_consumer(blast: *mut Blast) {
     let addr = blast as usize;
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("pengudroid-video".into())
         .spawn(move || consumer_loop(addr))
-        .ok();
+        .is_err()
+    {
+        (*blast)
+            .consumer_done
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn consumer_loop(addr: usize) {
@@ -849,15 +1729,18 @@ fn consumer_loop(addr: usize) {
     use pengudroid_socket::Connection;
 
     let trace = std::env::var_os("PENGUDROID_TRACE_VIDEO").is_some();
-    let Some(gui) = gui() else { return };
     let blast = unsafe { &*(addr as *const Blast) };
+    let _done = ConsumerDoneGuard(blast);
+    let Some(gui) = gui() else { return };
 
     // The daemon may not be up yet when the first `SurfaceView` appears; retry
     // for a while rather than giving up on the first refusal.
     let mut conn = None;
     for _ in 0..50 {
         if blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
-            if trace { eprintln!("[blast] video: consumer stopped"); }
+            if trace {
+                eprintln!("[blast] video: consumer stopped");
+            }
             return;
         }
         if let Ok(c) = Connection::connect_endpoint(&default_socket_path()) {
@@ -917,7 +1800,8 @@ fn consumer_loop(addr: usize) {
         let (gb, crop) = unsafe { buffer_item_metadata(item_ptr) };
 
         if !gb.is_null() {
-            let handle = unsafe { crate::ahardwarebuffer::graphicbuffer_handle(gb, gui.get_native_buffer) };
+            let handle =
+                unsafe { crate::ahardwarebuffer::graphicbuffer_handle(gb, gui.get_native_buffer) };
             if !handle.is_null() {
                 let h = unsafe { &*handle };
                 if h.num_fds >= 1 {
@@ -928,7 +1812,9 @@ fn consumer_loop(addr: usize) {
                     let height = h.data[4].max(1) as u32;
                     let (_fourcc, bpp) = fourcc_for(format);
 
-                    let display = blast.display_size.load(std::sync::atomic::Ordering::Acquire);
+                    let display = blast
+                        .display_size
+                        .load(std::sync::atomic::Ordering::Acquire);
                     let layout = (((display >> 32) as u32).max(1), (display as u32).max(1));
                     let surface_id = match layer.ensure(&conn, layout, x, y) {
                         Ok(()) => layer.id,
@@ -938,11 +1824,17 @@ fn consumer_loop(addr: usize) {
                             0
                         }
                     };
-                    blast.video_surface.store(surface_id, std::sync::atomic::Ordering::Release);
+                    blast
+                        .video_surface
+                        .store(surface_id, std::sync::atomic::Ordering::Release);
 
                     // A block the hooked AVC component tagged holds no pixels:
                     // it names a frame the daemon decoded on the GPU.
-                    let hardware = if surface_id != 0 { crate::avc_hw::present_tagged(fd, surface_id) } else { None };
+                    let hardware = if surface_id != 0 {
+                        crate::avc_hw::present_tagged(fd, surface_id)
+                    } else {
+                        None
+                    };
                     if let Some(result) = hardware {
                         match result {
                             Ok(()) => {
@@ -954,17 +1846,31 @@ fn consumer_loop(addr: usize) {
                                     eprintln!("[blast] video: {presented} frames");
                                 }
                             }
-                            Err(e) => if trace { eprintln!("[blast] video: hardware frame not shown: {e}"); },
+                            Err(e) => {
+                                if trace {
+                                    eprintln!("[blast] video: hardware frame not shown: {e}");
+                                }
+                            }
                         }
                     } else if surface_id != 0 {
                         // Our GraphicBuffer allocator returns a CPU memfd, not
                         // a DMA_BUF fd. Importing it through linux-dmabuf kills
                         // the compositor connection. Snapshot via wl_shm instead.
                         let msg = Message::PresentShm {
-                            surface_id, width, height, stride: stride * bpp,
-                            format: format as u32, native_window: 0, crop,
+                            surface_id,
+                            width,
+                            height,
+                            stride: stride * bpp,
+                            format: format as u32,
+                            native_window: 0,
+                            alloc_id: 0,
+                            presenter_serial: 0,
+                            crop,
                         };
-                        match conn.send_message(&msg, &[fd]).and_then(|_| conn.recv_message()) {
+                        match conn
+                            .send_message(&msg, &[fd])
+                            .and_then(|_| conn.recv_message())
+                        {
                             Ok((Message::Ack, _)) => {
                                 presented += 1;
                                 if let Ok(prefix) = std::env::var("PENGUDROID_DUMP_VIDEO") {
@@ -973,15 +1879,12 @@ fn consumer_loop(addr: usize) {
                                         .and_then(|v| v.trim().parse().ok())
                                         .unwrap_or(30);
                                     if presented % every == 0 || presented == 1 {
-                                        unsafe { dump_rgb565(
-                                            &prefix,
-                                            fd,
-                                            width,
-                                            height,
-                                            stride,
-                                            format,
-                                            presented,
-                                        ) };
+                                        unsafe {
+                                            dump_rgb565(
+                                                &prefix, fd, width, height, stride, format,
+                                                presented,
+                                            )
+                                        };
                                     }
                                 }
                                 if !announced {
@@ -996,12 +1899,16 @@ fn consumer_loop(addr: usize) {
                             Ok((Message::Error { message, .. }, _)) => {
                                 eprintln!("[blast] video: present rejected: {message}");
                                 layer.id = 0;
-                                blast.video_surface.store(0, std::sync::atomic::Ordering::Release);
+                                blast
+                                    .video_surface
+                                    .store(0, std::sync::atomic::Ordering::Release);
                             }
                             Err(e) => {
                                 eprintln!("[blast] video: present failed: {e}");
                                 layer.id = 0;
-                                blast.video_surface.store(0, std::sync::atomic::Ordering::Release);
+                                blast
+                                    .video_surface
+                                    .store(0, std::sync::atomic::Ordering::Release);
                             }
                             Ok(_) => {}
                         }
@@ -1031,9 +1938,13 @@ fn consumer_loop(addr: usize) {
     if let Err(e) = layer.retire(&conn) {
         eprintln!("[blast] video: layer cleanup failed: {e}");
     }
-    blast.video_surface.store(0, std::sync::atomic::Ordering::Release);
+    blast
+        .video_surface
+        .store(0, std::sync::atomic::Ordering::Release);
     unsafe { (gui.item_dtor)(item_ptr) };
-    if trace { eprintln!("[blast] video: consumer stopped"); }
+    if trace {
+        eprintln!("[blast] video: consumer stopped");
+    }
 }
 
 /// Write one queued video buffer as a binary PPM (P6).
@@ -1335,13 +2246,18 @@ pub unsafe extern "C" fn __pengudroid_register_surface_overrides(env: *mut c_voi
         eprintln!("[blast] android/view/Surface not found");
         return -1;
     }
-    let name = c"nativeGetFromBlastBufferQueue";
-    let sig = c"(JJ)J";
-    let table = [NativeMethod {
-        name: name.as_ptr(),
-        signature: sig.as_ptr(),
-        fn_ptr: surface_from_blast as *mut c_void,
-    }];
+    let table = [
+        NativeMethod {
+            name: c"nativeGetFromBlastBufferQueue".as_ptr(),
+            signature: c"(JJ)J".as_ptr(),
+            fn_ptr: surface_from_blast as *mut c_void,
+        },
+        NativeMethod {
+            name: c"nativeRelease".as_ptr(),
+            signature: c"(J)V".as_ptr(),
+            fn_ptr: surface_native_release as *mut c_void,
+        },
+    ];
     let register: unsafe extern "C" fn(*mut c_void, *mut c_void, *const NativeMethod, i32) -> i32 =
         std::mem::transmute(jni_slot(env, SLOT_REGISTER_NATIVES));
     let rc = register(env, class, table.as_ptr(), table.len() as i32);
@@ -1359,8 +2275,10 @@ mod tests {
     fn pair() -> (Connection, Connection) {
         let (a, b) = UnixStream::pair().unwrap();
         let (a, b) = (Connection::from_stream(a), Connection::from_stream(b));
-        a.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
-        b.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        a.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        b.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
         (a, b)
     }
 
@@ -1373,28 +2291,46 @@ mod tests {
         assert_eq!(offset_of!(BufferItemPrefix, crop), 32);
         assert_eq!(size_of::<BufferItemPrefix>(), 48);
         assert_eq!(align_of::<BufferItemPrefix>(), 8);
-        assert_eq!([offset_of!(BufferCrop, left), offset_of!(BufferCrop, top),
-            offset_of!(BufferCrop, right), offset_of!(BufferCrop, bottom)], [0, 4, 8, 12]);
+        assert_eq!(
+            [
+                offset_of!(BufferCrop, left),
+                offset_of!(BufferCrop, top),
+                offset_of!(BufferCrop, right),
+                offset_of!(BufferCrop, bottom)
+            ],
+            [0, 4, 8, 12]
+        );
     }
 
     #[test]
     fn acquired_metadata_copies_each_frames_crop_without_caching_or_clamping() {
         let mut item = BufferItemPrefix {
             graphic_buffer: 0x1234usize as *mut c_void,
-            _fence: std::ptr::null_mut(), _fence_time: [0; 2],
+            _fence: std::ptr::null_mut(),
+            _fence_time: [0; 2],
             crop: BufferCrop::full(426, 240),
         };
         let (gb, crop) = unsafe { buffer_item_metadata((&item as *const BufferItemPrefix).cast()) };
         assert_eq!(gb, item.graphic_buffer);
         assert_eq!(crop, BufferCrop::full(426, 240));
-        item.crop = BufferCrop { left: 3, top: 5, right: 129, bottom: 117 };
-        let (next_gb, next_crop) = unsafe { buffer_item_metadata((&item as *const BufferItemPrefix).cast()) };
+        item.crop = BufferCrop {
+            left: 3,
+            top: 5,
+            right: 129,
+            bottom: 117,
+        };
+        let (next_gb, next_crop) =
+            unsafe { buffer_item_metadata((&item as *const BufferItemPrefix).cast()) };
         assert_eq!(next_gb, gb);
         assert_eq!(next_crop, item.crop);
         assert_ne!(next_crop, crop);
         item.crop.left = -1;
-        let (_, invalid) = unsafe { buffer_item_metadata((&item as *const BufferItemPrefix).cast()) };
-        assert_eq!(invalid.left, -1, "invalid crops must reach validation, not become full-frame");
+        let (_, invalid) =
+            unsafe { buffer_item_metadata((&item as *const BufferItemPrefix).cast()) };
+        assert_eq!(
+            invalid.left, -1,
+            "invalid crops must reach validation, not become full-frame"
+        );
     }
 
     /// API-37 `libgui` reads the engaged flag of
@@ -1406,7 +2342,10 @@ mod tests {
         assert_eq!(std::mem::align_of::<UnusedOptional>(), 8);
         let empty = UnusedOptional::empty();
         let bytes = unsafe {
-            std::slice::from_raw_parts(&empty as *const UnusedOptional as *const u8, std::mem::size_of::<UnusedOptional>())
+            std::slice::from_raw_parts(
+                &empty as *const UnusedOptional as *const u8,
+                std::mem::size_of::<UnusedOptional>(),
+            )
         };
         assert!(bytes.iter().all(|&b| b == 0));
     }
@@ -1416,11 +2355,29 @@ mod tests {
         let (client, server) = pair();
         let peer = std::thread::spawn(move || {
             for (expected, response) in [
-                (Message::CreateSubsurface { parent_pid: std::process::id() as i32,
-                    x: 3, y: 4, width: 720, height: 405, native_window: 0 }, Message::SubsurfaceCreated { surface_id: 10 }),
+                (
+                    Message::CreateSubsurface {
+                        parent_pid: std::process::id() as i32,
+                        x: 3,
+                        y: 4,
+                        width: 720,
+                        height: 405,
+                        native_window: 0,
+                    },
+                    Message::SubsurfaceCreated { surface_id: 10 },
+                ),
                 (Message::DestroySurface { surface_id: 10 }, Message::Ack),
-                (Message::CreateSubsurface { parent_pid: std::process::id() as i32,
-                    x: 3, y: 4, width: 1280, height: 720, native_window: 0 }, Message::SubsurfaceCreated { surface_id: 11 }),
+                (
+                    Message::CreateSubsurface {
+                        parent_pid: std::process::id() as i32,
+                        x: 3,
+                        y: 4,
+                        width: 1280,
+                        height: 720,
+                        native_window: 0,
+                    },
+                    Message::SubsurfaceCreated { surface_id: 11 },
+                ),
                 (Message::DestroySurface { surface_id: 11 }, Message::Ack),
             ] {
                 assert_eq!(server.recv_message().unwrap().0, expected);
@@ -1443,18 +2400,33 @@ mod tests {
     fn refused_replacement_does_not_reuse_retired_surface() {
         let (client, server) = pair();
         let peer = std::thread::spawn(move || {
-            assert_eq!(server.recv_message().unwrap().0, Message::DestroySurface { surface_id: 9 });
+            assert_eq!(
+                server.recv_message().unwrap().0,
+                Message::DestroySurface { surface_id: 9 }
+            );
             server.send_message(&Message::Ack, &[]).unwrap();
             for response in [
-                Message::Error { code: -2, message: "no window yet".into() },
+                Message::Error {
+                    code: -2,
+                    message: "no window yet".into(),
+                },
                 Message::SubsurfaceCreated { surface_id: 12 },
             ] {
-                assert!(matches!(server.recv_message().unwrap().0,
-                    Message::CreateSubsurface { width: 1280, height: 720, .. }));
+                assert!(matches!(
+                    server.recv_message().unwrap().0,
+                    Message::CreateSubsurface {
+                        width: 1280,
+                        height: 720,
+                        ..
+                    }
+                ));
                 server.send_message(&response, &[]).unwrap();
             }
         });
-        let mut layer = VideoLayer { id: 9, layout: (720, 405) };
+        let mut layer = VideoLayer {
+            id: 9,
+            layout: (720, 405),
+        };
         assert!(layer.ensure(&client, (1280, 720), 0, 0).is_err());
         assert_eq!(layer.id, 0);
         layer.ensure(&client, (1280, 720), 0, 0).unwrap();
@@ -1465,25 +2437,47 @@ mod tests {
     #[test]
     fn native_destroy_stops_registered_queue_and_rejects_surface_handout() {
         let blast = Box::leak(Box::new(Blast {
-            producer: [0; 2], consumer: [0; 2],
-            item_consumer: std::ptr::null_mut(), surface: std::ptr::null_mut(),
+            producer: [0; 2],
+            consumer: [0; 2],
+            item_consumer: std::ptr::null_mut(),
+            surface: std::ptr::null_mut(),
             bbq: 0x1234usize as *mut c_void,
-            java_state: Mutex::new(JavaState { java_surface: 0, width: 1, height: 1, format: 0 }),
+            java_state: Mutex::new(JavaState {
+                java_surface: 0,
+                width: 1,
+                height: 1,
+                format: 0,
+            }),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            consumer_done: std::sync::atomic::AtomicBool::new(true),
+            owned_refs: 0,
+            surface_refs: std::sync::atomic::AtomicUsize::new(0),
             video_surface: std::sync::atomic::AtomicU32::new(0),
             display_size: std::sync::atomic::AtomicU64::new(0),
+            fds_at_create: std::sync::Mutex::new(Vec::new()),
         }));
         let ptr = blast.bbq as i64;
-        BLASTS.lock().unwrap().push((ptr as usize, blast as *const Blast as usize));
+        BLASTS
+            .lock()
+            .unwrap()
+            .push((ptr as usize, blast as *const Blast as usize));
         unsafe {
             assert!(std::ptr::eq(blast_at(ptr).unwrap(), blast));
             native_destroy(std::ptr::null_mut(), std::ptr::null_mut(), ptr);
             native_destroy(std::ptr::null_mut(), std::ptr::null_mut(), ptr);
-            assert!(native_get_surface(std::ptr::null_mut(), std::ptr::null_mut(), ptr, 0).is_null());
-            assert_eq!(surface_from_blast(std::ptr::null_mut(), std::ptr::null_mut(), 0, ptr), 0);
+            assert!(
+                native_get_surface(std::ptr::null_mut(), std::ptr::null_mut(), ptr, 0).is_null()
+            );
+            assert_eq!(
+                surface_from_blast(std::ptr::null_mut(), std::ptr::null_mut(), 0, ptr),
+                0
+            );
         }
         assert!(blast.stopped.load(std::sync::atomic::Ordering::Acquire));
-        BLASTS.lock().unwrap().retain(|(native, _)| *native != ptr as usize);
+        BLASTS
+            .lock()
+            .unwrap()
+            .retain(|(native, _)| *native != ptr as usize);
         // Match production storage lifetime: readers may still hold a reference.
     }
 }

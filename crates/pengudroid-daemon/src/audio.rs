@@ -51,11 +51,32 @@ impl AudioSink {
         let channels_s = channels.to_string();
         let mut cmd = if find_in_path("pw-cat").is_some() {
             let mut c = Command::new("pw-cat");
-            c.args(["-p", "-a", "--rate", &rate_s, "--channels", &channels_s, "--format", "s16", "-"]);
+            c.args([
+                "-p",
+                "-a",
+                "--rate",
+                &rate_s,
+                "--channels",
+                &channels_s,
+                "--format",
+                "s16",
+                "-",
+            ]);
             c
         } else if find_in_path("aplay").is_some() {
             let mut c = Command::new("aplay");
-            c.args(["-q", "-t", "raw", "-f", "S16_LE", "-r", &rate_s, "-c", &channels_s, "-"]);
+            c.args([
+                "-q",
+                "-t",
+                "raw",
+                "-f",
+                "S16_LE",
+                "-r",
+                &rate_s,
+                "-c",
+                &channels_s,
+                "-",
+            ]);
             c
         } else {
             return Err("neither `pw-cat` nor `aplay` is on PATH".into());
@@ -73,7 +94,10 @@ impl AudioSink {
     fn write(&mut self, pcm: &[u8]) -> std::io::Result<()> {
         match self.stdin.as_mut() {
             Some(stdin) => stdin.write_all(pcm),
-            None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed")),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stream closed",
+            )),
         }
     }
 }
@@ -93,17 +117,31 @@ impl AudioBroker {
         let pump_backend = find_in_path("pw-cat")
             .map(|_| "pw-cat")
             .or_else(|| find_in_path("aplay").map(|_| "aplay"));
-        let ring = AshmemRegion::create("pengudroid-audio-ring", (RING_FRAMES * BYTES_PER_FRAME) as u64)
-            .expect("audio ring allocation");
+        let ring = AshmemRegion::create(
+            "pengudroid-audio-ring",
+            (RING_FRAMES * BYTES_PER_FRAME) as u64,
+        )
+        .expect("audio ring allocation");
         crate::info!(
             "audio broker: pipewire={}, sink={}, {} Hz, {} ch, ring={} bytes",
-            if pipewire_available { "available" } else { "missing" },
+            if pipewire_available {
+                "available"
+            } else {
+                "missing"
+            },
             pump_backend.unwrap_or("none"),
             48000,
             2,
             ring.size()
         );
-        AudioBroker { pipewire_available, pump_backend, sample_rate: 48000, channels: 2, ring, sink: Mutex::new(None) }
+        AudioBroker {
+            pipewire_available,
+            pump_backend,
+            sample_rate: 48000,
+            channels: 2,
+            ring,
+            sink: Mutex::new(None),
+        }
     }
 
     pub fn ring_fd(&self) -> RawFd {
@@ -130,18 +168,26 @@ impl AudioBroker {
             .checked_add(len as u64)
             .ok_or_else(|| "audio range overflow".to_string())?;
         if end > size {
-            return Err(format!("audio range {offset}+{len} exceeds ring size {size}"));
+            return Err(format!(
+                "audio range {offset}+{len} exceeds ring size {size}"
+            ));
         }
         let backend = self
             .pump_backend
             .ok_or_else(|| "no audio sink available (pw-cat/aplay missing)".to_string())?;
 
-        let mut guard = self.sink.lock().map_err(|_| "audio sink lock poisoned".to_string())?;
+        let mut guard = self
+            .sink
+            .lock()
+            .map_err(|_| "audio sink lock poisoned".to_string())?;
         if guard.is_none() {
             *guard = Some(AudioSink::spawn(self.sample_rate, self.channels)?);
             crate::info!("audio: sink started ({backend})");
         }
-        let map = self.ring.map_mut().map_err(|e| format!("audio ring map: {e}"))?;
+        let map = self
+            .ring
+            .map_mut()
+            .map_err(|e| format!("audio ring map: {e}"))?;
         let bytes = &map.as_slice()[offset as usize..end as usize];
         guard
             .as_mut()
@@ -153,7 +199,11 @@ impl AudioBroker {
     pub fn describe(&self) -> String {
         format!(
             "PipeWire {}, sink {} @ {}Hz/{}ch",
-            if self.pipewire_available { "available" } else { "missing" },
+            if self.pipewire_available {
+                "available"
+            } else {
+                "missing"
+            },
             self.pump_backend.unwrap_or("unavailable"),
             self.sample_rate,
             self.channels

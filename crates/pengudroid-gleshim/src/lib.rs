@@ -90,22 +90,20 @@ const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
 
 type EglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type EglGetDisplay = unsafe extern "C" fn(*mut c_void) -> EGLDisplay;
-type EglGetPlatformDisplay =
-    unsafe extern "C" fn(u32, *mut c_void, *const isize) -> EGLDisplay;
-type EglGetPlatformDisplayEXT =
-    unsafe extern "C" fn(u32, *mut c_void, *const c_int) -> EGLDisplay;
+type EglGetPlatformDisplay = unsafe extern "C" fn(u32, *mut c_void, *const isize) -> EGLDisplay;
+type EglGetPlatformDisplayEXT = unsafe extern "C" fn(u32, *mut c_void, *const c_int) -> EGLDisplay;
 type EglInitialize = unsafe extern "C" fn(EGLDisplay, *mut c_int, *mut c_int) -> u32;
 type EglTerminate = unsafe extern "C" fn(EGLDisplay) -> u32;
 type EglQueryString = unsafe extern "C" fn(EGLDisplay, c_int) -> *const c_char;
 type EglGetError = unsafe extern "C" fn() -> c_int;
-type EglGetConfigs =
-    unsafe extern "C" fn(EGLDisplay, *mut EGLConfig, c_int, *mut c_int) -> u32;
+type EglGetConfigs = unsafe extern "C" fn(EGLDisplay, *mut EGLConfig, c_int, *mut c_int) -> u32;
 type EglChooseConfig =
     unsafe extern "C" fn(EGLDisplay, *const c_int, *mut EGLConfig, c_int, *mut c_int) -> u32;
 type EglGetConfigAttrib = unsafe extern "C" fn(EGLDisplay, EGLConfig, c_int, *mut c_int) -> u32;
 type EglBindTexImage = unsafe extern "C" fn(EGLDisplay, EGLSurface, c_int) -> u32;
 type EglClientWaitSync = unsafe extern "C" fn(EGLDisplay, EGLSync, c_int, u64) -> c_int;
-type EglCreatePbufferFromClientBuffer = unsafe extern "C" fn(EGLDisplay, c_int, EGLClientBuffer, EGLConfig, *const c_int) -> EGLSurface;
+type EglCreatePbufferFromClientBuffer =
+    unsafe extern "C" fn(EGLDisplay, c_int, EGLClientBuffer, EGLConfig, *const c_int) -> EGLSurface;
 type EglCreateSync = unsafe extern "C" fn(EGLDisplay, c_int, *const isize) -> EGLSync;
 type EglDestroySync = unsafe extern "C" fn(EGLDisplay, EGLSync) -> u32;
 type EglGetSyncAttrib = unsafe extern "C" fn(EGLDisplay, EGLSync, c_int, *mut isize) -> u32;
@@ -116,8 +114,7 @@ type EglWaitSync = unsafe extern "C" fn(EGLDisplay, EGLSync, c_int) -> u32;
 type EglCreateContext =
     unsafe extern "C" fn(EGLDisplay, EGLConfig, EGLContext, *const c_int) -> EGLContext;
 type EglDestroyContext = unsafe extern "C" fn(EGLDisplay, EGLContext) -> u32;
-type EglMakeCurrent =
-    unsafe extern "C" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> u32;
+type EglMakeCurrent = unsafe extern "C" fn(EGLDisplay, EGLSurface, EGLSurface, EGLContext) -> u32;
 type EglGetCurrentContext = unsafe extern "C" fn() -> EGLContext;
 type EglGetCurrentDisplay = unsafe extern "C" fn() -> EGLDisplay;
 type EglBindAPI = unsafe extern "C" fn(u32) -> u32;
@@ -132,17 +129,8 @@ type EglExportDMABUFImageMESA =
 
 type GlGenTextures = unsafe extern "C" fn(c_int, *mut u32);
 type GlBindTexture = unsafe extern "C" fn(u32, u32);
-type GlTexImage2D = unsafe extern "C" fn(
-    u32,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    u32,
-    u32,
-    *const c_void,
-);
+type GlTexImage2D =
+    unsafe extern "C" fn(u32, c_int, c_int, c_int, c_int, c_int, u32, u32, *const c_void);
 type GlTexParameteri = unsafe extern "C" fn(u32, u32, c_int);
 type GlGenFramebuffers = unsafe extern "C" fn(c_int, *mut u32);
 type GlBindFramebuffer = unsafe extern "C" fn(u32, u32);
@@ -156,9 +144,7 @@ type GlFinish = unsafe extern "C" fn();
 type GlFlush = unsafe extern "C" fn();
 type GlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
 type GlEGLImageTargetTexture2D = unsafe extern "C" fn(u32, EGLImageKHR);
-type GlBlitFramebuffer = unsafe extern "C" fn(
-    i32, i32, i32, i32, i32, i32, i32, i32, u32, u32,
-);
+type GlBlitFramebuffer = unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
 type GlGenRenderbuffers = unsafe extern "C" fn(c_int, *mut u32);
 type GlBindRenderbuffer = unsafe extern "C" fn(u32, u32);
 type GlRenderbufferStorage = unsafe extern "C" fn(u32, u32, c_int, c_int);
@@ -241,6 +227,8 @@ struct Host {
     gl_renderbuffer_storage: Option<GlRenderbufferStorage>,
     gl_framebuffer_renderbuffer: Option<GlFramebufferRenderbuffer>,
     gl_delete_renderbuffers: Option<GlDeleteRenderbuffers>,
+    gl_delete_textures: Option<GlDeleteRenderbuffers>,
+    gl_delete_framebuffers: Option<GlDeleteRenderbuffers>,
     gl_check_framebuffer_status: Option<GlCheckFramebufferStatus>,
     gl_enable: Option<GlEnable>,
     gl_disable: Option<GlDisable>,
@@ -292,8 +280,7 @@ impl Host {
         }
         HOST_LOADING.with(|loading| loading.set(true));
         let _loading_guard = LoadingGuard;
-        let isolated = std::env::var_os("PENGUDROID_HOST_GL_NAMESPACE").is_some()
-            || hybris_host();
+        let isolated = std::env::var_os("PENGUDROID_HOST_GL_NAMESPACE").is_some() || hybris_host();
         let mut namespace = libc::LM_ID_NEWLM;
         // libEGL's static initializer may query configstore immediately. Set
         // Hybris' SDR properties before that dlopen, not after it.
@@ -310,20 +297,19 @@ impl Host {
             // Both handles must share one namespace: EGL and GLES have to see
             // the same Hybris vendor driver and its TLS/state. dlinfo returns
             // the namespace allocated for the first dlmopen call.
-            if unsafe { libc::dlinfo(
-                egl_handle,
-                libc::RTLD_DI_LMID,
-                &mut namespace as *mut libc::Lmid_t as *mut c_void,
-            ) } != 0 {
+            if unsafe {
+                libc::dlinfo(
+                    egl_handle,
+                    libc::RTLD_DI_LMID,
+                    &mut namespace as *mut libc::Lmid_t as *mut c_void,
+                )
+            } != 0
+            {
                 return Err("could not query the isolated host EGL namespace".to_string());
             }
         }
-        let gles_handle = open_first(
-            &["libGLESv2.so.2", "libGLESv2.so"],
-            isolated,
-            namespace,
-        )
-        .ok_or_else(|| "could not dlopen libGLESv2.so.2".to_string())?;
+        let gles_handle = open_first(&["libGLESv2.so.2", "libGLESv2.so"], isolated, namespace)
+            .ok_or_else(|| "could not dlopen libGLESv2.so.2".to_string())?;
 
         if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
             trace_mapped_gl();
@@ -380,8 +366,7 @@ impl Host {
             get_proc_address,
             get_display: need(core("eglGetDisplay"), "eglGetDisplay")?,
             get_platform_display: core("eglGetPlatformDisplay").and_then(cast_fn),
-            get_platform_display_ext: proc_or_sym("eglGetPlatformDisplayEXT")
-                .and_then(cast_fn),
+            get_platform_display_ext: proc_or_sym("eglGetPlatformDisplayEXT").and_then(cast_fn),
             initialize: need(core("eglInitialize"), "eglInitialize")?,
             terminate: need(core("eglTerminate"), "eglTerminate")?,
             query_string: need(core("eglQueryString"), "eglQueryString")?,
@@ -394,7 +379,8 @@ impl Host {
             client_wait_sync: core("eglClientWaitSync")
                 .or_else(|| proc_or_sym("eglClientWaitSyncKHR"))
                 .and_then(cast_fn),
-            create_pbuffer_from_client_buffer: core("eglCreatePbufferFromClientBuffer").and_then(cast_fn),
+            create_pbuffer_from_client_buffer: core("eglCreatePbufferFromClientBuffer")
+                .and_then(cast_fn),
             // EGL 1.5 core names may be absent from the loaded libEGL even
             // when the driver supports EGL_KHR_fence_sync (the ARM32 Hybris
             // wrapper libEGL exports almost nothing itself). The KHR-suffix
@@ -431,7 +417,8 @@ impl Host {
                 .or_else(|| proc_or_sym("eglExportDMABUFImageEXT"))
                 .and_then(cast_fn),
 
-            gl_egl_image_target_texture_2d: gl_proc("glEGLImageTargetTexture2DOES").and_then(cast_fn),
+            gl_egl_image_target_texture_2d: gl_proc("glEGLImageTargetTexture2DOES")
+                .and_then(cast_fn),
             gl_blit_framebuffer: gl_proc("glBlitFramebuffer").and_then(cast_fn),
             gl_gen_textures: gl_proc("glGenTextures").and_then(cast_fn),
             gl_bind_texture: gl_proc("glBindTexture").and_then(cast_fn),
@@ -439,8 +426,7 @@ impl Host {
             gl_tex_parameter_i: gl_proc("glTexParameteri").and_then(cast_fn),
             gl_gen_framebuffers: gl_proc("glGenFramebuffers").and_then(cast_fn),
             gl_bind_framebuffer: gl_proc("glBindFramebuffer").and_then(cast_fn),
-            gl_framebuffer_texture_2d: gl_proc("glFramebufferTexture2D")
-                .and_then(cast_fn),
+            gl_framebuffer_texture_2d: gl_proc("glFramebufferTexture2D").and_then(cast_fn),
             gl_viewport: gl_proc("glViewport").and_then(cast_fn),
             gl_get_error: gl_proc("glGetError").and_then(cast_fn),
             gl_get_string: gl_proc("glGetString").and_then(cast_fn),
@@ -454,6 +440,8 @@ impl Host {
             gl_renderbuffer_storage: gl_proc("glRenderbufferStorage").and_then(cast_fn),
             gl_framebuffer_renderbuffer: gl_proc("glFramebufferRenderbuffer").and_then(cast_fn),
             gl_delete_renderbuffers: gl_proc("glDeleteRenderbuffers").and_then(cast_fn),
+            gl_delete_textures: gl_proc("glDeleteTextures").and_then(cast_fn),
+            gl_delete_framebuffers: gl_proc("glDeleteFramebuffers").and_then(cast_fn),
             gl_check_framebuffer_status: gl_proc("glCheckFramebufferStatus").and_then(cast_fn),
             gl_enable: gl_proc("glEnable").and_then(cast_fn),
             gl_disable: gl_proc("glDisable").and_then(cast_fn),
@@ -535,7 +523,9 @@ fn start_daemon_watchdog() {
                         failures += 1;
                         if failures >= 3 {
                             eprintln!("[gleshim] daemon disappeared; terminating orphaned guest");
-                            unsafe { libc::_exit(0); }
+                            unsafe {
+                                libc::_exit(0);
+                            }
                         }
                     }
                 }
@@ -551,7 +541,9 @@ fn host() -> Result<&'static Host, String> {
             trace_early_tls(&host);
             host
         })
-    }).as_ref().map_err(Clone::clone)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -562,7 +554,9 @@ fn mapped_elf_base(path: &str) -> Option<usize> {
         let range = fields.next()?;
         let _permissions = fields.next()?;
         let offset = fields.next()?;
-        if offset != "00000000" || !line.ends_with(path) { continue; }
+        if offset != "00000000" || !line.ends_with(path) {
+            continue;
+        }
         let start = range.split('-').next()?;
         return usize::from_str_radix(start, 16).ok();
     }
@@ -604,24 +598,24 @@ fn configure_hybris_sdr_properties(namespace: &mut libc::Lmid_t) {
                         libc::RTLD_DI_LMID,
                         namespace as *mut libc::Lmid_t as *mut c_void,
                     )
-                } == 0 && std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
+                } == 0
+                    && std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some()
+                {
                     eprintln!("[gleshim] loaded Hybris pthread bridge in ns={namespace}");
                 }
             } else if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-                eprintln!("[gleshim] could not load Hybris pthread bridge {}", path.display());
+                eprintln!(
+                    "[gleshim] could not load Hybris pthread bridge {}",
+                    path.display()
+                );
             }
         }
     }
     let path = c"/usr/lib/libhybris-common.so.1";
     // The handle deliberately remains open for the process lifetime, like the
     // subsequent EGL/GLES handles.
-    let common = unsafe {
-        libc::dlmopen(
-            *namespace,
-            path.as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_LOCAL,
-        )
-    };
+    let common =
+        unsafe { libc::dlmopen(*namespace, path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if common.is_null() {
         return;
     }
@@ -631,7 +625,8 @@ fn configure_hybris_sdr_properties(namespace: &mut libc::Lmid_t) {
             libc::RTLD_DI_LMID,
             namespace as *mut libc::Lmid_t as *mut c_void,
         )
-    } != 0 {
+    } != 0
+    {
         return;
     }
     // Hybris' own linker logs every dlopen it serves together with the
@@ -723,14 +718,21 @@ fn open_first(names: &[&str], isolated: bool, namespace: libc::Lmid_t) -> Option
             };
             if !handle.is_null() {
                 if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-                    eprintln!("[gleshim] host loaded {:?} isolated={isolated} ns={namespace}", c_name);
+                    eprintln!(
+                        "[gleshim] host loaded {:?} isolated={isolated} ns={namespace}",
+                        c_name
+                    );
                 }
                 return Some(handle);
             }
             if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
                 let error = unsafe { libc::dlerror() };
                 if !error.is_null() {
-                    eprintln!("[gleshim] host load {:?}: {}", c_name, unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy());
+                    eprintln!(
+                        "[gleshim] host load {:?}: {}",
+                        c_name,
+                        unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy()
+                    );
                 }
             }
         }
@@ -749,7 +751,9 @@ fn trace_mapped_gl() {
     };
     let mut seen = std::collections::BTreeSet::new();
     for line in maps.lines() {
-        let Some(path) = line.split_whitespace().last() else { continue };
+        let Some(path) = line.split_whitespace().last() else {
+            continue;
+        };
         if !(path.contains("libEGL") || path.contains("libGLES")) {
             continue;
         }
@@ -784,10 +788,7 @@ fn cast_fn<T: Copy>(ptr: *mut c_void) -> Option<T> {
     if ptr.is_null() {
         return None;
     }
-    debug_assert_eq!(
-        std::mem::size_of::<T>(),
-        std::mem::size_of::<*mut c_void>()
-    );
+    debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
     // SAFETY: see the function comment.
     Some(unsafe { std::mem::transmute_copy(&ptr) })
 }
@@ -832,7 +833,12 @@ fn live_surfaces() -> &'static Mutex<std::collections::HashSet<usize>> {
 
 fn current_surface() -> usize {
     let surface = CURRENT_SURFACE.with(|c| c.get());
-    if surface != 0 && !live_surfaces().lock().unwrap_or_else(|e| e.into_inner()).contains(&surface) {
+    if surface != 0
+        && !live_surfaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&surface)
+    {
         CURRENT_SURFACE.with(|c| c.set(0));
         return 0;
     }
@@ -921,6 +927,26 @@ struct SurfaceRec {
     native_window: usize,
     layer_resolved: bool,
     child_of_early: bool,
+    /// Android ViewRoot window type; separates main and popup recycling pools.
+    window_type: i32,
+    /// Whether this record acquired one reference to the surface's input pump.
+    input_subscribed: bool,
+    /// Process-unique identity of this EGLSurface. Android can reuse a
+    /// native_window address for a replacement root, so the pointer alone
+    /// cannot reject late frames from the destroyed EGLSurface.
+    presenter_serial: u64,
+}
+
+/// HWUI consumes EGL_BUFFER_AGE_EXT to expand partial damage. Our FBO-backed
+/// surfaces deliberately request a full redraw: target/FBO replacement across
+/// GL share groups otherwise leaves unchanged text out of a presented frame.
+fn buffer_age() -> c_int {
+    0
+}
+
+fn next_presenter_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 struct Target {
@@ -933,15 +959,198 @@ struct Target {
     fbos: Vec<(u64, u32)>,
 }
 
+/// A retired gralloc target whose Mali texture/import is intentionally kept
+/// alive for the next root in the same share group. Deleting these imports on
+/// a different or no longer current Hybris context is not safe; recycling also
+/// avoids allocating three full-screen native buffers for every popup.
+struct PooledTarget {
+    width: u32,
+    height: u32,
+    target: Target,
+}
+
+// Raw native handles are protected by the pool mutex and used for GL only when
+// their share group is current on the calling thread. Moving ownership between
+// EGL surfaces does not itself dereference those pointers.
+unsafe impl Send for PooledTarget {}
+
+fn target_pool() -> &'static Mutex<Vec<PooledTarget>> {
+    static POOL: OnceLock<Mutex<Vec<PooledTarget>>> = OnceLock::new();
+    POOL.get_or_init(Default::default)
+}
+
+fn take_pooled_target(group: u64, width: u32, height: u32) -> Option<Target> {
+    let mut pool = target_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let index = pool.iter().position(|entry| {
+        entry.target.group == group && entry.width == width && entry.height == height
+    })?;
+    Some(pool.remove(index).target)
+}
+
+/// Keep at most two retired targets per geometry/group: closing a popup spans
+/// the old root, popup surface and new root before their teardown completes.
+/// If both slots are busy, return the target for the existing GL/gralloc teardown.
+fn pool_target(width: u32, height: u32, target: Target) -> Option<Target> {
+    let mut pool = target_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let matching = pool
+        .iter()
+        .filter(|entry| {
+            entry.target.group == target.group && entry.width == width && entry.height == height
+        })
+        .count();
+    if matching >= 2 {
+        return Some(target);
+    }
+    pool.push(PooledTarget {
+        width,
+        height,
+        target,
+    });
+    None
+}
+
 /// What gleshim knows about a context: a serial unique to this creation (the
 /// driver may hand the same handle out again after a destroy) and the serial
 /// of its share group's first context.
 #[derive(Clone, Copy)]
-struct ContextInfo { serial: u64, group: u64 }
+struct ContextInfo {
+    serial: u64,
+    group: u64,
+}
 
 fn contexts() -> &'static Mutex<std::collections::HashMap<usize, ContextInfo>> {
-    static CONTEXTS: OnceLock<Mutex<std::collections::HashMap<usize, ContextInfo>>> = OnceLock::new();
+    static CONTEXTS: OnceLock<Mutex<std::collections::HashMap<usize, ContextInfo>>> =
+        OnceLock::new();
     CONTEXTS.get_or_init(Default::default)
+}
+
+/// GL objects of a destroyed surface awaiting a context that can delete them.
+/// Textures and renderbuffers are share-group objects; FBO names are local to
+/// the context (serial) that created them.
+#[derive(Default)]
+struct PendingDeletes {
+    textures: Vec<u32>,
+    rbos: Vec<u32>,
+    fbos: Vec<(u64, u32)>,
+}
+
+fn pending_gl_deletes() -> &'static Mutex<Vec<(u64, PendingDeletes)>> {
+    static PENDING: OnceLock<Mutex<Vec<(u64, PendingDeletes)>>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+fn defer_gl_deletes(group: u64, pending: PendingDeletes) {
+    let mut queue = pending_gl_deletes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = queue.iter_mut().find(|(g, _)| *g == group) {
+        entry.1.textures.extend(pending.textures);
+        entry.1.rbos.extend(pending.rbos);
+        entry.1.fbos.extend(pending.fbos);
+    } else {
+        queue.push((group, pending));
+    }
+}
+
+/// Delete the pending objects that the current context may touch: group
+/// objects always, context-local FBOs only when their serial matches.
+unsafe fn flush_gl_deletes(host: &Host) {
+    let current = match host.get_current_context {
+        Some(get) => get() as usize,
+        None => CURRENT_CONTEXT.with(|context| context.get()),
+    };
+    static FLUSH_TRACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seen = FLUSH_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if seen < 4 {
+        let pending = pending_gl_deletes()
+            .lock()
+            .map(|q| q.len())
+            .unwrap_or(usize::MAX);
+        eprintln!("[gleshim:gralloc] flush check: current={current:#x} queue={pending}");
+    }
+    if current == 0 {
+        return;
+    }
+    let info = context_info(current);
+    let mut queue = pending_gl_deletes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut flushed = 0usize;
+    let mut index = 0;
+    while index < queue.len() {
+        let (group, pending) = &mut queue[index];
+        if *group != info.group {
+            index += 1;
+            continue;
+        }
+        if let Some(delete) = host.gl_delete_textures {
+            for texture in pending.textures.drain(..).filter(|t| *t != 0) {
+                delete(1, &texture);
+                flushed += 1;
+            }
+        } else {
+            pending.textures.clear();
+        }
+        if let Some(delete) = host.gl_delete_renderbuffers {
+            for rbo in pending.rbos.drain(..).filter(|r| *r != 0) {
+                delete(1, &rbo);
+                flushed += 1;
+            }
+        } else {
+            pending.rbos.clear();
+        }
+        if let Some(delete) = host.gl_delete_framebuffers {
+            let mut kept = Vec::new();
+            for (serial, fbo) in pending.fbos.drain(..) {
+                if serial == info.serial && fbo != 0 {
+                    delete(1, &fbo);
+                    flushed += 1;
+                } else if fbo != 0 {
+                    kept.push((serial, fbo));
+                }
+            }
+            pending.fbos = kept;
+        } else {
+            pending.fbos.clear();
+        }
+        if pending.textures.is_empty() && pending.rbos.is_empty() && pending.fbos.is_empty() {
+            queue.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    if flushed > 0 {
+        eprintln!(
+            "[gleshim:gralloc] flushed {flushed} deferred GL delete(s) for serial {}",
+            info.serial
+        );
+    }
+}
+
+/// Drop pending objects whose owning context is gone: the driver already
+/// reclaimed everything the context created, and stale names could hit
+/// recycled allocations.
+fn drop_gl_deletes_of(serial: u64) {
+    let mut queue = pending_gl_deletes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (_, pending) in queue.iter_mut() {
+        pending.fbos.retain(|(owner, _)| *owner != serial);
+    }
+    // A group with no live context has had all its objects reclaimed by the
+    // driver; stale names could hit recycled allocations.
+    let live: std::collections::HashSet<u64> = contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|info| info.group)
+        .collect();
+    queue.retain(|(group, _)| live.contains(group));
+    let mut pool = target_pool().lock().unwrap_or_else(|e| e.into_inner());
+    for entry in pool.iter_mut() {
+        entry.target.fbos.retain(|(owner, _)| *owner != serial);
+    }
+    pool.retain(|entry| live.contains(&entry.target.group));
 }
 fn next_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -949,23 +1158,42 @@ fn next_serial() -> u64 {
 }
 /// Record a context created here; `share` joins its group.
 fn register_context(context: usize, share: usize) {
-    if context == 0 { return; }
+    if context == 0 {
+        return;
+    }
     let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
     let serial = next_serial();
-    let group = if share == 0 { serial } else {
-        map.get(&share).map(|info| info.group).unwrap_or_else(next_serial)
+    let group = if share == 0 {
+        serial
+    } else {
+        map.get(&share)
+            .map(|info| info.group)
+            .unwrap_or_else(next_serial)
     };
     map.insert(context, ContextInfo { serial, group });
 }
 fn forget_context(context: usize) {
-    contexts().lock().unwrap_or_else(|e| e.into_inner()).remove(&context);
+    let info = contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&context);
+    if let Some(info) = info {
+        drop_gl_deletes_of(info.serial);
+    }
 }
 /// A context created elsewhere (straight through the host EGL) is its own group.
 fn context_info(context: usize) -> ContextInfo {
-    *contexts().lock().unwrap_or_else(|e| e.into_inner()).entry(context).or_insert_with(|| {
-        let serial = next_serial();
-        ContextInfo { serial, group: serial }
-    })
+    *contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(context)
+        .or_insert_with(|| {
+            let serial = next_serial();
+            ContextInfo {
+                serial,
+                group: serial,
+            }
+        })
 }
 
 /// Substitute the cached host display for `EGL_NO_DISPLAY`.
@@ -999,14 +1227,43 @@ fn env_dim(name: &str, default: u32) -> u32 {
 /// context.
 unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), String> {
     let rec = &mut *(surface as *mut SurfaceRec);
-    let current = host.get_current_context.map(|f| f() as usize).filter(|c| *c != 0)
+    let current = host
+        .get_current_context
+        .map(|f| f() as usize)
+        .filter(|c| *c != 0)
         .unwrap_or_else(|| CURRENT_CONTEXT.with(|c| c.get()));
     if current == 0 {
         return Err("no current context for the surface's framebuffer".into());
     }
     let info = context_info(current);
+    if !rec.layer_resolved && rec.native_window != 0 {
+        let mut st = lock_state();
+        // This also performs the initial daemon handshake when necessary;
+        // ResolveWindowLayer alone would see a missing connection at startup.
+        ensure_surface_id(&mut st, rec)?;
+        // Type 0 is the transient "metadata not published yet" response. Allow
+        // the first actual present to re-resolve it; otherwise a popup would
+        // permanently reuse main surface 1 and paint its transparent root over
+        // the application. A concrete main (1) or panel (1000) stays resolved.
+        if rec.window_type == 0 {
+            rec.layer_resolved = false;
+        }
+    }
+    if !rec.targets.iter().any(|target| target.group == info.group) {
+        if let Some(target) = take_pooled_target(info.group, rec.w, rec.h) {
+            eprintln!(
+                "[gleshim:gralloc] reusing pooled target group={} type={} {}x{} textures=3",
+                info.group, rec.window_type, rec.w, rec.h
+            );
+            rec.targets.push(target);
+        }
+    }
     if let Some(target) = rec.targets.iter().find(|t| t.group == info.group) {
-        if let Some(&(_, fbo)) = target.fbos.iter().find(|(serial, _)| *serial == info.serial) {
+        if let Some(&(_, fbo)) = target
+            .fbos
+            .iter()
+            .find(|(serial, _)| *serial == info.serial)
+        {
             return Ok((target.tex, fbo));
         }
     }
@@ -1085,11 +1342,7 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
             bind_texture(GL_TEXTURE_2D, previous);
 
             let mut depth_rbo = 0u32;
-            if let (
-                Some(gen_rb),
-                Some(bind_rb),
-                Some(rb_storage),
-            ) = (
+            if let (Some(gen_rb), Some(bind_rb), Some(rb_storage)) = (
                 host.gl_gen_renderbuffers,
                 host.gl_bind_renderbuffer,
                 host.gl_renderbuffer_storage,
@@ -1108,7 +1361,14 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
                 bind_rb(GL_RENDERBUFFER, prev_rb);
             }
 
-            rec.targets.push(Target { group: info.group, tex, depth_rbo, gralloc, flip: None, fbos: Vec::new() });
+            rec.targets.push(Target {
+                group: info.group,
+                tex,
+                depth_rbo,
+                gralloc,
+                flip: None,
+                fbos: Vec::new(),
+            });
             (tex, depth_rbo)
         }
     };
@@ -1128,11 +1388,16 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
                 GL_RENDERBUFFER,
                 depth_rbo,
             );
-            let complete = host
-                .gl_check_framebuffer_status
-                .map_or(true, |check| check(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            let complete = host.gl_check_framebuffer_status.map_or(true, |check| {
+                check(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+            });
             if !complete {
-                fb_rb(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+                fb_rb(
+                    GL_FRAMEBUFFER,
+                    GL_DEPTH_STENCIL_ATTACHMENT,
+                    GL_RENDERBUFFER,
+                    0,
+                );
                 if let (Some(bind_rb), Some(rb_storage)) =
                     (host.gl_bind_renderbuffer, host.gl_renderbuffer_storage)
                 {
@@ -1145,10 +1410,15 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
                         rec.h as c_int,
                     );
                     bind_rb(GL_RENDERBUFFER, prev_rb);
-                    fb_rb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rbo);
-                    let ok16 = host
-                        .gl_check_framebuffer_status
-                        .map_or(true, |check| check(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+                    fb_rb(
+                        GL_FRAMEBUFFER,
+                        GL_DEPTH_ATTACHMENT,
+                        GL_RENDERBUFFER,
+                        depth_rbo,
+                    );
+                    let ok16 = host.gl_check_framebuffer_status.map_or(true, |check| {
+                        check(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+                    });
                     if !ok16 {
                         fb_rb(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
                     }
@@ -1156,7 +1426,11 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
             }
         }
     }
-    let target = rec.targets.iter_mut().find(|t| t.group == info.group).unwrap();
+    let target = rec
+        .targets
+        .iter_mut()
+        .find(|t| t.group == info.group)
+        .unwrap();
     target.fbos.push((info.serial, fbo));
     // The daemon's EGL presenter samples the guest texture directly,
     // so the guest renders its gralloc allocation with no extra flip pass.
@@ -1164,7 +1438,8 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
     let direct_wlegl = gralloc::wlegl_requested()
         && !gralloc::async_requested()
         && !gralloc::wlegl_buffer_requested();
-    if target.gralloc.is_some() && target.flip.is_none()
+    if target.gralloc.is_some()
+        && target.flip.is_none()
         && !direct_wlegl
         && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some()
     {
@@ -1189,7 +1464,9 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
                         );
                         flip.buffers.push(buffer);
                     }
-                    Err(error) => eprintln!("[gleshim:gralloc] second flip buffer unavailable: {error}"),
+                    Err(error) => {
+                        eprintln!("[gleshim:gralloc] second flip buffer unavailable: {error}")
+                    }
                 }
             }
         }
@@ -1236,11 +1513,18 @@ fn is_default_framebuffer(name: u32, serial: u64) -> bool {
     if name == 0 {
         return true;
     }
-    let surfaces: Vec<usize> = live_surfaces().lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    let surfaces: Vec<usize> = live_surfaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
     surfaces.into_iter().any(|surface| {
         // SAFETY: live surfaces are SurfaceRecs owned by this shim.
         let rec = unsafe { &*(surface as *const SurfaceRec) };
-        rec.targets.iter().any(|t| t.fbos.iter().any(|&(s, fbo)| s == serial && fbo == name))
+        rec.targets
+            .iter()
+            .any(|t| t.fbos.iter().any(|&(s, fbo)| s == serial && fbo == name))
     })
 }
 
@@ -1350,6 +1634,69 @@ fn close_fds(fds: &[RawFd]) {
     }
 }
 
+/// Resolve Android's window metadata before presenting a recyclable GL target.
+/// Main windows and full-screen popup panels have identical geometry, but need
+/// distinct Wayland surfaces so the transparent popup cannot replace main.
+fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), String> {
+    if !env_truthy("PENGUDROID_ANDROID_LAYERS") || rec.layer_resolved || rec.native_window == 0 {
+        return Ok(());
+    }
+    rec.layer_resolved = true;
+    let native_window = rec.native_window as u64;
+    let query = |native_window| -> Result<Message, String> {
+        let conn = st.conn.as_ref().ok_or("daemon is unavailable")?;
+        conn.send_message(
+            &Message::ResolveWindowLayer {
+                native_window,
+                presenter_serial: rec.presenter_serial,
+            },
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
+        close_fds(&fds);
+        Ok(reply)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let mut result;
+    loop {
+        result = query(native_window);
+        // Surface.mNativeObject addresses the containing native Surface; HWUI
+        // passes the ANativeWindow base 16 bytes into it. Metadata only.
+        if native_window >= 16 && matches!(&result, Ok(Message::WindowLayer { window_type: 0, .. }))
+        {
+            result = query(native_window - 16);
+        }
+        let pending = matches!(&result, Ok(Message::WindowLayer { window_type: 0, .. }));
+        if !pending || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match result {
+        Ok(Message::WindowLayer {
+            window_type,
+            visible,
+            root_id,
+            ..
+        }) => {
+            eprintln!("[gleshim] Android layer native={native_window:#x} root={root_id} type={window_type} visible={visible}");
+            rec.window_type = window_type;
+            if window_type > 1 && visible {
+                rec.child_of_early = true;
+                rec.surface_id = 0;
+            }
+            Ok(())
+        }
+        Ok(other) => Err(format!("unexpected WindowLayer reply: {other:?}")),
+        Err(error) => {
+            st.conn = None;
+            st.connect_attempted = false;
+            Err(format!("ResolveWindowLayer failed: {error}"))
+        }
+    }
+}
+
 /// Connect + handshake + resolve/create the surface id, lazily and once.
 fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String> {
     // An early id means attach, not "no connection needed": PresentShm still
@@ -1395,51 +1742,7 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
         st.conn = Some(conn);
     }
 
-    if env_truthy("PENGUDROID_ANDROID_LAYERS") && !rec.layer_resolved && rec.native_window != 0 {
-        rec.layer_resolved = true;
-        let native_window = rec.native_window as u64;
-        let query = |native_window| -> Result<Message, String> {
-            let conn = st.conn.as_ref().ok_or("daemon is unavailable")?;
-            conn.send_message(&Message::ResolveWindowLayer { native_window }, &[])
-                .map_err(|e| e.to_string())?;
-            let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
-            close_fds(&fds);
-            Ok(reply)
-        };
-        let deadline = std::time::Instant::now() + Duration::from_millis(100);
-        let mut result;
-        loop {
-            result = query(native_window);
-            // Android 17's Surface.mNativeObject addresses the containing native
-            // Surface; HWUI passes the ANativeWindow base 16 bytes into it. This
-            // is only a metadata-key fallback, never a pointer dereference.
-            if native_window >= 16 && matches!(&result,
-                Ok(Message::WindowLayer { window_type: 0, .. }))
-            {
-                result = query(native_window - 16);
-            }
-            let pending = matches!(&result, Ok(Message::WindowLayer { window_type: 0, .. }));
-            if !pending || std::time::Instant::now() >= deadline { break; }
-            // The main Looper remains free to finish traversal and publish the
-            // real ViewRoot metadata. Never spin a free-running frame producer.
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        match result {
-            Ok(Message::WindowLayer { window_type, visible, root_id, .. }) => {
-                eprintln!("[gleshim] Android layer native={native_window:#x} root={root_id} type={window_type} visible={visible}");
-                if window_type > 1 && visible {
-                    rec.child_of_early = true;
-                    rec.surface_id = 0;
-                }
-            }
-            Ok(other) => return Err(format!("unexpected WindowLayer reply: {other:?}")),
-            Err(error) => {
-                st.conn = None;
-                st.connect_attempted = false;
-                return Err(format!("ResolveWindowLayer failed: {error}"));
-            }
-        }
-    }
+    resolve_window_layer(st, rec)?;
 
     if rec.surface_id != 0 {
         let id = rec.surface_id;
@@ -1449,15 +1752,24 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
             // input and preferences just as for a guest-created surface.
             if let Some(conn) = st.conn.as_ref() {
                 let fps_meter = mangohud_enabled();
-                conn.send_message(&Message::SetSurfaceOptions { surface_id: id, fps_meter }, &[])
-                    .map_err(|e| format!("surface preferences: {e}"))?;
+                conn.send_message(
+                    &Message::SetSurfaceOptions {
+                        surface_id: id,
+                        fps_meter,
+                    },
+                    &[],
+                )
+                .map_err(|e| format!("surface preferences: {e}"))?;
                 let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
                 close_fds(&fds);
-                if let Message::Error { message, .. } = reply { return Err(message); }
+                if let Message::Error { message, .. } = reply {
+                    return Err(message);
+                }
             }
             if !subscribed_at_create {
                 eprintln!("[pengudroid-gleshim] attaching input to early surface {id}");
                 subscribe_input(id);
+                rec.input_subscribed = true;
             }
             return Ok(id);
         }
@@ -1504,8 +1816,7 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
     };
     close_fds(&fds);
     match reply {
-        Message::SurfaceCreated { surface_id, .. }
-        | Message::SubsurfaceCreated { surface_id } => {
+        Message::SurfaceCreated { surface_id, .. } | Message::SubsurfaceCreated { surface_id } => {
             rec.surface_id = surface_id;
             rec.owns_surface = true;
             // The host's resize follower lives in this same process and has to
@@ -1520,7 +1831,13 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
             }
             if let Some(conn) = st.conn.as_ref() {
                 let fps_meter = mangohud_enabled();
-                if let Err(e) = conn.send_message(&Message::SetSurfaceOptions { surface_id, fps_meter }, &[]) {
+                if let Err(e) = conn.send_message(
+                    &Message::SetSurfaceOptions {
+                        surface_id,
+                        fps_meter,
+                    },
+                    &[],
+                ) {
                     st.conn = None;
                     st.connect_attempted = false;
                     return Err(format!("surface preferences: {e}"));
@@ -1534,14 +1851,19 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
                     }
                 };
                 close_fds(&fds);
-                if let Message::Error { message, .. } = reply { return Err(message); }
+                if let Message::Error { message, .. } = reply {
+                    return Err(message);
+                }
             }
-            if !rec.child_of_early { subscribe_input(surface_id); }
+            if !rec.child_of_early {
+                subscribe_input(surface_id);
+                rec.input_subscribed = true;
+            }
             Ok(surface_id)
         }
-        Message::Error { code, message } => Err(format!(
-            "CreateSurface rejected ({code}): {message}"
-        )),
+        Message::Error { code, message } => {
+            Err(format!("CreateSurface rejected ({code}): {message}"))
+        }
         other => Err(format!("unexpected CreateSurface reply: {other:?}")),
     }
 }
@@ -1567,7 +1889,10 @@ static TOUCH_DEBUG_STATE: Mutex<TouchDebugState> = Mutex::new(TouchDebugState {
 });
 
 fn input_trace_now_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64).saturating_mul(1000) + ts.tv_nsec as u64 / 1_000_000
 }
@@ -1606,7 +1931,9 @@ unsafe fn trace_content_hash(surface: EGLSurface, host: &Host) {
     if std::env::var_os("PENGUDROID_TRACE_CONTENT").is_none() {
         return;
     }
-    let Some(read_pixels) = host.gl_read_pixels else { return };
+    let Some(read_pixels) = host.gl_read_pixels else {
+        return;
+    };
     let rec = &*(surface as *const SurfaceRec);
     let w = 64.min(rec.w.max(1) as usize);
     let h = 512.min(rec.h.max(1) as usize);
@@ -1615,8 +1942,13 @@ unsafe fn trace_content_hash(surface: EGLSurface, host: &Host) {
     let y = rec.h - top - h as u32;
     let mut pixels = vec![0u8; w * h * 4];
     read_pixels(
-        x as i32, y as i32, w as i32, h as i32, GL_RGBA as u32,
-        GL_UNSIGNED_BYTE, pixels.as_mut_ptr().cast(),
+        x as i32,
+        y as i32,
+        w as i32,
+        h as i32,
+        GL_RGBA as u32,
+        GL_UNSIGNED_BYTE,
+        pixels.as_mut_ptr().cast(),
     );
     let mut hash = 0xcbf29ce484222325u64;
     for byte in pixels {
@@ -1637,7 +1969,10 @@ unsafe fn trace_content_hash(surface: EGLSurface, host: &Host) {
 }
 
 fn record_frame_touch(event: &pengudroid_proto::InputKind) {
-    if matches!(event, pengudroid_proto::InputKind::PointerButton { pressed: true, .. }) {
+    if matches!(
+        event,
+        pengudroid_proto::InputKind::PointerButton { pressed: true, .. }
+    ) {
         notify_input_wakeup_vsync();
     }
     if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_none() {
@@ -1662,7 +1997,11 @@ fn trace_touch_swap() {
     let now = input_trace_now_ms();
     let mut state = FRAME_TRACE_STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.frame = state.frame.wrapping_add(1);
-    let gap = if state.last_swap_ms == 0 { 0 } else { now.saturating_sub(state.last_swap_ms) };
+    let gap = if state.last_swap_ms == 0 {
+        0
+    } else {
+        now.saturating_sub(state.last_swap_ms)
+    };
     state.last_swap_ms = now;
     if state.touch_seq > state.swapped_seq {
         state.swapped_seq = state.touch_seq;
@@ -1674,7 +2013,10 @@ fn trace_touch_swap() {
             now.saturating_sub(state.touch_recv_ms),
         );
     } else {
-        eprintln!("[gleshim:frame] ts={now} frame={} gap_ms={gap} touch=none", state.frame);
+        eprintln!(
+            "[gleshim:frame] ts={now} frame={} gap_ms={gap} touch=none",
+            state.frame
+        );
     }
 }
 
@@ -1770,16 +2112,79 @@ static TEXT_INPUT_QUEUE: Mutex<std::collections::VecDeque<String>> =
 /// `PENGUDROID_SYNTH_KEYS`): it then takes exactly the path a real key does.
 #[no_mangle]
 pub extern "C" fn pengudroid_input_inject_key(keycode: u32, pressed: i32) {
-    INPUT_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
-        .push_back((0, pengudroid_proto::InputKind::Key { keycode, pressed: pressed != 0 }));
+    INPUT_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((
+            0,
+            pengudroid_proto::InputKind::Key {
+                keycode,
+                pressed: pressed != 0,
+            },
+        ));
     INPUT_AVAILABLE.notify_one();
+}
+
+struct InputSubscription {
+    users: usize,
+    stop: std::sync::Arc<AtomicBool>,
+}
+
+fn input_subscriptions() -> &'static Mutex<std::collections::HashMap<u32, InputSubscription>> {
+    static SUBSCRIPTIONS: OnceLock<Mutex<std::collections::HashMap<u32, InputSubscription>>> =
+        OnceLock::new();
+    SUBSCRIPTIONS.get_or_init(Default::default)
+}
+
+/// Release one EGL surface's reference to its input pump. The reader uses a
+/// bounded read timeout, so the last release stops it without closing a socket
+/// that another newly-created EGL surface may already have acquired.
+fn unsubscribe_input(surface_id: u32) {
+    let stop = {
+        let mut subscriptions = input_subscriptions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(subscription) = subscriptions.get_mut(&surface_id) else {
+            return;
+        };
+        subscription.users = subscription.users.saturating_sub(1);
+        if subscription.users != 0 {
+            return;
+        }
+        subscriptions
+            .remove(&surface_id)
+            .map(|subscription| subscription.stop)
+    };
+    if let Some(stop) = stop {
+        stop.store(true, Ordering::Release);
+    }
+}
+
+struct InputSubscriptionGuard {
+    surface_id: u32,
+    stop: std::sync::Arc<AtomicBool>,
+}
+
+impl Drop for InputSubscriptionGuard {
+    fn drop(&mut self) {
+        let mut subscriptions = input_subscriptions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if subscriptions
+            .get(&self.surface_id)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(&current.stop, &self.stop))
+        {
+            subscriptions.remove(&self.surface_id);
+        }
+    }
 }
 
 /// Subscribe to the compositor's input for `surface_id` on a second connection.
 ///
 /// The present connection is strictly request/reply, so unsolicited input would
 /// desynchronise it; a dedicated connection keeps the two streams apart. The
-/// reader thread only ever appends to [`INPUT_QUEUE`].
+/// reader thread only ever appends to [`INPUT_QUEUE`]. Repeated EGL surfaces
+/// attached to the same Android window share one explicitly named reader.
 fn subscribe_input(surface_id: u32) {
     HAS_WINDOW.store(true, std::sync::atomic::Ordering::Relaxed);
     // Start the compositor-clock subscription as soon as a real window exists,
@@ -1801,106 +2206,166 @@ fn subscribe_input(surface_id: u32) {
             eprintln!("[gleshim] compositor vsync: shim hook returned");
         }
     }
-    std::thread::spawn(move || {
-        let conn = match Connection::connect_endpoint(&default_socket_path()) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[pengudroid-gleshim] input: cannot connect: {e}");
+    let stop = {
+        let mut subscriptions = input_subscriptions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(subscription) = subscriptions.get_mut(&surface_id) {
+            subscription.users += 1;
+            return;
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        subscriptions.insert(
+            surface_id,
+            InputSubscription {
+                users: 1,
+                stop: std::sync::Arc::clone(&stop),
+            },
+        );
+        stop
+    };
+    let spawn = std::thread::Builder::new()
+        .name("pengudroid-input".into())
+        .spawn(move || {
+            let _subscription = InputSubscriptionGuard {
+                surface_id,
+                stop: std::sync::Arc::clone(&stop),
+            };
+            if stop.load(Ordering::Acquire) {
                 return;
             }
-        };
-        let hello = Message::Hello {
-            version: PROTO_VERSION,
-            role: Role::Guest,
-            pid: std::process::id() as i32,
-        };
-        if conn.send_message(&hello, &[]).is_err() {
-            return;
-        }
-        if conn.recv_message().is_err() {
-            return;
-        }
-        if let Err(error) = conn.send_message(&Message::SubscribeInput { surface_id }, &[]) {
-            eprintln!("[pengudroid-gleshim] input: subscribe send failed: {error}");
-            return;
-        }
-        if let Err(error) = conn.recv_message() {
-            eprintln!("[pengudroid-gleshim] input: subscribe reply failed: {error}");
-            return;
-        }
-        eprintln!("[pengudroid-gleshim] input: subscribed to surface {surface_id}");
-        loop {
-            match conn.recv_message() {
-                Ok((Message::InputEvent { surface_id, event }, fds)) => {
-                    close_fds(&fds);
-                    if let pengudroid_proto::InputKind::Vsync { vsync_time_ns, interval_ns } = event {
-                        // A compositor frame pulse is the display clock, not
-                        // user input: deliver it straight to the shim's clock
-                        // instead of queueing it as a pointer/key event.
-                        let ptr = unsafe {
-                            libc::dlsym(
-                                libc::RTLD_DEFAULT,
-                                b"__pengudroid_vsync_compositor_pulse\0".as_ptr().cast(),
-                            )
-                        };
-                        if !ptr.is_null() {
-                            let hook: unsafe extern "C" fn(i64, i64) =
-                                unsafe { std::mem::transmute(ptr) };
-                            unsafe { hook(vsync_time_ns, interval_ns) };
+            let conn = match Connection::connect_endpoint(&default_socket_path()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[pengudroid-gleshim] input: cannot connect: {e}");
+                    return;
+                }
+            };
+            if conn
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .is_err()
+            {
+                return;
+            }
+            let hello = Message::Hello {
+                version: PROTO_VERSION,
+                role: Role::Guest,
+                pid: std::process::id() as i32,
+            };
+            if conn.send_message(&hello, &[]).is_err() {
+                return;
+            }
+            if conn.recv_message().is_err() {
+                return;
+            }
+            if let Err(error) = conn.send_message(&Message::SubscribeInput { surface_id }, &[]) {
+                eprintln!("[pengudroid-gleshim] input: subscribe send failed: {error}");
+                return;
+            }
+            if let Err(error) = conn.recv_message() {
+                eprintln!("[pengudroid-gleshim] input: subscribe reply failed: {error}");
+                return;
+            }
+            eprintln!("[pengudroid-gleshim] input: subscribed to surface {surface_id}");
+            while !stop.load(Ordering::Acquire) {
+                match conn.recv_message() {
+                    Ok((Message::InputEvent { surface_id, event }, fds)) => {
+                        close_fds(&fds);
+                        if let pengudroid_proto::InputKind::Vsync {
+                            vsync_time_ns,
+                            interval_ns,
+                        } = event
+                        {
+                            // A compositor frame pulse is the display clock, not
+                            // user input: deliver it straight to the shim's clock
+                            // instead of queueing it as a pointer/key event.
+                            let ptr = unsafe {
+                                libc::dlsym(
+                                    libc::RTLD_DEFAULT,
+                                    b"__pengudroid_vsync_compositor_pulse\0".as_ptr().cast(),
+                                )
+                            };
+                            if !ptr.is_null() {
+                                let hook: unsafe extern "C" fn(i64, i64) =
+                                    unsafe { std::mem::transmute(ptr) };
+                                unsafe { hook(vsync_time_ns, interval_ns) };
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    record_touch_debug(&event);
-                    record_frame_touch(&event);
-                    if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
-                        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-                        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-                        let ms = ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000;
-                        eprintln!("[gleshim:input] ts={ms} recv {event:?}");
-                    }
-                    if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
-                        match &event {
-                            pengudroid_proto::InputKind::CommitText { text }
-                            | pengudroid_proto::InputKind::PreeditText { text } => eprintln!(
+                        record_touch_debug(&event);
+                        record_frame_touch(&event);
+                        if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
+                            let mut ts = libc::timespec {
+                                tv_sec: 0,
+                                tv_nsec: 0,
+                            };
+                            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+                            let ms = ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000;
+                            eprintln!("[gleshim:input] ts={ms} recv {event:?}");
+                        }
+                        if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
+                            match &event {
+                                pengudroid_proto::InputKind::CommitText { text }
+                                | pengudroid_proto::InputKind::PreeditText { text } => eprintln!(
                                 "[gleshim:input] text event ({} bytes) for surface {surface_id}",
                                 text.len(),
                             ),
-                            _ => eprintln!("[gleshim:input] received {event:?} for surface {surface_id}"),
+                                _ => eprintln!(
+                                    "[gleshim:input] received {event:?} for surface {surface_id}"
+                                ),
+                            }
                         }
-                    }
-                    let mut q = INPUT_QUEUE.lock().unwrap();
-                    if q.len() < 256 {
-                        // Wayland pointer motion is coalesced only when it is
-                        // the newest queued event; enter/button/up boundaries
-                        // remain ordered. Hardware evdev is coalesced in its
-                        // own SYN_REPORT drain before Android dispatch.
-                        if let Some((last_surface, last_event)) = q.back_mut() {
-                            if *last_surface == surface_id
-                                && matches!(last_event, pengudroid_proto::InputKind::PointerMotion { .. })
-                                && matches!(&event, pengudroid_proto::InputKind::PointerMotion { .. })
-                            {
-                                *last_event = event;
+                        let mut q = INPUT_QUEUE.lock().unwrap();
+                        if q.len() < 256 {
+                            // Wayland pointer motion is coalesced only when it is
+                            // the newest queued event; enter/button/up boundaries
+                            // remain ordered. Hardware evdev is coalesced in its
+                            // own SYN_REPORT drain before Android dispatch.
+                            if let Some((last_surface, last_event)) = q.back_mut() {
+                                if *last_surface == surface_id
+                                    && matches!(
+                                        last_event,
+                                        pengudroid_proto::InputKind::PointerMotion { .. }
+                                    )
+                                    && matches!(
+                                        &event,
+                                        pengudroid_proto::InputKind::PointerMotion { .. }
+                                    )
+                                {
+                                    *last_event = event;
+                                } else {
+                                    q.push_back((surface_id, event));
+                                }
                             } else {
                                 q.push_back((surface_id, event));
                             }
-                        } else {
-                            q.push_back((surface_id, event));
+                            drop(q);
+                            INPUT_AVAILABLE.notify_one();
                         }
-                        drop(q);
-                        INPUT_AVAILABLE.notify_one();
+                    }
+                    Ok((other, fds)) => {
+                        close_fds(&fds);
+                        eprintln!(
+                            "[gleshim:input] unexpected {:?} on surface {surface_id}",
+                            other.kind()
+                        );
+                    }
+                    Err(pengudroid_socket::SocketError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => {
+                        eprintln!("[gleshim:input] surface {surface_id} disconnected: {e}");
+                        return;
                     }
                 }
-                Ok((other, fds)) => {
-                    close_fds(&fds);
-                    eprintln!("[gleshim:input] unexpected {:?} on surface {surface_id}", other.kind());
-                }
-                Err(e) => {
-                    eprintln!("[gleshim:input] surface {surface_id} disconnected: {e}");
-                    return;
-                }
             }
-        }
-    });
+        });
+    if spawn.is_err() {
+        unsubscribe_input(surface_id);
+        eprintln!("[pengudroid-gleshim] input: cannot spawn reader for surface {surface_id}");
+    }
 }
 
 /// Tell the daemon that Android's focused View accepts text. Called only on
@@ -1908,22 +2373,34 @@ fn subscribe_input(surface_id: u32) {
 #[no_mangle]
 pub extern "C" fn pengudroid_set_ime_state(visible: i32) -> i32 {
     let surface_id = ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
-        .iter().find_map(|name| std::env::var(name).ok()?.trim().parse::<u32>().ok())
+        .iter()
+        .find_map(|name| std::env::var(name).ok()?.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    if surface_id == 0 { return 0; }
+    if surface_id == 0 {
+        return 0;
+    }
     let result = (|| -> Result<bool, String> {
-        let conn = Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
-        conn.send_message(&Message::Hello {
-            version: PROTO_VERSION,
-            role: Role::Guest,
-            pid: std::process::id() as i32,
-        }, &[]).map_err(|e| e.to_string())?;
+        let conn =
+            Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
+        conn.send_message(
+            &Message::Hello {
+                version: PROTO_VERSION,
+                role: Role::Guest,
+                pid: std::process::id() as i32,
+            },
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         let (_, fds) = conn.recv_message().map_err(|e| e.to_string())?;
         close_fds(&fds);
-        conn.send_message(&Message::SetImeState {
-            surface_id,
-            visible: visible != 0,
-        }, &[]).map_err(|e| e.to_string())?;
+        conn.send_message(
+            &Message::SetImeState {
+                surface_id,
+                visible: visible != 0,
+            },
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
         close_fds(&fds);
         match reply {
@@ -1961,7 +2438,8 @@ pub extern "C" fn pengudroid_pointer_lock(locked: i32) -> i32 {
     // 0: whichever of this process's surfaces has the focus.
     let surface_id = 0;
     let request = || -> Result<bool, String> {
-        let conn = Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
+        let conn =
+            Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
         let hello = Message::Hello {
             version: PROTO_VERSION,
             role: Role::Guest,
@@ -1970,8 +2448,14 @@ pub extern "C" fn pengudroid_pointer_lock(locked: i32) -> i32 {
         conn.send_message(&hello, &[]).map_err(|e| e.to_string())?;
         let (_, fds) = conn.recv_message().map_err(|e| e.to_string())?;
         close_fds(&fds);
-        conn.send_message(&Message::SetPointerLock { surface_id, locked: locked != 0 }, &[])
-            .map_err(|e| e.to_string())?;
+        conn.send_message(
+            &Message::SetPointerLock {
+                surface_id,
+                locked: locked != 0,
+            },
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
         close_fds(&fds);
         match reply {
@@ -1995,9 +2479,9 @@ pub extern "C" fn pengudroid_pointer_lock(locked: i32) -> i32 {
 pub extern "C" fn pengudroid_input_wait(timeout_ms: u32) {
     let queue = INPUT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if queue.is_empty() {
-        let _ = INPUT_AVAILABLE.wait_timeout(
-            queue, Duration::from_millis(timeout_ms as u64),
-        ).unwrap_or_else(|e| e.into_inner());
+        let _ = INPUT_AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(timeout_ms as u64))
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2022,7 +2506,10 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
     };
     let (surface_id, kind) = event;
     if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         let ms = ts.tv_sec as u128 * 1000 + ts.tv_nsec as u128 / 1_000_000;
         eprintln!("[gleshim:input] ts={ms} poll {kind:?}");
@@ -2031,7 +2518,8 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
         match &kind {
             pengudroid_proto::InputKind::CommitText { text }
             | pengudroid_proto::InputKind::PreeditText { text } => eprintln!(
-                "[gleshim:input] polled text ({} bytes) for surface {surface_id}", text.len(),
+                "[gleshim:input] polled text ({} bytes) for surface {surface_id}",
+                text.len(),
             ),
             _ => eprintln!("[gleshim:input] polled {kind:?} for surface {surface_id}"),
         }
@@ -2050,18 +2538,26 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
         pengudroid_proto::InputKind::PointerRelative { dx, dy } => (7, dx, dy),
         pengudroid_proto::InputKind::CommitText { text } => {
             let length = text.len() as f32;
-            TEXT_INPUT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(text);
+            TEXT_INPUT_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(text);
             (8, length, 0.0)
         }
         pengudroid_proto::InputKind::PreeditText { text } => {
             let length = text.len() as f32;
-            TEXT_INPUT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(text);
+            TEXT_INPUT_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(text);
             (8, length, 1.0)
         }
         pengudroid_proto::InputKind::FinishComposing => (10, 0.0, 0.0),
         pengudroid_proto::InputKind::ClipboardAction { action } => (11, action as f32, 0.0),
         pengudroid_proto::InputKind::WindowVisibility { visible } => {
-            if visible { notify_input_wakeup_vsync(); }
+            if visible {
+                notify_input_wakeup_vsync();
+            }
             (12, if visible { 1.0 } else { 0.0 }, 0.0)
         }
         // Compositor frame pulses are consumed by the input subscription
@@ -2080,9 +2576,13 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
 /// exactly the byte length advertised in `a`; no NUL terminator is required.
 #[no_mangle]
 pub unsafe extern "C" fn pengudroid_input_read_text(out: *mut u8, capacity: u32) -> i32 {
-    if out.is_null() { return -1; }
+    if out.is_null() {
+        return -1;
+    }
     let mut queue = TEXT_INPUT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(text) = queue.pop_front() else { return -1 };
+    let Some(text) = queue.pop_front() else {
+        return -1;
+    };
     if text.len() > capacity as usize {
         queue.push_front(text);
         return -1;
@@ -2126,12 +2626,18 @@ unsafe fn present_shm(surface: EGLSurface) -> Result<(), String> {
 
     let fd = libc::memfd_create(c"pengudroid-gleshim-shm".as_ptr(), libc::MFD_CLOEXEC);
     if fd < 0 {
-        return Err(format!("memfd_create failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "memfd_create failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let mut copy_done = read_done;
     let result = (|| -> Result<(), String> {
         if libc::ftruncate(fd, len as libc::off_t) != 0 {
-            return Err(format!("ftruncate failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "ftruncate failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let mapping = libc::mmap(
             std::ptr::null_mut(),
@@ -2158,7 +2664,10 @@ unsafe fn present_shm(surface: EGLSurface) -> Result<(), String> {
 
         let mut st = lock_state();
         let surface_id = ensure_surface_id(&mut st, rec)?;
-        let conn = st.conn.take().ok_or_else(|| "daemon is unavailable".to_string())?;
+        let conn = st
+            .conn
+            .take()
+            .ok_or_else(|| "daemon is unavailable".to_string())?;
         let result = (|| -> Result<(), String> {
             let message = Message::PresentShm {
                 surface_id,
@@ -2166,15 +2675,26 @@ unsafe fn present_shm(surface: EGLSurface) -> Result<(), String> {
                 height: rec.h,
                 stride: rec.w * 4,
                 format: ANDROID_RGBA_8888,
-                native_window: if env_truthy("PENGUDROID_ANDROID_LAYERS") { rec.native_window as u64 } else { 0 },
+                native_window: if env_truthy("PENGUDROID_ANDROID_LAYERS") {
+                    rec.native_window as u64
+                } else {
+                    0
+                },
+                alloc_id: 0,
+                presenter_serial: rec.presenter_serial,
                 crop: BufferCrop::full(rec.w as i32, rec.h as i32),
             };
-            conn.send_message(&message, &[fd]).map_err(|e| format!("PresentShm send failed: {e}"))?;
-            let (reply, fds) = conn.recv_message().map_err(|e| format!("PresentShm reply failed: {e}"))?;
+            conn.send_message(&message, &[fd])
+                .map_err(|e| format!("PresentShm send failed: {e}"))?;
+            let (reply, fds) = conn
+                .recv_message()
+                .map_err(|e| format!("PresentShm reply failed: {e}"))?;
             close_fds(&fds);
             match reply {
                 Message::Ack => Ok(()),
-                Message::Error { code, message } => Err(format!("present rejected ({code}): {message}")),
+                Message::Error { code, message } => {
+                    Err(format!("present rejected ({code}): {message}"))
+                }
                 other => Err(format!("unexpected present reply: {other:?}")),
             }
         })();
@@ -2216,14 +2736,22 @@ fn profile_shm(
     total: std::time::Duration,
 ) {
     static PROFILE: Mutex<ShmProfile> = Mutex::new(ShmProfile {
-        count: 0, since: None,
-        read: std::time::Duration::ZERO, copy: std::time::Duration::ZERO,
-        ipc: std::time::Duration::ZERO, total: std::time::Duration::ZERO,
+        count: 0,
+        since: None,
+        read: std::time::Duration::ZERO,
+        copy: std::time::Duration::ZERO,
+        ipc: std::time::Duration::ZERO,
+        total: std::time::Duration::ZERO,
     });
     let mut p = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
     p.count += 1;
-    p.read += read; p.copy += copy; p.ipc += ipc; p.total += total;
-    let expired = p.since.is_none_or(|since| since.elapsed() >= std::time::Duration::from_secs(1));
+    p.read += read;
+    p.copy += copy;
+    p.ipc += ipc;
+    p.total += total;
+    let expired = p
+        .since
+        .is_none_or(|since| since.elapsed() >= std::time::Duration::from_secs(1));
     if expired {
         let n = p.count.max(1) as u32;
         eprintln!(
@@ -2235,8 +2763,10 @@ fn profile_shm(
             p.total.as_secs_f64() * 1000.0 / n as f64,
         );
         p.count = 0;
-        p.read = std::time::Duration::ZERO; p.copy = std::time::Duration::ZERO;
-        p.ipc = std::time::Duration::ZERO; p.total = std::time::Duration::ZERO;
+        p.read = std::time::Duration::ZERO;
+        p.copy = std::time::Duration::ZERO;
+        p.ipc = std::time::Duration::ZERO;
+        p.total = std::time::Duration::ZERO;
         p.since = Some(std::time::Instant::now());
     }
 }
@@ -2248,6 +2778,13 @@ fn profile_shm(
 #[no_mangle]
 pub unsafe extern "C" fn eglGetDisplay(native_display: *mut c_void) -> EGLDisplay {
     let _host_call = HostCallGuard::enter();
+    // MediaTek's Wayland WS initializes gralloc and issues a synchronous HIDL
+    // allocator query from inside host eglGetDisplay. Separate the guest Binder
+    // TLS first: waiting for eglInitialize or the later gralloc probe is too late.
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    if hybris_host() {
+        hybris_tls::rekey_linux_binder();
+    }
     let host = match host() {
         Ok(host) => host,
         Err(e) => {
@@ -2336,22 +2873,28 @@ pub unsafe extern "C" fn eglInitialize(
     // real configstore over hwbinder from inside this call.
     let _host_call = HostCallGuard::enter();
     #[cfg(target_arch = "aarch64")]
-    if hybris_host() { hybris_tls::rekey_linux_binder(); }
+    if hybris_host() {
+        hybris_tls::rekey_linux_binder();
+    }
     let ok = (host.initialize)(dpy, major, minor);
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    if hybris_host() { hybris_tls::rekey_egl(); }
+    if hybris_host() {
+        hybris_tls::rekey_egl();
+    }
     if ok == EGL_TRUE {
         lock_state().display = dpy as usize;
     }
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
         eprintln!(
             "[pengudroid-gleshim] eglInitialize dpy={dpy:p} -> {ok} dma_query={} dma_export={}",
-            host.export_dmabuf_query.is_some(), host.export_dmabuf_export.is_some(),
+            host.export_dmabuf_query.is_some(),
+            host.export_dmabuf_export.is_some(),
         );
         let extensions = (host.query_string)(dpy, 0x3055); // EGL_EXTENSIONS
         if !extensions.is_null() {
             let text = std::ffi::CStr::from_ptr(extensions).to_string_lossy();
-            let dma: Vec<_> = text.split_whitespace()
+            let dma: Vec<_> = text
+                .split_whitespace()
                 .filter(|name| name.contains("dma") || name.contains("image"))
                 .collect();
             eprintln!("[pengudroid-gleshim] EGL image/dma extensions: {dma:?}");
@@ -2397,7 +2940,11 @@ pub unsafe extern "C" fn eglQueryString(dpy: EGLDisplay, name: c_int) -> *const 
         Ok(host) => {
             let raw = (host.query_string)(dpy, name);
             if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-                let text = if raw.is_null() { String::new() } else { std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned() };
+                let text = if raw.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned()
+                };
                 let has = |e: &str| text.split(' ').any(|x| x == e);
                 eprintln!(
                     "[gleshim] eglQueryString dpy={dpy:p} name={name:#x} thread={} fence_sync={} image_base={} tex2d={} len={}",
@@ -2429,7 +2976,8 @@ fn extended_display_extensions(display: usize, base: &std::ffi::CStr) -> *const 
     if let Some((_, s)) = cache.iter().find(|(d, _)| *d == display) {
         return s.as_ptr();
     }
-    let s: &'static std::ffi::CStr = Box::leak(extend_extension_list(&base.to_string_lossy()).into_boxed_c_str());
+    let s: &'static std::ffi::CStr =
+        Box::leak(extend_extension_list(&base.to_string_lossy()).into_boxed_c_str());
     cache.push((display, s));
     s.as_ptr()
 }
@@ -2441,9 +2989,18 @@ fn extend_extension_list(base: &str) -> CString {
     // hwui hard-requires `EGL_KHR_swap_buffers_with_damage`
     // (`EglManager::initialize` aborts without it); the entry point forwards
     // to `eglSwapBuffers`, so advertising it is honest.
-    for extension in ["EGL_KHR_swap_buffers_with_damage",
-                      "EGL_ANDROID_get_native_client_buffer",
-                      "EGL_ANDROID_image_native_buffer"] {
+    for extension in [
+        "EGL_KHR_swap_buffers_with_damage",
+        // `eglQuerySurface(EGL_BUFFER_AGE_EXT)` is implemented
+        // below and returns zero for these synthetic FBOs. The
+        // extension must also be advertised: otherwise HWUI
+        // never asks and keeps partial damage across root/EGL
+        // surface replacement, producing a first frame with
+        // counters/images but missing unchanged text.
+        "EGL_EXT_buffer_age",
+        "EGL_ANDROID_get_native_client_buffer",
+        "EGL_ANDROID_image_native_buffer",
+    ] {
         if !base.split(' ').any(|e| e == extension) {
             if !all.is_empty() {
                 all.push(' ');
@@ -2505,7 +3062,8 @@ pub unsafe extern "C" fn eglBindTexImage(
     buffer: c_int,
 ) -> u32 {
     let Ok(host) = host() else { return EGL_FALSE };
-    host.bind_tex_image.map_or(EGL_FALSE, |f| f(resolve_display(dpy), surface, buffer))
+    host.bind_tex_image
+        .map_or(EGL_FALSE, |f| f(resolve_display(dpy), surface, buffer))
 }
 
 #[no_mangle]
@@ -2515,7 +3073,8 @@ pub unsafe extern "C" fn eglReleaseTexImage(
     buffer: c_int,
 ) -> u32 {
     let Ok(host) = host() else { return EGL_FALSE };
-    host.release_tex_image.map_or(EGL_FALSE, |f| f(resolve_display(dpy), surface, buffer))
+    host.release_tex_image
+        .map_or(EGL_FALSE, |f| f(resolve_display(dpy), surface, buffer))
 }
 
 #[no_mangle]
@@ -2526,7 +3085,8 @@ pub unsafe extern "C" fn eglClientWaitSync(
     timeout: u64,
 ) -> c_int {
     let Ok(host) = host() else { return 0 };
-    host.client_wait_sync.map_or(0, |f| f(resolve_display(dpy), sync, flags, timeout))
+    host.client_wait_sync
+        .map_or(0, |f| f(resolve_display(dpy), sync, flags, timeout))
 }
 
 #[no_mangle]
@@ -2537,10 +3097,13 @@ pub unsafe extern "C" fn eglCreatePbufferFromClientBuffer(
     config: EGLConfig,
     attribs: *const c_int,
 ) -> EGLSurface {
-    let Ok(host) = host() else { return std::ptr::null_mut() };
-    host.create_pbuffer_from_client_buffer.map_or(std::ptr::null_mut(), |f| {
-        f(resolve_display(dpy), buffer_type, buffer, config, attribs)
-    })
+    let Ok(host) = host() else {
+        return std::ptr::null_mut();
+    };
+    host.create_pbuffer_from_client_buffer
+        .map_or(std::ptr::null_mut(), |f| {
+            f(resolve_display(dpy), buffer_type, buffer, config, attribs)
+        })
 }
 
 #[no_mangle]
@@ -2561,14 +3124,19 @@ pub unsafe extern "C" fn eglCreateSync(
     sync_type: c_int,
     attribs: *const isize,
 ) -> EGLSync {
-    let Ok(host) = host() else { return std::ptr::null_mut() };
-    host.create_sync.map_or(std::ptr::null_mut(), |f| f(resolve_display(dpy), sync_type, attribs))
+    let Ok(host) = host() else {
+        return std::ptr::null_mut();
+    };
+    host.create_sync.map_or(std::ptr::null_mut(), |f| {
+        f(resolve_display(dpy), sync_type, attribs)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn eglDestroySync(dpy: EGLDisplay, sync: EGLSync) -> u32 {
     let Ok(host) = host() else { return EGL_FALSE };
-    host.destroy_sync.map_or(EGL_FALSE, |f| f(resolve_display(dpy), sync))
+    host.destroy_sync
+        .map_or(EGL_FALSE, |f| f(resolve_display(dpy), sync))
 }
 
 #[no_mangle]
@@ -2579,7 +3147,9 @@ pub unsafe extern "C" fn eglGetSyncAttrib(
     value: *mut isize,
 ) -> u32 {
     let Ok(host) = host() else { return EGL_FALSE };
-    host.get_sync_attrib.map_or(EGL_FALSE, |f| f(resolve_display(dpy), sync, attribute, value))
+    host.get_sync_attrib.map_or(EGL_FALSE, |f| {
+        f(resolve_display(dpy), sync, attribute, value)
+    })
 }
 
 #[no_mangle]
@@ -2590,32 +3160,40 @@ pub unsafe extern "C" fn eglQueryContext(
     value: *mut c_int,
 ) -> u32 {
     let Ok(host) = host() else { return EGL_FALSE };
-    host.query_context.map_or(EGL_FALSE, |f| f(resolve_display(dpy), context, attribute, value))
+    host.query_context.map_or(EGL_FALSE, |f| {
+        f(resolve_display(dpy), context, attribute, value)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn eglWaitClient() -> u32 {
-    host().ok().and_then(|host| host.wait_client).map_or(EGL_FALSE, |f| f())
+    host()
+        .ok()
+        .and_then(|host| host.wait_client)
+        .map_or(EGL_FALSE, |f| f())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn eglWaitGL() -> u32 {
-    host().ok().and_then(|host| host.wait_gl).map_or(EGL_FALSE, |f| f())
+    host()
+        .ok()
+        .and_then(|host| host.wait_gl)
+        .map_or(EGL_FALSE, |f| f())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn eglWaitNative(engine: c_int) -> u32 {
-    host().ok().and_then(|host| host.wait_native).map_or(EGL_FALSE, |f| f(engine))
+    host()
+        .ok()
+        .and_then(|host| host.wait_native)
+        .map_or(EGL_FALSE, |f| f(engine))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn eglWaitSync(
-    dpy: EGLDisplay,
-    sync: EGLSync,
-    flags: c_int,
-) -> u32 {
+pub unsafe extern "C" fn eglWaitSync(dpy: EGLDisplay, sync: EGLSync, flags: c_int) -> u32 {
     let Ok(host) = host() else { return EGL_FALSE };
-    host.wait_sync.map_or(EGL_FALSE, |f| f(resolve_display(dpy), sync, flags))
+    host.wait_sync
+        .map_or(EGL_FALSE, |f| f(resolve_display(dpy), sync, flags))
 }
 
 #[no_mangle]
@@ -2694,28 +3272,44 @@ pub unsafe extern "C" fn eglChooseConfig(
             0x3020 if v > 0 && v < 32 => v = 32,
             0x3024 => {
                 has_r = true;
-                if v < 8 { v = 8; }
+                if v < 8 {
+                    v = 8;
+                }
             }
             0x3023 => {
                 has_g = true;
-                if v < 8 { v = 8; }
+                if v < 8 {
+                    v = 8;
+                }
             }
             0x3022 => {
                 has_b = true;
-                if v < 8 { v = 8; }
+                if v < 8 {
+                    v = 8;
+                }
             }
             0x3021 => {
                 has_a = true;
-                if v < 8 { v = 8; }
+                if v < 8 {
+                    v = 8;
+                }
             }
             _ => {}
         }
         rgba8.extend([k, v]);
     }
-    if !has_r { rgba8.extend([0x3024, 8]); }
-    if !has_g { rgba8.extend([0x3023, 8]); }
-    if !has_b { rgba8.extend([0x3022, 8]); }
-    if !has_a { rgba8.extend([0x3021, 8]); }
+    if !has_r {
+        rgba8.extend([0x3024, 8]);
+    }
+    if !has_g {
+        rgba8.extend([0x3023, 8]);
+    }
+    if !has_b {
+        rgba8.extend([0x3022, 8]);
+    }
+    if !has_a {
+        rgba8.extend([0x3021, 8]);
+    }
     rgba8.push(EGL_NONE);
 
     let mut relaxed = exact.clone();
@@ -2733,7 +3327,10 @@ pub unsafe extern "C" fn eglChooseConfig(
     ];
     // Keep the app's renderable type: an ES3 app must not be handed an ES2-only
     // config, or `eglCreateContext` fails one step later.
-    if let Some(index) = exact.chunks(2).position(|pair| pair.len() == 2 && pair[0] == EGL_RENDERABLE_TYPE) {
+    if let Some(index) = exact
+        .chunks(2)
+        .position(|pair| pair.len() == 2 && pair[0] == EGL_RENDERABLE_TYPE)
+    {
         minimal[3] = exact[index * 2 + 1];
     }
 
@@ -2796,8 +3393,13 @@ pub unsafe extern "C" fn eglCreateContext(
         let mut pairs = Vec::new();
         for index in 0..64 {
             let key = *attribs.add(index * 2);
-            if key == 0x3038 { break; }
-            pairs.push((format!("{key:#x}"), format!("{:#x}", *attribs.add(index * 2 + 1))));
+            if key == 0x3038 {
+                break;
+            }
+            pairs.push((
+                format!("{key:#x}"),
+                format!("{:#x}", *attribs.add(index * 2 + 1)),
+            ));
         }
         eprintln!("[gleshim] eglCreateContext attrs={pairs:?}");
     }
@@ -2811,21 +3413,32 @@ pub unsafe extern "C" fn eglCreateContext(
         while index + 1 < original.len() {
             let key = original[index];
             let value = original[index + 1];
-            if key != 0x3570 { translated.extend([key, value]); }
+            if key != 0x3570 {
+                translated.extend([key, value]);
+            }
             index += 2;
         }
         translated.push(EGL_NONE);
     }
-    let attribs = if translated.is_empty() { attribs } else { translated.as_ptr() };
+    let attribs = if translated.is_empty() {
+        attribs
+    } else {
+        translated.as_ptr()
+    };
     match host() {
         // SAFETY: forwarded verbatim.
         Ok(host) => {
             let context = (host.create_context)(dpy, config, share_context, attribs);
             #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-            if hybris_host() { hybris_tls::rekey_egl(); }
+            if hybris_host() {
+                hybris_tls::rekey_egl();
+            }
             register_context(context as usize, share_context as usize);
             if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-                eprintln!("[gleshim] eglCreateContext share={share_context:p} -> {context:p} thread={}", thread_label());
+                eprintln!(
+                    "[gleshim] eglCreateContext share={share_context:p} -> {context:p} thread={}",
+                    thread_label()
+                );
             }
             context
         }
@@ -2839,7 +3452,10 @@ pub unsafe extern "C" fn eglCreateContext(
 #[no_mangle]
 pub unsafe extern "C" fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> u32 {
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-        eprintln!("[gleshim] eglDestroyContext ctx={ctx:p} thread={}", thread_label());
+        eprintln!(
+            "[gleshim] eglDestroyContext ctx={ctx:p} thread={}",
+            thread_label()
+        );
     }
     let ok = match host() {
         // SAFETY: forwarded verbatim.
@@ -2852,7 +3468,11 @@ pub unsafe extern "C" fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> 
         if st.context == ctx as usize {
             st.context = 0;
         }
-        CURRENT_CONTEXT.with(|c| if c.get() == ctx as usize { c.set(0) });
+        CURRENT_CONTEXT.with(|c| {
+            if c.get() == ctx as usize {
+                c.set(0)
+            }
+        });
     }
     ok
 }
@@ -2875,17 +3495,17 @@ pub unsafe extern "C" fn eglMakeCurrent(
     // A surfaceless host display has no window surfaces; the app renders into
     // our FBO instead, so only the context is made current.
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-        eprintln!("[gleshim] eglMakeCurrent dpy={dpy:p} draw={draw:p} ctx={ctx:p} thread={}", thread_label());
+        eprintln!(
+            "[gleshim] eglMakeCurrent dpy={dpy:p} draw={draw:p} ctx={ctx:p} thread={}",
+            thread_label()
+        );
     }
     let dpy = resolve_display(dpy);
-    let ok = (host.make_current)(
-        dpy,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        ctx,
-    );
+    let ok = (host.make_current)(dpy, std::ptr::null_mut(), std::ptr::null_mut(), ctx);
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    if hybris_host() { hybris_tls::rekey_egl(); }
+    if hybris_host() {
+        hybris_tls::rekey_egl();
+    }
     if ok != EGL_TRUE {
         // A failed eglMakeCurrent leaves the previous binding in place.
         return EGL_FALSE;
@@ -2914,6 +3534,9 @@ pub unsafe extern "C" fn eglMakeCurrent(
             return EGL_FALSE;
         }
     }
+    // A surface destroyed with no context current left its GL objects here;
+    // this bind is the first moment a context of their group can release them.
+    flush_gl_deletes(host);
     EGL_TRUE
 }
 
@@ -2998,13 +3621,25 @@ const EGL_GL_TEXTURE_2D_KHR_TARGET: u32 = 0x30B1;
 /// `AHardwareBuffer_Desc`'s leading fields (android/hardware_buffer.h).
 #[repr(C)]
 #[derive(Default)]
-struct AhbDesc { width: u32, height: u32, layers: u32, format: u32, usage: u64, stride: u32, rfu0: u32, rfu1: u64 }
+struct AhbDesc {
+    width: u32,
+    height: u32,
+    layers: u32,
+    format: u32,
+    usage: u64,
+    stride: u32,
+    rfu0: u32,
+    rfu1: u64,
+}
 
 /// One GPU image per AHardwareBuffer, shared by every `eglCreateImage` on it,
 /// so that all contexts (a WebGL producer and the compositor that samples it)
 /// see the same storage. Each create returns the same EGLImage and takes a
 /// reference; the last destroy releases it.
-struct NativeImage { image: usize, references: usize }
+struct NativeImage {
+    image: usize,
+    references: usize,
+}
 fn native_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImage>> {
     static IMAGES: OnceLock<Mutex<std::collections::HashMap<usize, NativeImage>>> = OnceLock::new();
     IMAGES.get_or_init(Default::default)
@@ -3015,12 +3650,12 @@ fn gl_format_for_ahb(format: u32) -> Option<(c_int, u32, u32)> {
     const GL_RGB: u32 = 0x1907;
     const GL_RED: u32 = 0x1903;
     match format {
-        1 | 2 => Some((GL_RGBA8, GL_RGBA as u32, GL_UNSIGNED_BYTE)),     // R8G8B8A8 / R8G8B8X8
-        3 => Some((0x8051, GL_RGB, GL_UNSIGNED_BYTE)),                   // R8G8B8 -> GL_RGB8
-        4 => Some((0x8D62, GL_RGB, 0x8363)),                             // R5G6B5 -> GL_RGB565
-        0x16 => Some((0x881A, GL_RGBA as u32, 0x140B)),                  // R16G16B16A16_FLOAT
-        0x2b => Some((0x8059, GL_RGBA as u32, 0x8368)),                  // R10G10B10A2 (2_10_10_10_REV)
-        0x38 => Some((0x8229, GL_RED, GL_UNSIGNED_BYTE)),                // R8_UNORM -> GL_R8
+        1 | 2 => Some((GL_RGBA8, GL_RGBA as u32, GL_UNSIGNED_BYTE)), // R8G8B8A8 / R8G8B8X8
+        3 => Some((0x8051, GL_RGB, GL_UNSIGNED_BYTE)),               // R8G8B8 -> GL_RGB8
+        4 => Some((0x8D62, GL_RGB, 0x8363)),                         // R5G6B5 -> GL_RGB565
+        0x16 => Some((0x881A, GL_RGBA as u32, 0x140B)),              // R16G16B16A16_FLOAT
+        0x2b => Some((0x8059, GL_RGBA as u32, 0x8368)),              // R10G10B10A2 (2_10_10_10_REV)
+        0x38 => Some((0x8229, GL_RED, GL_UNSIGNED_BYTE)),            // R8_UNORM -> GL_R8
         _ => None,
     }
 }
@@ -3032,30 +3667,55 @@ pub extern "C" fn eglGetNativeClientBufferANDROID(buffer: *const c_void) -> EGLC
     buffer as EGLClientBuffer
 }
 
-unsafe fn create_native_buffer_image(host: &Host, dpy: EGLDisplay, buffer: EGLClientBuffer) -> EGLImageKHR {
+unsafe fn create_native_buffer_image(
+    host: &Host,
+    dpy: EGLDisplay,
+    buffer: EGLClientBuffer,
+) -> EGLImageKHR {
     let key = buffer as usize;
-    if let Some(entry) = native_images().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+    if let Some(entry) = native_images()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&key)
+    {
         entry.references += 1;
         if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!("[gleshim] AHardwareBuffer {buffer:p} reused EGLImage {:#x} (refs {}, tid {})",
-                entry.image, entry.references, libc::gettid());
+            eprintln!(
+                "[gleshim] AHardwareBuffer {buffer:p} reused EGLImage {:#x} (refs {}, tid {})",
+                entry.image,
+                entry.references,
+                libc::gettid()
+            );
         }
         return entry.image as EGLImageKHR;
     }
     type Describe = unsafe extern "C" fn(*const c_void, *mut AhbDesc);
     let describe = libc::dlsym(libc::RTLD_DEFAULT, c"AHardwareBuffer_describe".as_ptr());
-    let context = host.get_current_context.map(|f| f()).unwrap_or(std::ptr::null_mut());
+    let context = host
+        .get_current_context
+        .map(|f| f())
+        .unwrap_or(std::ptr::null_mut());
     let (Some(create), Some(gen), Some(bind), Some(upload), Some(parameter), false, false) = (
-        host.create_image_khr, host.gl_gen_textures, host.gl_bind_texture, host.gl_tex_image_2d,
-        host.gl_tex_parameter_i, describe.is_null(), context.is_null(),
+        host.create_image_khr,
+        host.gl_gen_textures,
+        host.gl_bind_texture,
+        host.gl_tex_image_2d,
+        host.gl_tex_parameter_i,
+        describe.is_null(),
+        context.is_null(),
     ) else {
-        log_once(format_args!("EGL_NATIVE_BUFFER_ANDROID: no AHardwareBuffer_describe or no current context"));
+        log_once(format_args!(
+            "EGL_NATIVE_BUFFER_ANDROID: no AHardwareBuffer_describe or no current context"
+        ));
         return std::ptr::null_mut();
     };
     let mut desc = AhbDesc::default();
     (std::mem::transmute::<*mut c_void, Describe>(describe))(buffer, &mut desc);
     let Some((internal, format, kind)) = gl_format_for_ahb(desc.format) else {
-        log_once(format_args!("EGL_NATIVE_BUFFER_ANDROID: unsupported AHardwareBuffer format {:#x}", desc.format));
+        log_once(format_args!(
+            "EGL_NATIVE_BUFFER_ANDROID: unsupported AHardwareBuffer format {:#x}",
+            desc.format
+        ));
         return std::ptr::null_mut();
     };
     if desc.width == 0 || desc.height == 0 || desc.width > 16384 || desc.height > 16384 {
@@ -3066,19 +3726,47 @@ unsafe fn create_native_buffer_image(host: &Host, dpy: EGLDisplay, buffer: EGLCl
     let mut texture = 0u32;
     gen(1, &mut texture);
     bind(GL_TEXTURE_2D, texture);
-    upload(GL_TEXTURE_2D, 0, internal, desc.width as c_int, desc.height as c_int, 0, format, kind, std::ptr::null());
+    upload(
+        GL_TEXTURE_2D,
+        0,
+        internal,
+        desc.width as c_int,
+        desc.height as c_int,
+        0,
+        format,
+        kind,
+        std::ptr::null(),
+    );
     parameter(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     parameter(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    let image = create(dpy, context, EGL_GL_TEXTURE_2D_KHR_TARGET, texture as usize as EGLClientBuffer, std::ptr::null());
+    let image = create(
+        dpy,
+        context,
+        EGL_GL_TEXTURE_2D_KHR_TARGET,
+        texture as usize as EGLClientBuffer,
+        std::ptr::null(),
+    );
     type Delete = unsafe extern "C" fn(c_int, *const u32);
     let delete = eglGetProcAddress(c"glDeleteTextures".as_ptr());
-    if !delete.is_null() { (std::mem::transmute::<*mut c_void, Delete>(delete))(1, &texture); }
+    if !delete.is_null() {
+        (std::mem::transmute::<*mut c_void, Delete>(delete))(1, &texture);
+    }
     if image.is_null() {
-        log_once(format_args!("EGL_NATIVE_BUFFER_ANDROID: host eglCreateImageKHR(texture) failed"));
+        log_once(format_args!(
+            "EGL_NATIVE_BUFFER_ANDROID: host eglCreateImageKHR(texture) failed"
+        ));
         return image;
     }
-    native_images().lock().unwrap_or_else(|e| e.into_inner())
-        .insert(key, NativeImage { image: image as usize, references: 1 });
+    native_images()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            NativeImage {
+                image: image as usize,
+                references: 1,
+            },
+        );
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
         eprintln!("[gleshim] AHardwareBuffer {buffer:p} {}x{} format {:#x} usage {:#x} -> EGLImage {image:p} (ctx {context:p}, tid {})",
             desc.width, desc.height, desc.format, desc.usage, libc::gettid());
@@ -3088,9 +3776,16 @@ unsafe fn create_native_buffer_image(host: &Host, dpy: EGLDisplay, buffer: EGLCl
 
 /// `eglCreateImageKHR`, with `EGL_NATIVE_BUFFER_ANDROID` served here.
 #[no_mangle]
-pub unsafe extern "C" fn eglCreateImageKHR(dpy: EGLDisplay, ctx: EGLContext, target: u32,
-    buffer: EGLClientBuffer, attribs: *const c_int) -> EGLImageKHR {
-    let Ok(host) = host() else { return std::ptr::null_mut() };
+pub unsafe extern "C" fn eglCreateImageKHR(
+    dpy: EGLDisplay,
+    ctx: EGLContext,
+    target: u32,
+    buffer: EGLClientBuffer,
+    attribs: *const c_int,
+) -> EGLImageKHR {
+    let Ok(host) = host() else {
+        return std::ptr::null_mut();
+    };
     let dpy = resolve_display(dpy);
     if target == EGL_NATIVE_BUFFER_ANDROID {
         return create_native_buffer_image(host, dpy, buffer);
@@ -3114,7 +3809,9 @@ pub unsafe extern "C" fn eglDestroyImageKHR(dpy: EGLDisplay, image: EGLImageKHR)
         let mut images = native_images().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((&key, entry)) = images.iter_mut().find(|(_, e)| e.image == image as usize) {
             entry.references -= 1;
-            if entry.references > 0 { return EGL_TRUE; }
+            if entry.references > 0 {
+                return EGL_TRUE;
+            }
             images.remove(&key);
         }
     }
@@ -3126,10 +3823,17 @@ pub unsafe extern "C" fn eglDestroyImageKHR(dpy: EGLDisplay, image: EGLImageKHR)
 
 /// EGL 1.5 `eglCreateImage`: same as the KHR entry point, with `EGLAttrib`s.
 #[no_mangle]
-pub unsafe extern "C" fn eglCreateImage(dpy: EGLDisplay, ctx: EGLContext, target: u32,
-    buffer: EGLClientBuffer, attribs: *const isize) -> EGLImageKHR {
+pub unsafe extern "C" fn eglCreateImage(
+    dpy: EGLDisplay,
+    ctx: EGLContext,
+    target: u32,
+    buffer: EGLClientBuffer,
+    attribs: *const isize,
+) -> EGLImageKHR {
     if target == EGL_NATIVE_BUFFER_ANDROID {
-        let Ok(host) = host() else { return std::ptr::null_mut() };
+        let Ok(host) = host() else {
+            return std::ptr::null_mut();
+        };
         return create_native_buffer_image(host, resolve_display(dpy), buffer);
     }
     // Narrow the EGLAttrib list to the KHR entry point's EGLint list.
@@ -3138,11 +3842,23 @@ pub unsafe extern "C" fn eglCreateImage(dpy: EGLDisplay, ctx: EGLContext, target
         for index in 0..64 {
             let key = *attribs.add(index * 2);
             narrowed.push(key as c_int);
-            if key as c_int == EGL_NONE { break; }
+            if key as c_int == EGL_NONE {
+                break;
+            }
             narrowed.push(*attribs.add(index * 2 + 1) as c_int);
         }
     }
-    eglCreateImageKHR(dpy, ctx, target, buffer, if attribs.is_null() { std::ptr::null() } else { narrowed.as_ptr() })
+    eglCreateImageKHR(
+        dpy,
+        ctx,
+        target,
+        buffer,
+        if attribs.is_null() {
+            std::ptr::null()
+        } else {
+            narrowed.as_ptr()
+        },
+    )
 }
 
 #[no_mangle]
@@ -3179,8 +3895,14 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
     let requested = std::ffi::CStr::from_ptr(name).to_bytes();
     let ours: &[(&[u8], *mut c_void)] = &[
         (b"eglGetDisplay", eglGetDisplay as *mut c_void),
-        (b"eglGetPlatformDisplay", eglGetPlatformDisplay as *mut c_void),
-        (b"eglGetPlatformDisplayEXT", eglGetPlatformDisplayEXT as *mut c_void),
+        (
+            b"eglGetPlatformDisplay",
+            eglGetPlatformDisplay as *mut c_void,
+        ),
+        (
+            b"eglGetPlatformDisplayEXT",
+            eglGetPlatformDisplayEXT as *mut c_void,
+        ),
         (b"eglInitialize", eglInitialize as *mut c_void),
         (b"eglTerminate", eglTerminate as *mut c_void),
         (b"eglGetError", eglGetError as *mut c_void),
@@ -3196,16 +3918,31 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
         (b"eglBindAPI", eglBindAPI as *mut c_void),
         (b"eglQueryAPI", eglQueryAPI as *mut c_void),
         (b"eglSwapInterval", eglSwapInterval as *mut c_void),
-        (b"eglCreatePbufferSurface", eglCreatePbufferSurface as *mut c_void),
-        (b"eglSetDamageRegionKHR", eglSetDamageRegionKHR as *mut c_void),
-        (b"eglSwapBuffersWithDamageKHR", eglSwapBuffersWithDamageKHR as *mut c_void),
+        (
+            b"eglCreatePbufferSurface",
+            eglCreatePbufferSurface as *mut c_void,
+        ),
+        (
+            b"eglSetDamageRegionKHR",
+            eglSetDamageRegionKHR as *mut c_void,
+        ),
+        (
+            b"eglSwapBuffersWithDamageKHR",
+            eglSwapBuffersWithDamageKHR as *mut c_void,
+        ),
         (b"eglSurfaceAttrib", eglSurfaceAttrib as *mut c_void),
         (b"eglQuerySurface", eglQuerySurface as *mut c_void),
-        (b"eglCreateWindowSurface", eglCreateWindowSurface as *mut c_void),
+        (
+            b"eglCreateWindowSurface",
+            eglCreateWindowSurface as *mut c_void,
+        ),
         (b"eglDestroySurface", eglDestroySurface as *mut c_void),
         (b"eglSwapBuffers", eglSwapBuffers as *mut c_void),
         (b"glBindFramebuffer", glBindFramebuffer as *mut c_void),
-        (b"eglGetNativeClientBufferANDROID", eglGetNativeClientBufferANDROID as *mut c_void),
+        (
+            b"eglGetNativeClientBufferANDROID",
+            eglGetNativeClientBufferANDROID as *mut c_void,
+        ),
         (b"eglCreateImageKHR", eglCreateImageKHR as *mut c_void),
         (b"eglDestroyImageKHR", eglDestroyImageKHR as *mut c_void),
         (b"eglCreateImage", eglCreateImage as *mut c_void),
@@ -3215,8 +3952,14 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
         (b"eglClientWaitSyncKHR", eglClientWaitSyncKHR as *mut c_void),
         (b"eglWaitSyncKHR", eglWaitSyncKHR as *mut c_void),
         (b"eglGetSyncAttribKHR", eglGetSyncAttribKHR as *mut c_void),
-        (b"eglDupNativeFenceFDANDROID", eglDupNativeFenceFDANDROID as *mut c_void),
-        (b"eglPresentationTimeANDROID", eglPresentationTimeANDROID as *mut c_void),
+        (
+            b"eglDupNativeFenceFDANDROID",
+            eglDupNativeFenceFDANDROID as *mut c_void,
+        ),
+        (
+            b"eglPresentationTimeANDROID",
+            eglPresentationTimeANDROID as *mut c_void,
+        ),
     ];
     for (symbol, ptr) in ours {
         if requested == *symbol {
@@ -3265,8 +4008,12 @@ unsafe fn window_size(window: *mut c_void) -> (u32, u32) {
             Some(std::mem::transmute::<*mut c_void, GetDim>(sym))
         }
     };
-    let w = resolve(b"ANativeWindow_getWidth\0").map(|f| f(window)).unwrap_or(0);
-    let h = resolve(b"ANativeWindow_getHeight\0").map(|f| f(window)).unwrap_or(0);
+    let w = resolve(b"ANativeWindow_getWidth\0")
+        .map(|f| f(window))
+        .unwrap_or(0);
+    let h = resolve(b"ANativeWindow_getHeight\0")
+        .map(|f| f(window))
+        .unwrap_or(0);
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
         eprintln!("[gleshim] ANativeWindow reports {w}x{h}");
     }
@@ -3301,7 +4048,8 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         eprintln!("[gleshim] eglCreateWindowSurface -> {w}x{h}");
     }
     let early_surface = std::env::var("PENGUDROID_SURFACE_ID")
-        .ok().and_then(|value| value.trim().parse::<u32>().ok());
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok());
     if let Some(id) = early_surface {
         eprintln!("[pengudroid-gleshim] window attaches to early surface {id}");
         subscribe_input(id);
@@ -3321,22 +4069,45 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         native_window: native_window as usize,
         layer_resolved: false,
         child_of_early: false,
+        window_type: 0,
+        input_subscribed: early_surface.is_some(),
+        presenter_serial: next_presenter_serial(),
     });
+    eprintln!(
+        "[gleshim] eglCreateWindowSurface rec={:p} window={native_window:p} {w}x{h}",
+        rec.as_ref()
+    );
     let surface = Box::into_raw(rec) as EGLSurface;
-    live_surfaces().lock().unwrap_or_else(|e| e.into_inner()).insert(surface as usize);
+    live_surfaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(surface as usize);
     surface
 }
 
 /// Complete the request/reply exchange before another swap uses this socket.
 /// On transport failure discard it: a late Ack must never answer a later present.
+///
+/// Early surfaces are not owned here, but the daemon still caches their
+/// android_wlegl buffers per allocation id; without an explicit release the
+/// cache accumulates one full-screen buffer chain per window swap.
 fn destroy_daemon_surface(st: &mut State, rec: &mut SurfaceRec) -> Result<(), String> {
-    if !rec.owns_surface || rec.surface_id == 0 {
+    if rec.surface_id == 0 {
         return Ok(());
     }
     let id = std::mem::replace(&mut rec.surface_id, 0);
-    rec.owns_surface = false;
-    let Some(conn) = st.conn.take() else { return Ok(()) };
-    if let Err(e) = conn.send_message(&Message::DestroySurface { surface_id: id }, &[]) {
+    let owned = std::mem::replace(&mut rec.owns_surface, false);
+    let Some(conn) = st.conn.take() else {
+        return Ok(());
+    };
+    // Even for an early surface, drop this window's cached buffers. The
+    // underlying Wayland surface itself is destroyed only by its owner.
+    let request = if owned {
+        Message::DestroySurface { surface_id: id }
+    } else {
+        Message::ReleaseSurfaceBuffers { surface_id: id }
+    };
+    if let Err(e) = conn.send_message(&request, &[]) {
         st.connect_attempted = false;
         return Err(format!("DestroySurface send failed: {e}"));
     }
@@ -3355,33 +4126,154 @@ fn destroy_daemon_surface(st: &mut State, rec: &mut SurfaceRec) -> Result<(), St
     }
 }
 
+/// Delete the surface's GL objects before SurfaceRec drops its gralloc handles.
+/// Texture/renderbuffer names are shared only inside their group; FBO names are
+/// context-local.
+///
+/// hwui tears its pipeline down *before* destroying the EGL surface, so there
+/// is usually no context current here. Making a foreign context current on
+/// this thread corrupted hwui's pipeline (measured: the UI stopped responding
+/// to taps while the compositor kept showing the last frame). Instead, objects
+/// that cannot be deleted right now move to [`pending_gl_deletes`] and are
+/// flushed the next time a context of their group/serial is current — every
+/// frame's `eglMakeCurrent`/swap of the next surface drains them.
+unsafe fn destroy_surface_gl(host: &Host, rec: &mut SurfaceRec) {
+    // Do not substitute CURRENT_CONTEXT here: at teardown Hybris may report
+    // EGL_NO_CONTEXT while the cached pointer is stale. Making GL calls then
+    // jumps through an uninitialised Mali dispatch (measured SIGSEGV).
+    let current = match host.get_current_context {
+        Some(get) => get() as usize,
+        None => CURRENT_CONTEXT.with(|context| context.get()),
+    };
+    if current == 0 {
+        for target in &mut rec.targets {
+            let mut pending = PendingDeletes::default();
+            pending.textures.push(target.tex);
+            if let Some(flip) = &target.flip {
+                for buffer in &flip.buffers {
+                    pending.textures.push(buffer.texture);
+                    pending.fbos.push((buffer.owner, buffer.fbo));
+                }
+            }
+            if target.depth_rbo != 0 {
+                pending.rbos.push(target.depth_rbo);
+            }
+            for &(serial, fbo) in &target.fbos {
+                pending.fbos.push((serial, fbo));
+            }
+            defer_gl_deletes(target.group, pending);
+        }
+        return;
+    }
+    let info = context_info(current);
+    if let Some(finish) = host.gl_finish {
+        finish();
+    }
+    let mut deleted_textures = 0u32;
+    let mut deleted_fbos = 0u32;
+    for target in &mut rec.targets {
+        if target.group != info.group {
+            continue;
+        }
+        if let Some(delete) = host.gl_delete_framebuffers {
+            for &(serial, fbo) in &target.fbos {
+                if serial == info.serial && fbo != 0 {
+                    delete(1, &fbo);
+                    deleted_fbos += 1;
+                }
+            }
+            if let Some(flip) = &target.flip {
+                for buffer in &flip.buffers {
+                    if buffer.owner == info.serial && buffer.fbo != 0 {
+                        delete(1, &buffer.fbo);
+                        deleted_fbos += 1;
+                    }
+                }
+            }
+        }
+        if let Some(delete) = host.gl_delete_textures {
+            if target.tex != 0 {
+                delete(1, &target.tex);
+                deleted_textures += 1;
+            }
+            // The flip buffers' imported textures own the GL driver's dmabuf
+            // references. Deleting only their FBOs leaks one plane fd per flip
+            // buffer per screen switch. Textures are share-group objects, so
+            // deleting from the current context is valid even when another
+            // serial created them.
+            if let Some(flip) = &target.flip {
+                for buffer in &flip.buffers {
+                    if buffer.texture != 0 {
+                        delete(1, &buffer.texture);
+                        deleted_textures += 1;
+                    }
+                }
+            }
+        }
+        if let Some(delete) = host.gl_delete_renderbuffers {
+            if target.depth_rbo != 0 {
+                delete(1, &target.depth_rbo);
+            }
+        }
+    }
+    eprintln!(
+        "[gleshim:gralloc] destroy_surface_gl: deleted {deleted_textures} texture(s), {deleted_fbos} fbo(s) for serial {}",
+        info.serial
+    );
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eglDestroySurface(_dpy: EGLDisplay, surface: EGLSurface) -> u32 {
     if surface.is_null() {
         return EGL_FALSE;
     }
+    eprintln!("[gleshim] eglDestroySurface surface={surface:p}");
     {
-        live_surfaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&(surface as usize));
-        CURRENT_SURFACE.with(|c| if c.get() == surface as usize { c.set(0) });
+        live_surfaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(surface as usize));
+        CURRENT_SURFACE.with(|c| {
+            if c.get() == surface as usize {
+                c.set(0)
+            }
+        });
         let mut st = lock_state();
         let rec = &mut *(surface as *mut SurfaceRec);
-        if let Ok(h) = host() {
-            if h.get_current_context.is_some_and(|cur| !cur().is_null()) {
-                if let Some(del_rb) = h.gl_delete_renderbuffers {
-                    for target in &rec.targets {
-                        if target.depth_rbo != 0 {
-                            del_rb(1, &target.depth_rbo);
-                        }
-                    }
+        // A replacement root is allocated before the old EGLSurface is
+        // destroyed. Retire its complete gralloc/GL target into the bounded
+        // pool; following roots can then reuse the Mali textures and FBOs
+        // instead of accumulating deferred deletes and three more buffers.
+        let (width, height) = (rec.w, rec.h);
+        let mut retained = 0usize;
+        let old_targets = std::mem::take(&mut rec.targets);
+        for target in old_targets {
+            if target.gralloc.is_some() {
+                match pool_target(width, height, target) {
+                    Some(target) => rec.targets.push(target),
+                    None => retained += 1,
                 }
+            } else {
+                rec.targets.push(target);
             }
+        }
+        if retained != 0 {
+            eprintln!("[gleshim:gralloc] retained {retained} target(s) for root recycling {width}x{height}");
+        }
+        if let Ok(h) = host() {
+            destroy_surface_gl(h, rec);
+        }
+        if rec.input_subscribed {
+            unsubscribe_input(rec.surface_id);
+            rec.input_subscribed = false;
         }
         if let Err(e) = destroy_daemon_surface(&mut st, rec) {
             eprintln!("[pengudroid-gleshim] {e}");
         }
     }
     // SAFETY: `surface` was produced by `Box::into_raw` in
-    // `eglCreateWindowSurface` and is dropped exactly once here.
+    // `eglCreateWindowSurface` and is dropped exactly once here. GrallocTarget
+    // releases every native handle after the GL objects above stop naming it.
     drop(Box::from_raw(surface as *mut SurfaceRec));
     EGL_TRUE
 }
@@ -3414,11 +4306,23 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         }
     }
     let rec = Box::new(SurfaceRec {
-        w, h, targets: Vec::new(), surface_id: 0, owns_surface: false,
-        native_window: 0, layer_resolved: true, child_of_early: false,
+        w,
+        h,
+        targets: Vec::new(),
+        surface_id: 0,
+        owns_surface: false,
+        native_window: 0,
+        layer_resolved: true,
+        child_of_early: false,
+        window_type: 0,
+        input_subscribed: false,
+        presenter_serial: next_presenter_serial(),
     });
     let surface = Box::into_raw(rec) as EGLSurface;
-    live_surfaces().lock().unwrap_or_else(|e| e.into_inner()).insert(surface as usize);
+    live_surfaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(surface as usize);
     surface
 }
 
@@ -3437,7 +4341,9 @@ pub unsafe extern "C" fn eglSurfaceAttrib(
         return EGL_FALSE;
     }
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-        eprintln!("[gleshim] eglSurfaceAttrib surface={surface:p} attr=0x{attribute:x} value=0x{value:x}");
+        eprintln!(
+            "[gleshim] eglSurfaceAttrib surface={surface:p} attr=0x{attribute:x} value=0x{value:x}"
+        );
     }
     let _ = (attribute, value);
     EGL_TRUE
@@ -3473,9 +4379,12 @@ pub unsafe extern "C" fn eglQuerySurface(
             *value = 0x3095; // EGL_BUFFER_DESTROYED
             EGL_TRUE
         }
-        // EGL_BUFFER_AGE_EXT: a single-buffered offscreen FBO is always fresh.
+        // EGL_BUFFER_AGE_EXT = 0 makes every HWUI frame a complete redraw.
+        // These are synthetic offscreen FBOs, not a swapchain with a reliable
+        // per-target history. In particular, a replacement target must never
+        // inherit the age of an earlier GL context/share group.
         0x313D => {
-            *value = 1;
+            *value = buffer_age();
             EGL_TRUE
         }
         _ => EGL_FALSE,
@@ -3511,20 +4420,26 @@ pub unsafe extern "C" fn eglCreateSyncKHR(
     const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3144;
     const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: c_int = 0x3145;
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-        eprintln!("[gleshim] eglCreateSyncKHR kind={kind:#x} thread={}", thread_label());
+        eprintln!(
+            "[gleshim] eglCreateSyncKHR kind={kind:#x} thread={}",
+            thread_label()
+        );
     }
     let imported = (kind == EGL_SYNC_NATIVE_FENCE_ANDROID)
         .then(|| read_attribs(attrib_list))
         .flatten()
         .and_then(|list| {
-            list.chunks(2).find(|pair| pair.len() == 2 && pair[0] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID)
+            list.chunks(2)
+                .find(|pair| pair.len() == 2 && pair[0] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID)
                 .map(|pair| pair[1])
         });
     match imported {
         // A consumer waiting on a producer's fence: the producer finished
         // its GPU work before handing the fd out (see below), and EGL takes
         // ownership of the fd.
-        Some(fd) if fd >= 0 => { libc::close(fd); }
+        Some(fd) if fd >= 0 => {
+            libc::close(fd);
+        }
         // A producer asking for a fence over the work submitted so far, plain
         // (EGL_SYNC_FENCE_KHR) or native. Waits on our syncs return at once,
         // so the work has to be complete before the sync exists. Chromium
@@ -3533,7 +4448,11 @@ pub unsafe extern "C" fn eglCreateSyncKHR(
         // plain fence; without this finish the compositor could sample the
         // texture before the clear/draw landed, and a canvas that is never
         // redrawn stayed white.
-        _ => { if let Some(finish) = host().ok().and_then(|h| h.gl_finish) { finish(); } }
+        _ => {
+            if let Some(finish) = host().ok().and_then(|h| h.gl_finish) {
+                finish();
+            }
+        }
     }
     std::ptr::addr_of!(SYNC_SENTINEL) as *mut c_void
 }
@@ -3592,10 +4511,7 @@ pub unsafe extern "C" fn eglGetSyncAttribKHR(
 /// EGL_NO_NATIVE_FENCE_FD made Chromium drop every WebGL frame it hands to
 /// the compositor ("Unable to get a gpu fence object").
 #[no_mangle]
-pub unsafe extern "C" fn eglDupNativeFenceFDANDROID(
-    _dpy: EGLDisplay,
-    _sync: *mut c_void,
-) -> c_int {
+pub unsafe extern "C" fn eglDupNativeFenceFDANDROID(_dpy: EGLDisplay, _sync: *mut c_void) -> c_int {
     libc::eventfd(1, libc::EFD_CLOEXEC)
 }
 
@@ -3734,8 +4650,10 @@ pub unsafe extern "C" fn egl_get_init_count(_dpy: *mut c_void) -> u32 {
 #[export_name = "_ZN7android34egl_get_string_for_current_contextEj"]
 #[allow(non_snake_case)]
 #[no_mangle]
-pub unsafe extern "C" fn egl_get_string_for_current_context(_name: u32) -> *const c_char {
-    std::ptr::null()
+pub unsafe extern "C" fn egl_get_string_for_current_context(name: u32) -> *const c_char {
+    // Bionic's GLES trampolines use this internal hook instead of resolving
+    // our public glGetString. Chromium requires a non-empty GL_VERSION.
+    glGetString(name).cast::<c_char>()
 }
 
 /// `android::egl_get_string_for_current_context(unsigned int, unsigned int)` —
@@ -3744,9 +4662,9 @@ pub unsafe extern "C" fn egl_get_string_for_current_context(_name: u32) -> *cons
 #[export_name = "_ZN7android34egl_get_string_for_current_contextEjj"]
 pub unsafe extern "C" fn egl_get_string_for_current_context2(
     _dpy: u32,
-    _name: u32,
+    name: u32,
 ) -> *const c_char {
-    std::ptr::null()
+    glGetString(name).cast::<c_char>()
 }
 
 /// `android::egl_get_num_extensions_for_current_context()` — `libhwui` sizes
@@ -3781,7 +4699,9 @@ pub unsafe extern "C" fn egl_set_cache_filename(filename: *const c_char) {
         let shown = if filename.is_null() {
             "<null>".to_string()
         } else {
-            std::ffi::CStr::from_ptr(filename).to_string_lossy().into_owned()
+            std::ffi::CStr::from_ptr(filename)
+                .to_string_lossy()
+                .into_owned()
         };
         log_once(format_args!("egl_set_cache_filename({shown}) ignored"));
     }
@@ -3936,7 +4856,10 @@ fn record_mangohud_sample(surface: usize) -> (u32, f32, [f32; 24], usize) {
     static STATS: OnceLock<Mutex<std::collections::HashMap<usize, MangoHudStats>>> =
         OnceLock::new();
     let now = Instant::now();
-    let mut map = STATS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = STATS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if map.len() > 64 {
         map.clear();
     }
@@ -3963,7 +4886,12 @@ fn record_mangohud_sample(surface: usize) -> (u32, f32, [f32; 24], usize) {
     } else if entry.fps <= 0.0 {
         entry.fps = 1000.0 / dt_ms;
     }
-    (entry.fps.round().clamp(0.0, 9999.0) as u32, entry.last_ms, entry.history, entry.cursor)
+    (
+        entry.fps.round().clamp(0.0, 9999.0) as u32,
+        entry.last_ms,
+        entry.history,
+        entry.cursor,
+    )
 }
 
 fn glyph_3x5(ch: char) -> [u8; 5] {
@@ -4013,14 +4941,29 @@ unsafe fn draw_touch_debug_overlay(surface: EGLSurface, host: &Host) {
         return;
     }
     let (
-        Some(enable), Some(disable), Some(is_enabled), Some(scissor),
-        Some(clear_color), Some(clear), Some(get_int), Some(get_float), Some(get_bool),
+        Some(enable),
+        Some(disable),
+        Some(is_enabled),
+        Some(scissor),
+        Some(clear_color),
+        Some(clear),
+        Some(get_int),
+        Some(get_float),
+        Some(get_bool),
         Some(color_mask),
     ) = (
-        host.gl_enable, host.gl_disable, host.gl_is_enabled, host.gl_scissor,
-        host.gl_clear_color, host.gl_clear, host.gl_get_integerv,
-        host.gl_get_floatv, host.gl_get_booleanv, host.gl_color_mask,
-    ) else {
+        host.gl_enable,
+        host.gl_disable,
+        host.gl_is_enabled,
+        host.gl_scissor,
+        host.gl_clear_color,
+        host.gl_clear,
+        host.gl_get_integerv,
+        host.gl_get_floatv,
+        host.gl_get_booleanv,
+        host.gl_color_mask,
+    )
+    else {
         return;
     };
     let was_scissor = is_enabled(GL_SCISSOR_TEST) != 0;
@@ -4033,7 +4976,11 @@ unsafe fn draw_touch_debug_overlay(surface: EGLSurface, host: &Host) {
     enable(GL_SCISSOR_TEST);
     color_mask(1, 1, 1, 1);
     let flipped = std::env::var_os("PENGUDROID_NO_PRESENT_FLIP").is_none();
-    let (r, g, b) = if state.pressed { (1.0, 0.45, 0.08) } else { (0.15, 0.85, 1.0) };
+    let (r, g, b) = if state.pressed {
+        (1.0, 0.45, 0.08)
+    } else {
+        (0.15, 0.85, 1.0)
+    };
     clear_color(r, g, b, 1.0);
     let cx = state.x.round() as i32;
     let cy = state.y.round() as i32;
@@ -4130,8 +5077,16 @@ unsafe fn draw_mangohud_overlay(surface: EGLSurface, host: &Host) {
     let box_h = (5 * scale) * 2 + 4 * scale + graph_h + pad * 2;
     let pos = mangohud_config_value("position").unwrap_or_default();
     let margin = 12;
-    let box_x = if pos.contains("right") { (w - box_w - margin).max(4) } else { margin };
-    let box_y = if pos.contains("bottom") { (h - box_h - margin).max(4) } else { margin };
+    let box_x = if pos.contains("right") {
+        (w - box_w - margin).max(4)
+    } else {
+        margin
+    };
+    let box_y = if pos.contains("bottom") {
+        (h - box_h - margin).max(4)
+    } else {
+        margin
+    };
 
     let fill_rect = |sx: i32, sy: i32, rw: i32, rh: i32, r: f32, g: f32, b: f32| {
         if rw <= 0 || rh <= 0 {
@@ -4189,7 +5144,9 @@ unsafe fn draw_mangohud_overlay(surface: EGLSurface, host: &Host) {
     let bar_w = ((box_w - pad * 2) / history.len() as i32).max(2);
     for i in 0..history.len() {
         let sample = history[(cursor + i) % history.len()];
-        let bh = ((sample / 33.3) * graph_h as f32).round().clamp(1.0, graph_h as f32) as i32;
+        let bh = ((sample / 33.3) * graph_h as f32)
+            .round()
+            .clamp(1.0, graph_h as f32) as i32;
         let (br, bg, bb) = if sample <= 18.5 {
             (0.35, 0.85, 0.45)
         } else if sample <= 34.0 {
@@ -4254,6 +5211,9 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         log_once(format_args!("eglSwapBuffers: {e}"));
         return EGL_FALSE;
     }
+    // The render thread often keeps one context bound across surface swaps;
+    // this is the other moment deferred GL deletes can be flushed.
+    flush_gl_deletes(host);
     if std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none() {
         gralloc::probe_gralloc_once();
     }
@@ -4263,8 +5223,8 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     // Requesting gralloc is not enough: use it only after this surface's
     // allocation succeeded. Otherwise the same binary continues with the
     // active Linux/Hybris driver's dma-buf export path.
-    let gralloc_active = std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none()
-        && gralloc::has_target(surface, host);
+    let gralloc_active =
+        std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none() && gralloc::has_target(surface, host);
     let async_gralloc = gralloc_active
         && gralloc::async_requested()
         && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some();
@@ -4288,6 +5248,7 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     gralloc::flip_gralloc_surface(surface, host);
     let flip_elapsed = flip_started.elapsed();
     dump_frame_once(surface, host);
+    dump_root_frames(surface, host);
     trace_presents(surface);
 
     if gralloc_active && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some() {
@@ -4297,7 +5258,9 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
                 Ok(()) => Ok(()),
                 Err(error) => {
                     eprintln!("[gleshim:gralloc] async queue failed, using synchronous fence fallback: {error}");
-                    if let Some(finish) = host.gl_finish { finish(); }
+                    if let Some(finish) = host.gl_finish {
+                        finish();
+                    }
                     gralloc::present_gralloc(surface)
                 }
             }
@@ -4314,9 +5277,19 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         let outcome = match presented {
             Ok(()) => EGL_TRUE,
             Err(error) if !async_gralloc => {
-                static LOGGED_SHM_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                static LOGGED_SHM_FALLBACK: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED_SHM_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!("[gleshim:gralloc] wl_shm present failed, using readback fallback: {error}");
+                    if env_truthy("PENGUDROID_DEPRECATED_WLSHM") {
+                        eprintln!("[gleshim:gralloc] native present failed, using deprecated readback fallback: {error}");
+                    } else {
+                        eprintln!("[gleshim:gralloc] native present failed; wl_shm readback fallback is disabled: {error}");
+                    }
+                }
+                // The CPU readback path is wl_shm-based and deprecated: fail
+                // the swap instead of silently presenting through it.
+                if !env_truthy("PENGUDROID_DEPRECATED_WLSHM") {
+                    return EGL_FALSE;
                 }
                 match present_shm(surface) {
                     Ok(()) => EGL_TRUE,
@@ -4333,8 +5306,15 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         };
         if !async_gralloc {
             trace_touch_present(
-                if gralloc_presented { "gralloc-shm" } else { "gralloc-readback" },
-                outcome == EGL_TRUE, finish_elapsed, flip_elapsed, present_elapsed,
+                if gralloc_presented {
+                    "gralloc-shm"
+                } else {
+                    "gralloc-readback"
+                },
+                outcome == EGL_TRUE,
+                finish_elapsed,
+                flip_elapsed,
+                present_elapsed,
             );
             if outcome == EGL_TRUE {
                 notify_frame_presented_vsync();
@@ -4342,7 +5322,10 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         }
         if std::env::var_os("PENGUDROID_PROFILE_GRALLOC").is_some() {
             gralloc::profile_gralloc(
-                finish_elapsed, flip_elapsed, present_elapsed, pace_elapsed,
+                finish_elapsed,
+                flip_elapsed,
+                present_elapsed,
+                pace_elapsed,
                 profile_started.elapsed(),
             );
         }
@@ -4375,17 +5358,23 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
 
     let exported = match export_surface_dmabuf(surface) {
         Ok(exported) => {
-            static LOGGED_EXPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static LOGGED_EXPORT: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_EXPORT.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!(
                     "[gleshim] dma-buf export {}x{} stride={} fourcc={:#x} modifier={:#x}",
-                    exported.width, exported.height, exported.stride, exported.fourcc, exported.modifier
+                    exported.width,
+                    exported.height,
+                    exported.stride,
+                    exported.fourcc,
+                    exported.modifier
                 );
             }
             exported
         }
         Err(e) => {
-            static LOGGED_EXPORT_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            static LOGGED_EXPORT_ERROR: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_EXPORT_ERROR.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!("[gleshim] dma-buf export failed, using SHM: {e}");
             }
@@ -4427,7 +5416,8 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         Err(e) => {
             log_once(format_args!("eglSwapBuffers: {e}"));
             if std::env::var_os("PENGUDROID_GRALLOC").is_some() {
-                static LOGGED_GRALLOC_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                static LOGGED_GRALLOC_FALLBACK: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED_GRALLOC_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("[gleshim:gralloc] dma-buf present failed, using SHM fallback: {e}");
                 }
@@ -4497,23 +5487,28 @@ fn pace_swap(surface: usize) {
         std::env::var("PENGUDROID_MAX_FPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .or_else(|| {
-                mangohud_config_value("fps_limit").and_then(|v| v.parse().ok())
-            })
+            .or_else(|| mangohud_config_value("fps_limit").and_then(|v| v.parse().ok()))
             .unwrap_or(60)
     });
-    let Some(gap) = frame_gap_micros(max_fps) else { return };
+    let Some(gap) = frame_gap_micros(max_fps) else {
+        return;
+    };
     // `Instant` has no absolute epoch; anchor our own clock at the first call
     // so the arithmetic stays in u64 microseconds.
     static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let anchor = *ANCHOR.get_or_init(Instant::now);
     let now_us = anchor.elapsed().as_micros() as u64;
     let sleep = {
-        let mut last = LAST_US.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST_US
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // A destroyed surface's address can be reused; a stale entry only
         // costs at most one frame budget, and the map stays as small as the
         // number of surfaces ever swapped.
-        if last.len() > 256 { last.clear(); }
+        if last.len() > 256 {
+            last.clear();
+        }
         let (sleep, next) = reserve_frame_slot(last.get(&surface).copied(), now_us, gap);
         last.insert(surface, next);
         sleep
@@ -4539,14 +5534,23 @@ fn trace_presents(surface: EGLSurface) {
     let key = surface as usize;
     let i = match counts.iter().position(|(s, _, _)| *s == key) {
         Some(i) => i,
-        None => { counts.push((key, 0, None)); counts.len() - 1 }
+        None => {
+            counts.push((key, 0, None));
+            counts.len() - 1
+        }
     };
     let entry = &mut counts[i];
     entry.1 += 1;
-    if entry.2.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+    if entry
+        .2
+        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+    {
         // SAFETY: every non-null surface is a SurfaceRec this module allocated.
         let rec = unsafe { &*(surface as *const SurfaceRec) };
-        eprintln!("[gleshim] presents surface {} ({}x{}) total {}", rec.surface_id, rec.w, rec.h, entry.1);
+        eprintln!(
+            "[gleshim] presents surface {} ({}x{}) total {}",
+            rec.surface_id, rec.w, rec.h, entry.1
+        );
         entry.2 = Some(std::time::Instant::now());
     }
 }
@@ -4620,6 +5624,76 @@ unsafe fn dump_frame_once(surface: EGLSurface, host: &Host) {
     match std::fs::write(&path, &ppm) {
         Ok(()) => eprintln!("[gleshim] wrote {} ({w}x{h})", path.display()),
         Err(e) => eprintln!("[gleshim] cannot write {}: {e}", path.display()),
+    }
+}
+
+/// Dump the first frames of each application root before WLEGL presentation.
+/// This is deliberately opt-in: `glReadPixels` serializes HWUI and changes
+/// timing, so it is used only to distinguish an incomplete guest frame from a
+/// daemon-side import/presenter defect.
+unsafe fn dump_root_frames(surface: EGLSurface, host: &Host) {
+    let Some(directory) = std::env::var_os("PENGUDROID_DUMP_ROOT_FRAMES") else {
+        return;
+    };
+    static DUMPED: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let rec = &*(surface as *const SurfaceRec);
+    if rec.surface_id != 1 || rec.native_window == 0 {
+        return;
+    }
+    let native = rec.native_window as u64;
+    let index = {
+        let mut dumped = DUMPED.lock().unwrap_or_else(|e| e.into_inner());
+        let index = dumped.entry(native).or_insert(0);
+        if *index >= 4 {
+            return;
+        }
+        let current = *index;
+        *index += 1;
+        current
+    };
+    let Some(read_pixels) = host.gl_read_pixels else {
+        return;
+    };
+    let (w, h) = (rec.w as usize, rec.h as usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    read_pixels(
+        0,
+        0,
+        w as i32,
+        h as i32,
+        0x1908,
+        0x1401,
+        rgba.as_mut_ptr().cast(),
+    );
+    let mut ppm = Vec::with_capacity(w * h * 3 + 32);
+    ppm.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            ppm.extend_from_slice(&rgba[i..i + 3]);
+        }
+    }
+    let directory = std::path::PathBuf::from(directory);
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        eprintln!(
+            "[gleshim] cannot create root dump directory {}: {error}",
+            directory.display()
+        );
+        return;
+    }
+    let path = directory.join(format!("root-{native:x}-frame-{index}.ppm"));
+    match std::fs::write(&path, &ppm) {
+        Ok(()) => eprintln!(
+            "[gleshim] wrote root dump {} surface={} alloc_group={}",
+            path.display(),
+            rec.surface_id,
+            rec.targets.len()
+        ),
+        Err(error) => eprintln!(
+            "[gleshim] cannot write root dump {}: {error}",
+            path.display()
+        ),
     }
 }
 
@@ -4726,13 +5800,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_surface_age_forces_a_complete_hwui_frame() {
+        assert_eq!(buffer_age(), 0);
+    }
+
+    #[test]
     fn display_extension_list_gains_shim_extensions_once() {
         let out = extend_extension_list("EGL_KHR_fence_sync EGL_KHR_swap_buffers_with_damage");
         let out = out.to_str().unwrap();
         assert!(out.starts_with("EGL_KHR_fence_sync "));
         assert_eq!(out.matches("EGL_KHR_swap_buffers_with_damage").count(), 1);
         assert!(out.contains("EGL_ANDROID_image_native_buffer"));
-        assert_eq!(extend_extension_list("").to_str().unwrap().split(' ').next(), Some("EGL_KHR_swap_buffers_with_damage"));
+        assert_eq!(out.matches("EGL_EXT_buffer_age").count(), 1);
+        assert_eq!(
+            extend_extension_list("EGL_EXT_buffer_age")
+                .to_str()
+                .unwrap()
+                .matches("EGL_EXT_buffer_age")
+                .count(),
+            1
+        );
+        assert_eq!(
+            extend_extension_list("")
+                .to_str()
+                .unwrap()
+                .split(' ')
+                .next(),
+            Some("EGL_KHR_swap_buffers_with_damage")
+        );
     }
 
     use super::*;
@@ -4755,8 +5850,14 @@ mod tests {
         // Concurrent callers reserve different slots instead of both sleeping
         // against the same timestamp; an idle producer remains immediate.
         assert_eq!(reserve_frame_slot(None, 10_000, 16_667), (0, 26_667));
-        assert_eq!(reserve_frame_slot(Some(26_667), 11_000, 16_667), (15_667, 43_334));
-        assert_eq!(reserve_frame_slot(Some(26_667), 50_000, 16_667), (0, 66_667));
+        assert_eq!(
+            reserve_frame_slot(Some(26_667), 11_000, 16_667),
+            (15_667, 43_334)
+        );
+        assert_eq!(
+            reserve_frame_slot(Some(26_667), 50_000, 16_667),
+            (0, 66_667)
+        );
     }
 
     #[test]
@@ -4852,7 +5953,7 @@ mod tests {
                 0x3024, 8, // EGL_RED_SIZE
                 0x3023, 8, // EGL_GREEN_SIZE
                 0x3022, 8, // EGL_BLUE_SIZE
-                0x3021, 8, // EGL_ALPHA_SIZE
+                0x3021, 8,      // EGL_ALPHA_SIZE
                 0x3038, // EGL_NONE
             ];
             let mut config: EGLConfig = std::ptr::null_mut();
@@ -4871,15 +5972,17 @@ mod tests {
             assert!(num_configs >= 1 && !config.is_null(), "no config returned");
 
             let invalid_attribs = [0x3098, 2, 0x7fff_ffff, 1, 0x3038];
-            assert!(eglCreateContext(dpy, config, std::ptr::null_mut(), invalid_attribs.as_ptr()).is_null());
-            assert_eq!(eglGetError(), 0x3004, "unknown attributes must still be rejected");
-            let context_attribs = [0x3098, 2, 0x3570, 1, 0x3038]; // HWUI's Android telemetry hint
-            let ctx = eglCreateContext(
-                dpy,
-                config,
-                std::ptr::null_mut(),
-                context_attribs.as_ptr(),
+            assert!(
+                eglCreateContext(dpy, config, std::ptr::null_mut(), invalid_attribs.as_ptr())
+                    .is_null()
             );
+            assert_eq!(
+                eglGetError(),
+                0x3004,
+                "unknown attributes must still be rejected"
+            );
+            let context_attribs = [0x3098, 2, 0x3570, 1, 0x3038]; // HWUI's Android telemetry hint
+            let ctx = eglCreateContext(dpy, config, std::ptr::null_mut(), context_attribs.as_ptr());
             assert!(!ctx.is_null(), "eglCreateContext failed");
 
             let surface =
@@ -4900,8 +6003,7 @@ mod tests {
             clear_color(1.0, 0.0, 0.0, 1.0);
             clear(0x4000); // GL_COLOR_BUFFER_BIT
 
-            let exported =
-                export_surface_dmabuf(surface).expect("dmabuf export must succeed");
+            let exported = export_surface_dmabuf(surface).expect("dmabuf export must succeed");
             assert!(exported.fd >= 0, "export returned an invalid fd");
             let rec = &*(surface as *const SurfaceRec);
             assert_eq!(exported.width, 64, "export width must match the surface");
@@ -4930,23 +6032,41 @@ mod thread_tests {
     /// GL_INVALID_OPERATION in the second context on ES3.
     #[test]
     fn unrelated_contexts_get_their_own_surface_framebuffer() {
-        let Ok(host) = host() else { eprintln!("skip: no host EGL"); return; };
-        let (Some(get_error), Some(make_current)) = (host.gl_get_error, Some(host.make_current)) else { return };
+        let Ok(host) = host() else {
+            eprintln!("skip: no host EGL");
+            return;
+        };
+        let (Some(get_error), Some(make_current)) = (host.gl_get_error, Some(host.make_current))
+        else {
+            return;
+        };
         type CheckStatus = unsafe extern "C" fn(u32) -> u32;
         let pointer = unsafe { eglGetProcAddress(c"glCheckFramebufferStatus".as_ptr()) };
-        if pointer.is_null() { return; }
+        if pointer.is_null() {
+            return;
+        }
         let check_status: CheckStatus = unsafe { std::mem::transmute(pointer) };
         unsafe {
             let dpy = eglGetDisplay(std::ptr::null_mut());
             let (mut major, mut minor) = (0, 0);
-            if dpy.is_null() || eglInitialize(dpy, &mut major, &mut minor) != EGL_TRUE { eprintln!("skip: no display"); return; }
+            if dpy.is_null() || eglInitialize(dpy, &mut major, &mut minor) != EGL_TRUE {
+                eprintln!("skip: no display");
+                return;
+            }
             eglBindAPI(0x30A0);
             let attribs: [c_int; 5] = [0x3033, 0x0001, 0x3040, 0x0040, 0x3038]; // pbuffer, ES3
             let (mut config, mut count): (EGLConfig, c_int) = (std::ptr::null_mut(), 0);
-            if eglChooseConfig(dpy, attribs.as_ptr(), &mut config, 1, &mut count) != EGL_TRUE || count < 1 { eprintln!("skip: no ES3 config"); return; }
+            if eglChooseConfig(dpy, attribs.as_ptr(), &mut config, 1, &mut count) != EGL_TRUE
+                || count < 1
+            {
+                eprintln!("skip: no ES3 config");
+                return;
+            }
             let context_attribs = [0x3098, 3, 0x3038];
-            let first = eglCreateContext(dpy, config, std::ptr::null_mut(), context_attribs.as_ptr());
-            let second = eglCreateContext(dpy, config, std::ptr::null_mut(), context_attribs.as_ptr());
+            let first =
+                eglCreateContext(dpy, config, std::ptr::null_mut(), context_attribs.as_ptr());
+            let second =
+                eglCreateContext(dpy, config, std::ptr::null_mut(), context_attribs.as_ptr());
             let surface_attribs = [0x3057, 32, 0x3056, 32, 0x3038];
             let surface = eglCreatePbufferSurface(dpy, config, surface_attribs.as_ptr());
             assert!(!first.is_null() && !second.is_null() && !surface.is_null());
@@ -4954,13 +6074,26 @@ mod thread_tests {
                 assert_eq!(eglMakeCurrent(dpy, surface, surface, context), EGL_TRUE);
                 while get_error() != 0 {}
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                assert_eq!(get_error(), 0, "binding the default framebuffer failed in context {context:p}");
+                assert_eq!(
+                    get_error(),
+                    0,
+                    "binding the default framebuffer failed in context {context:p}"
+                );
                 // A name from another context binds without an error on some
                 // drivers (NVIDIA), as an empty incomplete framebuffer.
-                assert_eq!(check_status(GL_FRAMEBUFFER), 0x8CD5, "framebuffer incomplete in context {context:p}");
+                assert_eq!(
+                    check_status(GL_FRAMEBUFFER),
+                    0x8CD5,
+                    "framebuffer incomplete in context {context:p}"
+                );
             }
             let _ = make_current;
-            eglMakeCurrent(dpy, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            eglMakeCurrent(
+                dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
             eglDestroySurface(dpy, surface);
             eglDestroyContext(dpy, first);
             eglDestroyContext(dpy, second);
@@ -4973,16 +6106,29 @@ mod thread_tests {
     /// the default framebuffer bound gets the surface FBO again.
     #[test]
     fn make_current_keeps_the_contexts_own_framebuffer_binding() {
-        let Ok(host) = host() else { eprintln!("skip: no host EGL"); return; };
-        let Some(gen_framebuffers) = host.gl_gen_framebuffers else { return };
+        let Ok(host) = host() else {
+            eprintln!("skip: no host EGL");
+            return;
+        };
+        let Some(gen_framebuffers) = host.gl_gen_framebuffers else {
+            return;
+        };
         unsafe {
             let dpy = eglGetDisplay(std::ptr::null_mut());
             let (mut major, mut minor) = (0, 0);
-            if dpy.is_null() || eglInitialize(dpy, &mut major, &mut minor) != EGL_TRUE { eprintln!("skip: no display"); return; }
+            if dpy.is_null() || eglInitialize(dpy, &mut major, &mut minor) != EGL_TRUE {
+                eprintln!("skip: no display");
+                return;
+            }
             eglBindAPI(0x30A0);
             let attribs: [c_int; 5] = [0x3033, 0x0001, 0x3040, 0x0040, 0x3038];
             let (mut config, mut count): (EGLConfig, c_int) = (std::ptr::null_mut(), 0);
-            if eglChooseConfig(dpy, attribs.as_ptr(), &mut config, 1, &mut count) != EGL_TRUE || count < 1 { eprintln!("skip: no ES3 config"); return; }
+            if eglChooseConfig(dpy, attribs.as_ptr(), &mut config, 1, &mut count) != EGL_TRUE
+                || count < 1
+            {
+                eprintln!("skip: no ES3 config");
+                return;
+            }
             let context_attribs = [0x3098, 3, 0x3038];
             let app = eglCreateContext(dpy, config, std::ptr::null_mut(), context_attribs.as_ptr());
             let other = eglCreateContext(dpy, config, app, context_attribs.as_ptr());
@@ -4992,25 +6138,68 @@ mod thread_tests {
 
             assert_eq!(eglMakeCurrent(dpy, surface, surface, app), EGL_TRUE);
             let surface_fbo = host_get_integer(host, 0x8CA6) as u32;
-            assert_ne!(surface_fbo, 0, "the surface FBO stands in for framebuffer 0");
+            assert_ne!(
+                surface_fbo, 0,
+                "the surface FBO stands in for framebuffer 0"
+            );
             let mut own = 0u32;
             gen_framebuffers(1, &mut own);
             glBindFramebuffer(GL_FRAMEBUFFER, own);
             assert_eq!(eglMakeCurrent(dpy, surface, surface, other), EGL_TRUE);
             assert_eq!(eglMakeCurrent(dpy, surface, surface, app), EGL_TRUE);
-            assert_eq!(host_get_integer(host, 0x8CA6) as u32, own, "draw binding survives the switch");
-            assert_eq!(host_get_integer(host, 0x8CAA) as u32, own, "read binding survives the switch");
+            assert_eq!(
+                host_get_integer(host, 0x8CA6) as u32,
+                own,
+                "draw binding survives the switch"
+            );
+            assert_eq!(
+                host_get_integer(host, 0x8CAA) as u32,
+                own,
+                "read binding survives the switch"
+            );
 
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             assert_eq!(eglMakeCurrent(dpy, surface, surface, other), EGL_TRUE);
             assert_eq!(eglMakeCurrent(dpy, surface, surface, app), EGL_TRUE);
-            assert_eq!(host_get_integer(host, 0x8CA6) as u32, surface_fbo, "framebuffer 0 follows the surface");
+            assert_eq!(
+                host_get_integer(host, 0x8CA6) as u32,
+                surface_fbo,
+                "framebuffer 0 follows the surface"
+            );
 
-            eglMakeCurrent(dpy, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            eglMakeCurrent(
+                dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
             eglDestroySurface(dpy, surface);
             eglDestroyContext(dpy, other);
             eglDestroyContext(dpy, app);
         }
+    }
+
+    #[test]
+    fn input_reader_stops_after_the_last_surface_releases_it() {
+        let surface_id = 0x7fff_f001;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        input_subscriptions().lock().unwrap().insert(
+            surface_id,
+            InputSubscription {
+                users: 2,
+                stop: std::sync::Arc::clone(&stop),
+            },
+        );
+        unsubscribe_input(surface_id);
+        assert_eq!(input_subscriptions().lock().unwrap()[&surface_id].users, 1);
+        assert!(!stop.load(Ordering::Acquire));
+        unsubscribe_input(surface_id);
+        assert!(!input_subscriptions()
+            .lock()
+            .unwrap()
+            .contains_key(&surface_id));
+        assert!(stop.load(Ordering::Acquire));
+        unsubscribe_input(surface_id); // A duplicate EGL destroy is harmless.
     }
 
     /// The current surface is per thread: another thread making its own
@@ -5025,10 +6214,16 @@ mod thread_tests {
             assert_eq!(current_surface(), 0, "a new thread has no current surface");
             CURRENT_SURFACE.with(|c| c.set(theirs));
             assert_eq!(current_surface(), theirs);
-        }).join().unwrap();
+        })
+        .join()
+        .unwrap();
         assert_eq!(current_surface(), mine);
         live_surfaces().lock().unwrap().remove(&mine);
-        assert_eq!(current_surface(), 0, "a destroyed surface is never handed out");
+        assert_eq!(
+            current_surface(),
+            0,
+            "a destroyed surface is never handed out"
+        );
         live_surfaces().lock().unwrap().remove(&theirs);
     }
 }

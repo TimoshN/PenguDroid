@@ -174,6 +174,9 @@ if [ "$NO_RPM" -eq 1 ]; then
 fi
 command -v rpmbuild >/dev/null || { echo "error: rpmbuild is required (or use --no-rpm)" >&2; exit 1; }
 
+# Drop rpms from previous builds: rpmbuild never overwrites them, so the
+# directory would otherwise grow with every run.
+rm -rf "$WORK/rpm/RPMS"
 mkdir -p "$WORK/rpm/SOURCES"
 TAR="$WORK/rpm/SOURCES/pengudroid-aurora.tar.gz"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \

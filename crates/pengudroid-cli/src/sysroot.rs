@@ -949,6 +949,7 @@ pub fn art_test(args: &[String]) -> i32 {
         eprintln!("usage: pengudroid art-test --sysroot <dir>");
         return 2;
     };
+    crate::launcher::report_launch_stage("4/25 CONFIGURING ART HELPER...");
     let layout = match Layout::detect(&root) {
         Ok(l) => l,
         Err(e) => {
@@ -1216,6 +1217,12 @@ pub fn art_test(args: &[String]) -> i32 {
         // inside the guest, where a bare name only finds host Mesa.
         cmd.env("PENGUDROID_GLESHIM", g);
     }
+    if crate::psb_compat::runtime_environment_enabled() {
+        // The native shim is already loaded when __art starts, so this must be
+        // present in the helper's initial environment rather than set later
+        // from bind_application().
+        cmd.env("PENGUDROID_PSB_ROOT_COMPAT", "1");
+    }
     cmd.env("LD_PRELOAD", &preload)
         .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
         .env("ANDROID_ROOT", &layout.android_root)
@@ -1265,6 +1272,7 @@ pub fn art_test(args: &[String]) -> i32 {
         println!("art: native bridge = {bridge}");
     }
     println!("art: launching helper with libraries from {}", art_libs.display());
+    crate::launcher::inherit_launch_timings(&mut cmd);
     let helper_status = cmd.status();
     eprintln!("art: helper status result = {helper_status:?}");
     match helper_status {
@@ -1272,11 +1280,17 @@ pub fn art_test(args: &[String]) -> i32 {
         Ok(s) => {
             if let Some(code) = s.code() {
                 eprintln!("art: helper exited with status {code}");
+                return code;
             } else {
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::ExitStatusExt;
                     eprintln!("art: helper killed by signal {:?}", s.signal());
+                    // Preserve the crash reason through art-test's ordinary
+                    // process exit so the outer launcher can display it.
+                    if let Some(signal) = s.signal() {
+                        return 128 + signal;
+                    }
                 }
             }
             1
@@ -1468,6 +1482,7 @@ pub fn art_main(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(_) => return 2,
     };
+    crate::launcher::report_launch_stage("5/25 LOADING LIBART...");
     // SAFETY: `cpath` is a valid C string.
     let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
@@ -1476,6 +1491,7 @@ pub fn art_main(args: &[String]) -> i32 {
     }
     println!("art: loaded {}", lib.display());
 
+    crate::launcher::report_launch_stage("6/25 RESOLVING JNI INTERFACE...");
     // SAFETY: the symbol has the documented JNI signature.
     let create: CreateJavaVM = unsafe {
         let p = libc::dlsym(handle, c"JNI_CreateJavaVM".as_ptr());
@@ -1486,6 +1502,15 @@ pub fn art_main(args: &[String]) -> i32 {
         std::mem::transmute(p)
     };
 
+    crate::launcher::report_launch_stage("7/25 CONFIGURING ART VM OPTIONS...");
+    let runtime_classpath = match crate::apk::prepare_runtime_dex_class_path(&classpath) {
+        Ok(Some(path)) => path,
+        Ok(None) => classpath.join(":"),
+        Err(error) => {
+            eprintln!("dex-cache: {error}; using the original APK class path");
+            classpath.join(":")
+        }
+    };
     let mut options: Vec<CString> = vec![
         CString::new(format!("-Xbootclasspath:{}", layout.boot_classpath())).unwrap_or_default(),
         CString::new(format!(
@@ -1507,7 +1532,10 @@ pub fn art_main(args: &[String]) -> i32 {
         options.push(CString::new(opt.as_str()).unwrap_or_default());
     }
     if !classpath.is_empty() {
-        options.push(CString::new(format!("-Djava.class.path={}", classpath.join(":"))).unwrap_or_default());
+        options.push(
+            CString::new(format!("-Djava.class.path={runtime_classpath}"))
+                .unwrap_or_default(),
+        );
     }
     let mut vm_options: Vec<JavaVMOption> = options
         .iter_mut()
@@ -1544,6 +1572,7 @@ pub fn art_main(args: &[String]) -> i32 {
 
     let mut vm: *mut c_void = std::ptr::null_mut();
     let mut env: *mut c_void = std::ptr::null_mut();
+    crate::launcher::report_launch_stage("8/25 CALLING JNI_CREATEJAVAVM...");
     println!(
         "art: calling JNI_CreateJavaVM ({} options) main={main_class:?} probe={probe_class:?} cp={classpath:?} jni={jni_libs:?} reg={register_libs:?}",
         vm_options.len()
@@ -1585,6 +1614,13 @@ pub fn art_main(args: &[String]) -> i32 {
                 }
             }
             for lib in &register_libs {
+                if lib.contains("libandroid_runtime") {
+                    crate::launcher::report_launch_stage(
+                        "9/25 REGISTERING ANDROID RUNTIME NATIVES...",
+                    );
+                } else if lib.contains("libhwui") {
+                    crate::launcher::report_launch_stage("10/25 REGISTERING HWUI NATIVES...");
+                }
                 if register_framework_natives(&env, lib, libs.as_deref()) != 0 {
                     return 1;
                 }
@@ -1596,6 +1632,7 @@ pub fn art_main(args: &[String]) -> i32 {
             // must replace exactly those natives, and a missing contract has to
             // fail here instead of leaving a C++ pointer path reachable.
             if register_libs.iter().any(|lib| lib.contains("libandroid_runtime")) {
+                crate::launcher::report_launch_stage("11/25 INSTALLING AUDIO JNI ADAPTER...");
                 let symbol = unsafe {
                     libc::dlsym(
                         libc::RTLD_DEFAULT,
@@ -1695,6 +1732,7 @@ pub fn art_main(args: &[String]) -> i32 {
                     start_binder_pool(libs.as_deref());
                 }
                 if bind_app {
+                    crate::launcher::report_launch_stage("12/25 PREPARING MAIN LOOPER...");
                     // The Activity has to be created on the thread that owns the
                     // main Looper (androidx enforces it), so set the main thread
                     // up here and bind from it instead of calling
@@ -2501,6 +2539,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
     if std::env::var_os("PENGUDROID_TRACE_ROOTFS").is_some() {
         eprintln!("apphost: reading APK metadata after acquiring ActivityThread");
     }
+    crate::launcher::report_launch_stage("15/25 READING APK MANIFEST...");
     let info = match crate::apk::read_apk(&apk) {
         Ok(i) => i,
         Err(e) => {
@@ -2530,6 +2569,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
                 "pengudroid-libs/{package}/lib/{native_abi}"
             ))
         });
+    crate::launcher::report_launch_stage("16/25 PREPARING APPLICATION DATA...");
     // `handleBindApplication` creates `code_cache` under the data directory and
     // logs "Data directory doesn't exist" (plus a stack trace) when the parent
     // is missing, so lay the tree out the way the framework expects.
@@ -2555,6 +2595,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
     // so the APK's own `lib/<abi>/*.so` have to exist on disk there. Without
     // this every `native*` method is an UnsatisfiedLinkError (Roblox's
     // ActivitySplash dies on its first one).
+    crate::launcher::report_launch_stage("17/25 EXTRACTING NATIVE LIBRARIES...");
     let mut extracted = 0usize;
     for apk in classpath {
         let libs = match crate::apk::native_libs(apk) {
@@ -2608,6 +2649,39 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         .skip(1)
         .map(|p| std::path::PathBuf::from(p))
         .collect();
+    crate::launcher::report_launch_stage("18/25 CHECKING CONTENT PROVIDERS...");
+    let index_started = std::time::Instant::now();
+    let mut provider_classes = crate::apk::DexClassIndex::default();
+    let cached_index = if let Some(paths) = crate::apk::runtime_dex_class_path() {
+        (|| -> Result<(), String> {
+            for path in paths
+                .split(':')
+                .filter(|path| path.ends_with(".dex"))
+            {
+                provider_classes.extend_from_dex_file(std::path::Path::new(path))?;
+            }
+            Ok(())
+        })()
+    } else {
+        Ok(())
+    };
+    if let Err(error) = cached_index {
+        eprintln!("apphost: cannot index cached DEX files: {error}; reading the APK");
+        provider_classes = crate::apk::DexClassIndex::default();
+    }
+    if provider_classes.len() == 0 {
+        for apk in classpath {
+            if let Err(error) = provider_classes.extend_from_apk(apk) {
+                eprintln!("apphost: cannot index DEX classes in {apk}: {error}");
+            }
+        }
+    }
+    println!(
+        "apphost: indexed {} DEX class definitions from {} APK(s) in {} ms",
+        provider_classes.len(),
+        classpath.len(),
+        index_started.elapsed().as_millis()
+    );
     // Respect android:enabled="false" exactly as PackageManager does. MAX's
     // DpsInitProvider is explicitly disabled in the vendor manifest; invoking
     // it anyway made the original APK fail before Application.onCreate.
@@ -2623,7 +2697,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
                 println!("apphost: skipping disabled provider {}", p.name);
                 return false;
             }
-            let present = classpath.iter().any(|a| crate::apk::contains_class(a, &p.name));
+            let present = provider_classes.contains(&p.name);
             if !present {
                 println!(
                     "apphost: skipping provider {} (class not in the APK)",

@@ -43,7 +43,7 @@
 //! [`Translator`] is deliberately not `Send`: bridges keep per-process guest
 //! state and are driven from the thread that initialises them.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 
 /// The interface version this crate is written against.
@@ -327,7 +327,9 @@ impl Translator {
         // version; a bridge that says no must not be driven at all.
         if let Some(check) = unsafe { (*callbacks).is_compatible_with } {
             if !unsafe { check(CALLBACK_VERSION) } {
-                return Err(Error::Incompatible { runtime: CALLBACK_VERSION });
+                return Err(Error::Incompatible {
+                    runtime: CALLBACK_VERSION,
+                });
             }
         }
         Ok(translator)
@@ -353,9 +355,16 @@ impl Translator {
     /// The argument order is the header's, not a guess: the bridge compares
     /// `instruction_set` against `kGuestIsa`. `private_dir` is where the bridge
     /// may keep translation caches.
-    pub fn initialize(&mut self, runtime: &RuntimeCallbacks, private_dir: &Path, isa: &str) -> Result<(), Error> {
+    pub fn initialize(
+        &mut self,
+        runtime: &RuntimeCallbacks,
+        private_dir: &Path,
+        isa: &str,
+    ) -> Result<(), Error> {
         let callbacks = unsafe { &*self.callbacks };
-        let init = callbacks.initialize.ok_or(Error::MissingSlot("initialize"))?;
+        let init = callbacks
+            .initialize
+            .ok_or(Error::MissingSlot("initialize"))?;
         let dir = CString::new(private_dir.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::BadString("private directory"))?;
         let isa = CString::new(isa).map_err(|_| Error::BadString("instruction set"))?;
@@ -385,13 +394,17 @@ impl Translator {
     /// Load a guest library.
     pub fn load_library(&self, path: &Path) -> Result<GuestLibrary, Error> {
         if !self.initialized {
-            return Err(Error::MissingSlot("initialize (call it before loadLibrary)"));
+            return Err(Error::MissingSlot(
+                "initialize (call it before loadLibrary)",
+            ));
         }
         if !self.accepts_library_path(path) {
             return Err(Error::UnsupportedPath(path.to_path_buf()));
         }
         let callbacks = unsafe { &*self.callbacks };
-        let load = callbacks.load_library.ok_or(Error::MissingSlot("loadLibrary"))?;
+        let load = callbacks
+            .load_library
+            .ok_or(Error::MissingSlot("loadLibrary"))?;
         let cpath = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::BadString("guest library path"))?;
         let handle = unsafe { load(cpath.as_ptr(), libc::RTLD_NOW) };
@@ -414,7 +427,9 @@ impl Translator {
         shorty: &Shorty,
     ) -> Result<GuestFunction, Error> {
         let callbacks = unsafe { &*self.callbacks };
-        let trampoline = callbacks.get_trampoline.ok_or(Error::MissingSlot("getTrampoline"))?;
+        let trampoline = callbacks
+            .get_trampoline
+            .ok_or(Error::MissingSlot("getTrampoline"))?;
         let name = CString::new(symbol).map_err(|_| Error::BadString("symbol name"))?;
         let shorty_c = shorty.to_c()?;
         let entry = unsafe {
@@ -431,7 +446,10 @@ impl Translator {
                 shorty: shorty.as_str().to_string(),
             });
         }
-        Ok(GuestFunction { entry, shorty: shorty.clone() })
+        Ok(GuestFunction {
+            entry,
+            shorty: shorty.clone(),
+        })
     }
 
     /// Release a guest library through the bridge.
@@ -453,12 +471,16 @@ impl Translator {
     /// The bridge's most recent error text, if it publishes one.
     pub fn last_error(&self) -> String {
         let callbacks = unsafe { &*self.callbacks };
-        let Some(get) = callbacks.get_error else { return "no detail".into() };
+        let Some(get) = callbacks.get_error else {
+            return "no detail".into();
+        };
         let text = unsafe { get() };
         if text.is_null() {
             return "no detail".into();
         }
-        unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -502,7 +524,10 @@ pub fn stage_guest_library(root: &Path, source: &Path) -> Result<PathBuf, Error>
         });
     };
     let dir = guest_library_dir(root);
-    std::fs::create_dir_all(&dir).map_err(|e| Error::Io { path: dir.clone(), detail: e.to_string() })?;
+    std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
+        path: dir.clone(),
+        detail: e.to_string(),
+    })?;
     let dest = dir.join(name);
     std::fs::copy(source, &dest).map_err(|e| Error::Io {
         path: dest.clone(),
@@ -559,9 +584,15 @@ mod tests {
         // `kSupportedLibraryPathSubstring` is a `strstr` test, so the APK's own
         // directory also passes. Recording it here prevents a future change
         // from "tightening" this into a rule the bridge does not have.
-        assert!(path_is_supported(Path::new("/tmp/app/lib/arm64/libSDL3.so")));
-        assert!(path_is_supported(Path::new("/tmp/app/lib/arm64-v8a/libSDL3.so")));
-        assert!(!path_is_supported(Path::new("/tmp/app/lib/x86_64/libSDL3.so")));
+        assert!(path_is_supported(Path::new(
+            "/tmp/app/lib/arm64/libSDL3.so"
+        )));
+        assert!(path_is_supported(Path::new(
+            "/tmp/app/lib/arm64-v8a/libSDL3.so"
+        )));
+        assert!(!path_is_supported(Path::new(
+            "/tmp/app/lib/x86_64/libSDL3.so"
+        )));
         assert_eq!(
             guest_library_dir(Path::new("/tmp/guest")),
             Path::new("/tmp/guest/lib/arm64")

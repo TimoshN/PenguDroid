@@ -51,7 +51,11 @@ impl KernelBinder {
         for dev in abi::BINDER_DEVICES {
             match Self::open_one(dev) {
                 Some(k) => {
-                    crate::info!("kernel binder available at {} (protocol {})", dev, k.protocol_version);
+                    crate::info!(
+                        "kernel binder available at {} (protocol {})",
+                        dev,
+                        k.protocol_version
+                    );
                     return Some(k);
                 }
                 None => crate::debug!("no kernel binder at {}", dev),
@@ -75,7 +79,11 @@ impl KernelBinder {
         if rc != 0 {
             return None;
         }
-        Some(KernelBinder { path: path.to_string(), fd, protocol_version: ver.protocol_version })
+        Some(KernelBinder {
+            path: path.to_string(),
+            fd,
+            protocol_version: ver.protocol_version,
+        })
     }
 
     pub fn path(&self) -> &str {
@@ -112,7 +120,9 @@ pub enum BinderBackend {
 impl BinderBackend {
     pub fn describe(&self) -> String {
         match self {
-            BinderBackend::Kernel(k) => format!("kernel ({}, proto {})", k.path(), k.protocol_version()),
+            BinderBackend::Kernel(k) => {
+                format!("kernel ({}, proto {})", k.path(), k.protocol_version())
+            }
             BinderBackend::UserspaceBroker => "userspace broker (kernel binder unavailable)".into(),
         }
     }

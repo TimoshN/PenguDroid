@@ -12,7 +12,8 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 type ContextNew = unsafe extern "C" fn(c_int) -> *mut c_void;
-type KeymapNewFromString = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int) -> *mut c_void;
+type KeymapNewFromString =
+    unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int) -> *mut c_void;
 type StateNew = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type StateUnref = unsafe extern "C" fn(*mut c_void);
 type KeymapUnref = unsafe extern "C" fn(*mut c_void);
@@ -45,7 +46,10 @@ struct Api {
 fn api() -> Option<&'static Api> {
     static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
     API.get_or_init(|| unsafe {
-        let handle = libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        let handle = libc::dlopen(
+            c"libxkbcommon.so.0".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
         if handle.is_null() {
             return None;
         }
@@ -134,16 +138,31 @@ impl Layout {
     /// What evdev key `keycode` types in layout `group` with exactly these
     /// modifiers held. AltGr is XKB's third level (`Mod5` in every stock
     /// layout). Leaves the live modifier state cleared.
-    pub fn character_with(&mut self, keycode: u32, group: u32, shift: bool, altgr: bool, caps: bool) -> Option<char> {
+    pub fn character_with(
+        &mut self,
+        keycode: u32,
+        group: u32,
+        shift: bool,
+        altgr: bool,
+        caps: bool,
+    ) -> Option<char> {
         let api = api()?;
         let keymap = self.keymap;
         let bit = |name: &CStr| -> u32 {
             let index = unsafe { (api.keymap_mod_get_index)(keymap, name.as_ptr()) };
-            if index < 32 { 1 << index } else { 0 }
+            if index < 32 {
+                1 << index
+            } else {
+                0
+            }
         };
         let mut depressed = 0;
-        if shift { depressed |= bit(c"Shift"); }
-        if altgr { depressed |= bit(c"Mod5"); }
+        if shift {
+            depressed |= bit(c"Shift");
+        }
+        if altgr {
+            depressed |= bit(c"Mod5");
+        }
         let locked = if caps { bit(c"Lock") } else { 0 };
         self.update_modifiers(depressed, 0, locked, group);
         let c = self.character(keycode);
@@ -191,7 +210,10 @@ mod tests {
 
     #[test]
     fn turkish_layout_types_turkish_letters() {
-        let Some(mut tr) = keymap("tr") else { eprintln!("skip: no libxkbcommon/xkeyboard-config"); return };
+        let Some(mut tr) = keymap("tr") else {
+            eprintln!("skip: no libxkbcommon/xkeyboard-config");
+            return;
+        };
         // evdev: KEY_I = 23, KEY_APOSTROPHE (TR `i`) = 40, KEY_SEMICOLON = 39,
         // KEY_LEFTBRACE = 26, KEY_A = 30.
         assert_eq!(tr.character(23), Some('ı'));
@@ -215,7 +237,10 @@ mod tests {
 
     #[test]
     fn us_layout_matches_the_keycode_table() {
-        let Some(us) = keymap("us") else { eprintln!("skip: no libxkbcommon/xkeyboard-config"); return };
+        let Some(us) = keymap("us") else {
+            eprintln!("skip: no libxkbcommon/xkeyboard-config");
+            return;
+        };
         assert_eq!(us.character(23), Some('i'));
         assert_eq!(us.character(39), Some(';'));
     }

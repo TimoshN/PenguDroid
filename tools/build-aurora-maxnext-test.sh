@@ -32,6 +32,18 @@ mkdir -p "$LIB/ru.oneme.app"
 while IFS= read -r library; do
     install -m0644 "$PAYLOAD/lib/$library" "$LIB/$library"
 done < "$ROOT/rpm/aurora/maxnext-arm64-minimal-libs.files"
+# Conscrypt's JNI stays the original Android library, but its BoringSSL pair is
+# built from the matching android17-release source against the system glibc.
+# Its GLIBC-versioned pthread imports therefore use real host objects directly
+# instead of routing Bionic 40-byte mutexes through the compatibility table.
+HOST_BORINGSSL="$ROOT/target/aurora/boringssl-host-android17-build"
+for library in libcrypto.so libssl.so; do
+    test -f "$HOST_BORINGSSL/$library" || {
+        echo "error: missing host-native $library; run tools/build-aurora-host-boringssl.sh" >&2
+        exit 1
+    }
+    install -m0644 "$HOST_BORINGSSL/$library" "$LIB/$library"
+done
 for library in "$PAYLOAD"/lib/ru.oneme.app/*.so; do
     [ -f "$library" ] || continue
     [ "${library##*/}" = libwebviewchromium.so ] && continue
@@ -56,6 +68,9 @@ test -f "$STAGE/usr/share/$PKG/apps/MaxNext.apk"
 test -f "$STAGE/usr/share/$PKG/runtime/android17-arm64/system/framework/framework.jar"
 
 # 4. Pack and sign. APM requires a strictly newer Release.
+# Drop rpms from previous builds, otherwise each run leaves another Release
+# behind in the same RPMS directory.
+rm -rf "$WORK/rpm/RPMS"
 mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/BUILD"
 install -m0644 "$SPEC" "$WORK/app.spec"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \

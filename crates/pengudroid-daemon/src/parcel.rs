@@ -121,7 +121,9 @@ impl<'a> ParcelReader<'a> {
     /// `readInt64`.
     pub fn read_i64(&mut self) -> Option<i64> {
         let b = self.take(8)?;
-        Some(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Some(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     /// `readInt` as a `boolean`.
@@ -162,10 +164,7 @@ mod tests {
         let mut w = ParcelWriter::new();
         w.write_string16(Some("AB"));
         // length=2, 'A', 'B', NUL
-        assert_eq!(
-            w.into_bytes(),
-            vec![2, 0, 0, 0, b'A', 0, b'B', 0, 0, 0]
-        );
+        assert_eq!(w.into_bytes(), vec![2, 0, 0, 0, b'A', 0, b'B', 0, 0, 0]);
     }
 
     #[test]
@@ -185,7 +184,9 @@ mod tests {
     #[test]
     fn round_trips_a_string() {
         let mut w = ParcelWriter::new();
-        w.write_i32(7).write_string16(Some("héllo")).write_bool(true);
+        w.write_i32(7)
+            .write_string16(Some("héllo"))
+            .write_bool(true);
         let bytes = w.into_bytes();
         let mut r = ParcelReader::new(&bytes);
         assert_eq!(r.read_i32(), Some(7));

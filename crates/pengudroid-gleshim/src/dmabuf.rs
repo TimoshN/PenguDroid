@@ -8,10 +8,10 @@ use std::os::fd::RawFd;
 use pengudroid_proto::Message;
 
 use super::{
-    CURRENT_CONTEXT, EGL_GL_TEXTURE_2D_KHR, EGL_TRUE, EGLClientBuffer, EGLContext, EGLDisplay,
-    EGLImageKHR, EGLSurface, EglExportDMABUFImageMESA, EglExportDMABUFImageQueryMESA, Host,
-    SurfaceRec, close_fds, ensure_fbo, ensure_host_context, ensure_surface_id, host, host_error,
-    lock_state,
+    close_fds, ensure_fbo, ensure_host_context, ensure_surface_id, host, host_error, lock_state,
+    EGLClientBuffer, EGLContext, EGLDisplay, EGLImageKHR, EGLSurface, EglExportDMABUFImageMESA,
+    EglExportDMABUFImageQueryMESA, Host, SurfaceRec, CURRENT_CONTEXT, EGL_GL_TEXTURE_2D_KHR,
+    EGL_TRUE,
 };
 
 // ---------------------------------------------------------------------------

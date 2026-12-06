@@ -17,12 +17,22 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 // Track mappings by native-handle identity; file descriptors can be reused.
 #[derive(Default)]
-struct CpuMapping { address: usize, length: usize, locks: usize }
+struct CpuMapping {
+    address: usize,
+    length: usize,
+    locks: usize,
+}
 impl Drop for CpuMapping {
-    fn drop(&mut self) { unsafe { libc::munmap(self.address as *mut c_void, self.length); } }
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.address as *mut c_void, self.length);
+        }
+    }
 }
 fn mappings() -> &'static std::sync::Mutex<std::collections::HashMap<usize, CpuMapping>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, CpuMapping>>> = std::sync::OnceLock::new();
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, CpuMapping>>,
+    > = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default)
 }
 unsafe fn map_cpu(key: usize, fd: i32, length: usize) -> Result<*mut c_void, i32> {
@@ -31,20 +41,41 @@ unsafe fn map_cpu(key: usize, fd: i32, length: usize) -> Result<*mut c_void, i32
         mapping.locks += 1;
         return Ok(mapping.address as *mut c_void);
     }
-    let address = libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
-    if address == libc::MAP_FAILED { return Err(-12); }
-    entries.insert(key, CpuMapping { address: address as usize, length, locks: 1 });
+    let address = libc::mmap(
+        std::ptr::null_mut(),
+        length,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+        fd,
+        0,
+    );
+    if address == libc::MAP_FAILED {
+        return Err(-12);
+    }
+    entries.insert(
+        key,
+        CpuMapping {
+            address: address as usize,
+            length,
+            locks: 1,
+        },
+    );
     Ok(address)
 }
 fn unmap_cpu(key: usize) {
     let mut entries = mappings().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mapping) = entries.get_mut(&key) {
         mapping.locks -= 1;
-        if mapping.locks == 0 { entries.remove(&key); }
+        if mapping.locks == 0 {
+            entries.remove(&key);
+        }
     }
 }
 fn release_cpu(key: usize) {
-    mappings().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    mappings()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
 }
 
 /// `AHardwareBuffer_Desc` (android/hardware_buffer.h).
@@ -94,7 +125,8 @@ pub struct NativeWindowBuffer {
     pub reserved: [*mut c_void; 1],
     pub handle: *const NativeHandle,
     pub usage: u64,
-    pub reserved_proc: [*mut c_void; 8 - (std::mem::size_of::<u64>() / std::mem::size_of::<*mut c_void>())],
+    pub reserved_proc:
+        [*mut c_void; 8 - (std::mem::size_of::<u64>() / std::mem::size_of::<*mut c_void>())],
 }
 
 impl Default for NativeWindowBuffer {
@@ -116,7 +148,8 @@ impl Default for NativeWindowBuffer {
             reserved: [std::ptr::null_mut(); 1],
             handle: std::ptr::null(),
             usage: 0,
-            reserved_proc: [std::ptr::null_mut(); 8 - (std::mem::size_of::<u64>() / std::mem::size_of::<*mut c_void>())],
+            reserved_proc: [std::ptr::null_mut();
+                8 - (std::mem::size_of::<u64>() / std::mem::size_of::<*mut c_void>())],
         }
     }
 }
@@ -172,16 +205,23 @@ unsafe extern "C" fn native_buffer_release(base: *mut NativeBase) {
 // A native_handle_t header identifies its ABI, not its allocator. Do not decode
 // arbitrary vendor handles as our memfd metadata, even if their headers match.
 fn owned_handles() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
+    static HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
     HANDLES.get_or_init(Default::default)
 }
 
 fn register_handle(handle: *const NativeHandle) {
-    owned_handles().lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
+    owned_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle as usize);
 }
 
 fn unregister_handle(handle: *const NativeHandle) {
-    owned_handles().lock().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize));
+    owned_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(handle as usize));
 }
 
 // `AHardwareBuffer_Format` values (android/hardware_buffer.h) and the legacy
@@ -247,9 +287,21 @@ fn plane_layout(desc: &HardwareBufferDesc) -> BufferLayout {
             } else {
                 (luma, luma + 1)
             };
-            layout.planes[0] = PlaneLayout { offset: 0, row_stride: stride, pixel_stride: 1 };
-            layout.planes[1] = PlaneLayout { offset: cb, row_stride: stride, pixel_stride: 2 };
-            layout.planes[2] = PlaneLayout { offset: cr, row_stride: stride, pixel_stride: 2 };
+            layout.planes[0] = PlaneLayout {
+                offset: 0,
+                row_stride: stride,
+                pixel_stride: 1,
+            };
+            layout.planes[1] = PlaneLayout {
+                offset: cb,
+                row_stride: stride,
+                pixel_stride: 2,
+            };
+            layout.planes[2] = PlaneLayout {
+                offset: cr,
+                row_stride: stride,
+                pixel_stride: 2,
+            };
             layout.count = 3;
             layout.total = (luma + chroma) * layers;
         }
@@ -257,13 +309,21 @@ fn plane_layout(desc: &HardwareBufferDesc) -> BufferLayout {
             let luma = stride * height;
             let cstride = (stride / 2).max(1);
             let chroma = cstride * (height / 2);
-            layout.planes[0] = PlaneLayout { offset: 0, row_stride: stride, pixel_stride: 1 };
+            layout.planes[0] = PlaneLayout {
+                offset: 0,
+                row_stride: stride,
+                pixel_stride: 1,
+            };
             layout.planes[1] = PlaneLayout {
                 offset: luma + chroma,
                 row_stride: cstride,
                 pixel_stride: 1,
             };
-            layout.planes[2] = PlaneLayout { offset: luma, row_stride: cstride, pixel_stride: 1 };
+            layout.planes[2] = PlaneLayout {
+                offset: luma,
+                row_stride: cstride,
+                pixel_stride: 1,
+            };
             layout.count = 3;
             layout.total = (luma + 2 * chroma) * layers;
         }
@@ -404,7 +464,15 @@ pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator14allocateHelperEjji
     _requestor: *mut c_void,
     _flag: u8,
 ) -> i32 {
-    allocate_buffer(width, height, format, layer_count, usage, out_handle, out_stride)
+    allocate_buffer(
+        width,
+        height,
+        format,
+        layer_count,
+        usage,
+        out_handle,
+        out_stride,
+    )
 }
 
 /// Shared body of the two allocation entry points.
@@ -459,10 +527,15 @@ unsafe fn allocate_buffer(
         *out_stride = stride;
     }
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-        eprintln!("[ahb] allocated {width}x{height} fmt={format} stride={stride} ({size} bytes) fd={fd}");
+        eprintln!(
+            "[ahb] allocated {width}x{height} fmt={format} stride={stride} ({size} bytes) fd={fd}"
+        );
     }
     if std::env::var_os("PENGUDROID_TRACE_AHB_BT").is_some() {
-        eprintln!("[ahb] allocate caller:\n{}", std::backtrace::Backtrace::force_capture());
+        eprintln!(
+            "[ahb] allocate caller:\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
     }
     0
 }
@@ -506,8 +579,15 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper12importBufferEPK13nati
         let (fds, ints, observed_stride) = if handle.is_null() {
             (0, 0, 0)
         } else {
-            ((*handle).num_fds, (*handle).num_ints,
-                if (*handle).num_ints >= 1 { (*handle).data[1] } else { 0 })
+            (
+                (*handle).num_fds,
+                (*handle).num_ints,
+                if (*handle).num_ints >= 1 {
+                    (*handle).data[1]
+                } else {
+                    0
+                },
+            )
         };
         eprintln!(
             "[ahb] importBuffer {width}x{height} fmt={format:#x} layers={layer_count} usage={usage:#x} stride={stride} handle={handle:p} fds={fds} ints={ints} handle_stride={observed_stride}"
@@ -558,8 +638,11 @@ unsafe fn import_handle_copy(handle: *const NativeHandle, out: *mut *const Nativ
                 libc::close(copy.data[j]);
             }
             if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-                eprintln!("[ahb] import handle copy failed: dup({}) errno={}", src.data[i],
-                    *libc::__errno_location());
+                eprintln!(
+                    "[ahb] import handle copy failed: dup({}) errno={}",
+                    src.data[i],
+                    *libc::__errno_location()
+                );
             }
             return -12;
         }
@@ -630,7 +713,8 @@ unsafe fn lock_body(
         return -22;
     }
     let p = match map_cpu(handle as usize, fd, size as usize) {
-        Ok(p) => p, Err(error) => return error,
+        Ok(p) => p,
+        Err(error) => return error,
     };
     *addr = p;
     let format = if h.num_ints >= 3 { h.data[2] as u32 } else { 0 };
@@ -766,7 +850,11 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper10freeBufferEPK13native
     release_cpu(handle as usize);
     let h = &*handle;
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-        eprintln!("[ahb] free {handle:p} owned={} fds={}", h.num_fds > 0, h.num_fds);
+        eprintln!(
+            "[ahb] free {handle:p} owned={} fds={}",
+            h.num_fds > 0,
+            h.num_fds
+        );
     }
     if h.num_fds > 0 && !h.data.is_empty() {
         libc::close(h.data[0]);
@@ -781,7 +869,10 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper10freeBufferEPK13native
 /// an interposed symbol reaches the implementation we replaced instead of
 /// recursing into ourselves.
 unsafe fn guest_sym(soname: &[u8], name: &[u8]) -> *mut c_void {
-    let handle = libc::dlopen(soname.as_ptr() as *const libc::c_char, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    let handle = libc::dlopen(
+        soname.as_ptr() as *const libc::c_char,
+        libc::RTLD_NOW | libc::RTLD_GLOBAL,
+    );
     if handle.is_null() {
         return std::ptr::null_mut();
     }
@@ -805,7 +896,10 @@ pub unsafe extern "C" fn _ZN7android12ConsumerBase22setDefaultBufferFormatEi(
     type F = unsafe extern "C" fn(*mut c_void, i32) -> i32;
     static REAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let f = *REAL.get_or_init(|| {
-        guest_sym(b"libgui.so\0", b"_ZN7android12ConsumerBase22setDefaultBufferFormatEi\0") as usize
+        guest_sym(
+            b"libgui.so\0",
+            b"_ZN7android12ConsumerBase22setDefaultBufferFormatEi\0",
+        ) as usize
     });
     if f == 0 {
         return 0;
@@ -943,11 +1037,16 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_h
         return -22;
     }
     let p = match map_cpu(handle as usize, fd, size as usize) {
-        Ok(p) => p, Err(error) => return error,
+        Ok(p) => p,
+        Err(error) => return error,
     };
     let base = p as *mut u8;
     let stride = h.data[1].max(0) as usize;
-    let width = if h.num_ints >= 4 { h.data[3].max(0) as usize } else { stride };
+    let width = if h.num_ints >= 4 {
+        h.data[3].max(0) as usize
+    } else {
+        stride
+    };
     let height = h.data[4].max(0) as usize;
     let format = h.data[2] as u32;
     let layout = plane_layout(&HardwareBufferDesc {
@@ -990,7 +1089,9 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_h
         chroma_step: 1,
     };
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-        eprintln!("[ahb] lockYCbCr fmt={format:#x} stride={stride} cstride={cstride} step=1 (non-YUV)");
+        eprintln!(
+            "[ahb] lockYCbCr fmt={format:#x} stride={stride} cstride={cstride} step=1 (non-YUV)"
+        );
     }
     0
 }
@@ -1024,12 +1125,28 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_h
 type MapperDtor = unsafe extern "C" fn(*mut c_void);
 type MapperIsLoaded = unsafe extern "C" fn(*mut c_void) -> bool;
 type MapperCreateDescriptor = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
-type MapperImportBuffer = unsafe extern "C" fn(*mut c_void, *const NativeHandle, *mut *const NativeHandle) -> i32;
+type MapperImportBuffer =
+    unsafe extern "C" fn(*mut c_void, *const NativeHandle, *mut *const NativeHandle) -> i32;
 type MapperFreeBuffer = unsafe extern "C" fn(*mut c_void, *const NativeHandle) -> i32;
-type MapperValidateBufferSize = unsafe extern "C" fn(*mut c_void, *const NativeHandle, u32, u32, i32, u32, u64, u32) -> i32;
-type MapperGetTransportSize = unsafe extern "C" fn(*mut c_void, *const NativeHandle, *mut u32, *mut u32) -> i32;
-type MapperLock = unsafe extern "C" fn(*mut c_void, *const NativeHandle, u64, *const c_void, *mut *mut c_void) -> i32;
-type MapperLockYcbcr = unsafe extern "C" fn(*mut c_void, *const NativeHandle, u64, *const c_void, i32, *mut AndroidYcbcr) -> i32;
+type MapperValidateBufferSize =
+    unsafe extern "C" fn(*mut c_void, *const NativeHandle, u32, u32, i32, u32, u64, u32) -> i32;
+type MapperGetTransportSize =
+    unsafe extern "C" fn(*mut c_void, *const NativeHandle, *mut u32, *mut u32) -> i32;
+type MapperLock = unsafe extern "C" fn(
+    *mut c_void,
+    *const NativeHandle,
+    u64,
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type MapperLockYcbcr = unsafe extern "C" fn(
+    *mut c_void,
+    *const NativeHandle,
+    u64,
+    *const c_void,
+    i32,
+    *mut AndroidYcbcr,
+) -> i32;
 type MapperUnlock = unsafe extern "C" fn(*mut c_void, *const NativeHandle, *mut i32) -> i32;
 type MapperDumpDebugInfo = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
@@ -1051,38 +1168,100 @@ unsafe extern "C" fn mapper_is_loaded(_this: *mut c_void) -> bool {
 /// This shim carries no gralloc metadata, so describing a buffer is reported
 /// as unsupported instead of writing something invented into the caller's
 /// buffer.
-unsafe extern "C" fn mapper_create_descriptor(_this: *mut c_void, _info: *mut c_void, _out: *mut c_void) -> i32 {
+unsafe extern "C" fn mapper_create_descriptor(
+    _this: *mut c_void,
+    _info: *mut c_void,
+    _out: *mut c_void,
+) -> i32 {
     -22
 }
 
 /// Reuse the shim's own `GraphicBufferMapper::importBuffer`, which duplicates
 /// the handle and its descriptors: `GraphicBuffer` frees whichever handle it
 /// was given, so two buffers over one block each need their own copy.
-unsafe extern "C" fn mapper_import_buffer(_this: *mut c_void, handle: *const NativeHandle, out: *mut *const NativeHandle) -> i32 {
+unsafe extern "C" fn mapper_import_buffer(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+    out: *mut *const NativeHandle,
+) -> i32 {
     _ZN7android19GraphicBufferMapper12importBufferEPK13native_handlejjjimjPS3_(
-        std::ptr::null_mut(), handle, 0, 0, 0, 0, 0, 0, out)
+        std::ptr::null_mut(),
+        handle,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        out,
+    )
 }
 unsafe extern "C" fn mapper_free_buffer(_this: *mut c_void, handle: *const NativeHandle) -> i32 {
     _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(std::ptr::null_mut(), handle)
 }
 /// A handle this shim produced always matches its own allocation, so there is
 /// nothing to validate against a HAL descriptor.
-unsafe extern "C" fn mapper_validate_buffer_size(_this: *mut c_void, _handle: *const NativeHandle, _width: u32, _height: u32, _format: i32, _layers: u32, _usage: u64, _stride: u32) -> i32 {
+unsafe extern "C" fn mapper_validate_buffer_size(
+    _this: *mut c_void,
+    _handle: *const NativeHandle,
+    _width: u32,
+    _height: u32,
+    _format: i32,
+    _layers: u32,
+    _usage: u64,
+    _stride: u32,
+) -> i32 {
     0
 }
-unsafe extern "C" fn mapper_get_transport_size(_this: *mut c_void, handle: *const NativeHandle, num_fds: *mut u32, num_ints: *mut u32) -> i32 {
+unsafe extern "C" fn mapper_get_transport_size(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+    num_fds: *mut u32,
+    num_ints: *mut u32,
+) -> i32 {
     _ZN7android19GraphicBufferMapper16getTransportSizeEPK13native_handlePjS4_(
-        std::ptr::null_mut(), handle, num_fds, num_ints)
+        std::ptr::null_mut(),
+        handle,
+        num_fds,
+        num_ints,
+    )
 }
-unsafe extern "C" fn mapper_lock(_this: *mut c_void, handle: *const NativeHandle, usage: u64, bounds: *const c_void, addr: *mut *mut c_void) -> i32 {
+unsafe extern "C" fn mapper_lock(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+    usage: u64,
+    bounds: *const c_void,
+    addr: *mut *mut c_void,
+) -> i32 {
     _ZN7android19GraphicBufferMapper4lockEPK13native_handlejRKNS_4RectEPPv(
-        std::ptr::null_mut(), handle, usage as u32, bounds, addr)
+        std::ptr::null_mut(),
+        handle,
+        usage as u32,
+        bounds,
+        addr,
+    )
 }
-unsafe extern "C" fn mapper_lock_ycbcr(_this: *mut c_void, handle: *const NativeHandle, usage: u64, bounds: *const c_void, _usage: i32, out: *mut AndroidYcbcr) -> i32 {
+unsafe extern "C" fn mapper_lock_ycbcr(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+    usage: u64,
+    bounds: *const c_void,
+    _usage: i32,
+    out: *mut AndroidYcbcr,
+) -> i32 {
     _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_handlejRKNS_4RectEP13android_ycbcr(
-        std::ptr::null_mut(), handle, usage as u32, bounds, out)
+        std::ptr::null_mut(),
+        handle,
+        usage as u32,
+        bounds,
+        out,
+    )
 }
-unsafe extern "C" fn mapper_unlock(_this: *mut c_void, handle: *const NativeHandle, fence: *mut i32) -> i32 {
+unsafe extern "C" fn mapper_unlock(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+    fence: *mut i32,
+) -> i32 {
     _ZN7android19GraphicBufferMapper6unlockEPK13native_handlePNS_4base14unique_fd_implINS4_13DefaultCloserEEE(
         std::ptr::null_mut(), handle, fence)
 }
@@ -1239,7 +1418,13 @@ pub unsafe extern "C" fn AHardwareBuffer_allocate(
         return -22; // EINVAL
     }
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-        eprintln!("[ahb] allocate {}x{} fmt={} usage={:#x}", (*desc).width, (*desc).height, (*desc).format, (*desc).usage);
+        eprintln!(
+            "[ahb] allocate {}x{} fmt={} usage={:#x}",
+            (*desc).width,
+            (*desc).height,
+            (*desc).format,
+            (*desc).usage
+        );
     }
     let mut d = *desc;
     if d.stride == 0 {
@@ -1305,7 +1490,10 @@ unsafe fn real_ahb<T: Copy>(name: &[u8]) -> Option<T> {
     if p.is_null() {
         None
     } else {
-        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*const c_void>());
+        debug_assert_eq!(
+            std::mem::size_of::<T>(),
+            std::mem::size_of::<*const c_void>()
+        );
         Some(std::mem::transmute_copy(&p))
     }
 }
@@ -1336,7 +1524,9 @@ pub unsafe extern "C" fn AHardwareBuffer_describe(
 pub unsafe extern "C" fn AHardwareBuffer_acquire(buffer: *mut FakeHardwareBuffer) {
     if let Some(b) = as_buf(buffer) {
         b.refs.fetch_add(1, Ordering::Relaxed);
-    } else if let Some(real) = real_ahb::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_acquire\0") {
+    } else if let Some(real) =
+        real_ahb::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_acquire\0")
+    {
         real(buffer as *mut c_void);
     }
 }
@@ -1349,7 +1539,9 @@ pub unsafe extern "C" fn AHardwareBuffer_release(buffer: *mut FakeHardwareBuffer
     }
     let b = &*buffer;
     if b.magic != AHB_MAGIC {
-        if let Some(real) = real_ahb::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_release\0") {
+        if let Some(real) =
+            real_ahb::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_release\0")
+        {
             real(buffer as *mut c_void);
         }
         return;
@@ -1454,8 +1646,7 @@ pub unsafe extern "C" fn AHardwareBuffer_lockPlanes(
     *(out as *mut u32) = layout.count;
     for (index, plane) in layout.planes.iter().take(layout.count as usize).enumerate() {
         let entry = out.add(8 + index * 24);
-        *(entry as *mut *mut c_void) =
-            (addr as *mut u8).add(plane.offset) as *mut c_void;
+        *(entry as *mut *mut c_void) = (addr as *mut u8).add(plane.offset) as *mut c_void;
         *(entry.add(8) as *mut u32) = plane.row_stride as u32;
         *(entry.add(12) as *mut u32) = plane.row_stride as u32;
         *(entry.add(16) as *mut u32) = plane.pixel_stride;
@@ -1550,7 +1741,11 @@ pub(crate) unsafe fn graphicbuffer_handle(
     let handle = (*native).handle;
     // Check provenance BEFORE dereferencing: unknown handles may be shorter
     // than our fixed-size NativeHandle, or carry a completely different payload.
-    if !owned_handles().lock().unwrap_or_else(|e| e.into_inner()).contains(&(handle as usize)) {
+    if !owned_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(handle as usize))
+    {
         return std::ptr::null();
     }
     let h = &*handle;
@@ -1570,7 +1765,8 @@ pub unsafe extern "C" fn AHardwareBuffer_lock(
     out_addr: *mut *mut c_void,
 ) -> i32 {
     let Some(b) = as_buf(buffer) else {
-        type Real = unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> i32;
+        type Real =
+            unsafe extern "C" fn(*mut c_void, u64, i32, *const c_void, *mut *mut c_void) -> i32;
         return match real_ahb::<Real>(b"AHardwareBuffer_lock\0") {
             Some(real) => real(buffer as *mut c_void, _usage, _fence, _rect, out_addr),
             None => -22,
@@ -1581,7 +1777,8 @@ pub unsafe extern "C" fn AHardwareBuffer_lock(
     }
     let size = bytes_for(&b.desc);
     let p = match map_cpu(&b.handle as *const NativeHandle as usize, b.fd, size) {
-        Ok(p) => p, Err(error) => return error,
+        Ok(p) => p,
+        Err(error) => return error,
     };
     *out_addr = p;
     0
@@ -1601,7 +1798,9 @@ pub unsafe extern "C" fn AHardwareBuffer_unlock(
         };
     };
     unmap_cpu(&b.handle as *const NativeHandle as usize);
-    if !_fence.is_null() { *_fence = -1; }
+    if !_fence.is_null() {
+        *_fence = -1;
+    }
     0
 }
 
@@ -1649,8 +1848,13 @@ mod tests {
             assert!(fd >= 0);
             assert_eq!(libc::ftruncate(fd, 1024 * 1024), 0);
             let key = &fd as *const i32 as usize;
-            let count = || std::fs::read_to_string("/proc/self/maps").unwrap().lines()
-                .filter(|line| line.contains("pd-lock-regression")).count();
+            let count = || {
+                std::fs::read_to_string("/proc/self/maps")
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.contains("pd-lock-regression"))
+                    .count()
+            };
             for _ in 0..2000 {
                 let address = map_cpu(key, fd, 1024 * 1024).unwrap();
                 std::ptr::write_bytes(address, 0x5a, 1024 * 1024);
@@ -1683,9 +1887,8 @@ mod tests {
     fn allocated_handle_layout() {
         let mut out: *const NativeHandle = std::ptr::null();
         let mut stride = 0u32;
-        let status = unsafe {
-            allocate_buffer(320, 240, 0x3231_5659, 1, 0x100, &mut out, &mut stride)
-        };
+        let status =
+            unsafe { allocate_buffer(320, 240, 0x3231_5659, 1, 0x100, &mut out, &mut stride) };
         assert_eq!(status, 0);
         assert!(!out.is_null());
         let h = unsafe { &*out };
@@ -1697,8 +1900,13 @@ mod tests {
         assert_eq!(h.data[3], 320);
         assert_eq!(h.data[4], 240);
         unsafe {
-            assert_eq!(_ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
-                std::ptr::null_mut(), out), 0);
+            assert_eq!(
+                _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
+                    std::ptr::null_mut(),
+                    out
+                ),
+                0
+            );
         }
     }
 
@@ -1742,14 +1950,24 @@ mod tests {
         assert_eq!(copy.data[1..7], original.data[1..7], "metadata is copied");
         // Both descriptors must be live: closing one leaves the other usable.
         unsafe {
-            assert_eq!(_ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
-                std::ptr::null_mut(), imported), 0);
+            assert_eq!(
+                _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
+                    std::ptr::null_mut(),
+                    imported
+                ),
+                0
+            );
         }
         let size = unsafe { libc::lseek(original.data[0], 0, libc::SEEK_END) };
         assert!(size > 0, "closing the copy must not close the original");
         unsafe {
-            assert_eq!(_ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
-                std::ptr::null_mut(), out), 0);
+            assert_eq!(
+                _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
+                    std::ptr::null_mut(),
+                    out
+                ),
+                0
+            );
         }
     }
 }
@@ -1759,14 +1977,24 @@ mod plane_layout_tests {
     use super::*;
 
     fn desc(width: u32, height: u32, format: u32, stride: u32) -> HardwareBufferDesc {
-        HardwareBufferDesc { width, height, layers: 1, format, stride, ..Default::default() }
+        HardwareBufferDesc {
+            width,
+            height,
+            layers: 1,
+            format,
+            stride,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn packed_rgb_is_one_plane_with_its_pixel_size() {
         let rgba = plane_layout(&desc(4, 2, FORMAT_RGBA_8888, 5));
         assert_eq!((rgba.count, rgba.total), (1, 40));
-        assert_eq!((rgba.planes[0].row_stride, rgba.planes[0].pixel_stride), (20, 4));
+        assert_eq!(
+            (rgba.planes[0].row_stride, rgba.planes[0].pixel_stride),
+            (20, 4)
+        );
 
         let rgb565 = plane_layout(&desc(4, 2, FORMAT_RGB_565, 4));
         assert_eq!((rgb565.total, rgb565.planes[0].pixel_stride), (16, 2));
@@ -1788,7 +2016,11 @@ mod plane_layout_tests {
         assert_eq!(nv12.count, 3);
         assert_eq!(nv12.total, 24, "4:2:0 needs 1.5 bytes per pixel");
         assert_eq!(
-            (nv12.planes[0].offset, nv12.planes[1].offset, nv12.planes[2].offset),
+            (
+                nv12.planes[0].offset,
+                nv12.planes[1].offset,
+                nv12.planes[2].offset
+            ),
             (0, 16, 17)
         );
         for plane in &nv12.planes[1..3] {
@@ -1820,15 +2052,25 @@ mod plane_layout_tests {
 
     #[test]
     fn only_modelled_formats_are_advertised_as_supported() {
-        for format in [FORMAT_RGBA_8888, FORMAT_RGBX_8888, FORMAT_RGB_565, FORMAT_RGBA_F16,
-                       FORMAT_YCRCB_420_SP, FORMAT_YCBCR_420_888, FORMAT_YV12] {
+        for format in [
+            FORMAT_RGBA_8888,
+            FORMAT_RGBX_8888,
+            FORMAT_RGB_565,
+            FORMAT_RGBA_F16,
+            FORMAT_YCRCB_420_SP,
+            FORMAT_YCBCR_420_888,
+            FORMAT_YV12,
+        ] {
             assert_eq!(
                 unsafe { AHardwareBuffer_isSupported(&desc(8, 5, format, 8)) },
                 1,
                 "format {format:#x} has a real plane layout"
             );
         }
-        assert_eq!(unsafe { AHardwareBuffer_isSupported(&desc(8, 5, 0x2b, 8)) }, 0);
+        assert_eq!(
+            unsafe { AHardwareBuffer_isSupported(&desc(8, 5, 0x2b, 8)) },
+            0
+        );
         assert_eq!(unsafe { AHardwareBuffer_isSupported(std::ptr::null()) }, 0);
     }
 
@@ -1846,7 +2088,8 @@ mod plane_layout_tests {
             let layout = plane_layout(&desc(8, 5, format, 8));
             for plane in layout.planes.iter().take(layout.count as usize) {
                 let rows = if layout.count == 3 { 5 / 2 } else { 5 };
-                let last = plane.offset + plane.row_stride * (rows - 1) + plane.pixel_stride as usize;
+                let last =
+                    plane.offset + plane.row_stride * (rows - 1) + plane.pixel_stride as usize;
                 assert!(
                     last <= layout.total,
                     "format {format:#x} plane ends at {last}, allocation is {}",
