@@ -1247,13 +1247,11 @@ pub fn art_test(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("pengudroid: cannot find own exe: {e}");
-            return 1;
-        }
-    };
+    let exe = crate::runner::self_exe();
+    if exe.as_os_str().is_empty() {
+        eprintln!("pengudroid: cannot find own exe");
+        return 1;
+    }
 
     let work = std::env::temp_dir().join(format!("pengudroid-art-{}", std::process::id()));
     let art_libs = if let Some(provisioned) = std::env::var_os("PENGUDROID_ART_LIBS") {
@@ -1308,6 +1306,12 @@ pub fn art_test(args: &[String]) -> i32 {
         for p in parts {
             c.arg(p);
         }
+        c.arg(&exe);
+        c
+    } else if let Some(loader) = std::env::var_os("PENGUDROID_SPAWN_LOADER") {
+        // The Aurora regular profile ships the multi-call binary without the
+        // executable bit; the Qt host runs everything through the loader.
+        let mut c = Command::new(loader);
         c.arg(&exe);
         c
     } else {

@@ -16,6 +16,7 @@
 #include <QProcess>
 #include <QQuickView>
 #include <QScopedPointer>
+#include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
@@ -44,7 +45,7 @@ struct Options
     QStringList guestArgs;
 };
 
-Options parseOptions(const QStringList &arguments)
+Options parseOptions(const QStringList &arguments, const char *argv0)
 {
     Options options;
     const QString runtime = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));
@@ -84,21 +85,55 @@ Options parseOptions(const QStringList &arguments)
         options.binary = QString::fromLocal8Bit(qgetenv("PENGUDROID_BINARY"));
     }
     if (options.binary.isEmpty()) {
-        const QString ownPath = QCoreApplication::applicationDirPath();
-        const QString ownName = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
-        // "<package>.qthost" -> the multi-call binary "<package>" next to us.
-        const QString sibling = ownPath + QLatin1Char('/')
-                                + ownName.section(QLatin1Char('.'), 0, -2);
-        if (QFile::exists(sibling)) {
-            options.binary = sibling;
-        } else if (QFile::exists(ownPath + QStringLiteral("/pengudroid"))) {
-            options.binary = ownPath + QStringLiteral("/pengudroid");
+        // The package layout puts the multi-call binary under
+        // /usr/share/<package>/runtime-bin/pengudroid: this executable is
+        // /usr/bin/<package>, so the share tree is named after it.
+        const QString ownName = QFileInfo(QString::fromLocal8Bit(argv0)).fileName();
+        const QString shareRuntime = QStringLiteral("/usr/share/") + ownName
+                                     + QStringLiteral("/runtime-bin/pengudroid");
+        if (QFile::exists(shareRuntime)) {
+            options.binary = shareRuntime;
+        } else {
+            const QString sibling = QCoreApplication::applicationDirPath()
+                                    + QLatin1Char('/') + ownName;
+            if (QFile::exists(sibling))
+                options.binary = sibling;
         }
+    }
+    if (options.guestArgs.isEmpty() && !options.selfTest) {
+        // Keep the installed desktop Exec a bare package name. Apart from
+        // being the normal Silica launcher form, this avoids Sailjail's
+        // command-template matcher having to interpret a second executable
+        // path as an application argument. Callers can still pass explicit
+        // guest arguments after the options.
+        options.guestArgs = QStringList()
+            << QStringLiteral("MaxNext.apk")
+            << QStringLiteral("--backend") << QStringLiteral("art")
+            << QStringLiteral("--log") << QStringLiteral("PenguDroidQtHost.launch.log");
     }
     return options;
 }
 
-/** Start the daemon with the Qt-host mode environment. */
+/** Runs a program that ships without the executable bit (the regular
+ *  security profile only allows /usr/bin/<package> to be executable) through
+ *  the dynamic loader, which maps it regardless of the file mode. Same
+ *  approach as the packager's template binary. */
+QStringList commandLine(const QString &program, const QStringList &args)
+{
+    if (QFileInfo(program).isExecutable())
+        return QStringList() << program << args;
+    QString loader = QStringLiteral("/lib/ld-linux-aarch64.so.1");
+    if (!QFileInfo::exists(loader))
+        loader = QStringLiteral("/lib/ld-linux-armhf.so.3");
+    return QStringList() << loader << program << args;
+}
+
+/** Start the daemon with the Qt-host mode environment. The daemon is a
+ *  QProcess child of the application, running in the foreground. Its log is
+ *  kept in the package's whitelisted cache directory so it survives both
+ *  direct and Sailjail launches and can be pulled from the device. Keeping
+ *  the child in-process also ties its lifetime to the host window instead of
+ *  leaking it after a guest exit. */
 bool ensureDaemon(const Options &options)
 {
     if (options.binary.isEmpty()) {
@@ -110,19 +145,34 @@ bool ensureDaemon(const Options &options)
     qputenv("PENGUDROID_QT_HOST", "1");
     qputenv("PENGUDROID_QT_HOST_SOCK", options.socketPath.toLocal8Bit());
     qputenv("PENGUDROID_SOCKET", options.daemonSocketPath.toLocal8Bit());
+    // Everything below re-executes the multi-call binary: tell it where it
+    // really lives (current_exe is the loader on this path) and how to spawn
+    // itself. PENGUDROID_CLI also serves the daemon's RunApk fork.
+    qputenv("PENGUDROID_SELF_EXE", options.binary.toLocal8Bit());
+    qputenv("PENGUDROID_CLI", options.binary.toLocal8Bit());
+    if (!QFileInfo(options.binary).isExecutable()) {
+        const QString loader = QStringLiteral("/lib/ld-linux-aarch64.so.1");
+        if (QFile::exists(loader))
+            qputenv("PENGUDROID_SPAWN_LOADER", loader.toLocal8Bit());
+    }
 
     QStringList arguments;
-    arguments << QStringLiteral("--cli") << QStringLiteral("daemon")
+    arguments << QStringLiteral("__daemon")
               << QStringLiteral("--socket") << options.daemonSocketPath;
-    const qint64 started = QDateTime::currentMSecsSinceEpoch();
-    if (QProcess::execute(options.binary, arguments) != 0) {
-        // "already running" also exits non-zero; the connection probe below
-        // is the real verdict.
-        qWarning("qthost: pengudroid daemon command exited non-zero");
-    }
-    qWarning("qthost: daemon startup took %lld ms",
-             QDateTime::currentMSecsSinceEpoch() - started);
-    return true;
+    const QStringList command = commandLine(options.binary, arguments);
+    qWarning("qthost: starting daemon: %s",
+             qPrintable(command.join(QLatin1Char(' '))));
+    QProcess *process = new QProcess(qApp);
+    process->setProgram(command.first());
+    process->setArguments(command.mid(1));
+    const QString logDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
+                           + QStringLiteral("/cache");
+    QDir().mkpath(logDir);
+    const QString logPath = logDir + QStringLiteral("/pengudroid-daemon.log");
+    process->setStandardOutputFile(logPath);
+    process->setStandardErrorFile(logPath);
+    process->start();
+    return process->waitForStarted(3000);
 }
 
 /** Launch the guest (detached) once the link is up. */
@@ -133,9 +183,10 @@ void launchGuest(const Options &options)
     QStringList arguments;
     arguments << QStringLiteral("--cli") << QStringLiteral("launch")
               << options.guestArgs;
-    qWarning("qthost: launching guest: %s %s",
-             qPrintable(options.binary), qPrintable(arguments.join(QLatin1Char(' '))));
-    QProcess::startDetached(options.binary, arguments);
+    const QStringList command = commandLine(options.binary, arguments);
+    qWarning("qthost: launching guest: %s",
+             qPrintable(command.join(QLatin1Char(' '))));
+    QProcess::startDetached(command.first(), command.mid(1));
 }
 
 /** Wire the link's signals into the surface item (called once both exist). */
@@ -175,7 +226,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     QStringList rawArguments;
     for (int index = 1; index < argc; ++index)
         rawArguments.append(QString::fromLocal8Bit(argv[index]));
-    const Options options = parseOptions(rawArguments);
+    const Options options = parseOptions(rawArguments, argc > 0 ? argv[0] : "");
 
     QScopedPointer<QGuiApplication> application(
         Aurora::Application::application(argc, argv));

@@ -2399,6 +2399,14 @@ mod imp {
         /// AArch64 cannot attach the placeholder's wl_shm buffer to an
         /// EGL-owned wl_surface. Upload the same pixels and swap through EGL.
         fn repaint_loading_egl(&mut self) {
+            // The Qt host owns the visible window and paints its own loading
+            // overlay. Creating an EGLSurface on the daemon's deliberately
+            // unmapped wl_surface would make eglSwapBuffers wait forever for
+            // a compositor frame that can never arrive, while holding the
+            // graphics lock and blocking the guest's next request.
+            if self.state.qt_host.is_some() {
+                return;
+            }
             if !self.state.wlegl_enabled || cfg!(target_arch = "arm") || manual_wlegl_transport() {
                 return;
             }

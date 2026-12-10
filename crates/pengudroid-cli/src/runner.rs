@@ -27,9 +27,47 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+/// The real path of the multi-call binary.
+///
+/// Hosts that ship the binary without the executable bit (the Aurora
+/// regular profile only allows `/usr/bin/<package>` to be executable) run it
+/// through the dynamic loader; `/proc/self/exe` then names the *loader*, so
+/// such hosts set `PENGUDROID_SELF_EXE` to the real path.
+pub fn self_exe() -> PathBuf {
+    if let Some(path) = std::env::var_os("PENGUDROID_SELF_EXE") {
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    std::env::current_exe().unwrap_or_default()
+}
+
+/// A command that re-executes this multi-call binary, wrapped in the dynamic
+/// loader when the host requires it (`PENGUDROID_SPAWN_LOADER`).
+pub fn self_command() -> Command {
+    if let Some(loader) = std::env::var_os("PENGUDROID_SPAWN_LOADER") {
+        if !loader.is_empty() {
+            let mut command = Command::new(loader);
+            command.arg(self_exe());
+            return command;
+        }
+    }
+    Command::new(self_exe())
+}
+
 /// Build a daemon command, selecting the hidden entry point of a multi-call build.
 pub fn daemon_command(binary: &Path) -> Command {
-    let mut command = Command::new(binary);
+    let mut command = if let Some(loader) = std::env::var_os("PENGUDROID_SPAWN_LOADER") {
+        if loader.is_empty() {
+            Command::new(binary)
+        } else {
+            let mut wrapped = Command::new(loader);
+            wrapped.arg(binary);
+            wrapped
+        }
+    } else {
+        Command::new(binary)
+    };
     if option_env!("PENGUDROID_AURORA_UNIFIED").is_some() {
         command.arg("__daemon");
         // Propagate the verified native-buffer transport and compositor clock
@@ -111,8 +149,7 @@ pub fn find_daemon_binary() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(p));
     }
     if option_env!("PENGUDROID_AURORA_UNIFIED").is_some() {
-        return std::env::current_exe()
-            .map_err(|e| format!("cannot find unified daemon executable: {e}"));
+        return Ok(self_exe());
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -136,7 +173,6 @@ pub fn run(apk_path: &str, component: Option<&str>, extra: &[String]) -> Result<
     let socket = default_socket_path();
     ensure_daemon(&socket)?;
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find own exe: {e}"))?;
     let resolved_component = component
         .map(|c| info.resolve(c))
         .or_else(|| info.main_activity_name().map(str::to_string))
@@ -149,7 +185,7 @@ pub fn run(apk_path: &str, component: Option<&str>, extra: &[String]) -> Result<
         }
     });
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = self_command();
     cmd.arg("__guest")
         .arg("--socket")
         .arg(&socket)
@@ -175,9 +211,8 @@ pub fn run(apk_path: &str, component: Option<&str>, extra: &[String]) -> Result<
 pub fn run_demo(extra: &[String]) -> Result<(), String> {
     let socket = default_socket_path();
     ensure_daemon(&socket)?;
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find own exe: {e}"))?;
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = self_command();
     cmd.arg("__guest")
         .arg("--socket")
         .arg(&socket)

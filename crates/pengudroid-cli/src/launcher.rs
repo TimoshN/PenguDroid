@@ -521,7 +521,7 @@ pub fn launch(args: &[String]) -> i32 {
 
     match backend {
         Backend::Native => {
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+            let mut cmd = crate::runner::self_command();
             cmd.arg("native").arg(&app_path);
             if let Some(c) = &component {
                 cmd.arg("--component").arg(c);
@@ -587,7 +587,7 @@ pub fn launch(args: &[String]) -> i32 {
             // relying on the sandbox to reap the tree.
             crate::broker::install_signal_handlers();
             let mut surface_size = (width.unwrap_or(720), height.unwrap_or(1280));
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+            let mut cmd = crate::runner::self_command();
             cmd.arg("art-test")
                 .arg("--sysroot")
                 .arg(&sysroot)
@@ -960,6 +960,18 @@ fn finish_art_application(status: i32, loading_surface: &Option<(crate::Client, 
 /// (/opt/app/<package>/<version>/bin/<executable>). This supports standalone
 /// Android application packages instead of assuming the MaxNext package.
 fn aurora_package_data_dir() -> Option<PathBuf> {
+    // A multi-call binary may sit anywhere in its package (the aurora-qt
+    // layout stages it under /usr/share/<package>/runtime-bin so the Silica
+    // application can be /usr/bin/<package>). The package name baked at
+    // build time resolves the APM data directory in that case; the
+    // executable-derived paths below stay authoritative when nothing is
+    // baked or the baked name has no install yet.
+    if let Some(package) = option_env!("PENGUDROID_AURORA_PACKAGE") {
+        let data = PathBuf::from("/opt/app").join(package).join("current/data");
+        if data.is_dir() {
+            return Some(data);
+        }
+    }
     let executable = std::env::current_exe().ok()?;
     // Inside Firejail current_exe may be /usr/bin/<package> even though APM
     // stores its data below /opt/app. The executable name is the package name.

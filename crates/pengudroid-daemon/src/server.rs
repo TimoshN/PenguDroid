@@ -2209,7 +2209,17 @@ fn run_apk(
             message: format!("no such file: {path}"),
         };
     }
-    let mut cmd = std::process::Command::new(&cli);
+    // The CLI may ship without the executable bit (the Aurora regular profile
+    // only allows /usr/bin/<package> to be executable): the Qt host marks such
+    // packages with PENGUDROID_SPAWN_LOADER and every spawn goes through the
+    // dynamic loader, which maps the binary regardless of its mode.
+    let mut cmd = if let Some(loader) = std::env::var_os("PENGUDROID_SPAWN_LOADER") {
+        let mut wrapped = std::process::Command::new(loader);
+        wrapped.arg(&cli);
+        wrapped
+    } else {
+        std::process::Command::new(&cli)
+    };
     if demo {
         // The built-in demo is the EGL/Wayland exercise, not an Android app.
         cmd.arg("__guest").arg("--socket").arg(&daemon.socket_path);

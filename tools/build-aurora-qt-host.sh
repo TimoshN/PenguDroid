@@ -1,8 +1,13 @@
 #!/bin/sh
 # Build the PenguDroid Aurora package with the Qt/Silica presentation host
-# (the aurora-qt branch): the multi-call PenguDroid binary plus a Silica
-# application that owns the visible window and displays guest frames as
-# EGL-image textures through the daemon's Qt-host link.
+# (the aurora-qt branch) as a STANDALONE package:
+# io.github.denizomer10.PenguDroidQtHost.
+#
+# The package carries the same MaxNext payload as the development MaxNext
+# RPM (original APK, the observed MAX/ART library closure, the minimized
+# data-only runtime), so the two presentation paths - the daemon's own
+# Wayland window (io.github.denizomer10.MaxNext) and the Silica host (this
+# package) - can be installed side by side.
 #
 # Usage:
 #   tools/build-aurora-qt-host.sh [--arch aarch64] [--release N]
@@ -10,18 +15,21 @@
 #                                 [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
-# (--no-rpm); this script adds the Silica binary as
-# /usr/bin/<package>.qthost, swaps the desktop entry for the Qt-host one and
-# packs the RPM from rpm/aurora/qthost.spec.
+# (--no-rpm) under the new package name; this script then adds the MaxNext
+# payload, the Silica binary as /usr/bin/<package> plus the multi-call
+# binary under /usr/share/<package>/runtime-bin, the Qt-host desktop entry
+# and packs the RPM from rpm/aurora/qthost.spec.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-PACKAGE=io.github.denizomer10.MaxNext
+PACKAGE=io.github.denizomer10.PenguDroidQtHost
+SOURCE_PACKAGE=io.github.denizomer10.MaxNext
 TOOLCHAIN=${PENGUDROID_RUST_TOOLCHAIN:-1.93}
 SPEC="$ROOT/rpm/aurora/qthost.spec"
 DESKTOP="$ROOT/rpm/aurora/qthost.desktop"
+ICON_SOURCE="$ROOT/logo.png"
 ARCH=aarch64
 RELEASE=1
 SKIP_BUILD=0
@@ -66,6 +74,44 @@ test -x "$STAGE/usr/bin/$PACKAGE" || {
     exit 1
 }
 
+# --- MaxNext payload (APK, library closure, runtime) ---------------------
+PAYLOAD="$TARGET/aurora/maxnext-rpm/stage/pengudroid-aurora/usr/share/$SOURCE_PACKAGE"
+MIN_RUNTIME="$TARGET/aurora/android17-arm64-minimal/android17-arm64"
+ARTIFACTS="$TARGET/aarch64-unknown-linux-gnu/release"
+[ -f "$PAYLOAD/apps/MaxNext.apk" ] || {
+    echo "error: missing MaxNext payload; build the MaxNext dev package first ($PAYLOAD)" >&2
+    exit 1
+}
+
+if [ "$PACK_ONLY" -eq 0 ]; then
+    echo "=== assemble the MaxNext payload under $PACKAGE ==="
+    DEST="$STAGE/usr/share/$PACKAGE"
+    mkdir -p "$DEST/apps" "$DEST/runtime"
+
+    # Library closure from the working MaxNext package (de-bionic'd ART and
+    # MAX libraries, host BoringSSL pair), with this branch's fresh shims
+    # overlaid so the daemon-side Qt-host code travels with the package.
+    rm -rf "$DEST/lib"
+    cp -a "$PAYLOAD/lib" "$DEST/lib"
+    for library in libpengudroid_shim.so libpengudroid_gleshim.so \
+                   libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
+        install -m 0644 "$ARTIFACTS/$library" "$DEST/lib/$library"
+    done
+    # Host graphics and audio stand-ins, matching the MaxNext dev package.
+    install -m 0644 "$DEST/lib/libpengudroid_gleshim.so" "$DEST/lib/libEGL.so"
+    install -m 0644 "$DEST/lib/libpengudroid_shim.so" "$DEST/lib/libaaudio.so"
+    install -m 0644 "$DEST/lib/libpengudroid_shim.so" "$DEST/lib/libOpenSLES.so"
+
+    install -m 0444 "$PAYLOAD/apps/MaxNext.apk" "$DEST/apps/MaxNext.apk"
+    rm -rf "$DEST/runtime/android17-arm64"
+    cp -a "$MIN_RUNTIME" "$DEST/runtime/android17-arm64"
+
+    test -f "$DEST/lib/libart.so"
+    test -f "$DEST/apps/MaxNext.apk"
+    test -f "$DEST/runtime/android17-arm64/system/framework/framework.jar"
+    du -sh "$DEST/lib" "$DEST/runtime" "$DEST/apps"
+fi
+
 # --- Silica application (qmake inside the Platform SDK target) -----------
 SYSROOT=""
 for candidate in "$HOME"/AuroraPlatformSDK-*/targets/*-"$ARCH"; do
@@ -96,9 +142,30 @@ fi
 APP_BIN="$QT_BUILD/bin/pengudroid-qthost"
 [ -x "$APP_BIN" ] || { echo "error: missing $APP_BIN" >&2; exit 1; }
 
-echo "=== stage the Qt host binary and desktop entry ==="
-install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE.qthost"
+echo "=== stage the Silica binary as /usr/bin/$PACKAGE ==="
+# The package's main binary must be the Silica application (validator: the
+# desktop Exec names it and the silica-qt5 booster needs its Q_DECL_EXPORT
+# main). The multi-call PenguDroid binary moves under the share tree WITHOUT
+# the executable bit (the regular profile only allows /usr/bin/<package> to
+# be executable); it is run through the dynamic loader, exactly like the
+# packager runs its template binary. Its library paths are baked at build
+# time, so its location is free.
+RUNTIME_BIN="$STAGE/usr/share/$PACKAGE/runtime-bin"
+mkdir -p "$RUNTIME_BIN"
+install -m 0644 "$STAGE/usr/bin/$PACKAGE" "$RUNTIME_BIN/pengudroid"
+rm -f "$STAGE/usr/bin/$PACKAGE"
+install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"
 install -m 0644 "$DESKTOP" "$STAGE/usr/share/applications/$PACKAGE.desktop"
+install -m 0644 "$ICON_SOURCE" "$STAGE/usr/share/icons/hicolor/256x256/apps/$PACKAGE.png"
+# Aurora's launcher uses these sizes.
+if command -v ffmpeg >/dev/null 2>&1; then
+    for size in 86 108 128 172; do
+        dir="$STAGE/usr/share/icons/hicolor/${size}x${size}/apps"
+        mkdir -p "$dir"
+        ffmpeg -loglevel error -y -i "$ICON_SOURCE" -vf "scale=$size:$size" \
+            -frames:v 1 "$dir/$PACKAGE.png"
+    done
+fi
 
 echo "=== pack RPM ==="
 rm -rf "$WORK/rpm/RPMS"
@@ -110,7 +177,7 @@ rpmbuild -bb "$SPEC" --target aarch64-linux \
     --define "_topdir $WORK/rpm" \
     --define "_builddir $WORK/rpm/BUILD" \
     --define "qthost_release $RELEASE" >/dev/null
-RPM="$WORK/rpm/RPMS/aarch64/$PACKAGE-0.2.1-$RELEASE.qt.aarch64.rpm"
+RPM="$WORK/rpm/RPMS/aarch64/$PACKAGE-0.1.0-$RELEASE.qt.aarch64.rpm"
 [ -f "$RPM" ] || { echo "error: rpmbuild did not produce $RPM" >&2; exit 1; }
 
 if [ "$SIGN" -eq 1 ]; then

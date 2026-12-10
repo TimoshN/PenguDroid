@@ -93,25 +93,36 @@ mkdir -p target/aurora-qt-host/qt
    -m sdk-build bash -c 'qmake \$HOME/<relative>/qt-host/pengudroid-qthost.pro && make'"
 ```
 
-The RPM installs the multi-call binary as `/usr/bin/<package>` and the Qt
-host as `/usr/bin/<package>.qthost`; the desktop entry runs the Qt host,
-which:
+The RPM installs the Silica application as
+`/usr/bin/io.github.denizomer10.PenguDroidQtHost` (the desktop entry names
+it, which is also what the rpm-validator requires) and the multi-call
+binary under `/usr/share/io.github.denizomer10.PenguDroidQtHost/runtime-bin/pengudroid`
+without the executable bit. This package name is deliberately separate
+from `io.github.denizomer10.MaxNext`: both presentation paths can remain
+installed and neither replaces the other. The desktop entry runs the Qt
+host, which:
 
 1. sets `PENGUDROID_QT_HOST=1`, a dedicated control socket
    (`PENGUDROID_SOCKET=$XDG_RUNTIME_DIR/pengudroid/qt-host-daemon.sock`)
-   and the link socket, then starts the daemon through
-   `pengudroid --cli daemon`;
-2. connects to the link;
-3. launches the guest with `pengudroid --cli launch <apk> --backend art …`
-   (the arguments after `--pengudroid` are forwarded verbatim).
+   and the link socket;
+2. starts the daemon directly as a foreground `QProcess` child through the
+   dynamic loader (its log is in the package cache as
+   `cache/pengudroid-daemon.log`);
+3. connects to the link;
+4. launches the guest with `pengudroid --cli launch <apk> --backend art …`.
+   With no command-line guest arguments it defaults to `MaxNext.apk`; any
+   explicit arguments are forwarded verbatim.
 
-A separate control socket keeps the qt-host daemon independent of any
-regular PenguDroid daemon already serving the same user.
+`PENGUDROID_SELF_EXE` and `PENGUDROID_SPAWN_LOADER` make every later
+`art-test`/`__art`/daemon spawn work even though `/proc/self/exe` names the
+dynamic loader on this path. A separate control socket keeps the qt-host
+daemon independent of any regular PenguDroid daemon already serving the
+same user.
 
 ### Self-test
 
 ```sh
-/usr/bin/io.github.denizomer10.MaxNext.qthost --selftest
+/usr/bin/io.github.denizomer10.PenguDroidQtHost --selftest
 ```
 
 allocates a real linear BGRA gralloc buffer through `libgralloc.so.1`,
@@ -123,17 +134,46 @@ validates the whole rendering stack on a device in isolation: if the
 pattern appears upside down, the device's gralloc orientation differs and
 `flipY` should be toggled.
 
+## Device verification (Dialog-S, `.110`, Aurora 5.2.1.200)
+
+Release `0.1.0-5.qt` was installed beside the existing MaxNext package and
+launched through RuntimeManager (`audb app launch`). The complete chain
+started under Sailjail: the Silica app, its daemon child, the ART helper
+and MAX. The guest reached its interactive phone-number screen and kept
+presenting through the Qt host. Verified captures are
+`target/aurora/qthost-110/desktop-release5.png` and
+`desktop-release5-country.png`. The earlier `--selftest` also exercised
+gralloc allocation, CPU fill, EGL-image import and scene-graph display on
+the same device.
+
+The regular Sailjail permission prompt must be granted before the first
+RuntimeManager launch; otherwise the client waits without starting an
+application process. For a development install this can be done explicitly:
+
+```sh
+audb -d phone permission grant io.github.denizomer10.PenguDroidQtHost \
+  Audio Documents Downloads Internet --disable-prompt
+audb -d phone app launch io.github.denizomer10.PenguDroidQtHost
+```
+
+Touch events travel through the Qt item and reach Android's input dispatch
+(`ACTION_DOWN/UP ok=true` in the launch log). A country-selector transition
+has not yet been confirmed on this build, so full per-widget input
+validation remains open.
+
 ## Status and limitations
 
-- **Built and verified in this branch**: the whole Rust workspace
-  cross-compiles for aarch64 (all daemon tests pass), the Silica app
-  builds inside the PSDK 5.2.0.180 sb2 target, and the RPM assembles and
-  signs. **On-device behaviour is not yet measured** — the frame forward,
-  the EGL import from Qt's scene-graph context, the input mapping and the
-  vsync pacing all need a device run (Dialog-S class hardware, Aurora
-  5.2.x).
+- **Verified on device**: the whole Rust workspace cross-compiles for
+  aarch64 (all daemon tests pass), the Silica app builds inside the PSDK
+  5.2.0.180 sb2 target, the RPM passes regular-profile validation without
+  errors, and the standard sandboxed launch renders MAX through Qt.
+- The daemon's loading-placeholder EGL presenter must stay disabled in
+  qt-host mode: swapping an EGLSurface on the deliberately unmapped
+  `wl_surface` deadlocks while holding the graphics lock. The forward path
+  has an explicit guard for this.
 - `SurfaceView` video child layers (`wl_subsurface`) are not forwarded to
-  the host; the CPU snapshot path covers software video.
+  the host; the CPU snapshot path covers software video but has not been
+  separately measured on this device.
 - The dma-buf paths (`PresentDmabuf`, hardware video decode output) are
   rejected with a clear error in qt-host mode instead of being silently
   attached to the unmapped surface.

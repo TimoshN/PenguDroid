@@ -4,7 +4,8 @@
 #
 # Build inside the Platform SDK:
 #   sb2 -t AuroraOS-5.2.0.180-base-aarch64 -m sdk-build qmake && make
-# (tools/build-aurora-qt-host.sh wraps this.)
+# (tools/build-aurora-qt-host.sh wraps this). Installed as /usr/bin/<package>
+# with the multi-call binary under /usr/share/<package>/runtime-bin/pengudroid.
 
 TARGET = pengudroid-qthost
 TEMPLATE = app
