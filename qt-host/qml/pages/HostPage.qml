@@ -43,6 +43,7 @@ Page {
         id: androidSurface
         objectName: "androidSurface"
         anchors.fill: parent
+        clip: true
         onFilePickRequested: hostPage.pickFileForGuest(mime)
     }
 
@@ -131,7 +132,9 @@ Page {
             anchors.centerIn: parent
             source: "image://theme/icon-m-back"
         }
-        onClicked: androidSurface.requestClose()
+        // Android Back: closes the guest's popup/context menu first, then
+        // navigates back inside the app. It must NOT close the whole surface.
+        onClicked: androidSurface.sendBackKey()
         z: 10
     }
 }

@@ -73,6 +73,9 @@ const TAG_FILE_PICK: u8 = 0x06;
 /// Show / hide the on-screen keyboard for a guest surface.
 const TAG_IME_SHOW: u8 = 0x07;
 const TAG_IME_HIDE: u8 = 0x08;
+/// An Android popup/subsurface appeared or moved: the host composites it as
+/// its own layer at this position (guest display coordinates).
+const TAG_SURFACE_LAYOUT: u8 = 0x09;
 
 const TAG_READY: u8 = 0x81;
 const TAG_TOUCH: u8 = 0x82;
@@ -375,6 +378,34 @@ impl QtHostLink {
     }
 
     /// Ask the host to show the on-screen keyboard for a guest surface.
+    /// `parent` is the base window the popup belongs to; (x, y, width,
+    /// height) are in the guest's display pixels and may be negative or
+    /// larger than the display (a scrim draws past the edges for its blur).
+    pub fn send_surface_layout(
+        &self,
+        surface_id: u32,
+        parent: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return;
+        };
+        let mut body = vec![TAG_SURFACE_LAYOUT];
+        body.extend_from_slice(&surface_id.to_le_bytes());
+        body.extend_from_slice(&parent.to_le_bytes());
+        body.extend_from_slice(&x.to_le_bytes());
+        body.extend_from_slice(&y.to_le_bytes());
+        body.extend_from_slice(&width.to_le_bytes());
+        body.extend_from_slice(&height.to_le_bytes());
+        if let Err(e) = conn.send_frame(&body, &[]) {
+            crate::warn!("Qt host surface layout failed: {e}");
+        }
+    }
+
     pub fn send_ime_show(&self, surface_id: u32) -> Result<(), String> {
         self.send_tagged_surface(TAG_IME_SHOW, surface_id)
     }

@@ -17,6 +17,7 @@
 #include "qthostprotocol.h"
 
 #include <QQuickItem>
+#include <QMap>
 
 class QSGTexture;
 class QTimer;
@@ -42,6 +43,9 @@ public:
     HostLink *link() const { return m_link; }
 
     void applyFrame(const GuestFrame &frame);
+    /** A popup's rectangle in guest display coordinates (parent 0 = base). */
+    void setSurfaceLayout(quint32 surface, quint32 parent,
+                          qint32 x, qint32 y, quint32 width, quint32 height);
     void applyStatus(quint32 surface, bool isError, const QString &text);
     void forgetSurface(quint32 surface);
 
@@ -52,6 +56,9 @@ public:
     void requestFilePick(const QString &mime);
 
 public slots:
+    // Android's Back: dismisses the guest's popup/menu, or navigates back.
+    // Distinct from requestClose(), which tears the surface down.
+    void sendBackKey();
     /** Ask the daemon to close the guest window (Lipstick's swipe). */
     void requestClose();
     /** Report task-switcher visibility so the guest pauses and resumes. */
@@ -103,8 +110,28 @@ private:
     void pushTouch(int phase, int slot, const QPointF &position);
     void pushKey(QKeyEvent *event, bool pressed);
 
-    /** Import the pending frame on the render thread. */
-    void importPending();
+    // One Android window = one layer. The base window (the chat, the login
+    // screen) is full-screen; popups/context menus are separate full-screen
+    // windows with a translucent scrim that must blend OVER the base window
+    // instead of replacing it. Layers are composited in m_layerOrder.
+    struct Layer
+    {
+        // Written on the main thread, consumed during scene-graph sync.
+        GuestFrame pending;
+        bool pendingValid = false;
+        // Render-thread state.
+        QSGTexture *texture = nullptr;
+        unsigned textureGlId = 0;
+        QSize textureSize;
+        bool isCpu = false;
+        bool hasFrame = false;
+        // Popup geometry in parent buffer pixels (parent == 0 for a root).
+        quint32 parent = 0;
+        QRect rect;
+    };
+
+    /** Import a layer's pending frame on the render thread. */
+    void importPending(Layer &layer);
     unsigned importGralloc(const GuestFrame &frame);
     QSGTexture *importCpu(const GuestFrame &frame);
 
@@ -117,15 +144,11 @@ private:
     HostLink *m_link = nullptr;
     GrallocImporter m_gralloc;
 
-    // Written on the main thread, consumed during scene-graph sync.
-    GuestFrame m_pending;
-    bool m_pendingValid = false;
-
-    // Render-thread state.
-    QSGTexture *m_texture = nullptr;
-    unsigned m_textureGlId = 0;
-    QSize m_textureSize;
-    bool m_textureIsCpu = false;
+    QMap<quint32, Layer> m_layers;
+    // Bottom to top, in order of first frame.
+    QList<quint32> m_layerOrder;
+    // Surfaces closed on the main thread, textures freed on the render one.
+    QList<quint32> m_pendingClose;
 
     // Gralloc texture cache with the daemon's recycling policy.
     QList<Import> m_imports;

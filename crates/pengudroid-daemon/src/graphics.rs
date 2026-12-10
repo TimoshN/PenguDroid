@@ -1971,6 +1971,11 @@ mod imp {
             self.state.surfaces.get(&parent)?.wl_surface.commit();
             let _ = self.conn.flush();
             crate::info!("created subsurface {id} of {parent} at {x},{y} size={width}x{height} (input transparent)");
+            // The Qt host needs the popup's rectangle to composite it over
+            // the base window; a frame alone only carries the buffer size.
+            if let Some(link) = self.state.qt_host.clone() {
+                link.send_surface_layout(id, parent, x, y, width, height);
+            }
             Some(id)
         }
 
@@ -1990,6 +1995,12 @@ mod imp {
                 surface.wl_surface.commit();
                 let _ = self.conn.flush();
                 crate::info!("hid Android popup subsurface {id}");
+                // The Qt host composites the popup as its own layer: hiding
+                // the subsurface must drop that layer too, or the menu stays
+                // on screen forever.
+                if let Some(link) = self.state.qt_host.clone() {
+                    link.send_surface_closed(id);
+                }
             }
             true
         }
@@ -2007,6 +2018,15 @@ mod imp {
                 return false;
             };
             self.state.scale_children(parent);
+            if let Some(link) = self.state.qt_host.clone() {
+                let (width, height) = self
+                    .state
+                    .surfaces
+                    .get(&id)
+                    .map(|surface| (surface.width, surface.height))
+                    .unwrap_or((0, 0));
+                link.send_surface_layout(id, parent, x, y, width, height);
+            }
             self.state
                 .surfaces
                 .get(&parent)

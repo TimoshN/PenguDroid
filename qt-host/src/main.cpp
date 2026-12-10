@@ -25,6 +25,30 @@
 #include <auroraapp.h>
 
 namespace {
+/** The Sailjail sandbox names the per-application data and cache
+ *  directories after the running executable (~/.cache/<organization>/
+ *  <name>). The same name is used for the Qt application name, so the logs
+ *  and the guest data land where the platform already expects them for this
+ *  package. */
+QString applicationName()
+{
+    // Resolved before QCoreApplication exists: Qt warnings are logged during
+    // startup too. /proc/self/exe is the /usr/bin/<package> path even when the
+    // process was started through a loader or a wrapper.
+    static const QString name = [] {
+        const QFileInfo self(QFile::symLinkTarget(QStringLiteral("/proc/self/exe")));
+        QString own = self.fileName();
+        // The Sailjail ApplicationName is the last dot-separated section of
+        // the package name (io.github.denizomer10.MaxNext -> MaxNext): the
+        // whitelisted data/cache directories are named after exactly that.
+        const int dot = own.lastIndexOf(QLatin1Char('.'));
+        if (dot >= 0)
+            own = own.mid(dot + 1);
+        return own.isEmpty() || own == QStringLiteral("exe")
+            ? QStringLiteral("PenguDroidQtHost") : own;
+    }();
+    return name;
+}
 
 void logMessage(QtMsgType type, const QMessageLogContext &, const QString &message)
 {
@@ -36,8 +60,17 @@ void logMessage(QtMsgType type, const QMessageLogContext &, const QString &messa
     // The journal is not readable on a regular development device. Keep the
     // same diagnostics in the package's whitelisted cache, including Qt
     // warnings that happen before the daemon link exists.
-    static QFile log(QDir::homePath()
-                     + QStringLiteral("/.cache/io.github.denizomer10/PenguDroidQtHost/cache/ui.log"));
+    // Sailjail exports XDG_CACHE_HOME as the whitelisted per-package cache
+    // directory (~/.cache/<organization>/<ApplicationName>/cache); anything
+    // outside it is not writable, so the log must not invent its own path.
+    static QFile log([] {
+        const QString cache = QString::fromLocal8Bit(qgetenv("XDG_CACHE_HOME"));
+        if (!cache.isEmpty())
+            return cache + QStringLiteral("/ui.log");
+        return QDir::homePath()
+               + QStringLiteral("/.cache/io.github.denizomer10/")
+               + applicationName() + QStringLiteral("/cache/ui.log");
+    }());
     if (!log.isOpen()) {
         QDir().mkpath(QFileInfo(log).absolutePath());
         log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
@@ -123,7 +156,7 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         options.guestArgs = QStringList()
             << QStringLiteral("MaxNext.apk")
             << QStringLiteral("--backend") << QStringLiteral("art")
-            << QStringLiteral("--log") << QStringLiteral("PenguDroidQtHost.launch.log");
+            << QStringLiteral("--log") << applicationName() + QStringLiteral(".launch.log");
     }
     return options;
 }
@@ -219,9 +252,16 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
     QObject::connect(link, &HostLink::surfaceClosed, surface,
                      [surface](quint32 id) {
                          surface->forgetSurface(id);
-                         // The guest window is gone; closing the host window
-                         // matches what Lipstick does for native apps.
-                         QTimer::singleShot(250, []() { qApp->quit(); });
+                         // A popup (context menu) closing is NOT an app exit:
+                         // the base window is still there. Quit only when the
+                         // guest has no windows left at all.
+                         if (!surface->hasFrame())
+                             QTimer::singleShot(250, []() { qApp->quit(); });
+                     });
+    QObject::connect(link, &HostLink::surfaceLayout, surface,
+                     [surface](quint32 id, quint32 parent, qint32 x, qint32 y,
+                               quint32 w, quint32 h) {
+                         surface->setSurfaceLayout(id, parent, x, y, w, h);
                      });
     // The keyboard: show/hide comes from the daemon (which in turn follows
     // the Android app's own InputMethodManager), the typed text goes back.
@@ -255,7 +295,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     QScopedPointer<QGuiApplication> application(
         Aurora::Application::application(argc, argv));
     application->setOrganizationName(QStringLiteral("io.github.denizomer10"));
-    application->setApplicationName(QStringLiteral("PenguDroidQtHost"));
+    application->setApplicationName(applicationName());
 
     qmlRegisterType<AndroidSurfaceItem>("PenguDroid.QtHost", 1, 0, "AndroidSurface");
 

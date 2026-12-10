@@ -1,37 +1,52 @@
 #!/bin/sh
 # Build the PenguDroid Aurora package with the Qt/Silica presentation host
-# (the aurora-qt branch) as a STANDALONE package:
-# io.github.denizomer10.PenguDroidQtHost.
+# (the aurora-qt branch).
 #
-# The package carries the same MaxNext payload as the development MaxNext
-# RPM (original APK, the observed MAX/ART library closure, the minimized
-# data-only runtime), so the two presentation paths - the daemon's own
-# Wayland window (io.github.denizomer10.MaxNext) and the Silica host (this
-# package) - can be installed side by side.
+# MaxNext (io.github.denizomer10.MaxNext) is the user-facing package: the
+# Silica host replaced the daemon's own Wayland window, so the package keeps
+# its name, icon and data directory (~/.local/share/io.github.denizomer10/
+# MaxNext) and installs over the older daemon-only builds. It carries the
+# same payload as before (the original APK, the observed MAX/ART library
+# closure, the minimized data-only runtime).
+#
+# --package io.github.denizomer10.PenguDroidQtHost builds the same thing as
+# the development package, which can be installed side by side with MaxNext.
 #
 # Usage:
 #   tools/build-aurora-qt-host.sh [--arch aarch64] [--release N]
+#                                 [--package io.github.denizomer10.MaxNext]
 #                                 [--skip-build] [--skip-qt] [--pack-only]
 #                                 [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
-# (--no-rpm) under the new package name; this script then adds the MaxNext
+# (--no-rpm) under the package name; this script then adds the MaxNext
 # payload, the Silica binary as /usr/bin/<package> plus the multi-call
-# binary under /usr/share/<package>/runtime-bin, the Qt-host desktop entry
-# and packs the RPM from rpm/aurora/qthost.spec.
+# binary under /usr/share/<package>/runtime-bin, the desktop entry and icon
+# for the package, and packs the RPM from rpm/aurora/qthost.spec.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-PACKAGE=io.github.denizomer10.PenguDroidQtHost
-SOURCE_PACKAGE=io.github.denizomer10.MaxNext
+PACKAGE=io.github.denizomer10.MaxNext
 TOOLCHAIN=${PENGUDROID_RUST_TOOLCHAIN:-1.93}
 SPEC="$ROOT/rpm/aurora/qthost.spec"
-DESKTOP="$ROOT/rpm/aurora/qthost.desktop"
-ICON_SOURCE="$ROOT/logo.png"
+case "$PACKAGE" in
+    io.github.denizomer10.MaxNext)
+        DESKTOP="$ROOT/rpm/aurora/qthost-maxnext.desktop"
+        ICON_SOURCE="$ROOT/rpm/aurora/maxnext.png"
+        RELEASE_SUFFIX=".aurora"
+        ;;
+    io.github.denizomer10.PenguDroidQtHost)
+        DESKTOP="$ROOT/rpm/aurora/qthost.desktop"
+        ICON_SOURCE="$ROOT/logo.png"
+        RELEASE_SUFFIX=".qt"
+        ;;
+    *) echo "error: unknown package $PACKAGE" >&2; exit 2 ;;
+esac
 ARCH=aarch64
 RELEASE=1
+VERSION=0.3.0
 SKIP_BUILD=0
 SKIP_QT=0
 PACK_ONLY=0
@@ -41,6 +56,20 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --arch) shift; ARCH=${1:?--arch needs aarch64 or armv7hl} ;;
         --release) shift; RELEASE=${1:?--release needs a number} ;;
+        --package)
+            shift
+            PACKAGE=${1:?--package needs a package name}
+            case "$PACKAGE" in
+                io.github.denizomer10.MaxNext)
+                    DESKTOP="$ROOT/rpm/aurora/qthost-maxnext.desktop"
+                    ICON_SOURCE="$ROOT/rpm/aurora/maxnext.png"
+                    RELEASE_SUFFIX=".aurora" ;;
+                io.github.denizomer10.PenguDroidQtHost)
+                    DESKTOP="$ROOT/rpm/aurora/qthost.desktop"
+                    ICON_SOURCE="$ROOT/logo.png"
+                    RELEASE_SUFFIX=".qt" ;;
+                *) echo "error: unknown package $PACKAGE" >&2; exit 2 ;;
+            esac ;;
         --skip-build) SKIP_BUILD=1 ;;
         --skip-qt) SKIP_QT=1 ;;
         --pack-only) PACK_ONLY=1 ;;
@@ -75,7 +104,9 @@ test -x "$STAGE/usr/bin/$PACKAGE" || {
 }
 
 # --- MaxNext payload (APK, library closure, runtime) ---------------------
-PAYLOAD="$TARGET/aurora/maxnext-rpm/stage/pengudroid-aurora/usr/share/$SOURCE_PACKAGE"
+# The payload is taken from the development MaxNext build's staging tree so
+# that both packages ship byte-identical libraries, APK and runtime.
+PAYLOAD="$TARGET/aurora/maxnext-rpm/stage/pengudroid-aurora/usr/share/io.github.denizomer10.MaxNext"
 MIN_RUNTIME="$TARGET/aurora/android17-arm64-minimal/android17-arm64"
 ARTIFACTS="$TARGET/aarch64-unknown-linux-gnu/release"
 [ -f "$PAYLOAD/apps/MaxNext.apk" ] || {
@@ -176,8 +207,11 @@ tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
 rpmbuild -bb "$SPEC" --target aarch64-linux \
     --define "_topdir $WORK/rpm" \
     --define "_builddir $WORK/rpm/BUILD" \
-    --define "qthost_release $RELEASE" >/dev/null
-RPM="$WORK/rpm/RPMS/aarch64/$PACKAGE-0.1.0-$RELEASE.qt.aarch64.rpm"
+    --define "qthost_package $PACKAGE" \
+    --define "qthost_version $VERSION" \
+    --define "qthost_release $RELEASE" \
+    --define "qthost_release_suffix $RELEASE_SUFFIX" >/dev/null
+RPM="$WORK/rpm/RPMS/aarch64/$PACKAGE-$VERSION-$RELEASE$RELEASE_SUFFIX.aarch64.rpm"
 [ -f "$RPM" ] || { echo "error: rpmbuild did not produce $RPM" >&2; exit 1; }
 
 if [ "$SIGN" -eq 1 ]; then

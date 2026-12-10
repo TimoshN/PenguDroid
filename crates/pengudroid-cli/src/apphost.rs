@@ -9579,7 +9579,15 @@ fn window_origin(env: &JniEnv, root_class: JClass, root: JObject) -> (f32, f32) 
         Some((x, y))
     })()
     .unwrap_or((0.0, 0.0));
-    (left as f32 + translation_x, top as f32 + translation_y)
+    let [x, y] = (|| -> Option<[i32; 2]> {
+        let attr = env.field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
+        let view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
+        let rect = |name| Some(env.int_field(frame, env.field_id(rect_class, name, "I")?));
+        let bounds = [left, top, rect("right")?, rect("bottom")?];
+        fallback_popup_frame(env, env.object_field(root, attr), env.object_field(root, view), bounds)
+            .map(|r| [r[0], r[1]])
+    })().unwrap_or([left, top]);
+    (x as f32 + translation_x, y as f32 + translation_y)
 }
 
 /// Poll the first `ViewRootImpl` from a host thread and print what the draw
@@ -12279,6 +12287,40 @@ fn apply_full_frame_gravity(
     );
 }
 
+/// When the emulated window session returned its full-display placeholder,
+/// preserve a TOP|LEFT (or LTR START) subwindow's requested anchor. Keep the
+/// actual buffer dimensions: HWUI drew the small decor at its buffer origin.
+fn fallback_popup_frame(env: &JniEnv, params: JObject, view: JObject, frame: [i32; 4]) -> Option<[i32; 4]> {
+    if std::env::var_os("PENGUDROID_QT_HOST").is_none()
+        || frame != [0, 0, surface_w(), surface_h()]
+        || params.is_null() || view.is_null()
+    {
+        return None;
+    }
+    let attrs = env.find_class("android/view/WindowManager$LayoutParams")?;
+    let attr = |name| Some(env.int_field(params, env.field_id(attrs, name, "I")?));
+    if !(1000..=1999).contains(&attr("type")?) {
+        return None;
+    }
+    let gravity = attr("gravity")?;
+    if gravity & 0x77 != 0x33 {
+        return None;
+    }
+    let [x, y] = [attr("x")?, attr("y")?];
+    if x == 0 && y == 0 {
+        return None;
+    }
+    let class = env.find_class("android/view/View")?;
+    let query = |name| env.call_int(view, env.method_id(class, name, "()I")?, &[]);
+    if gravity & 0x0080_0000 != 0 && query("getLayoutDirection")? != 0 {
+        return None;
+    }
+    let fit = |offset: i32, content: i32, display: i32| offset.clamp(0, (display - content).max(0));
+    let x = fit(x, query("getWidth")?.max(attr("width")?), surface_w());
+    let y = fit(y, query("getHeight")?.max(attr("height")?), surface_h());
+    Some([x, y, x + surface_w(), y + surface_h()])
+}
+
 /// Publish real ViewRoot/Surface identities for gleshim. This observer runs on
 /// the main Looper, so type/visibility and Surface.mNativeObject are read at
 /// Android's ownership boundary rather than guessed from EGL creation order.
@@ -12289,9 +12331,9 @@ fn register_window_layers(env: &JniEnv) {
     // It prevents GC-dependent native buffer lifetime without confusing a
     // Surface object that copyFrom has already retargeted to a newer queue.
     // Besides Surface, retain the renderer that owns HWUI's native sp<Surface>.
-    // The last tuple field is HardwareRenderer.mNativeProxy at registration.
+    // Keep the native renderer identity and last published frame as well.
     static REGISTERED: std::sync::LazyLock<
-        std::sync::Mutex<HashMap<u64, (u64, i32, bool, usize, usize, u64)>>,
+        std::sync::Mutex<HashMap<u64, (u64, i32, bool, usize, usize, u64, [i32; 4])>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -12434,6 +12476,15 @@ fn register_window_layers(env: &JniEnv) {
             } else {
                 env.long_field(renderer, native_proxy_field) as u64
             };
+            let frame = frame_field
+                .and_then(|field| read_rect(env.object_field(root, field)))
+                .filter(|frame| frame[2] > frame[0] && frame[3] > frame[1])
+                .unwrap_or([0, 0, surface_w(), surface_h()]);
+            let frame = if visible && window_type > 1 {
+                fallback_popup_frame(env, params, view, frame).unwrap_or(frame)
+            } else {
+                frame
+            };
             current.push((
                 native,
                 root_id,
@@ -12443,10 +12494,7 @@ fn register_window_layers(env: &JniEnv) {
                 renderer as usize,
                 renderer_proxy,
                 view as usize,
-                frame_field
-                    .and_then(|field| read_rect(env.object_field(root, field)))
-                    .filter(|frame| frame[2] > frame[0] && frame[3] > frame[1])
-                    .unwrap_or([0, 0, surface_w(), surface_h()]),
+                frame,
                 insets_field
                     .and_then(|field| read_rect(env.object_field(params, field)))
                     .unwrap_or([0; 4]),
@@ -12467,7 +12515,7 @@ fn register_window_layers(env: &JniEnv) {
         ) in &current
         {
             if registered.get(&native).is_some_and(|entry| {
-                entry.0 == root_id && entry.1 == window_type && entry.2 == visible
+                entry.0 == root_id && entry.1 == window_type && entry.2 == visible && entry.6 == frame
             }) {
                 continue;
             }
@@ -12519,6 +12567,7 @@ fn register_window_layers(env: &JniEnv) {
                         surface_ref,
                         renderer_ref,
                         renderer_proxy,
+                        frame,
                     ),
                 ) {
                     if old.3 != surface_ref {
@@ -12538,7 +12587,7 @@ fn register_window_layers(env: &JniEnv) {
         let mut retired_any = false;
         for native in retired {
             retired_any = true;
-            if let Some((root_id, window_type, _, surface, renderer, renderer_proxy)) =
+            if let Some((root_id, window_type, _, surface, renderer, renderer_proxy, _)) =
                 registered.remove(&native)
             {
                 if send(pengudroid_proto::Message::RegisterWindowLayer {
@@ -12756,6 +12805,30 @@ fn surface_window(env: &JniEnv, root_class: JClass, root: JObject, index: usize)
     }
     if let Some(field) = env.field_id(root_class, "mReportNextDraw", "Z") {
         env.set_boolean_field(root, field, false);
+    }
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        let _ = (|| -> Option<()> {
+            let _frame = env.local_frame(16)?;
+            let params_class = env.find_class("android/view/WindowManager$LayoutParams")?;
+            let params = env.object_field(root, env.field_id(
+                root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;",
+            )?);
+            if params.is_null() {
+                return None;
+            }
+            let attr = |name| -> Option<i32> {
+                Some(env.int_field(params, env.field_id(params_class, name, "I")?))
+            };
+            let window_type = attr("type")?;
+            if window_type > 1 {
+                println!(
+                    "apphost: popup root {index} type={window_type} flags={:#x} gravity={:#x} requested={}x{} at {},{}",
+                    attr("flags")?, attr("gravity")?, attr("width")?, attr("height")?,
+                    attr("x")?, attr("y")?,
+                );
+            }
+            Some(())
+        })();
     }
     force_window_frame(env, root, surface_w(), surface_h());
     dump_draw_state(env, root, index as usize);

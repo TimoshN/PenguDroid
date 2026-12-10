@@ -1548,22 +1548,50 @@ fn handle(
                     false,
                 );
             };
-            let created = match guard.as_mut() {
-                Some(gfx) => gfx.create_subsurface(parent, x, y, width, height),
-                None => None,
+            let created = {
+                let mut layers = daemon.window_layers.lock().unwrap();
+                // HWUI creates the layer using the ANativeWindow alias;
+                // apphost publishes position on Surface.mNativeObject.
+                // Bind to the actual registered root, not its placeholder.
+                let mut key = native_window;
+                if daemon.qt_host.is_some()
+                    && !layers.get(&key).is_some_and(|l| l.root_id != 0)
+                {
+                    if let Some(alias) = key.checked_sub(Daemon::native_window_alias_delta()) {
+                        if layers.get(&alias).is_some_and(|l| {
+                            l.pid == parent_pid && l.root_id != 0 && l.visible && l.window_type > 1
+                        }) {
+                            key = alias;
+                        }
+                    }
+                }
+                let layer = layers.get_mut(&key).filter(|l| l.pid == parent_pid);
+                // The observer can publish a corrected origin after gleshim
+                // resolved the window but before it creates the subsurface.
+                let (x, y) = layer
+                    .as_ref()
+                    .filter(|l| {
+                        daemon.qt_host.is_some()
+                            && l.visible
+                            && l.frame[2] > l.frame[0]
+                            && l.frame[3] > l.frame[1]
+                    })
+                    .map_or((x, y), |l| {
+                        (
+                            l.frame[0].saturating_sub(l.surface_insets[0].max(0)),
+                            l.frame[1].saturating_sub(l.surface_insets[1].max(0)),
+                        )
+                    });
+                let created = guard.as_mut()
+                    .and_then(|gfx| gfx.create_subsurface(parent, x, y, width, height));
+                if let (Some(surface_id), Some(layer)) = (created, layer) {
+                    layer.surface_id = surface_id;
+                }
+                created
             };
             match created {
                 Some(surface_id) => {
                     daemon.remember_surface_owner(surface_id, parent_pid);
-                    if native_window != 0 {
-                        if let Some(layer) =
-                            daemon.window_layers.lock().unwrap().get_mut(&native_window)
-                        {
-                            if layer.pid == parent_pid {
-                                layer.surface_id = surface_id;
-                            }
-                        }
-                    }
                     (
                         Some(Message::SubsurfaceCreated { surface_id }),
                         vec![],
@@ -1602,33 +1630,33 @@ fn handle(
             let generation = daemon
                 .next_window_generation
                 .fetch_add(1, Ordering::Relaxed);
-            let previous = daemon
-                .window_layers
-                .lock()
-                .unwrap()
-                .insert(
-                    native_window,
-                    WindowLayerState {
-                        root_id,
-                        window_type,
-                        visible,
-                        pid: peer.pid,
-                        surface_id: 0,
-                        generation,
-                        frame,
-                        surface_insets,
-                    },
-                )
-                .unwrap_or_default();
-            // Preserve the gleshim binding when apphost republishes unchanged
-            // metadata from its main-loop observer.
-            daemon
-                .window_layers
-                .lock()
-                .unwrap()
-                .get_mut(&native_window)
-                .unwrap()
-                .surface_id = previous.surface_id;
+            let previous = {
+                let mut layers = daemon.window_layers.lock().unwrap();
+                let previous = layers.get(&native_window).copied().unwrap_or_default();
+                layers.insert(native_window, WindowLayerState {
+                    root_id,
+                    window_type,
+                    visible,
+                    pid: peer.pid,
+                    surface_id: previous.surface_id,
+                    generation,
+                    frame,
+                    surface_insets,
+                });
+                previous
+            };
+            if daemon.qt_host.is_some() && visible && window_type > 1
+                && previous.surface_id != 0 && frame[2] > frame[0] && frame[3] > frame[1]
+                && (previous.frame != frame || previous.surface_insets != surface_insets)
+            {
+                if let Some(gfx) = daemon.graphics.lock().unwrap().as_mut() {
+                    gfx.set_subsurface_position(
+                        previous.surface_id,
+                        frame[0].saturating_sub(surface_insets[0].max(0)),
+                        frame[1].saturating_sub(surface_insets[1].max(0)),
+                    );
+                }
+            }
             if !visible && window_type > 1 && previous.surface_id != 0 {
                 if let Some(gfx) = daemon.graphics.lock().unwrap().as_mut() {
                     if gfx.is_subsurface(previous.surface_id) {

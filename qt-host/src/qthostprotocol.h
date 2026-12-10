@@ -23,6 +23,8 @@ enum HostTags {
     TagFilePick = 0x06,
     TagImeShow = 0x07,
     TagImeHide = 0x08,
+    // A popup/subsurface appeared or moved: surface, parent, x, y, w, h.
+    TagSurfaceLayout = 0x09,
 
     TagReady = 0x81,
     TagTouch = 0x82,

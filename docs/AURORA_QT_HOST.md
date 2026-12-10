@@ -40,7 +40,7 @@ guest HWUI ──gralloc──▶ daemon (PENGUDROID_QT_HOST=1) ──native han
 | Silica application | `qt-host/` (qmake project, C++14, Qt 5.6) |
 | EGL/gralloc importer (C++ twin of `egl.rs`) | `qt-host/src/gralloc.cpp` |
 | The surface item + node + input translation | `qt-host/src/androidsurface.cpp` |
-| Build + RPM | `tools/build-aurora-qt-host.sh`, `rpm/aurora/qthost.spec`, `rpm/aurora/qthost.desktop` |
+| Build + RPM | `tools/build-aurora-qt-host.sh`, `rpm/aurora/qthost.spec`, `rpm/aurora/qthost-maxnext.desktop`, `rpm/aurora/qthost.desktop` |
 
 ## The wire protocol
 
@@ -58,6 +58,9 @@ top of `qthost.rs`.
   produced by the daemon's existing `software::snapshot` (crop, YUV→RGB,
   resize), `stride` in **bytes**. Used by the video/BLAST software path.
 - `STATUS`: loading/error text for the overlay.
+- `SURFACE_LAYOUT`: parent surface ID and popup rectangle (signed x/y,
+  unsigned width/height in parent-buffer pixels). `SURFACE_CLOSED` drops
+  the popup layer without closing the activity beneath it.
 - Touch/key/text/geometry/vsync/close/visibility travel back the same way.
 
 ## Orientation
@@ -72,19 +75,23 @@ other devices.
 
 ## Texture lifetime (Mali safety)
 
-The same policy as the daemon's EGL presenter: at most three imported
-textures per surface; when the cache is full the least recently used GL
-texture **name is rebound** to the new `EGLImage` (`glDeleteTextures` is
-never called — Mali on Dialog-S crashes during root replacement), and only
-the old gralloc reference is released. The `ANativeWindowBuffer`
+The host caches eight imports across the activity and its popups. When
+full it rebinds the least recently used GL texture **name not drawn by
+any active layer** to the new `EGLImage`, releasing only the old gralloc
+reference. If all textures are on screen, it allocates another one instead.
+This avoids `glDeleteTextures` during root replacement, which crashes Mali
+on Dialog-S. The `ANativeWindowBuffer`
 descriptors are heap-allocated for the process lifetime for the same
 reason the daemon leaks them (`Box::leak`).
 
 ## Build and run
 
 ```sh
-# Everything (Rust cross-build + Silica app + RPM + signing):
-tools/build-aurora-qt-host.sh
+# MaxNext (Rust cross-build + Silica app + RPM + signing):
+tools/build-aurora-qt-host.sh --release 15
+
+# Optional development package, installable alongside MaxNext:
+tools/build-aurora-qt-host.sh --package io.github.denizomer10.PenguDroidQtHost
 
 # The Qt app alone, for iteration:
 mkdir -p target/aurora-qt-host/qt
@@ -93,13 +100,14 @@ mkdir -p target/aurora-qt-host/qt
    -m sdk-build bash -c 'qmake \$HOME/<relative>/qt-host/pengudroid-qthost.pro && make'"
 ```
 
-The RPM installs the Silica application as
-`/usr/bin/io.github.denizomer10.PenguDroidQtHost` (the desktop entry names
-it, which is also what the rpm-validator requires) and the multi-call
-binary under `/usr/share/io.github.denizomer10.PenguDroidQtHost/runtime-bin/pengudroid`
-without the executable bit. This package name is deliberately separate
-from `io.github.denizomer10.MaxNext`: both presentation paths can remain
-installed and neither replaces the other. The desktop entry runs the Qt
+The default package is `io.github.denizomer10.MaxNext` (`0.3.0`, `.aurora`
+release suffix), replacing the old daemon-only launcher. Its desktop
+entry keeps `ApplicationName=MaxNext`, so Sailjail continues to use
+`~/.local/share/io.github.denizomer10/MaxNext/` without a data migration.
+The optional `io.github.denizomer10.PenguDroidQtHost` (`.qt` suffix) has
+separate guest data. Both packages install the Silica app at
+`/usr/bin/<package>` and the non-executable multi-call runtime at
+`/usr/share/<package>/runtime-bin/pengudroid`. The desktop entry runs the Qt
 host, which:
 
 1. sets `PENGUDROID_QT_HOST=1`, a dedicated control socket
@@ -135,6 +143,18 @@ pattern appears upside down, the device's gralloc orientation differs and
 `flipY` should be toggled.
 
 ## Device verification (Dialog-S, `.110`, Aurora 5.2.1.200)
+
+MaxNext `0.3.0-15.aurora` was verified after stopping the old process and
+launching again through RuntimeManager. Long-pressing a video in Favorites
+places the reactions above that message without hiding the chat. The Qt
+texture wrapper explicitly advertises alpha, so Qt Quick blends the popup
+rather than drawing it as an opaque rectangle. For an anchored Android
+subwindow given a fullscreen placeholder frame, apphost publishes its
+requested origin and the daemon moves the matching subsurface. The
+activity, not the input-transparent popup, receives display-space touch
+and Back events. The on-screen Back key dismisses the menu without
+closing the chat. Captures: `target/aurora/qthost-110/maxnext15-menu.png`
+and `maxnext15-back.png`.
 
 Release `0.1.0-5.qt` was installed beside the existing MaxNext package and
 launched through RuntimeManager (`audb app launch`). The complete chain

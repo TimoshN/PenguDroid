@@ -17,6 +17,7 @@
 #include <QSGGeometryNode>
 #include <QSGOpaqueTextureMaterial>
 #include <QSGTexture>
+#include <QSGTextureMaterial>
 #include <QTimer>
 #include <QTouchEvent>
 #include <QQuickWindow>
@@ -30,7 +31,8 @@
 namespace {
 
 const int kVertexCount = 4;
-const int kMaxImports = 3;
+// Keep enough imports for a double/triple-buffered base window and popup.
+const int kMaxImports = 8;
 
 /** The mouse is one synthetic touch slot. */
 const int kMouseSlot = 0;
@@ -88,16 +90,23 @@ void AndroidSurfaceItem::setFlipY(bool flip)
 
 void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
 {
-    if (m_surface != frame.surface) {
-        m_surface = frame.surface;
-        sendGeometryNow();
+    Layer &layer = m_layers[frame.surface];
+    if (!m_layerOrder.contains(frame.surface)) {
+        m_layerOrder.append(frame.surface);
+        // Android popup subsurfaces are input-transparent and have no input
+        // subscriber. The activity receives display coordinates and Android
+        // dispatches them to the appropriate ViewRootImpl.
+        if (layer.parent == 0) {
+            m_surface = frame.surface;
+            sendGeometryNow();
+        }
     }
-    if (m_pendingValid) {
-        for (int fd : m_pending.fds)
+    if (layer.pendingValid) {
+        for (int fd : layer.pending.fds)
             ::close(fd);
     }
-    m_pending = frame;
-    m_pendingValid = true;
+    layer.pending = frame;
+    layer.pendingValid = true;
     if (!m_hasFrame) {
         m_hasFrame = true;
         emit hasFrameChanged();
@@ -106,6 +115,15 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
         m_status = QString();
         emit statusChanged();
     }
+    update();
+}
+
+void AndroidSurfaceItem::setSurfaceLayout(quint32 surface, quint32 parent,
+                                          qint32 x, qint32 y, quint32 width, quint32 height)
+{
+    Layer &layer = m_layers[surface];
+    layer.parent = parent;
+    layer.rect = QRect(int(x), int(y), int(width), int(height));
     update();
 }
 
@@ -124,11 +142,26 @@ void AndroidSurfaceItem::applyStatus(quint32 surface, bool isError, const QStrin
 
 void AndroidSurfaceItem::forgetSurface(quint32 surface)
 {
-    if (m_surface != 0 && m_surface != surface)
+    if (!m_layers.contains(surface) && m_surface != surface)
         return;
-    m_hasFrame = false;
-    emit hasFrameChanged();
-    m_surface = 0;
+    m_layerOrder.removeAll(surface);
+    // The QSGTexture belongs to the render thread; freed at the next sync.
+    m_pendingClose.append(surface);
+    if (m_surface == surface) {
+        m_surface = 0;
+        for (int i = m_layerOrder.size() - 1; i >= 0; --i) {
+            const quint32 id = m_layerOrder.at(i);
+            if (m_layers.value(id).parent == 0) {
+                m_surface = id;
+                sendGeometryNow();
+                break;
+            }
+        }
+    }
+    if (m_layerOrder.isEmpty() && m_hasFrame) {
+        m_hasFrame = false;
+        emit hasFrameChanged();
+    }
     update();
 }
 
@@ -235,6 +268,16 @@ QVariant AndroidSurfaceItem::inputMethodQuery(Qt::InputMethodQuery query) const
     default:
         return QVariant();
     }
+}
+
+void AndroidSurfaceItem::sendBackKey()
+{
+    if (!m_link || m_surface == 0)
+        return;
+    // Linux KEY_BACK, which the daemon maps to Android KEYCODE_BACK. Sent as a
+    // full press/release so it works without a matching key-up from the host.
+    m_link->sendKey(m_surface, 158, true);
+    m_link->sendKey(m_surface, 158, false);
 }
 
 void AndroidSurfaceItem::sendKey(int qtKey, const QString &text)
@@ -352,23 +395,68 @@ void AndroidSurfaceItem::keyReleaseEvent(QKeyEvent *event)
 
 QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *)
 {
-    if (m_pendingValid) {
-        importPending();
-        m_pendingValid = false;
+    // Textures of closed surfaces can only be destroyed with the render
+    // thread's GL context current.
+    for (quint32 id : m_pendingClose) {
+        Layer layer = m_layers.take(id);
+        delete layer.texture;
+    }
+    m_pendingClose.clear();
+
+    for (auto it = m_layers.begin(); it != m_layers.end(); ++it) {
+        if (it->pendingValid) {
+            importPending(*it);
+            it->pendingValid = false;
+        }
     }
 
-    if (!m_texture) {
-        delete old;
-        return nullptr;
+    // Composite bottom-to-top. The bottom window is opaque (fast path, and
+    // it fills the screen anyway); every window above it is blended, so a
+    // popup's translucent scrim shows the dimmed base window through it
+    // instead of the black nothing that a single-surface item produced.
+    // Both HWUI and Qt Quick textures are premultiplied-alpha, so the
+    // default QSGTextureMaterial blending is exactly what the scrim needs.
+    QSGNode *root = old ? old : new QSGNode;
+    while (QSGNode *child = root->firstChild()) {
+        root->removeChildNode(child);
+        delete child;
     }
 
-    QSGGeometryNode *node = static_cast<QSGGeometryNode *>(old);
-    QSGOpaqueTextureMaterial *material = nullptr;
-    if (node) {
-        material = static_cast<QSGOpaqueTextureMaterial *>(node->material());
-    } else {
-        node = new QSGGeometryNode;
-        material = new QSGOpaqueTextureMaterial;
+    const QRectF fullRect = boundingRect();
+
+    int drawn = 0;
+    for (quint32 id : m_layerOrder) {
+        const Layer &layer = m_layers[id];
+        if (!layer.hasFrame || !layer.texture)
+            continue;
+
+        QRectF rect = fullRect;
+        if (layer.parent != 0) {
+            // A popup is placed at its own rectangle in guest display pixels
+            // (it can extend past the edges). Scale it like the base window:
+            // the base buffer covers the whole item.
+            const auto base = m_layers.constFind(layer.parent);
+            if (base == m_layers.constEnd() || !base->hasFrame)
+                continue;
+            const QSize display = base->textureSize;
+            if (display.width() > 0 && display.height() > 0) {
+                const qreal sx = fullRect.width() / display.width();
+                const qreal sy = fullRect.height() / display.height();
+                rect = QRectF(fullRect.x() + layer.rect.x() * sx,
+                              fullRect.y() + layer.rect.y() * sy,
+                              layer.rect.width() * sx,
+                              layer.rect.height() * sy);
+            }
+        }
+        const float x = float(rect.x());
+        const float y = float(rect.y());
+        const float w = float(rect.width());
+        const float h = float(rect.height());
+
+        QSGGeometryNode *node = new QSGGeometryNode;
+        QSGTextureMaterial *material = (drawn == 0)
+            ? static_cast<QSGTextureMaterial *>(new QSGOpaqueTextureMaterial)
+            : new QSGTextureMaterial;
         material->setFiltering(QSGTexture::Linear);
         node->setMaterial(material);
         node->setFlag(QSGNode::OwnsMaterial);
@@ -376,53 +464,51 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
                                           kVertexCount));
         node->setFlag(QSGNode::OwnsGeometry);
         node->geometry()->setDrawingMode(GL_TRIANGLE_STRIP);
+
+        material->setTexture(layer.texture);
+        QSGGeometry *geometry = node->geometry();
+        geometry->allocate(kVertexCount);
+        QSGGeometry::TexturedPoint2D *vertices = geometry->vertexDataAsTexturedPoint2D();
+
+        // Gralloc/HWUI buffers follow the GL convention (row 0 at the
+        // bottom); CPU snapshots are top-down (the wl_shm convention).
+        const bool flip = layer.isCpu ? false : m_flipY;
+        if (flip) {
+            vertices[0].set(x, y, 0.0f, 1.0f);
+            vertices[1].set(x + w, y, 1.0f, 1.0f);
+            vertices[2].set(x, y + h, 0.0f, 0.0f);
+            vertices[3].set(x + w, y + h, 1.0f, 0.0f);
+        } else {
+            vertices[0].set(x, y, 0.0f, 0.0f);
+            vertices[1].set(x + w, y, 1.0f, 0.0f);
+            vertices[2].set(x, y + h, 0.0f, 1.0f);
+            vertices[3].set(x + w, y + h, 1.0f, 1.0f);
+        }
+        root->appendChildNode(node);
+        ++drawn;
     }
 
-    material->setTexture(m_texture);
-    QSGGeometry *geometry = node->geometry();
-    geometry->allocate(kVertexCount);
-    QSGGeometry::TexturedPoint2D *vertices = geometry->vertexDataAsTexturedPoint2D();
-
-    const QRectF rect = boundingRect();
-    const float x = float(rect.x());
-    const float y = float(rect.y());
-    const float w = float(rect.width());
-    const float h = float(rect.height());
-
-    // Gralloc/HWUI buffers follow the GL convention (row 0 at the bottom):
-    // the daemon's device-verified quad maps texture (0,0) to the screen's
-    // bottom-left. CPU snapshots are top-down (the wl_shm convention).
-    const bool flip = m_textureIsCpu ? false : m_flipY;
-    if (flip) {
-        vertices[0].set(x, y, 0.0f, 1.0f);
-        vertices[1].set(x + w, y, 1.0f, 1.0f);
-        vertices[2].set(x, y + h, 0.0f, 0.0f);
-        vertices[3].set(x + w, y + h, 1.0f, 0.0f);
-    } else {
-        vertices[0].set(x, y, 0.0f, 0.0f);
-        vertices[1].set(x + w, y, 1.0f, 0.0f);
-        vertices[2].set(x, y + h, 0.0f, 1.0f);
-        vertices[3].set(x + w, y + h, 1.0f, 1.0f);
+    if (drawn == 0) {
+        delete root;
+        return nullptr;
     }
-
-    node->markDirty(QSGNode::DirtyMaterial | QSGNode::DirtyGeometry);
-    return node;
+    return root;
 }
 
-void AndroidSurfaceItem::importPending()
+void AndroidSurfaceItem::importPending(Layer &layer)
 {
-    const GuestFrame frame = m_pending;
-    m_pending = GuestFrame();
+    const GuestFrame frame = layer.pending;
+    layer.pending = GuestFrame();
 
     if (frame.cpu) {
         QSGTexture *texture = importCpu(frame);
         if (texture) {
-            if (m_texture)
-                delete m_texture;
-            m_texture = texture;
-            m_textureGlId = 0;
-            m_textureSize = frame.size();
-            m_textureIsCpu = true;
+            delete layer.texture;
+            layer.texture = texture;
+            layer.textureGlId = 0;
+            layer.textureSize = frame.size();
+            layer.isCpu = true;
+            layer.hasFrame = true;
         } else {
             qWarning("AndroidSurface: CPU frame import failed");
         }
@@ -440,19 +526,22 @@ void AndroidSurfaceItem::importPending()
         return;
     }
 
-    if (m_texture && m_textureIsCpu) {
-        delete m_texture;
-        m_texture = nullptr;
-        m_textureGlId = 0;
+    if (layer.texture && layer.isCpu) {
+        delete layer.texture;
+        layer.texture = nullptr;
+        layer.textureGlId = 0;
     }
-    if (m_textureGlId != texture) {
-        if (m_texture)
-            delete m_texture;
-        m_texture = window()->createTextureFromId(texture, frame.size());
-        m_textureGlId = texture;
-        m_textureSize = frame.size();
-        m_textureIsCpu = false;
+    if (layer.textureGlId != texture) {
+        delete layer.texture;
+        // Wrapping a GL texture does not infer its alpha channel. Without
+        // this flag QSGTextureMaterial turns blending off even for a popup.
+        layer.texture = window()->createTextureFromId(
+            texture, frame.size(), QQuickWindow::TextureHasAlphaChannel);
+        layer.textureGlId = texture;
+        layer.textureSize = frame.size();
+        layer.isCpu = false;
     }
+    layer.hasFrame = true;
 }
 
 unsigned AndroidSurfaceItem::importGralloc(const GuestFrame &frame)
@@ -470,10 +559,30 @@ unsigned AndroidSurfaceItem::importGralloc(const GuestFrame &frame)
     if (m_imports.size() >= kMaxImports) {
         // Rebind the least recently used texture name to the new image and
         // drop only its old gralloc reference: Mali on Dialog-S crashes in
-        // glDeleteTextures during normal root replacement.
-        const Import lru = m_imports.takeFirst();
-        reuse = lru.texture;
-        m_gralloc.releaseImport(lru.grallocHandle);
+        // glDeleteTextures during normal root replacement. A texture that a
+        // visible layer still samples must NOT be rebound: the base window
+        // would silently start showing the popup's pixels (or black).
+        int evict = -1;
+        for (int i = 0; i < m_imports.size(); ++i) {
+            bool inUse = false;
+            for (auto it = m_layers.constBegin(); it != m_layers.constEnd(); ++it) {
+                if (it->hasFrame && it->textureGlId == m_imports.at(i).texture) {
+                    inUse = true;
+                    break;
+                }
+            }
+            if (!inUse) {
+                evict = i;
+                break;
+            }
+        }
+        if (evict >= 0) {
+            const Import lru = m_imports.takeAt(evict);
+            reuse = lru.texture;
+            m_gralloc.releaseImport(lru.grallocHandle);
+        }
+        // Everything is on screen: allocate a fresh texture instead of
+        // stealing one (reuse == 0), the cache just grows this once.
     }
 
     void *grallocHandle = nullptr;
