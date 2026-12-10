@@ -19,6 +19,8 @@ use std::ffi::c_void;
 
 #[path = "webview.rs"]
 mod webview;
+#[path = "attachment_provider.rs"]
+mod attachment_provider;
 
 /// The PenguDroid surface geometry, in pixels.
 ///
@@ -1451,6 +1453,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         }
         if std::env::var_os("PENGUDROID_TEXTURE_VIEW").is_some() {
             enable_texture_view(env, thread, spec.package);
+        }
+        if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+            attachment_provider::install(env, thread, app_info, spec.package, spec.data_dir);
         }
         if let Ok(name) = std::env::var("PENGUDROID_LAUNCH_ACTIVITY") {
             launch_activity(env, thread, data, spec, &name);
@@ -4799,23 +4804,24 @@ fn drain_activity_requests(env: &JniEnv, scratch: &mut [u8]) {
     drain_file_picks(env, scratch);
 }
 
-/// A file selection in progress: the request has been forwarded to the Qt host
-/// and the guest is waiting for the picker to close.
+/// Android result recipient captured from the startActivity transaction.
+struct FilePickCaller {
+    token: u64,
+    request_code: i32,
+    who: Option<String>,
+}
+
+/// A file selection in progress, waiting for the Qt host's reply.
 struct FilePickState {
     client: crate::client::Client,
-    surface_id: u32,
-    mime: String,
-    /// The guest's data directory; picked files are copied below its
-    /// `external_storage`, the only tree the guest can read.
-    data_dir: std::path::PathBuf,
+    caller: FilePickCaller,
 }
 
 static FILE_PICK: std::sync::Mutex<Option<FilePickState>> = std::sync::Mutex::new(None);
 
-/// Deliver `onActivityResult(requestCode, resultCode, Intent(data))` to the
-/// resumed activity. `RESULT_OK` with a `file://` Uri on success, or
-/// `RESULT_CANCELED` with no data when the picker was dismissed.
-fn deliver_file_pick_result(env: &JniEnv, request_code: i32, path: Option<&str>) -> bool {
+/// Dispatch the result to the original caller (which may be a fragment),
+/// not whichever activity happens to be resumed when the picker closes.
+fn deliver_file_pick_result(env: &JniEnv, caller: &FilePickCaller, path: Option<&str>) -> bool {
     let _frame = env.local_frame(32);
     let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord");
     let Some(record_class) = record_class else {
@@ -4830,18 +4836,13 @@ fn deliver_file_pick_result(env: &JniEnv, request_code: i32, path: Option<&str>)
         let Some(state) = guard.as_ref() else {
             return false;
         };
-        let Some(record) = state.stack.last() else {
+        let Some(record) = state.stack.iter().find(|r| r.token == caller.token) else {
             return false;
         };
         env.object_field(record.record as JObject, activity_field)
     };
     if activity.is_null() {
-        eprintln!("apphost: file pick result has no resumed activity");
-        return false;
-    }
-    let Some((_, intent)) = new_instance(env, "android/content/Intent") else {
-        env.describe_exception();
-        eprintln!("apphost: file pick result cannot build the Intent");
+        eprintln!("apphost: file pick caller no longer exists");
         return false;
     };
     let intent_class = env.find_class("android/content/Intent");
@@ -4849,19 +4850,28 @@ fn deliver_file_pick_result(env: &JniEnv, request_code: i32, path: Option<&str>)
     let (Some(intent_class), Some(activity_class)) = (intent_class, activity_class) else {
         return false;
     };
-    // Activity.RESULT_CANCELED / RESULT_OK.
-    let mut result_code = -1i32;
+    let mut intent = std::ptr::null_mut();
+    let mut result_code = 0; // Activity.RESULT_CANCELED
     if let Some(path) = path {
-        let Some(uri_class) = env.find_class("android/net/Uri") else {
+        let Some((_, result)) = new_instance(env, "android/content/Intent") else {
             return false;
         };
-        let Some(parse) = env.static_method_id(uri_class, "parse", "(Ljava/lang/String;)Landroid/net/Uri;")
-        else {
-            return false;
+        intent = result;
+        let build_uri = || {
+            let file_class = env.find_class("java/io/File")?;
+            let ctor = env.method_id(file_class, "<init>", "(Ljava/lang/String;)V")?;
+            let file = env.new_object(
+                file_class,
+                ctor,
+                &[JValue { l: env.new_string(path) }],
+            )?;
+            let uri_class = env.find_class("android/net/Uri")?;
+            let from_file = env.static_method_id(
+                uri_class, "fromFile", "(Ljava/io/File;)Landroid/net/Uri;",
+            )?;
+            env.call_static_object(uri_class, from_file, &[JValue { l: file }])
         };
-        let uri_text = env.new_string(&format!("file://{path}"));
-        let Some(uri) = env.call_static_object(uri_class, parse, &[JValue { l: uri_text }])
-        else {
+        let Some(uri) = attachment_provider::uri(env, path).or_else(build_uri) else {
             env.describe_exception();
             return false;
         };
@@ -4876,38 +4886,42 @@ fn deliver_file_pick_result(env: &JniEnv, request_code: i32, path: Option<&str>)
             env.describe_exception();
             return false;
         }
-        result_code = 0;
+        result_code = -1; // Activity.RESULT_OK
     }
     let Some(on_result) = env.method_id(
         activity_class,
-        "onActivityResult",
-        "(IILandroid/content/Intent;)V",
+        "dispatchActivityResult",
+        "(Ljava/lang/String;IILandroid/content/Intent;Ljava/lang/String;)V",
     ) else {
         return false;
     };
+    let who = caller.who.as_deref().map_or(std::ptr::null_mut(), |s| env.new_string(s));
     let delivered = env.call_void(
         activity,
         on_result,
         &[
-            JValue { i: request_code },
+            JValue { l: who },
+            JValue { i: caller.request_code },
             JValue { i: result_code },
             JValue { l: intent },
+            JValue { l: env.new_string("pengudroidFilePicker") },
         ],
     );
     if delivered {
         println!(
-            "apphost: file pick result delivered to the resumed activity (code {request_code}, result {result_code})"
+            "apphost: file pick result delivered (request={}, result={result_code})",
+            caller.request_code
         );
     } else {
         env.describe_exception();
-        eprintln!("apphost: onActivityResult threw");
+        eprintln!("apphost: dispatchActivityResult threw");
     }
     delivered
 }
 
 /// Take a recorded file-selection request from the binder shim, if any.
-/// Layout: `[u32 action_len][u32 mime_len][action][mime]`.
-fn take_file_pick_request() -> Option<(String, String)> {
+/// The record includes the original destination and request code.
+fn take_file_pick_request() -> Option<(FilePickCaller, String, String)> {
     let take = shim_symbol("__pengudroid_binder_take_file_pick_request")?;
     // SAFETY: the shim exports this exact signature.
     let take: unsafe extern "C" fn(*mut u8, usize, *mut usize) -> i32 =
@@ -4915,30 +4929,37 @@ fn take_file_pick_request() -> Option<(String, String)> {
     let mut buffer = [0u8; 2048];
     let mut len = 0usize;
     // SAFETY: `buffer` is `buffer.len()` writable bytes and `len` is valid.
-    if unsafe { take(buffer.as_mut_ptr(), buffer.len(), &mut len) } != 0 || len < 8 || len > buffer.len()
+    if unsafe { take(buffer.as_mut_ptr(), buffer.len(), &mut len) } != 0
+        || !(24..=buffer.len()).contains(&len)
     {
         return None;
     }
     let bytes = &buffer[..len];
-    let action_len = u32::from_ne_bytes(bytes[0..4].try_into().ok()?) as usize;
-    let mime_len = u32::from_ne_bytes(bytes[4..8].try_into().ok()?) as usize;
-    let action_end = 8 + action_len;
-    let mime_end = action_end + mime_len;
-    if mime_end > bytes.len() {
-        return None;
-    }
+    let token = u64::from_ne_bytes(bytes[0..8].try_into().ok()?);
+    let request_code = i32::from_ne_bytes(bytes[8..12].try_into().ok()?);
+    let action_len = u32::from_ne_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let mime_len = u32::from_ne_bytes(bytes[16..20].try_into().ok()?) as usize;
+    let who_len = u32::from_ne_bytes(bytes[20..24].try_into().ok()?);
+    let action_end = 24usize.checked_add(action_len)?;
+    let mime_end = action_end.checked_add(mime_len)?;
+    let who = if who_len == u32::MAX {
+        None
+    } else {
+        let who_end = mime_end.checked_add(who_len as usize)?;
+        Some(String::from_utf8_lossy(bytes.get(mime_end..who_end)?).into_owned())
+    };
     Some((
-        String::from_utf8_lossy(&bytes[8..action_end]).into_owned(),
-        String::from_utf8_lossy(&bytes[action_end..mime_end]).into_owned(),
+        FilePickCaller { token, request_code, who },
+        String::from_utf8_lossy(bytes.get(24..action_end)?).into_owned(),
+        String::from_utf8_lossy(bytes.get(action_end..mime_end)?).into_owned(),
     ))
 }
 
-/// The guest's primary external-storage directory, i.e. what
-/// `getExternalFilesDir()` resolves to. This is the only location the guest
-/// can read, so the picked file is copied here before `onActivityResult`.
+/// Files from the host picker are imports, not private app data. Keep a
+/// package-local copy that remains available for an asynchronous upload.
 fn file_pick_destination_dir() -> Option<std::path::PathBuf> {
     let data = GUEST_DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    Some(data.join("external_storage").join("picked"))
+    attachment_provider::picked_directory(&data)
 }
 
 /// The data directory of the bound guest, published once by `bind_application`.
@@ -4956,9 +4977,9 @@ fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
     // 1. A finished selection: copy the file into the guest's storage and
     //    deliver the result to the resumed activity. The wait is bounded so
     //    the main Looper keeps running between ticks.
-    if let Some(outcome) = poll_file_pick_result() {
+    if let Some((caller, outcome)) = poll_file_pick_result() {
         let path = match (&outcome, file_pick_destination_dir()) {
-            (Ok(source), Some(dir)) => match copy_into_guest_storage(source, &dir) {
+            (Ok(source), Some(dir)) => match copy_picked_file(source, &dir) {
                 Ok(destination) => Some(destination),
                 Err(error) => {
                     eprintln!("apphost: file pick copy failed: {error}");
@@ -4971,7 +4992,7 @@ fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
             }
             (Err(()), _) => None,
         };
-        deliver_file_pick_result(env, 0, path.as_deref());
+        deliver_file_pick_result(env, &caller, path.as_deref());
         return;
     }
 
@@ -4983,7 +5004,7 @@ fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
     {
         return;
     }
-    let Some((action, mime)) = take_file_pick_request() else {
+    let Some((caller, action, mime)) = take_file_pick_request() else {
         return;
     };
     let Some(surface_id) = ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
@@ -5012,19 +5033,8 @@ fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
         mime: mime.clone(),
     }) {
         Ok((pengudroid_proto::Message::Ack, _)) => {
-            // `startActivity` carries no request code on API 37; the result
-            // goes to the resumed activity with the conventional code 0.
-            let data_dir = GUEST_DATA_DIR
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_else(|| std::env::temp_dir().join("pengudroid-external"));
-            *FILE_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(FilePickState {
-                client,
-                surface_id,
-                mime,
-                data_dir,
-            });
+            *FILE_PICK.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(FilePickState { client, caller });
         }
         Ok((other, _)) => eprintln!("apphost: file pick request rejected: {:?}", other.kind()),
         Err(error) => eprintln!("apphost: file pick request failed: {error}"),
@@ -5111,7 +5121,7 @@ fn probe_file_pick_once(env: &JniEnv) {
 /// Read the pending `FilePickResult` without blocking.
 /// `Some(Ok(path))` on a selection, `Some(Err(()))` on cancellation, `None`
 /// while the picker is still open.
-fn poll_file_pick_result() -> Option<Result<String, ()>> {
+fn poll_file_pick_result() -> Option<(FilePickCaller, Result<String, ()>)> {
     let mut guard = FILE_PICK.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.as_mut()?;
     let message: pengudroid_proto::Message = match state.client.poll_message() {
@@ -5121,35 +5131,37 @@ fn poll_file_pick_result() -> Option<Result<String, ()>> {
                 return None;
             }
             eprintln!("apphost: file pick result connection failed: {error}");
-            *guard = None;
-            return Some(Err(()));
+            return Some((guard.take()?.caller, Err(())));
         }
     };
-    *guard = None;
-    match message {
-        pengudroid_proto::Message::FilePickResult { path, .. } if !path.is_empty() => {
-            Some(Ok(path))
-        }
-        pengudroid_proto::Message::FilePickResult { .. } => Some(Err(())),
+    let caller = guard.take()?.caller;
+    let result = match message {
+        pengudroid_proto::Message::FilePickResult { path, .. } if !path.is_empty() => Ok(path),
+        pengudroid_proto::Message::FilePickResult { .. } => Err(()),
         other => {
             eprintln!("apphost: unexpected file pick reply: {:?}", other.kind());
-            Some(Err(()))
+            Err(())
         }
-    }
+    };
+    Some((caller, result))
 }
 
-/// Copy `source` under `dir`, keeping its file name, and return the guest
-/// path. The copy is private to the guest.
-fn copy_into_guest_storage(source: &str, dir: &std::path::Path) -> Result<String, String> {
+/// Retain the original filename without overwriting an earlier selection.
+fn copy_picked_file(source: &str, dir: &std::path::Path) -> Result<String, String> {
     let source_path = std::path::Path::new(source);
     let name = source_path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("{source} has no file name"))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let destination = dir.join(name);
-    std::fs::copy(source_path, &destination)
-        .map_err(|e| format!("{} -> {}: {e}", source, destination.display()))?;
+    let batch = dir.join(format!("{}-{}", std::process::id(), monotonic_ms()));
+    std::fs::create_dir(&batch).map_err(|e| format!("cannot create {}: {e}", batch.display()))?;
+    let destination = batch.join(name);
+    if let Err(e) = std::fs::copy(source_path, &destination) {
+        let _ = std::fs::remove_file(&destination);
+        let _ = std::fs::remove_dir(&batch);
+        return Err(format!("{} -> {}: {e}", source, destination.display()));
+    }
     Ok(destination.display().to_string())
 }
 

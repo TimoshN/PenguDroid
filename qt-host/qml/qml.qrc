@@ -3,6 +3,8 @@
         <file alias="qthost.qml">qthost.qml</file>
         <file alias="pages/HostPage.qml">pages/HostPage.qml</file>
         <file alias="pages/GuestFilePickerPage.qml">pages/GuestFilePickerPage.qml</file>
+        <file alias="pages/GuestImagePickerPage.qml">pages/GuestImagePickerPage.qml</file>
+        <file alias="pages/AttachmentSourcePage.qml">pages/AttachmentSourcePage.qml</file>
         <file alias="cover/CoverPage.qml">cover/CoverPage.qml</file>
         <file alias="images/pengudroid.png">../../logo.png</file>
     </qresource>

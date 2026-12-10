@@ -12,12 +12,14 @@ Page {
 
     // The MIME type of the guest's pending file-selection intent.
     property string pickMime: ""
+    property bool pickPending: false
 
     // The Android guest asked for a file (ACTION_OPEN_DOCUMENT & co). Open the
     // system picker above the live page; the result goes back to the guest.
     function pickFileForGuest(mime) {
-        if (pageStack.depth > 1)
+        if (pickPending || pageStack.depth > 1)
             return
+        pickPending = true
         // Automated test hook: answer the guest with a fixed file instead of
         // showing the picker, so the copy/RESULT_OK path is reproducible.
         var auto = hostLink.autoPickPath
@@ -29,14 +31,37 @@ Page {
         hostPage.pickMime = mime
         // Opening the picker takes the Qt focus away from the Android item,
         // which hides the host keyboard by itself.
-        pageStack.push(Qt.resolvedUrl("GuestFilePickerPage.qml"),
-                      { "selectionTarget": hostPage })
+        var type = mime.split(";")[0].trim()
+        var page = type === "image/*" ? "GuestImagePickerPage.qml"
+                 : type === "" || type === "*/*" ? "AttachmentSourcePage.qml"
+                 : "GuestFilePickerPage.qml"
+        pageStack.push(Qt.resolvedUrl(page), { "selectionTarget": hostPage })
     }
 
-    // Called by GuestFilePickerPage exactly once, also on cancellation.
+    function reportPickerSelection(picker) {
+        var props = picker.selectedContentProperties
+        if (!props)
+            return
+        var path = props.filePath || ""
+        var uri = String(props.url || picker.selectedContent || "")
+        if (path === "" && uri.indexOf("file:///") === 0)
+            path = decodeURIComponent(uri.substring(7))
+        if (path !== "")
+            guestFilePicked(path)
+    }
+
     function guestFilePicked(path) {
+        if (!pickPending)
+            return
+        pickPending = false
         androidSurface.sendFilePicked(path)
-        // The daemon re-requests the keyboard if the guest still has an editor.
+    }
+
+    // Only returning to the app without a result cancels. The file picker
+    // itself becomes inactive as soon as the user opens a folder page.
+    onStatusChanged: {
+        if (status === PageStatus.Active && pickPending)
+            guestFilePicked("")
     }
 
     AndroidSurface {

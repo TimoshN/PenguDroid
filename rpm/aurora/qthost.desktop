@@ -15,7 +15,7 @@ MimeType=application/vnd.android.package-archive;
 X-Nemo-Single-Instance=yes
 
 [X-Application]
-Permissions=Internet;Audio;Downloads;Documents
+Permissions=Internet;Audio;Downloads;Documents;Pictures;MediaIndexing
 OrganizationName=io.github.denizomer10
 ApplicationName=PenguDroidQtHost
 

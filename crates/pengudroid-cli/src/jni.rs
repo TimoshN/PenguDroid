@@ -98,6 +98,8 @@ mod slot {
     pub const GET_BYTE_ARRAY_ELEMENTS: usize = 184;
     pub const RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
     pub const SET_OBJECT_ARRAY_ELEMENT: usize = 174;
+    pub const MONITOR_ENTER: usize = 217;
+    pub const MONITOR_EXIT: usize = 218;
     pub const GET_JAVA_VM: usize = 219;
 }
 
@@ -117,7 +119,26 @@ impl Drop for LocalFrame {
     }
 }
 
+pub struct Monitor(JniEnv, JObject);
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let exit: unsafe extern "C" fn(*mut c_void, JObject) -> i32 =
+            unsafe { self.0.func(slot::MONITOR_EXIT) };
+        unsafe { exit(self.0.0, self.1) };
+    }
+}
+
 impl JniEnv {
+    pub fn monitor(&self, object: JObject) -> Option<Monitor> {
+        if object.is_null() {
+            return None;
+        }
+        let enter: unsafe extern "C" fn(*mut c_void, JObject) -> i32 =
+            unsafe { self.func(slot::MONITOR_ENTER) };
+        (unsafe { enter(self.0, object) } == JNI_OK).then(|| Monitor(*self, object))
+    }
+
     /// The function table. Slot 0 of the table is `GetVersion`'s predecessor
     /// only in the sense that the table itself starts at `reserved0`, so the
     /// table pointer must be read from `*env`.

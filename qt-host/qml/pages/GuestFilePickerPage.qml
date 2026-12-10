@@ -1,11 +1,8 @@
 /*
  * System file picker for a guest's file-selection intent.
  *
- * Pushed above HostPage with the guest's MIME type as the name filter. The
- * Silica picker pops itself right after a selection and sets
- * `selectedContentProperties`; a dismissal is detected when the page becomes
- * inactive without one. Either way the outcome is reported exactly once to
- * the HostPage that asked — an empty path means cancelled.
+ * HostPage reports the result when Silica selects a file, or cancels when
+ * the stack returns to the guest with nothing selected.
  *
  * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
  */
@@ -19,10 +16,6 @@ FilePickerPage {
     title: qsTr("Выбор файла")
 
     property var selectionTarget
-    property bool _reported: false
-    // A freshly pushed page is `Inactive` before it becomes `Active`; only
-    // leaving an already-shown page counts as a cancellation.
-    property bool _shown: false
 
     // The Silica picker only understands suffix globs. An empty or wildcard
     // MIME type accepts everything; a concrete type maps to its usual suffix.
@@ -43,36 +36,6 @@ FilePickerPage {
         return known[type] || ["*"]
     }
 
-    onSelectedContentPropertiesChanged: reportPath()
-
-    // Leaving without a selection is a cancellation. The push transition
-    // itself passes through `Inactive`, so wait until the page was shown.
-    onStatusChanged: {
-        if (status === PageStatus.Active)
-            _shown = true
-        else if (status === PageStatus.Inactive && _shown && !_reported)
-            report("")
-    }
-
-    onSelectedContentChanged: reportPath()
-
-    function reportPath() {
-        if (!selectedContentProperties || _reported)
-            return
-        var props = selectedContentProperties
-        var path = props.filePath || ""
-        if (path === "" && selectedContent)
-            path = decodeURIComponent(selectedContent.toString().replace(/^file:\/\//, ""))
-        if (path !== "")
-            report(path)
-    }
-
-    function report(path) {
-        if (_reported)
-            return
-        _reported = true
-        if (selectionTarget)
-            selectionTarget.guestFilePicked(path)
-        console.log("Guest file pick:", path === "" ? "cancelled" : path)
-    }
+    onSelectedContentPropertiesChanged: selectionTarget.reportPickerSelection(picker)
+    onSelectedContentChanged: selectionTarget.reportPickerSelection(picker)
 }

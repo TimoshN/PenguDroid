@@ -191,6 +191,8 @@ bool ensureDaemon(const Options &options)
     // regular PenguDroid daemon already serving this user.
     qputenv("PENGUDROID_QT_HOST", "1");
     qputenv("PENGUDROID_QT_HOST_SOCK", options.socketPath.toLocal8Bit());
+    // The guest launcher replaces HOME with a per-app prefix.
+    qputenv("PENGUDROID_QT_PICTURES", QDir::home().filePath(QStringLiteral("Pictures")).toLocal8Bit());
     qputenv("PENGUDROID_SOCKET", options.daemonSocketPath.toLocal8Bit());
     // Everything below re-executes the multi-call binary: tell it where it
     // really lives (current_exe is the loader on this path) and how to spawn

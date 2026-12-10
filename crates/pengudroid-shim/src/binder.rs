@@ -4764,11 +4764,19 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 }
             }
             _ if implicit_intent_at(data).is_some_and(|at| {
-                file_pick_intent(data, at).is_some_and(note_file_pick)
+                let offsets = if tr.offsets_ptr == 0 || tr.offsets_size == 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(
+                        tr.offsets_ptr as *const u64,
+                        (tr.offsets_size / 8) as usize,
+                    )
+                };
+                file_pick_intent(data, at, offsets).is_some_and(note_file_pick)
             }) => {
-                // An implicit file-selection intent (no component). The Qt
-                // host opens the system picker; the result is delivered to
-                // the resumed activity through `onActivityResult`.
+                // An implicit file-selection intent. The Qt host opens the
+                // system picker and the guest dispatches the activity result
+                // to the original caller.
                 parcel.extend_from_slice(&results[0].to_ne_bytes());
             }
             other => {
@@ -6804,20 +6812,45 @@ static ACTIVITY_REQUESTS: Mutex<Vec<ActivityRequest>> = Mutex::new(Vec::new());
 pub struct FilePickRequest {
     pub action: String,
     pub mime: String,
+    pub activity_token: u64,
+    pub request_code: i32,
+    pub result_who: Option<String>,
 }
 
 static FILE_PICK_REQUESTS: Mutex<Vec<FilePickRequest>> = Mutex::new(Vec::new());
 
 /// The file-picker actions the host answers with the system picker.
-const FILE_PICK_ACTIONS: [&str; 3] = [
+const FILE_PICK_ACTIONS: [&str; 4] = [
     "android.intent.action.OPEN_DOCUMENT",
     "android.intent.action.GET_CONTENT",
     "android.intent.action.PICK",
+    "android.provider.action.PICK_IMAGES",
 ];
 
-/// Parse the `Intent` at `at` when it has an action but no component.
-/// Returns `(action, mime)` for a recognised file-selection request.
-fn file_pick_intent(data: &[u8], at: usize) -> Option<FilePickRequest> {
+/// Find the registered resultTo binder after the Intent. Using the Parcel's
+/// object offsets avoids guessing the length of the Intent's extras.
+fn file_pick_caller(data: &[u8], at: usize, offsets: &[u64]) -> Option<(u64, i32, Option<String>)> {
+    let tokens = ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    for &offset in offsets.iter().rev() {
+        let offset = usize::try_from(offset).ok()?;
+        if offset <= at || u32_at(data, offset) != Some(BINDER_TYPE_BINDER) {
+            continue;
+        }
+        let object = data.get(offset..offset.checked_add(28)?)?;
+        let weak = u64::from_ne_bytes(object[8..16].try_into().ok()?);
+        let cookie = u64::from_ne_bytes(object[16..24].try_into().ok()?);
+        let Some(&token) = tokens.get(&(weak, cookie)) else {
+            continue;
+        };
+        let (who, next) = read_string16(data, offset + 28)?;
+        let code = u32_at(data, next)? as i32;
+        return (code >= 0).then_some((token, code, who));
+    }
+    None
+}
+
+/// Parse the implicit Intent and the original startActivityForResult caller.
+fn file_pick_intent(data: &[u8], at: usize, offsets: &[u64]) -> Option<FilePickRequest> {
     let (action, after_action) = read_string8(data, at)?;
     let action = action?;
     if !FILE_PICK_ACTIONS.contains(&action.as_str()) {
@@ -6825,9 +6858,20 @@ fn file_pick_intent(data: &[u8], at: usize) -> Option<FilePickRequest> {
     }
     let after_uri = intent_uri_end(data, after_action)?;
     let (mime, _) = read_string8(data, after_uri)?;
+    let mime = mime.unwrap_or_else(|| {
+        if action == "android.provider.action.PICK_IMAGES" {
+            "image/*".into()
+        } else {
+            String::new()
+        }
+    });
+    let (activity_token, request_code, result_who) = file_pick_caller(data, at, offsets)?;
     Some(FilePickRequest {
         action,
-        mime: mime.unwrap_or_default(),
+        mime,
+        activity_token,
+        request_code,
+        result_who,
     })
 }
 
@@ -6854,9 +6898,9 @@ fn note_file_pick(request: FilePickRequest) -> bool {
 
 /// Pop the oldest file-selection request.
 ///
-/// Writes `u32 action_len`, `u32 mime_len`, the action bytes and the mime
-/// bytes. Returns `0` on success and `-1` when the queue is empty or the
-/// record does not fit `cap`.
+/// Writes `[u64 token][i32 request_code][u32 action_len][u32 mime_len]
+/// [u32 who_len][action][mime][who]` (`u32::MAX` for a null resultWho).
+/// Returns `0` on success and `-1` when empty or the record does not fit.
 ///
 /// # Safety
 /// `out` must point at `cap` writable bytes and `out_len` at a writable
@@ -6877,15 +6921,21 @@ pub unsafe extern "C" fn __pengudroid_binder_take_file_pick_request(
         }
         queue.remove(0)
     };
-    let total = 8 + request.action.len() + request.mime.len();
+    let who = request.result_who.as_deref().unwrap_or_default();
+    let total = 24 + request.action.len() + request.mime.len() + who.len();
     if total > cap {
         return -1;
     }
     let mut record = Vec::with_capacity(total);
+    record.extend_from_slice(&request.activity_token.to_ne_bytes());
+    record.extend_from_slice(&request.request_code.to_ne_bytes());
     record.extend_from_slice(&(request.action.len() as u32).to_ne_bytes());
     record.extend_from_slice(&(request.mime.len() as u32).to_ne_bytes());
+    let who_len = request.result_who.as_ref().map_or(u32::MAX, |s| s.len() as u32);
+    record.extend_from_slice(&who_len.to_ne_bytes());
     record.extend_from_slice(request.action.as_bytes());
     record.extend_from_slice(request.mime.as_bytes());
+    record.extend_from_slice(who.as_bytes());
     std::ptr::copy_nonoverlapping(record.as_ptr(), out, record.len());
     *out_len = record.len();
     0
@@ -7887,6 +7937,32 @@ mod tests {
             ACTIVITY_REQUESTS.lock().unwrap().len(),
             ACTIVITY_REQUEST_QUEUE_CAP
         );
+    }
+
+    #[test]
+    fn file_picker_keeps_the_callers_request_code_and_fragment() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _tokens = reset_table(&ACTIVITY_TOKENS, [((7, 9), 23)].into_iter().collect());
+        let mut data = api37_start_activity("org.schabi.newpipe", "org.schabi.newpipe.PlayerActivity");
+        let at = implicit_intent_at(&data).unwrap();
+        data.truncate(at);
+        write_string8(&mut data, Some("android.intent.action.GET_CONTENT"));
+        data.extend_from_slice(&0u32.to_ne_bytes()); // null data URI
+        write_string8(&mut data, Some("image/*"));
+        let binder = data.len() as u64;
+        data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
+        data.extend_from_slice(&0x7fu32.to_ne_bytes());
+        data.extend_from_slice(&7u64.to_ne_bytes());
+        data.extend_from_slice(&9u64.to_ne_bytes());
+        data.extend_from_slice(&0xcu32.to_ne_bytes());
+        write_string16(&mut data, Some("fragment:picker"));
+        data.extend_from_slice(&4242i32.to_ne_bytes());
+        assert!(file_pick_intent(&data, at, &[]).is_none());
+        let request = file_pick_intent(&data, at, &[binder]).unwrap();
+        assert_eq!(request.activity_token, 23);
+        assert_eq!(request.request_code, 4242);
+        assert_eq!(request.result_who.as_deref(), Some("fragment:picker"));
+        assert_eq!(request.mime, "image/*");
     }
 
     #[test]

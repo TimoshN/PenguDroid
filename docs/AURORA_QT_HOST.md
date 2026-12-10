@@ -88,7 +88,7 @@ reason the daemon leaks them (`Box::leak`).
 
 ```sh
 # MaxNext (Rust cross-build + Silica app + RPM + signing):
-tools/build-aurora-qt-host.sh --release 15
+tools/build-aurora-qt-host.sh --release 20
 
 # Optional development package, installable alongside MaxNext:
 tools/build-aurora-qt-host.sh --package io.github.denizomer10.PenguDroidQtHost
@@ -305,7 +305,7 @@ Belarus and returned to the phone screen with `+375`. Evidence:
 
 Release `0.1.0-16.qt` lets the guest open the **system** file picker. An
 implicit `Intent` (`ACTION_OPEN_DOCUMENT`, `ACTION_GET_CONTENT`,
-`ACTION_PICK`) carries no `ComponentName`, so the ordinary activity path
+`ACTION_PICK`, `ACTION_PICK_IMAGES`) carries no `ComponentName`, so the ordinary activity path
 rejected it; the binder shim now recognises it, queues the action/MIME type,
 and answers `START_SUCCESS`. The chain is:
 
@@ -315,17 +315,31 @@ Activity.startActivityForResult(OPEN_DOCUMENT)
   -> apphost: FilePickRequest (proto 116) -> daemon -> Qt FILE_PICK
   -> Qt: Sailfish.Pickers.FilePickerPage above the Android page
   -> Qt FILE_PICKED (path or cancelled) -> daemon -> apphost FilePickResult
-  -> apphost copies the file into <data>/external_storage/picked/
-  -> Activity.onActivityResult(0, RESULT_OK, Intent(data=file://<copy>))
+  -> apphost imports the selected file into the package's attachment directory
+  -> Activity.dispatchActivityResult(who, requestCode, RESULT_OK, Intent(data=content://…))
 ```
 
-The request code is not carried by the API-37 `startActivity` binder
-transaction, so the result is delivered to the **resumed** activity with
-code `0`; apps that need their own `requestCode` still have to be verified.
-The copy is required because the guest can only read its own storage, never
-the host `Documents`/`Downloads` tree.
+MaxNext `0.3.0-17.aurora` preserves the API-37 `startActivity` caller token,
+`resultWho`, and request code so Android dispatches the result to the original
+activity or fragment. A successful selection returns `RESULT_OK` (`-1`) with
+a file URI; leaving without a selection returns `RESULT_CANCELED` (`0`).
+Opening a folder does not cancel the request. Unfiltered requests offer the
+native Aurora photo gallery or file manager; `image/*` uses the photo gallery
+directly.
 
-Verified on `.110` with `PENGUDROID_PROBE_FILE_PICK=1` (calls the real
+In `0.3.0-19.aurora`, imports live under
+`$XDG_DATA_HOME/pengudroid/attachments/<guest package>/`, outside the guest's
+private Android data directory. The local attachment provider supplies
+read-only `content://` URIs with display name, size and MIME type. It also
+exports a read-only image catalog for the permitted Aurora `Pictures` tree
+as Android MediaStore. The system photo picker uses Aurora's media index
+with the `MediaIndexing` permission. On `.110`, MAX showed images in the
+attachment gallery and added a test document to Favorites after picking it
+from `Documents`. Release `0.3.0-20.aurora` adds a MIME fallback for common
+image extensions; a PNG was then selectable directly in the MAX gallery.
+The test document was queued, but server upload completion was not verified.
+
+The original picker transport was also verified on `.110` with `PENGUDROID_PROBE_FILE_PICK=1` (calls the real
 `startActivityForResult` on the resumed activity once) and
 `PENGUDROID_QT_HOST_PICK=<path>` (test hook that answers without the picker).
 The logs show the request, the result, a 42 MB copy under
@@ -336,11 +350,8 @@ also opened by the guest and navigated on the device
 (`fp15-1.png`, `fp15-home.png`, `fp15-docs2.png` under
 `target/aurora/qthost-110/`).
 
-Two protocol fixes came out of this: `TEXT`/`FILE_PICKED` offsets in
-`qthost.rs` were one byte too far (the parser works on the body after the
-tag), now pinned by unit tests; and a freshly pushed Silica page is
-`Inactive` before it is `Active`, so the picker must only report a
-cancellation after it has actually been shown.
+The `TEXT`/`FILE_PICKED` offsets in `qthost.rs` are relative to the body
+after the tag, as covered by unit tests.
 
 The Silica `pageStack` navigation was first exercised by a host-side APK
 picker (release `0.1.0-10.qt`): a button pushed
