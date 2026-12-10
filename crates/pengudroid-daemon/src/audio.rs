@@ -1,20 +1,13 @@
 //! Audio broker.
 //!
-//! The real design routes an `AudioFlinger`/`AudioTrack` write path into
-//! PipeWire. libpipewire is present at runtime on this class of system, but we
-//! do not link it (no build-time headers); instead we probe for it with
-//! `dlopen` and, when present, expose a shared ring buffer (an
-//! [`AshmemRegion`]) that a future PipeWire writer thread would drain into a
-//! virtual sink.
-//!
-//! **Status:** the ring and the sink are real. `pengudroid audio-test` drives a
-//! genuine PipeWire stream through `pw-cat` (or `aplay`); draining the shared
-//! ring from inside the daemon is the remaining step.
+//! The daemon exposes a shared PCM ring and drains it through the common host
+//! sink: PulseAudio via `libpulse-simple`, then PipeWire's `pw-cat`, or ALSA's
+//! `aplay`. `libpipewire` is still probed separately for status reporting.
 
-use std::io::Write;
 use std::os::fd::{OwnedFd, RawFd};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+
+use pengudroid_audio::{detect_backend, AudioSink};
 
 use crate::ashmem::AshmemRegion;
 
@@ -29,84 +22,14 @@ const PIPEWIRE_SONAME: &str = "libpipewire-0.3.so.0";
 pub struct AudioBroker {
     /// Whether libpipewire was found at runtime.
     pub pipewire_available: bool,
-    /// Which command-line sink is available (`pw-cat`, `aplay`), if any.
+    /// First configured backend detected without connecting to a sound server.
     pub pump_backend: Option<&'static str>,
     pub sample_rate: u32,
     pub channels: u16,
     /// Shared ring the guest writes PCM into.
     ring: AshmemRegion,
-    /// Lazily-started pipe to `pw-cat`/`aplay`.
+    /// Lazily opened host audio stream.
     sink: Mutex<Option<AudioSink>>,
-}
-
-/// A running playback stream draining raw PCM into the sound server.
-pub struct AudioSink {
-    child: Child,
-    stdin: Option<ChildStdin>,
-}
-
-impl AudioSink {
-    fn spawn(rate: u32, channels: u16) -> Result<AudioSink, String> {
-        let rate_s = rate.to_string();
-        let channels_s = channels.to_string();
-        let mut cmd = if find_in_path("pw-cat").is_some() {
-            let mut c = Command::new("pw-cat");
-            c.args([
-                "-p",
-                "-a",
-                "--rate",
-                &rate_s,
-                "--channels",
-                &channels_s,
-                "--format",
-                "s16",
-                "-",
-            ]);
-            c
-        } else if find_in_path("aplay").is_some() {
-            let mut c = Command::new("aplay");
-            c.args([
-                "-q",
-                "-t",
-                "raw",
-                "-f",
-                "S16_LE",
-                "-r",
-                &rate_s,
-                "-c",
-                &channels_s,
-                "-",
-            ]);
-            c
-        } else {
-            return Err("neither `pw-cat` nor `aplay` is on PATH".into());
-        };
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot start the audio sink: {e}"))?;
-        let stdin = child.stdin.take();
-        Ok(AudioSink { child, stdin })
-    }
-
-    fn write(&mut self, pcm: &[u8]) -> std::io::Result<()> {
-        match self.stdin.as_mut() {
-            Some(stdin) => stdin.write_all(pcm),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stream closed",
-            )),
-        }
-    }
-}
-
-impl Drop for AudioSink {
-    fn drop(&mut self) {
-        self.stdin.take(); // EOF -> pw-cat drains and exits
-        let _ = self.child.wait();
-    }
 }
 
 impl AudioBroker {
@@ -114,9 +37,7 @@ impl AudioBroker {
     /// audio as unavailable rather than aborting the daemon.
     pub fn start() -> AudioBroker {
         let pipewire_available = probe_library(PIPEWIRE_SONAME);
-        let pump_backend = find_in_path("pw-cat")
-            .map(|_| "pw-cat")
-            .or_else(|| find_in_path("aplay").map(|_| "aplay"));
+        let pump_backend = detect_backend().map(|backend| backend.name());
         let ring = AshmemRegion::create(
             "pengudroid-audio-ring",
             (RING_FRAMES * BYTES_PER_FRAME) as u64,
@@ -172,17 +93,14 @@ impl AudioBroker {
                 "audio range {offset}+{len} exceeds ring size {size}"
             ));
         }
-        let backend = self
-            .pump_backend
-            .ok_or_else(|| "no audio sink available (pw-cat/aplay missing)".to_string())?;
-
         let mut guard = self
             .sink
             .lock()
             .map_err(|_| "audio sink lock poisoned".to_string())?;
         if guard.is_none() {
-            *guard = Some(AudioSink::spawn(self.sample_rate, self.channels)?);
-            crate::info!("audio: sink started ({backend})");
+            let sink = AudioSink::spawn(self.sample_rate, self.channels)?;
+            crate::info!("audio: sink started ({})", sink.backend().name());
+            *guard = Some(sink);
         }
         let map = self
             .ring
@@ -192,13 +110,13 @@ impl AudioBroker {
         guard
             .as_mut()
             .expect("sink just created")
-            .write(bytes)
+            .write_all(bytes)
             .map_err(|e| format!("audio write: {e}"))
     }
 
     pub fn describe(&self) -> String {
         format!(
-            "PipeWire {}, sink {} @ {}Hz/{}ch",
+            "PipeWire {}, host sink {} @ {}Hz/{}ch",
             if self.pipewire_available {
                 "available"
             } else {
@@ -209,18 +127,6 @@ impl AudioBroker {
             self.channels
         )
     }
-}
-
-/// Look up an executable on `PATH`.
-pub fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// `dlopen` a shared library without linking it, returning whether it loaded.
@@ -260,7 +166,7 @@ mod tests {
 
     #[test]
     fn find_in_path_finds_sh() {
-        assert!(find_in_path("sh").is_some());
-        assert!(find_in_path("definitely-not-a-program-xyz").is_none());
+        assert!(pengudroid_audio::find_in_path("sh").is_some());
+        assert!(pengudroid_audio::find_in_path("definitely-not-a-program-xyz").is_none());
     }
 }

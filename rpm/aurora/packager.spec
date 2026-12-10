@@ -1,0 +1,51 @@
+%global debug_package %{nil}
+%global _build_id_links none
+%global __os_install_post %{nil}
+%global __provides_exclude_from ^/usr/share/io.github.denizomer10.PenguDroidPackager/.*$
+%global __requires_exclude_from ^/usr/share/io.github.denizomer10.PenguDroidPackager/.*$
+
+AutoReqProv:    no
+Name:           io.github.denizomer10.PenguDroidPackager
+Version:        0.3.0
+# tools/build-aurora-packager.sh passes --define "packager_release N".
+Release:        %{?packager_release}%{!?packager_release:1}
+Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
+License:        Apache-2.0
+URL:            https://github.com/denizomer10/PenguDroid
+Source0:        pengudroid-packager.tar.gz
+
+%description
+PenguDroid Packager is a Silica application that turns an Android APK into an
+installable Aurora OS RPM: it adds the PenguDroid multi-call binary, the
+compatibility shims, the de-bionic'd Android library set, the minimized
+Android 17 runtime, the application's own native libraries, a desktop entry and
+launcher icons, and signs the result. Everything runs on the device; no
+rpmbuild, Python or developer workstation is needed.
+
+The package bundles the PSDK rpmsign-external tool and the public regular
+developer test key for signing.
+
+%prep
+%setup -q -n pengudroid-packager
+
+%build
+# Contains the cross-compiled Silica application and the prebuilt template.
+
+%install
+mkdir -p %{buildroot}
+cp -a usr %{buildroot}/
+
+%files
+/usr/bin/io.github.denizomer10.PenguDroidPackager
+/usr/share/io.github.denizomer10.PenguDroidPackager/
+/usr/share/applications/io.github.denizomer10.PenguDroidPackager.desktop
+/usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
+
+%changelog
+* Mon Dec 07 2026 PenguDroid contributors - 0.3.0-1
+- Actions moved from pulley menus to the Aurora AppBar and buttons.
+- The APK is chosen with the system file picker instead of a directory scan.
+- Packages are written to ~/Documents/PenguDroid/<application name>/ and
+  handed to the system installer when ready.
+* Mon Dec 07 2026 PenguDroid contributors - 0.2.1-1
+- First release of the on-device APK to RPM packager.

@@ -545,6 +545,10 @@ pub enum Message {
         root_id: u64,
         window_type: i32,
         visible: bool,
+        /// ViewRootImpl.mWinFrame: left, top, right, bottom.
+        frame: [i32; 4],
+        /// WindowManager.LayoutParams.surfaceInsets.
+        surface_insets: [i32; 4],
     },
     ResolveWindowLayer {
         native_window: u64,
@@ -555,6 +559,8 @@ pub enum Message {
         root_id: u64,
         window_type: i32,
         visible: bool,
+        frame: [i32; 4],
+        surface_insets: [i32; 4],
     },
     SetSubsurfacePosition {
         surface_id: u32,
@@ -1032,17 +1038,24 @@ impl Message {
                 root_id,
                 window_type,
                 visible,
+                frame,
+                surface_insets,
             }
             | WindowLayer {
                 native_window,
                 root_id,
                 window_type,
                 visible,
+                frame,
+                surface_insets,
             } => {
                 e.u64(*native_window);
                 e.u64(*root_id);
                 e.i32(*window_type);
                 e.u8(u8::from(*visible));
+                for value in frame.iter().chain(surface_insets.iter()) {
+                    e.i32(*value);
+                }
             }
             ResolveWindowLayer {
                 native_window,
@@ -1458,6 +1471,8 @@ impl Message {
                 root_id: d.u64()?,
                 window_type: d.i32()?,
                 visible: d.u8()? != 0,
+                frame: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
+                surface_insets: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
             },
             K::ResolveWindowLayer => ResolveWindowLayer {
                 native_window: d.u64()?,
@@ -1468,6 +1483,8 @@ impl Message {
                 root_id: d.u64()?,
                 window_type: d.i32()?,
                 visible: d.u8()? != 0,
+                frame: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
+                surface_insets: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
             },
             K::SetSubsurfacePosition => SetSubsurfacePosition {
                 surface_id: d.u32()?,
@@ -2320,6 +2337,8 @@ mod tests {
             root_id: 77,
             window_type: 1000,
             visible: true,
+            frame: [-60, -60, 780, 1660],
+            surface_insets: [60, 60, 60, 60],
         });
         roundtrip(Message::ResolveWindowLayer {
             native_window: 0x1234_5678,
@@ -2330,6 +2349,8 @@ mod tests {
             root_id: 77,
             window_type: 1,
             visible: false,
+            frame: [0, 0, 720, 1600],
+            surface_insets: [0, 0, 0, 0],
         });
         roundtrip(Message::CreateSubsurface {
             parent_pid: 42,

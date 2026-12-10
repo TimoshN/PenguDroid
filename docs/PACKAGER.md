@@ -1,0 +1,176 @@
+# PenguDroid Packager: APK → RPM on the device
+
+`io.github.denizomer10.PenguDroidPackager` is a standalone Aurora OS application
+(Qt 5.6 + QML + Silica, written in C++ only — no Rust and no Python) that builds
+an installable, signed RPM from an Android APK. The generated package is a
+normal standalone PenguDroid application as described in
+[the packaging flow of AURORA.md](AURORA.md#package-an-existing-apk-as-an-aurora-application):
+the APK is included unchanged, its native libraries are de-bionic'd, the
+PenguDroid multi-call binary, shims, the prepared Android library set and the
+minimized Android 17 runtime are added, and a desktop entry plus launcher icons
+are generated. The whole flow runs on the phone; no build host, `rpmbuild` or
+developer mode tooling is needed except for installing the result.
+
+## What the application RPM contains
+
+```
+/usr/bin/io.github.denizomer10.PenguDroidPackager        the Silica application
+/usr/share/applications/<packager>.desktop
+/usr/share/icons/hicolor/{86x86,108x108,128x128,172x172,256x256}/apps/<packager>.png
+/usr/share/<packager>/LICENSE
+/usr/share/<packager>/template/pengudroid                 generic PenguDroid multi-call binary
+/usr/share/<packager>/template/LICENSE
+/usr/share/<packager>/template/lib/*.so                   shims, stand-ins and the de-bionic'd GSI libraries
+/usr/share/<packager>/template/runtime/android17-arm64/   minimized data-only runtime (android17-arm on ARMv7)
+/usr/share/<packager>/bin/rpmsign-external                 signing tool from the Platform SDK target
+/usr/share/<packager>/keys/regular_key.pem, regular_cert.pem
+```
+
+Everything below `template/` and `bin/` is a plain `0644` file. Aurora's regular
+security profile only allows `/usr/bin/<package>` to be executable, so the
+packager runs the two ELF files through the dynamic loader
+(`/lib/ld-linux-aarch64.so.1 <file> …`), which maps them regardless of the file
+mode. The template binary serves two purposes: it is installed as
+`/usr/bin/<app>` in every generated package, and the packager uses its
+`de-bionic` command to strip Android symbol versioning from the APK's native
+libraries.
+
+## Building the application
+
+```sh
+tools/build-aurora-packager.sh --arch aarch64
+# --arch armv7hl        build for the 32-bit target instead
+# --release N           RPM release (APM rejects downgrades)
+# --skip-cargo          reuse the cross-compiled PenguDroid template
+# --skip-qt             reuse the qmake build of the application
+# --skip-runtime        reuse the minimized runtime tree
+# --no-embed-key        do not bundle the regular test key and certificate
+# --no-sign             leave the application RPM unsigned
+# PENGUDROID_AURORA_SDK=/path/to/AuroraPlatformSDK-X
+#                       use that SDK generation (target, bundled rpmsign-external
+#                       and signing tool) instead of the newest one; match the OS
+#                       version of the device, e.g. 5.1.3.85 for a 5.1.x phone:
+PENGUDROID_AURORA_SDK=~/AuroraPlatformSDK-5.1.3.85 tools/build-aurora-packager.sh --arch armv7hl
+```
+
+The result of the armv7hl build is written to
+`target/aurora-packager/armv7hl/rpm/RPMS/armv7hl/` (path in
+`target/aurora-packager/last-rpm-armv7hl`); its template carries the 32-bit
+view of the pinned multilib GSI (`system/lib`, ART apex `lib/`) and the
+`android17-arm` runtime. armv7hl Aurora images also run on 64-bit kernels,
+where `uname -m` reports `aarch64`; the packager therefore takes the
+architecture from its own build (`QSysInfo::buildCpuArchitecture()`), never
+from the kernel, and the generated packages are `armv7hl`/`armeabi-v7a` on
+such devices. `audb package install` refuses armv7hl RPMs on these devices
+("RPM architecture 'armv7hl' does not match device 'arm'"); install them
+through the system installer or APM instead.
+
+The script:
+
+1. cross-compiles the generic template with cargo (`PENGUDROID_AURORA_UNIFIED=1`
+   and no package-specific paths; the runtime derives `/usr/share/<package>/lib`
+   from the executable name), into `target/aurora-packager/cargo`;
+2. materializes the minimized runtime with `tools/prepare-aurora-minimal-runtime.sh`;
+3. builds the application with the Platform SDK's qmake inside
+   `sb2 -t <target> -m sdk-build`;
+4. stages the tree shown above, taking `rpmsign-external` from
+   `~/AuroraPlatformSDK-*/targets/*/usr/bin/` and the keys from
+   `~/.aurora-cli/keys/`;
+5. packs `rpm/aurora/packager.spec` with `rpmbuild` and signs the result with
+   `rpmsign-external`.
+
+The aarch64 output is written to
+`target/aurora-packager/rpm/RPMS/aarch64/io.github.denizomer10.PenguDroidPackager-0.3.0-<release>.aarch64.rpm`
+(the path is also stored in `target/aurora-packager/last-rpm-aarch64`). It
+passes the Platform SDK `rpm-validator -p regular` without errors and is
+accepted by APM on Aurora 5.2.
+
+The binary links `libauroraapp` directly instead of through pkg-config and uses
+`-Wl,--as-needed`: the pkg-config chain would otherwise add
+`libappmanifest-glib.so.1` to the direct dependencies, which is not allowed by
+the regular profile and makes APM reject the package with
+`BadPackageContent`.
+
+## Using the application
+
+The start page has one button, "Выбрать APK", which opens the system file
+picker (Downloads, Documents and removable media). After a file is selected the
+manifest is read and a form with the label, package id, version, orientation,
+icon, category and permissions pre-filled from the APK is shown. "Собрать RPM"
+(in the Aurora `AppBar` or at the end of the form) then:
+
+1. renders the launcher icon at 86, 108, 128 and 172 px (raster, adaptive and
+   vector icons are supported; a placeholder is used when the APK has none);
+2. extracts `lib/<abi>/*.so` and de-bionic's them;
+3. streams the payload (cpio inside gzip) while computing the per-file SHA-256
+   digests;
+4. writes lead, signature header and header, and rewrites the signature header
+   with the final MD5 once the payload is stored;
+5. verifies every digest of the finished file;
+6. signs it with the bundled regular key (`rpmsign-external sign`) and records
+   the key id.
+
+The result is written to
+`~/Documents/PenguDroid/<application name>/<id>-<version>-<release>.<arch>.rpm`
+(one directory per application, named after the display name entered in the
+form). When the result page appears, the package is handed to the system
+installer with `Qt.openUrlExternally()`: Aurora registers
+`sailfish-installationhandler` for `application/x-rpm`, which shows the usual
+installation dialog. The "Установить" button repeats this; the page also lists
+the size, SHA-256 and signature details of the package. Building MAX (42 MB
+APK, 2395 packaged files, 661 MB of content) takes about 80 seconds on a
+Dialog-S.
+
+All actions are buttons and `AppBar` controls from `Aurora.Controls`; there are
+no pulley menus. The generated package is a regular PenguDroid application: its
+desktop entry runs `<id> --cli launch <name>.apk --backend art --log
+<Name>.launch.log`, its private directories are
+`~/.local/share/<Organization>/<Application>` and the shims are found in
+`/usr/share/<id>/lib` by the executable name.
+
+### Command line
+
+The same binary is the worker used by the GUI; it can be run over ssh:
+
+```sh
+/usr/bin/io.github.denizomer10.PenguDroidPackager --tool info
+/usr/bin/io.github.denizomer10.PenguDroidPackager --tool analyze --apk ~/Downloads/app.apk
+/usr/bin/io.github.denizomer10.PenguDroidPackager --tool build \
+    --apk ~/Downloads/app.apk --package ru.example.MyApp --name "My App" \
+    --version 1.2.3 --release 1 [--orientation Portrait] [--permission Internet …] \
+    [--icon ~/Pictures/icon.png] [--output-dir DIR] [--level 6] [--no-sign] [--no-verify]
+    # without --output-dir: ~/Documents/PenguDroid/<display name>/
+/usr/bin/io.github.denizomer10.PenguDroidPackager --tool sign --rpm FILE [--key PEM --cert PEM]
+/usr/bin/io.github.denizomer10.PenguDroidPackager --tool inspect --rpm FILE [--no-verify]
+```
+
+Every command prints one compact JSON object per line (`progress`, `log`,
+`warning`, `analysis`, `result` or `error`). `--tool dump --apk FILE --entry NAME`
+and `--tool dump --apk FILE --id 0x7f…` are debugging aids that print a binary
+XML resource or the configurations of a resource id.
+
+## Notes and limitations
+
+- On Aurora 5.1.x devices APM refuses `ru.omp.APM.Install` calls made from an
+  ssh session (`BadPackage`) for every local package; open the file with the
+  system installer instead (`audb -d <device> open file:///path/pkg.rpm`,
+  then confirm "Установить" on the device) and wait for the asynchronous
+  installation to finish (about a minute for the 190 MB packager RPM).
+- Qt and QML diagnostics of the application are appended to
+  `~/.cache/io.github.denizomer10/PenguDroidPackager/packager/ui.log` (the
+  journal is not readable without developer mode); the worker log is shown
+  in the application with "Показать журнал".
+
+- Only a single `.apk` is accepted; split packages (`.xapk`, `.apkm`, `.apks`)
+  are not merged.
+- The package is signed with the public regular developer test key, so it
+  installs only on devices with developer mode enabled. A personal certificate
+  can be passed with `--key`/`--cert` on the command line.
+- The application requests `Internet` only so that `/etc/ssl` is visible inside
+  the sandbox, which the GOST signing tool needs; it does not use the network.
+- The generated RPM carries the complete prepared library set (about 325 MB)
+  and the minimized runtime (233 MB), like the PSB Mobile package built on a
+  host; each generated package is therefore about 280 MB.
+- The Aurora `rpm-validator` reports the same warnings for generated packages
+  as for host-built ones (empty rpath, no Silica in the launcher binary); they
+  are accepted by APM.

@@ -54,8 +54,7 @@ const FORMAT_BGRA_8888: i32 = 5;
 const USAGE_LINEAR_TEXTURE: u32 = 0x303;
 
 type GrallocInitialize = unsafe extern "C" fn(i32);
-type GrallocAllocate =
-    unsafe extern "C" fn(u32, u32, i32, u32, *mut *mut c_void, *mut u32) -> i32;
+type GrallocAllocate = unsafe extern "C" fn(u32, u32, i32, u32, *mut *mut c_void, *mut u32) -> i32;
 type GrallocRelease = unsafe extern "C" fn(*mut c_void, i32);
 type GrallocDeinitialize = unsafe extern "C" fn();
 type GrallocLock =
@@ -211,7 +210,10 @@ impl NativeBuffer {
             );
         });
         let (base, len) = if rc == 0 && !vaddr.is_null() {
-            (vaddr.cast::<u8>(), self.stride as usize * self.height as usize * 4)
+            (
+                vaddr.cast::<u8>(),
+                self.stride as usize * self.height as usize * 4,
+            )
         } else if !self.mapping.is_null() {
             (self.mapping, self.mapping_len)
         } else {
@@ -303,7 +305,9 @@ fn dl_error() -> String {
         if error.is_null() {
             "unknown dlopen error".to_string()
         } else {
-            std::ffi::CStr::from_ptr(error).to_string_lossy().into_owned()
+            std::ffi::CStr::from_ptr(error)
+                .to_string_lossy()
+                .into_owned()
         }
     }
 }
@@ -320,7 +324,6 @@ unsafe fn resolve<T: Copy>(handle: *mut c_void, symbol: &str) -> Result<T, Strin
     }
     Ok(std::mem::transmute_copy(&pointer))
 }
-
 
 // ---------------------------------------------------------------------------
 // EGL/GLES: render the frame into the same gralloc allocation, on the GPU
@@ -342,13 +345,8 @@ type EglCreateContext =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
 type EglMakeCurrent =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
-type EglCreateImageKHR = unsafe extern "C" fn(
-    *mut c_void,
-    *mut c_void,
-    u32,
-    *mut c_void,
-    *const i32,
-) -> *mut c_void;
+type EglCreateImageKHR =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const i32) -> *mut c_void;
 type EglDestroyImageKHR = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
 type EglGetProcAddress = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void;
 type EglGetError = unsafe extern "C" fn() -> i32;
@@ -627,11 +625,7 @@ fn dlopen_any(names: &[&str]) -> Result<*mut c_void, String> {
 /// libhybris exports the image/extension functions only via the latter.
 /// Resolve an EGL symbol through dlsym, then eglGetProcAddress, reporting
 /// where it was found so driver-specific quirks are visible in the probe log.
-unsafe fn lookup(
-    get_proc: EglGetProcAddress,
-    handle: *mut c_void,
-    symbol: &str,
-) -> *mut c_void {
+unsafe fn lookup(get_proc: EglGetProcAddress, handle: *mut c_void, symbol: &str) -> *mut c_void {
     let name = std::ffi::CString::new(symbol).unwrap();
     let direct = libc::dlsym(handle, name.as_ptr());
     if !direct.is_null() {
@@ -828,11 +822,13 @@ impl Options {
                     index += 2;
                 }
                 "--buffers" => {
-                    options.buffers = number(args.get(index + 1), "--buffers")?.clamp(2, 8) as usize;
+                    options.buffers =
+                        number(args.get(index + 1), "--buffers")?.clamp(2, 8) as usize;
                     index += 2;
                 }
                 "--interval" => {
-                    options.interval_ms = number(args.get(index + 1), "--interval")?.clamp(1, 1000) as u64;
+                    options.interval_ms =
+                        number(args.get(index + 1), "--interval")?.clamp(1, 1000) as u64;
                     index += 2;
                 }
                 "--egl" => {
@@ -899,8 +895,13 @@ fn probe(args: &[String]) -> Result<(), String> {
                 }
                 // Print the transport-relevant globals so the output doubles as
                 // evidence of what this compositor offers.
-                "zwp_linux_dmabuf_v1" | "wl_drm" | "wl_shm" | "wl_shell" | "wl_compositor"
-                | "qt_hardware_integration" | "qt_surface_extension" => {
+                "zwp_linux_dmabuf_v1"
+                | "wl_drm"
+                | "wl_shm"
+                | "wl_shell"
+                | "wl_compositor"
+                | "qt_hardware_integration"
+                | "qt_surface_extension" => {
                     println!("global {} v{}", global.interface, global.version);
                 }
                 _ => {}
@@ -974,7 +975,10 @@ fn probe(args: &[String]) -> Result<(), String> {
         for buffer in &buffers {
             egl_targets.push(unsafe { context.bind_native(buffer)? });
         }
-        println!("EGL: {} gralloc FBOs ready (GPU rendering)", egl_targets.len());
+        println!(
+            "EGL: {} gralloc FBOs ready (GPU rendering)",
+            egl_targets.len()
+        );
         Some(context)
     } else {
         None
@@ -1092,9 +1096,7 @@ fn probe(args: &[String]) -> Result<(), String> {
             state.releases
         );
     } else {
-        println!(
-            "verdict: the compositor sampled every android_wlegl buffer and released it"
-        );
+        println!("verdict: the compositor sampled every android_wlegl buffer and released it");
     }
     drop(wl_buffers);
     // wl_shell_surface has no destructor request; it dies with the surface.
@@ -1102,7 +1104,6 @@ fn probe(args: &[String]) -> Result<(), String> {
     conn.flush().map_err(|e| e.to_string())?;
     Ok(())
 }
-
 
 /// Attach the buffer, damage the whole surface and commit one frame.
 fn present_frame(
@@ -1190,15 +1191,10 @@ unsafe fn run_window_test(
     surface: &wl_surface::WlSurface,
     options: &Options,
 ) -> Result<(), String> {
-    type GetPlatformDisplay =
-        unsafe extern "C" fn(u32, *mut c_void, *const isize) -> *mut c_void;
+    type GetPlatformDisplay = unsafe extern "C" fn(u32, *mut c_void, *const isize) -> *mut c_void;
     type BindApi = unsafe extern "C" fn(u32) -> u32;
-    type CreateWindowSurface = unsafe extern "C" fn(
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        *const i32,
-    ) -> *mut c_void;
+    type CreateWindowSurface =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
     type SwapBuffers = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
     type DestroySurface = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
     type DestroyContext = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
@@ -1210,7 +1206,8 @@ unsafe fn run_window_test(
     // Establish the wl_shell role before the EGL driver attaches its first
     // buffer. This is an empty commit, not a wl_shm presentation.
     surface.commit();
-    conn.flush().map_err(|e| format!("initial Wayland flush: {e}"))?;
+    conn.flush()
+        .map_err(|e| format!("initial Wayland flush: {e}"))?;
 
     let window = wayland_egl::WlEglSurface::new(surface.id(), width as i32, height as i32)
         .map_err(|e| format!("wl_egl_window_create: {e:?}"))?;
@@ -1220,7 +1217,10 @@ unsafe fn run_window_test(
     if egl.is_null() {
         return Err(format!("libEGL unavailable: {}", dl_error()));
     }
-    let gles = libc::dlopen(c"libGLESv2.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+    let gles = libc::dlopen(
+        c"libGLESv2.so.2".as_ptr(),
+        libc::RTLD_NOW | libc::RTLD_LOCAL,
+    );
     if gles.is_null() {
         return Err(format!("libGLESv2 unavailable: {}", dl_error()));
     }
@@ -1247,7 +1247,10 @@ unsafe fn run_window_test(
         std::ptr::null(),
     );
     if display.is_null() {
-        return Err(format!("eglGetPlatformDisplay returned null: {:#x}", get_error()));
+        return Err(format!(
+            "eglGetPlatformDisplay returned null: {:#x}",
+            get_error()
+        ));
     }
     println!("window probe: eglGetPlatformDisplay -> {display:p}");
     let (mut major, mut minor) = (0, 0);
@@ -1256,7 +1259,10 @@ unsafe fn run_window_test(
     }
     println!("window probe: EGL {major}.{minor} initialized");
     if bind_api(0x30A0) != 1 {
-        return Err(format!("eglBindAPI(EGL_OPENGL_ES_API) failed: {:#x}", get_error()));
+        return Err(format!(
+            "eglBindAPI(EGL_OPENGL_ES_API) failed: {:#x}",
+            get_error()
+        ));
     }
 
     let attributes = [
@@ -1271,9 +1277,17 @@ unsafe fn run_window_test(
     let mut config = std::ptr::null_mut();
     let mut count = 0;
     if choose_config(display, attributes.as_ptr(), &mut config, 1, &mut count) != 1 || count < 1 {
-        return Err(format!("eglChooseConfig found no window ES2 config: {:#x}", get_error()));
+        return Err(format!(
+            "eglChooseConfig found no window ES2 config: {:#x}",
+            get_error()
+        ));
     }
-    let egl_surface = create_window(display, config, window.ptr() as *mut c_void, std::ptr::null());
+    let egl_surface = create_window(
+        display,
+        config,
+        window.ptr() as *mut c_void,
+        std::ptr::null(),
+    );
     if egl_surface.is_null() {
         return Err(format!("eglCreateWindowSurface failed: {:#x}", get_error()));
     }
@@ -1317,7 +1331,8 @@ unsafe fn run_window_test(
                     get_error()
                 ));
             }
-            conn.flush().map_err(|e| format!("Wayland flush after swap: {e}"))?;
+            conn.flush()
+                .map_err(|e| format!("Wayland flush after swap: {e}"))?;
             frames += 1;
             if frames == 1 {
                 println!("window probe: SUCCESS (first red frame swapped)");

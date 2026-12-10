@@ -1,4 +1,4 @@
-//! Bounded PCM streaming. The head/timestamp advance only after sink pipe writes.
+//! Bounded PCM streaming. The head/timestamp advance only after host sink writes.
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -427,15 +427,8 @@ pub(super) fn monotonic_ns() -> i64 {
     }
 }
 
-fn nonblocking(sink: &crate::Sink) -> bool {
-    use std::os::fd::AsRawFd;
-    let Some(pipe) = sink.stdin.as_ref() else {
-        return false;
-    };
-    unsafe {
-        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
-        flags >= 0 && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-    }
+fn streaming(sink: &crate::Sink) -> bool {
+    sink.prepare_streaming()
 }
 
 fn start_pump_with(
@@ -451,15 +444,14 @@ fn start_pump_with(
         };
     }
     let sink = spawn_sink(track.rate, track.channels);
-    let Some(sink) = sink.filter(nonblocking) else {
+    let Some(sink) = sink.filter(streaming) else {
         track.shared.lock().unwrap_or_else(|e| e.into_inner()).alive = false;
-        eprintln!("audio: AudioTrack has no writable pw-cat/aplay sink");
+        eprintln!("audio: AudioTrack has no writable host sink");
         return Err(DEAD_OBJECT);
     };
     let shared = Arc::clone(&track.shared);
     let (rate, channels, frame) = (track.rate, track.channels, track.sink_frame());
     let worker = std::thread::Builder::new().name("pengudroid-audio".into()).spawn(move || {
-        use std::io::Write;
         let mut sink = sink;
         let mut restarts = 0;
         loop {
@@ -495,9 +487,8 @@ fn start_pump_with(
                         continue;
                     }
                 }
-                let alive = matches!(sink.child.try_wait(), Ok(None));
-                let result = if alive {
-                    sink.stdin.as_mut().unwrap().write(&chunk[offset..])
+                let result = if sink.is_alive() {
+                    sink.write(&chunk[offset..])
                 } else { Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "audio sink exited")) };
                 match result {
                     Ok(n) if n > 0 => {
@@ -521,7 +512,7 @@ fn start_pump_with(
                         }
                         restarts += 1;
                         std::thread::sleep(Duration::from_millis(150));
-                        match spawn_sink(rate, channels).filter(nonblocking) {
+                        match spawn_sink(rate, channels).filter(streaming) {
                             Some(fresh) => {
                                 sink = fresh;
                                 eprintln!("audio: AudioTrack sink restarted ({restarts}/{MAX_SINK_RESTARTS})");
@@ -568,7 +559,7 @@ mod tests {
         let stdin = child.stdin.take();
         child.kill().unwrap();
         child.wait().unwrap();
-        crate::Sink { child, stdin }
+        crate::Sink::from_process_parts_for_test(child, stdin)
     }
     fn finish_pump(t: &Track, done: impl Fn(&Shared) -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -609,13 +600,12 @@ mod tests {
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Some(dead_sink());
             }
-            let mut child = std::process::Command::new("/bin/cat")
+            let child = std::process::Command::new("/bin/cat")
                 .stdin(std::process::Stdio::piped())
                 .stdout(output.try_clone().unwrap())
                 .spawn()
                 .unwrap();
-            let stdin = child.stdin.take();
-            Some(crate::Sink { child, stdin })
+            Some(crate::Sink::from_process_for_test(child))
         })
         .unwrap();
         assert!(finish_pump(&t, |sh| sh.played == (pcm.len() / 4) as u64
@@ -678,13 +668,12 @@ mod tests {
         let t = track(2, 2, 8 * 1024 * 1024);
         assert_eq!(t.write(&vec![0; 8 * 1024 * 1024], false), 8 * 1024 * 1024);
         t.start_with(|_, _| {
-            let mut child = std::process::Command::new("/bin/cat")
+            let child = std::process::Command::new("/bin/cat")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let stdin = child.stdin.take();
-            Some(crate::Sink { child, stdin })
+            Some(crate::Sink::from_process_for_test(child))
         })
         .unwrap();
         std::thread::sleep(Duration::from_millis(50));

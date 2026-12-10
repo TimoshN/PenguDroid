@@ -15,6 +15,7 @@ name = "pengudroid-daemon"
 path = "src/main.rs"
 
 [dependencies]
+pengudroid-audio.workspace = true
 pengudroid-proto.workspace = true
 pengudroid-input.workspace = true
 pengudroid-device.workspace = true

@@ -295,7 +295,11 @@ pub fn dex_uses(dex: &[u8]) -> (bool, bool) {
 }
 
 fn requirement(name: &str, status: Status, note: &str) -> Requirement {
-    Requirement { name: name.into(), status, note: note.into() }
+    Requirement {
+        name: name.into(),
+        status,
+        note: note.into(),
+    }
 }
 
 /// The requirement list for an app, most fundamental first.
@@ -304,28 +308,30 @@ pub fn assess(facts: &Facts) -> Vec<Requirement> {
     let translated = !facts.libs.is_empty() && !facts.host_abi;
 
     if translated {
-        out.push(if cfg!(target_arch = "x86_64") && facts.abi == "arm64-v8a" {
-            requirement(
+        out.push(
+            if cfg!(target_arch = "x86_64") && facts.abi == "arm64-v8a" {
+                requirement(
                 "ARM64 code on x86_64",
                 Status::Partial,
                 "runs through the Berberis native bridge (Beach Buggy Racing 2 does); build it \
                  with tools/build-nativebridge.py and set PENGUDROID_NATIVE_BRIDGE_LIB",
             )
-        } else {
-            let note = if cfg!(target_arch = "x86_64") {
-                "only an ARM64 guest runtime is built; 32-bit ARM is not translated".to_string()
             } else {
-                format!(
+                let note = if cfg!(target_arch = "x86_64") {
+                    "only an ARM64 guest runtime is built; 32-bit ARM is not translated".to_string()
+                } else {
+                    format!(
                     "this host runs {} native libraries directly; no {} translator is available",
                     crate::nativelib::host_abi(), facts.abi,
                 )
-            };
-            requirement(
-                &format!("{} code on {}", facts.abi, std::env::consts::ARCH),
-                Status::Missing,
-                &note,
-            )
-        });
+                };
+                requirement(
+                    &format!("{} code on {}", facts.abi, std::env::consts::ARCH),
+                    Status::Missing,
+                    &note,
+                )
+            },
+        );
     }
 
     match Engine::detect(&facts.libs) {
@@ -358,7 +364,9 @@ pub fn assess(facts: &Facts) -> Vec<Requirement> {
                      stock library, which has no AudioFlinger to talk to"
                 }
                 "libaaudio.so" => "no ARM64 stub and no AAudio implementation",
-                "libmediandk.so" => "no ARM64 stub: native MediaCodec (video cutscenes) is unavailable",
+                "libmediandk.so" => {
+                    "no ARM64 stub: native MediaCodec (video cutscenes) is unavailable"
+                }
                 _ => "no ARM64 native-bridge stub for this library",
             };
             out.push(requirement(lib, Status::Missing, note));
@@ -417,15 +425,27 @@ mod tests {
     use super::*;
 
     fn names(reqs: &[Requirement], status: Status) -> Vec<&str> {
-        reqs.iter().filter(|r| r.status == status).map(|r| r.name.as_str()).collect()
+        reqs.iter()
+            .filter(|r| r.status == status)
+            .map(|r| r.name.as_str())
+            .collect()
     }
 
     #[test]
     fn detects_engines_from_library_names() {
-        assert_eq!(Engine::detect(&["libunity.so", "libil2cpp.so"]), Some(Engine::UnityIl2cpp));
-        assert_eq!(Engine::detect(&["libunity.so", "libmono.so"]), Some(Engine::UnityMono));
+        assert_eq!(
+            Engine::detect(&["libunity.so", "libil2cpp.so"]),
+            Some(Engine::UnityIl2cpp)
+        );
+        assert_eq!(
+            Engine::detect(&["libunity.so", "libmono.so"]),
+            Some(Engine::UnityMono)
+        );
         assert_eq!(Engine::detect(&["libUE4.so"]), Some(Engine::Unreal));
-        assert_eq!(Engine::detect(&["libSDL2.so", "libmain.so"]), Some(Engine::Sdl));
+        assert_eq!(
+            Engine::detect(&["libSDL2.so", "libmain.so"]),
+            Some(Engine::Sdl)
+        );
         assert_eq!(Engine::detect(&["libfoo.so"]), None);
         assert_eq!(Engine::detect::<&str>(&[]), None);
     }
@@ -447,7 +467,10 @@ mod tests {
     #[test]
     fn dex_descriptors_reveal_webview_and_play_services() {
         assert_eq!(dex_uses(b"...Landroid/webkit/WebView;..."), (true, false));
-        assert_eq!(dex_uses(b"Lcom/google/android/gms/common/api/Api;"), (false, true));
+        assert_eq!(
+            dex_uses(b"Lcom/google/android/gms/common/api/Api;"),
+            (false, true)
+        );
         assert_eq!(dex_uses(b"Landroid/webkit/WebViewClient;"), (false, false));
         assert_eq!(dex_uses(b""), (false, false));
     }
@@ -460,19 +483,36 @@ mod tests {
         let facts = Facts {
             abi: "arm64-v8a".into(),
             host_abi: false,
-            libs: vec!["libunity.so".into(), "libil2cpp.so".into(), "libmain.so".into()],
-            system_libs: vec!["libEGL.so", "libGLESv3.so", "libandroid.so", "libOpenSLES.so", "libvulkan.so"],
+            libs: vec![
+                "libunity.so".into(),
+                "libil2cpp.so".into(),
+                "libmain.so".into(),
+            ],
+            system_libs: vec![
+                "libEGL.so",
+                "libGLESv3.so",
+                "libandroid.so",
+                "libOpenSLES.so",
+                "libvulkan.so",
+            ],
             uses_webview: true,
             uses_play_services: false,
             screen_orientation: Some(6),
             has_keymap_preset: true,
         };
         let reqs = assess(&facts);
-        assert_eq!(names(&reqs, Status::Missing), vec!["libOpenSLES.so", "WebView"]);
+        assert_eq!(
+            names(&reqs, Status::Missing),
+            vec!["libOpenSLES.so", "WebView"]
+        );
         assert_eq!(names(&reqs, Status::Ready), vec!["Landscape display"]);
         assert_eq!(
             names(&reqs, Status::Partial),
-            vec!["ARM64 code on x86_64", "Unity player under translation", "Keyboard and mouse controls"]
+            vec![
+                "ARM64 code on x86_64",
+                "Unity player under translation",
+                "Keyboard and mouse controls"
+            ]
         );
     }
 
@@ -514,7 +554,10 @@ mod tests {
             ..Default::default()
         };
         let expected = format!("armeabi-v7a code on {}", std::env::consts::ARCH);
-        assert_eq!(names(&assess(&facts), Status::Missing), vec![expected.as_str()]);
+        assert_eq!(
+            names(&assess(&facts), Status::Missing),
+            vec![expected.as_str()]
+        );
     }
 
     #[test]

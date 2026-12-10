@@ -1,0 +1,16 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <qresource prefix="/qml">
+        <file>packager.qml</file>
+        <file>cover/CoverPage.qml</file>
+        <file>pages/MainPage.qml</file>
+        <file>pages/ApkPickerPage.qml</file>
+        <file>pages/StackPusher.qml</file>
+        <file>pages/ConfigurePage.qml</file>
+        <file>pages/BuildPage.qml</file>
+        <file>pages/ResultPage.qml</file>
+        <file>pages/ErrorPage.qml</file>
+        <file>pages/AboutPage.qml</file>
+        <file alias="images/app-icon.png">../../rpm/aurora/icons/256x256/apps/io.github.denizomer10.PenguDroidPackager.png</file>
+    </qresource>
+</RCC>

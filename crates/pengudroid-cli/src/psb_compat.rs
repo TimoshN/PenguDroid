@@ -21,8 +21,8 @@ const VERSION: &str = "3.110.0";
 const DEX_NAME: &str = "classes9.dex";
 const DEX_LEN: usize = 5_822_424;
 const ORIGINAL_DEX_SHA1: [u8; 20] = [
-    0x0c, 0xd6, 0xa3, 0xef, 0x8f, 0x11, 0x29, 0xec, 0x57, 0x98,
-    0x6c, 0xcd, 0x45, 0xf3, 0x46, 0xb3, 0xaa, 0xa2, 0x32, 0x64,
+    0x0c, 0xd6, 0xa3, 0xef, 0x8f, 0x11, 0x29, 0xec, 0x57, 0x98, 0x6c, 0xcd, 0x45, 0xf3, 0x46, 0xb3,
+    0xaa, 0xa2, 0x32, 0x64,
 ];
 
 struct Patch {
@@ -73,7 +73,12 @@ pub fn runtime_environment_enabled() -> bool {
 
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
-        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -115,36 +120,65 @@ pub fn diagnose(env: &crate::jni::JniEnv, thread: crate::jni::JObject, package: 
         return;
     }
     println!("psb-root-diagnostic: running ORIGINAL checks; overlay disabled");
-    let Some(_frame) = env.local_frame(512) else { return };
-    let Some(thread_class) = env.find_class("android/app/ActivityThread") else { return };
+    let Some(_frame) = env.local_frame(512) else {
+        return;
+    };
+    let Some(thread_class) = env.find_class("android/app/ActivityThread") else {
+        return;
+    };
     let Some(application_field) = env.field_id(
         thread_class,
         "mInitialApplication",
         "Landroid/app/Application;",
-    ) else { return };
+    ) else {
+        return;
+    };
     let app = env.object_field(thread, application_field);
     if app.is_null() {
         eprintln!("psb-root-diagnostic: mInitialApplication is null");
         return;
     }
-    let Some(app_class) = env.find_class("android/app/Application") else { return };
-    let Some(get_loader) = env.method_id(app_class, "getClassLoader", "()Ljava/lang/ClassLoader;") else { return };
-    let Some(loader) = env.call_object(app, get_loader, &[]) else { return };
+    let Some(app_class) = env.find_class("android/app/Application") else {
+        return;
+    };
+    let Some(get_loader) = env.method_id(app_class, "getClassLoader", "()Ljava/lang/ClassLoader;")
+    else {
+        return;
+    };
+    let Some(loader) = env.call_object(app, get_loader, &[]) else {
+        return;
+    };
 
     if let Some(build) = env.find_class("android/os/Build") {
-        for field in ["PRODUCT", "TAGS", "FINGERPRINT", "HARDWARE", "MODEL", "DEVICE", "BRAND"] {
+        for field in [
+            "PRODUCT",
+            "TAGS",
+            "FINGERPRINT",
+            "HARDWARE",
+            "MODEL",
+            "DEVICE",
+            "BRAND",
+        ] {
             if let Some(id) = env.static_field_id(build, field, "Ljava/lang/String;") {
                 let value = env.static_object_field(build, id);
-                println!("psb-root-diagnostic: Build.{field}={:?}", env.get_string(value));
+                println!(
+                    "psb-root-diagnostic: Build.{field}={:?}",
+                    env.get_string(value)
+                );
             }
         }
     }
     if let Some(props) = env.find_class("android/os/SystemProperties") {
-        if let Some(get) = env.static_method_id(props, "get", "(Ljava/lang/String;)Ljava/lang/String;") {
+        if let Some(get) =
+            env.static_method_id(props, "get", "(Ljava/lang/String;)Ljava/lang/String;")
+        {
             for key in ["ro.debuggable", "ro.secure", "ro.build.tags"] {
                 let arg = env.new_string(key);
                 if let Some(value) = env.call_static_object(props, get, &[JValue { l: arg }]) {
-                    println!("psb-root-diagnostic: property {key}={:?}", env.get_string(value));
+                    println!(
+                        "psb-root-diagnostic: property {key}={:?}",
+                        env.get_string(value)
+                    );
                 }
             }
         }
@@ -154,8 +188,12 @@ pub fn diagnose(env: &crate::jni::JniEnv, thread: crate::jni::JObject, package: 
         eprintln!("psb-root-diagnostic: cannot load g6.b");
         return;
     };
-    let Some(ctor) = env.method_id(rootbeer_class, "<init>", "(Landroid/content/Context;)V") else { return };
-    let Some(rootbeer) = env.new_object(rootbeer_class, ctor, &[JValue { l: app }]) else { return };
+    let Some(ctor) = env.method_id(rootbeer_class, "<init>", "(Landroid/content/Context;)V") else {
+        return;
+    };
+    let Some(rootbeer) = env.new_object(rootbeer_class, ctor, &[JValue { l: app }]) else {
+        return;
+    };
     for (name, label) in [
         ("j", "root management packages"),
         ("h", "dangerous packages"),
@@ -181,34 +219,86 @@ pub fn diagnose(env: &crate::jni::JniEnv, thread: crate::jni::JObject, package: 
             &format!("File.exists in PATH/directories: {binary}"),
         );
     }
-    dump_check_lines(env, rootbeer, rootbeer_class, "p", "getprop", &["ro.debuggable", "ro.secure"]);
-    dump_check_lines(env, rootbeer, rootbeer_class, "o", "mount", &["/system", "/vendor", "/sbin", "/etc"]);
+    dump_check_lines(
+        env,
+        rootbeer,
+        rootbeer_class,
+        "p",
+        "getprop",
+        &["ro.debuggable", "ro.secure"],
+    );
+    dump_check_lines(
+        env,
+        rootbeer,
+        rootbeer_class,
+        "o",
+        "mount",
+        &["/system", "/vendor", "/sbin", "/etc"],
+    );
     report_root_files(env, loader);
     report_root_packages(env, app, loader);
 
-    if let Some(checker_class) = load_app_class(env, loader, "psb.com.mbanking.utility.root.RootChecker") {
+    if let Some(checker_class) =
+        load_app_class(env, loader, "psb.com.mbanking.utility.root.RootChecker")
+    {
         if let Some(ctor) = env.method_id(checker_class, "<init>", "(Landroid/content/Context;)V") {
             if let Some(checker) = env.new_object(checker_class, ctor, &[JValue { l: app }]) {
                 report_instance_bool(
-                    env, checker, checker_class, "c", "(Landroid/content/Context;)Z",
-                    &[JValue { l: app }], "RootChecker emulator bypass",
+                    env,
+                    checker,
+                    checker_class,
+                    "c",
+                    "(Landroid/content/Context;)Z",
+                    &[JValue { l: app }],
+                    "RootChecker emulator bypass",
                 );
                 report_instance_bool(
-                    env, checker, checker_class, "d", "(Landroid/content/Context;)Z",
-                    &[JValue { l: app }], "RootChecker.d aggregate",
+                    env,
+                    checker,
+                    checker_class,
+                    "d",
+                    "(Landroid/content/Context;)Z",
+                    &[JValue { l: app }],
+                    "RootChecker.d aggregate",
                 );
             }
         }
     }
 
     if let Some(compromised) = load_app_class(env, loader, "sf3.b") {
-        report_static_bool(env, compromised, "c", "(Landroid/content/Context;)Z", &[JValue { l: app }], "Compromised bit 4 packages");
-        report_static_bool(env, compromised, "a", "()Z", &[], "Compromised bit 2 root APK");
-        report_static_bool(env, compromised, "d", "()Z", &[], "Compromised bit 1 su/test-keys/which");
-        if let Some(method) = env.static_method_id(compromised, "e", "(Landroid/content/Context;)I") {
+        report_static_bool(
+            env,
+            compromised,
+            "c",
+            "(Landroid/content/Context;)Z",
+            &[JValue { l: app }],
+            "Compromised bit 4 packages",
+        );
+        report_static_bool(
+            env,
+            compromised,
+            "a",
+            "()Z",
+            &[],
+            "Compromised bit 2 root APK",
+        );
+        report_static_bool(
+            env,
+            compromised,
+            "d",
+            "()Z",
+            &[],
+            "Compromised bit 1 su/test-keys/which",
+        );
+        if let Some(method) = env.static_method_id(compromised, "e", "(Landroid/content/Context;)I")
+        {
             if let Some(value) = env.call_static_int(compromised, method, &[JValue { l: app }]) {
-                println!("psb-root-diagnostic: Compromised mask={value} (packages={} apk={} su={})",
-                    (value & 4) != 0, (value & 2) != 0, (value & 1) != 0);
+                println!(
+                    "psb-root-diagnostic: Compromised mask={value} (packages={} apk={} su={})",
+                    (value & 4) != 0,
+                    (value & 2) != 0,
+                    (value & 1) != 0
+                );
             }
         }
     }
@@ -216,7 +306,9 @@ pub fn diagnose(env: &crate::jni::JniEnv, thread: crate::jni::JObject, package: 
     if let Some(sdk) = load_app_class(env, loader, "sf3.t") {
         if let Some(get_instance) = env.static_method_id(sdk, "m", "()Lsf3/t;") {
             if let Some(instance) = env.call_static_object(sdk, get_instance, &[]) {
-                if let Some(collect) = env.method_id(sdk, "f", "(Landroid/content/Context;)Ljava/util/Map;") {
+                if let Some(collect) =
+                    env.method_id(sdk, "f", "(Landroid/content/Context;)Ljava/util/Map;")
+                {
                     if let Some(map) = env.call_object(instance, collect, &[JValue { l: app }]) {
                         report_antifraud_fields(env, map);
                     }
@@ -229,7 +321,11 @@ pub fn diagnose(env: &crate::jni::JniEnv, thread: crate::jni::JObject, package: 
     let _: JObject = app;
 }
 
-fn load_app_class(env: &crate::jni::JniEnv, loader: crate::jni::JObject, name: &str) -> Option<crate::jni::JClass> {
+fn load_app_class(
+    env: &crate::jni::JniEnv,
+    loader: crate::jni::JObject,
+    name: &str,
+) -> Option<crate::jni::JClass> {
     use crate::jni::JValue;
     let class = env.find_class("java/lang/ClassLoader")?;
     let load = env.method_id(class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")?;
@@ -278,8 +374,12 @@ fn dump_check_lines(
     label: &str,
     needles: &[&str],
 ) {
-    let Some(method) = env.method_id(class, method, "()[Ljava/lang/String;") else { return };
-    let Some(lines) = env.call_object(object, method, &[]) else { return };
+    let Some(method) = env.method_id(class, method, "()[Ljava/lang/String;") else {
+        return;
+    };
+    let Some(lines) = env.call_object(object, method, &[]) else {
+        return;
+    };
     for index in 0..env.array_length(lines) {
         let line = env.object_array_element(lines, index);
         if let Some(line) = env.get_string(line) {
@@ -292,18 +392,40 @@ fn dump_check_lines(
 
 fn report_root_files(env: &crate::jni::JniEnv, loader: crate::jni::JObject) {
     use crate::jni::JValue;
-    let Some(paths_class) = load_app_class(env, loader, "g6.a") else { return };
-    let Some(get_paths) = env.static_method_id(paths_class, "a", "()[Ljava/lang/String;") else { return };
-    let Some(paths) = env.call_static_object(paths_class, get_paths, &[]) else { return };
-    let Some(file_class) = env.find_class("java/io/File") else { return };
-    let Some(ctor) = env.method_id(file_class, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V") else { return };
-    let Some(exists) = env.method_id(file_class, "exists", "()Z") else { return };
+    let Some(paths_class) = load_app_class(env, loader, "g6.a") else {
+        return;
+    };
+    let Some(get_paths) = env.static_method_id(paths_class, "a", "()[Ljava/lang/String;") else {
+        return;
+    };
+    let Some(paths) = env.call_static_object(paths_class, get_paths, &[]) else {
+        return;
+    };
+    let Some(file_class) = env.find_class("java/io/File") else {
+        return;
+    };
+    let Some(ctor) = env.method_id(
+        file_class,
+        "<init>",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+    ) else {
+        return;
+    };
+    let Some(exists) = env.method_id(file_class, "exists", "()Z") else {
+        return;
+    };
     for index in 0..env.array_length(paths) {
         let directory = env.object_array_element(paths, index);
-        let Some(directory_text) = env.get_string(directory) else { continue };
+        let Some(directory_text) = env.get_string(directory) else {
+            continue;
+        };
         for binary in ["su", "magisk"] {
             let name = env.new_string(binary);
-            if let Some(file) = env.new_object(file_class, ctor, &[JValue { l: directory }, JValue { l: name }]) {
+            if let Some(file) = env.new_object(
+                file_class,
+                ctor,
+                &[JValue { l: directory }, JValue { l: name }],
+            ) {
                 if env.call_boolean(file, exists, &[]) == Some(true) {
                     println!("psb-root-diagnostic: FILE MATCH {directory_text}{binary}");
                 }
@@ -312,22 +434,51 @@ fn report_root_files(env: &crate::jni::JniEnv, loader: crate::jni::JObject) {
     }
 }
 
-fn report_root_packages(env: &crate::jni::JniEnv, app: crate::jni::JObject, loader: crate::jni::JObject) {
+fn report_root_packages(
+    env: &crate::jni::JniEnv,
+    app: crate::jni::JObject,
+    loader: crate::jni::JObject,
+) {
     use crate::jni::JValue;
-    let Some(lists) = load_app_class(env, loader, "g6.a") else { return };
-    let Some(app_class) = env.find_class("android/app/Application") else { return };
-    let Some(get_pm) = env.method_id(app_class, "getPackageManager", "()Landroid/content/pm/PackageManager;") else { return };
-    let Some(pm) = env.call_object(app, get_pm, &[]) else { return };
-    let Some(pm_class) = env.find_class("android/content/pm/PackageManager") else { return };
-    let Some(get_info) = env.method_id(pm_class, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;") else { return };
+    let Some(lists) = load_app_class(env, loader, "g6.a") else {
+        return;
+    };
+    let Some(app_class) = env.find_class("android/app/Application") else {
+        return;
+    };
+    let Some(get_pm) = env.method_id(
+        app_class,
+        "getPackageManager",
+        "()Landroid/content/pm/PackageManager;",
+    ) else {
+        return;
+    };
+    let Some(pm) = env.call_object(app, get_pm, &[]) else {
+        return;
+    };
+    let Some(pm_class) = env.find_class("android/content/pm/PackageManager") else {
+        return;
+    };
+    let Some(get_info) = env.method_id(
+        pm_class,
+        "getPackageInfo",
+        "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+    ) else {
+        return;
+    };
     for field in ["a", "b"] {
-        let Some(id) = env.static_field_id(lists, field, "[Ljava/lang/String;") else { continue };
+        let Some(id) = env.static_field_id(lists, field, "[Ljava/lang/String;") else {
+            continue;
+        };
         let packages = env.static_object_field(lists, id);
         for index in 0..env.array_length(packages) {
             let package = env.object_array_element(packages, index);
             let result = env.call_object(pm, get_info, &[JValue { l: package }, JValue { i: 0 }]);
             if result.is_some() {
-                println!("psb-root-diagnostic: PACKAGE MATCH {:?}", env.get_string(package));
+                println!(
+                    "psb-root-diagnostic: PACKAGE MATCH {:?}",
+                    env.get_string(package)
+                );
             } else {
                 env.exception_clear();
             }
@@ -337,20 +488,42 @@ fn report_root_packages(env: &crate::jni::JniEnv, app: crate::jni::JObject, load
 
 fn report_antifraud_fields(env: &crate::jni::JniEnv, map: crate::jni::JObject) {
     use crate::jni::JValue;
-    let Some(map_class) = env.find_class("java/util/Map") else { return };
-    let Some(get) = env.method_id(map_class, "get", "(Ljava/lang/Object;)Ljava/lang/Object;") else { return };
+    let Some(map_class) = env.find_class("java/util/Map") else {
+        return;
+    };
+    let Some(get) = env.method_id(map_class, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
+    else {
+        return;
+    };
     for key in [
-        "Compromised", "Emulator", "DeveloperTools", "AdbUsbEnabled", "AdbWifiEnabled",
-        "InstallationSource", "UnknownSources", "AccessibilityEnabled", "RdpConnection",
-        "AppInMultiWindowMode", "AppInPictureInPictureMode",
+        "Compromised",
+        "Emulator",
+        "DeveloperTools",
+        "AdbUsbEnabled",
+        "AdbWifiEnabled",
+        "InstallationSource",
+        "UnknownSources",
+        "AccessibilityEnabled",
+        "RdpConnection",
+        "AppInMultiWindowMode",
+        "AppInPictureInPictureMode",
     ] {
         let name = env.new_string(key);
         if let Some(value) = env.call_object(map, get, &[JValue { l: name }]) {
-            if value.is_null() { continue }
-            let Some(class) = env.object_class(value) else { continue };
-            let Some(to_string) = env.method_id(class, "toString", "()Ljava/lang/String;") else { continue };
+            if value.is_null() {
+                continue;
+            }
+            let Some(class) = env.object_class(value) else {
+                continue;
+            };
+            let Some(to_string) = env.method_id(class, "toString", "()Ljava/lang/String;") else {
+                continue;
+            };
             if let Some(text) = env.call_object(value, to_string, &[]) {
-                println!("psb-root-diagnostic: antifraud {key}={:?}", env.get_string(text));
+                println!(
+                    "psb-root-diagnostic: antifraud {key}={:?}",
+                    env.get_string(text)
+                );
             }
         }
     }
@@ -366,7 +539,10 @@ fn patch_dex(mut dex: Vec<u8>) -> Result<Vec<u8>, String> {
     for patch in PATCHES {
         let end = patch.offset + patch.code_units * 2;
         if dex.get(patch.offset..patch.offset + patch.prefix.len()) != Some(patch.prefix) {
-            return Err(format!("{ENV_FLAG}: instruction mismatch in {}", patch.name));
+            return Err(format!(
+                "{ENV_FLAG}: instruction mismatch in {}",
+                patch.name
+            ));
         }
         let mut replacement = vec![0u8; patch.code_units * 2];
         // const/4 v0, 0; return v0. The rest is unreachable NOP padding, which
@@ -386,7 +562,10 @@ fn create_memfd(data: &[u8]) -> Result<i32, String> {
     // SAFETY: memfd_create has no pointer arguments beyond the valid C string.
     let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if raw < 0 {
-        return Err(format!("{ENV_FLAG}: memfd_create: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "{ENV_FLAG}: memfd_create: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     // SAFETY: raw is a newly owned descriptor on success.
     let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
@@ -397,7 +576,10 @@ fn create_memfd(data: &[u8]) -> Result<i32, String> {
     // exposing /proc/self/fd/N to PathClassLoader.
     // SAFETY: raw remains owned by `file`; no writable mappings exist.
     if unsafe { libc::fchmod(raw, 0o444) } != 0 {
-        return Err(format!("{ENV_FLAG}: fchmod(0444): {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "{ENV_FLAG}: fchmod(0444): {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     // SAFETY: raw is a live memfd and seals is a valid bitmask for F_ADD_SEALS.
@@ -517,7 +699,13 @@ fn sha1(data: &[u8]) -> [u8; 20] {
     }
     padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
 
-    let mut h = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+    let mut h = [
+        0x6745_2301u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 80];
         for (i, word) in w[..16].iter_mut().enumerate() {
@@ -567,8 +755,10 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(
             sha1(b"abc"),
-            [0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
-             0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d]
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
         );
     }
 
@@ -576,7 +766,10 @@ mod tests {
     fn stored_zip_round_trips_dex() {
         let data = b"dex\n039\0-test";
         let zip = stored_zip(DEX_NAME, data).unwrap();
-        assert_eq!(crate::apk::extract_named_bytes(&zip, DEX_NAME).unwrap(), data);
+        assert_eq!(
+            crate::apk::extract_named_bytes(&zip, DEX_NAME).unwrap(),
+            data
+        );
     }
 
     #[test]
@@ -594,9 +787,15 @@ mod tests {
         }
         let patched = patch_dex(dex).unwrap();
         for patch in PATCHES {
-            assert_eq!(&patched[patch.offset..patch.offset + 4], &[0x12, 0x00, 0x0f, 0x00]);
-            assert!(patched[patch.offset + 4..patch.offset + patch.code_units * 2]
-                .iter().all(|&byte| byte == 0));
+            assert_eq!(
+                &patched[patch.offset..patch.offset + 4],
+                &[0x12, 0x00, 0x0f, 0x00]
+            );
+            assert!(
+                patched[patch.offset + 4..patch.offset + patch.code_units * 2]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
         }
         assert_eq!(&patched[12..32], sha1(&patched[32..]));
         assert_eq!(&patched[8..12], adler32(&patched[12..]).to_le_bytes());

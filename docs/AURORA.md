@@ -94,7 +94,7 @@ downloaded. ARM32 support includes Bionic jump buffers, stat and pthread
 layouts, signal sets/actions, mmap2 offsets, Hybris pthread keys, and explicit
 softfp-to-hard-float GLES/libm boundaries.
 
-On the ARMv7hl-userspace device at 192.168.1.50, the development MAX RPM now
+On the ARMv7hl test device, the development MAX RPM now
 reaches a pixel-verified interactive login UI after a cold phone reboot. The
 ordinary APM/desktop launch needs no device-global `setprop`: gleshim logs
 `configured Hybris SDR properties before host EGL`, and ART/EGL continue through
@@ -109,6 +109,66 @@ not merely the host-assisted editor focus. Evidence:
 `target/aurora/armv7hl/reboot-softfp-physical-final.log`. ARMv7hl packages remain
 development artifacts; this does not claim complete MAX authentication or
 compatibility with every application.
+
+`tools/build-aurora-maxnext-armv7hl.sh --release N [--apk FILE]` assembles the
+development MAX package for these phones from the same pieces as the AArch64
+build: the ARMv7hl binaries, the `android17-armv7` runtime installed as
+`runtime/android17-arm` (the name `runtime::RUNTIME_DIR` looks for; the legacy
+tree under `~/Documents` is on a noexec mount and aborts ART when a public
+library is preloaded from it), the AArch64 MAX/ART closure taken from the
+32-bit view of the multilib GSI and de-bionic'd, the Conscrypt BoringSSL pair
+cross-built for the host glibc (`tools/build-aurora-host-boringssl.sh --arch
+armv7hl`), and the APK. The APK must carry `armeabi-v7a` libraries — the
+arm64 APK has none; the default is `~/max_app_armv7.apk`. Differences from
+AArch64 that matter: `libaaudio.so` and `libOpenSLES.so` are the shim (Android's
+own need AudioFlinger and `libaaudio.so` is a public library preloaded at VM
+start), `libwebviewchromium_plat_support.so` comes from the GSI because the
+32-bit APK does not ship it, and four libraries of the arm64 closure do not
+exist in 32 bits (`libnetworkstats`, `libservice-connectivity`,
+`libservice-thread-jni`, `libservice-wifi-jni`). The result is about 240 MB;
+`audb package install` rejects the `armv7hl`/`arm` alias, so push it and call
+APM as shown below.
+
+The APK is ahead-of-time compiled for arm by
+`tools/aot-compile-apk.sh --arch arm` (`PENGUDROID_AOT=0` skips it,
+`PENGUDROID_AOT_ODEX=DIR` installs an existing output): the 32-bit
+`dex2oat32` of the multilib GSI runs through Android's `linker` under
+`qemu-arm-static`, imageless like the runtime, with the same per-element
+class loader contexts as on arm64, and lands in `apps/oat/arm/<APK stem>/`
+(`apk::precompiled_odex_dir` follows the ISA). Two things are specific to the
+32-bit tool: Bionic's 32-bit `pthread_mutex_t` keeps the owning pid in 16
+bits and the host numbers its processes far above 65535, so the compile runs
+in a private PID namespace (`unshare -r -m -f -p --mount-proc`, required for
+`--arch arm`); and with twelve compiler threads the larger DEX files died with
+nested fatal signals inside ART's own fault handler under the emulator, so arm
+compiles single-threaded by default (`PENGUDROID_AOT_JOBS`): 37 + 50 + 27 s
+for MAX's three DEX files, 80 MB of odex/vdex. On `.50` ART reports all three
+odex `kOatUpToDate` for the application's class loader (the app's own
+secondary loader over `classes.dex`, parent the application loader, gets
+`kOatContextOutOfDate` as expected). Cold start to the resumed activity fell
+from 42.6 to 32.8 s: binding the application 8.4 → 3.5 s, building the
+application info 4.3 → 2.0 s, creating the activity 3.5 → 1.7 s, loading the
+activity class 1.1 → 0.13 s. What remains is the imageless boot class path
+(`JNI_CreateJavaVM` 11 s cold, 3.2 s warm) and, on the first launch only, the
+8.9 s unpack of the DEX files; a warm launch with the odex reaches the resumed
+activity in 15.2 s.
+
+On ARM32 the Bionic pthread preload is on by default. Bionic's ARM32
+`pthread_getspecific` reads its TLS slot through the thread pointer, which is
+meaningless on a glibc thread: the gleshim's asynchronous presenter (a plain
+Rust thread that calls `eglClientWaitSyncKHR` and `eglDestroySyncKHR`) died at
+its first EGL call in `android::egl_tls_t::getError+30` with `tls = 0x1`, while
+the same package rendered and reached the login screen on AArch64. With
+`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1` (the ARM32 default; `0` restores the plain
+bridge) every pthread key operation in Hybris' namespace reaches base glibc
+through the relocation hooks, and the launcher puts the droid-hybris system
+directories and the package library directory on `HYBRIS_LD_LIBRARY_PATH`
+itself (the preload is only loaded when the package library directory is on
+it; the system directories must come first, or Hybris picks up the gleshim's
+`libEGL.so` as the vendor driver and RenderThread jumps to a null pointer).
+Release 477 on `.50` (MT6762, eight Cortex-A53, so nothing to pin to) draws its
+first frame, presents through `android_wlegl`, reaches the login screen about
+38 s after launch (interpreter and JIT only, no odex) and stays up.
 
 ## Build
 
@@ -291,7 +351,7 @@ built shims afterwards:
 ```sh
 ARTIFACTS="$PWD/target/$TRIPLE/release"
 for library in libpengudroid_shim.so libpengudroid_gleshim.so \
-               libpengudroid_hybris_pthread.so libpengudroid_vkshim.so; do
+               libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
   install -m0644 "$ARTIFACTS/$library" "$STAGE/usr/share/$PKG/lib/$library"
 done
 install -m0644 "$STAGE/usr/share/$PKG/lib/libpengudroid_gleshim.so" \
@@ -352,12 +412,12 @@ Some ARMv7 devices report RPM architecture `arm` while the build is named
 use APM directly with a long installation timeout:
 
 ```sh
-audb -d phone50 push "$RPM" /tmp/myandroidapp.rpm --command-timeout 600
-ssh defaultuser@192.168.1.50 \
+audb -d phone push "$RPM" /tmp/myandroidapp.rpm --command-timeout 600
+ssh defaultuser@<device-ip> \
   'gdbus call --system --timeout 1400 \
    --dest ru.omp.APM --object-path /ru/omp/APM \
    --method ru.omp.APM.Install /tmp/myandroidapp.rpm "{}"'
-audb -d phone50 launch "$PKG"
+audb -d phone launch "$PKG"
 ```
 
 The launch log is written below the application's cache directory using the
@@ -365,6 +425,21 @@ name from the desktop entry. Run `audb app list-running`, inspect that log and
 verify actual pixels/UI lifetime; `JNI_OK` alone is not application validation.
 APK compatibility, WebView, media and store/regular validation still need to be
 checked separately for every application and target device.
+
+### PenguDroid Packager: building these packages on the device
+
+[`docs/PACKAGER.md`](PACKAGER.md) documents `io.github.denizomer10.PenguDroidPackager`,
+a standalone Silica application (Qt/C++/QML) that performs the whole flow above
+on the phone: it reads an APK, de-bionic's its native libraries with the bundled
+multi-call binary, writes the RPM itself (cpio/gzip payload, SHA-256 file
+digests, signature header), signs it with the bundled Platform SDK
+`rpmsign-external` and the regular test key, leaves a signed, APM-accepted
+package in `~/Documents/PenguDroid/<application name>/` and hands it to the
+system installer. `tools/build-aurora-packager.sh`
+builds the application RPM. The template binary it ships is compiled without a
+package-specific library directory; the runtime derives
+`/usr/share/<package>/lib` (and the per-user directories) from the executable
+name instead, so one binary serves every generated package.
 
 ### PSB Mobile against the minimized runtime (AArch64 and ARMv7hl)
 
@@ -595,6 +670,36 @@ fallback on other Hybris builds. The default therefore retains the verified
 HIDL rekey; ordinary launches never enable the diagnostic bypass. Evidence:
 `target/aurora/so-usage/aarch64-163-bridge.log`.
 
+A later release-404 experiment added the freestanding
+`libpengudroid_hybris_pthread_bionic.so`, loaded it explicitly through
+`hybris_dlopen`, installed the five pthread relocation hooks with
+`hybris_set_hook_callback`, and bound them to base-glibc rather than a second
+namespace-local glibc. With every legacy rekey disabled, MAX reached Chats and
+survived Calls, five menu cycles and video-viewer entry without a fatal signal;
+the external-symbol probe returned 0 and real HIDL/gralloc calls reached the
+shared counters. The canonical package library directory must be present in
+`HYBRIS_LD_LIBRARY_PATH` before linker initialization. See
+`crates/pengudroid-hybris-pthread/README.md` and
+`target/aurora/tls110-preload404.log`.
+
+The same mechanism was subsequently tested with full PSB Mobile
+`0.2.1-406.aurora` RPMs on the ARMv7-userland `.50` and AArch64 `.108` devices.
+With the preload active and all legacy rekey disabled, both remained running
+and reached `MainNoAuthActivity`; `bionic_preloads=1` and nonzero shared pthread
+counters confirmed real Hybris coverage. ARMv7 required Bionic's LP32
+`hybris_dlopen` flag values (`RTLD_NOW=0`, `RTLD_GLOBAL=2`) and softfp-compatible
+implementations of its case-table and floating-point classification imports.
+Evidence: `target/aurora/tls50-psb406.log` and
+`target/aurora/tls108-psb406.log`. Reaching an activity did not by itself prove
+visual output on ARMv7: the daemon initially dropped early unresolved frames.
+Release 410 queues those frames for visibility and recognizes the HWUI/BLAST
+alias two pointers apart (+8 on ARM32 rather than LP64's +16), after which
+`target/aurora/tls50-psb410.log` records real `android_wlegl` buffer creation
+and presentation with layer routing enabled; the interface was then visually
+confirmed on `.50`. The preload remains opt-in and
+the legacy rekey remains the default fallback: two devices do not establish
+universal coverage across vendor linkers.
+
 Launch the package normally:
 
 ```sh
@@ -665,9 +770,9 @@ Binder/Hybris TLS separation is in `hybris_tls.rs` with independent
 `hybris_tls/aarch64.rs` and `hybris_tls/arm.rs` layouts. The common dma-buf path
 does not call it. ARM never inherits AArch64 offsets or object sizes.
 
-### Static TLS surplus: host Hybris EGL on the tetris VM (.147)
+### Static TLS surplus: host Hybris EGL on the tetris VM
 
-On the tetris Aurora VM at 192.168.1.147 PSB died immediately after the first
+On the tetris Aurora VM, PSB died immediately after the first
 `ViewRootImpl` traversal with:
 
 ```text
@@ -707,8 +812,8 @@ reaches `MainNoAuthActivity` and one frame is presented.
 
 A second defect is **not** specific to this VM. With the default WLEGL
 presentation the first frame reaches the screen and every later one deadlocks.
-`WAYLAND_DEBUG=1` traces from both 192.168.1.147 and the Dialog-S at
-192.168.1.110 show the same sequence: the daemon's Hybris EGL presentation binds
+`WAYLAND_DEBUG=1` traces from both the tetris VM and Dialog-S show the same
+sequence: the daemon's Hybris EGL presentation binds
 `android_wlegl` v2 and allocates each output buffer with
 `android_wlegl.get_server_buffer_handle` (the compositor allocates the gralloc
 buffer and returns 240 handle words, three fds and a `wl_buffer`), then
@@ -732,14 +837,15 @@ compositor never returns the compositor-allocated buffer. The manual transport
 handle) expects and gets one release per attach. It used to be ARM32-only, with
 `eglSwapBuffers` on AArch64; that EGL presenter can therefore present exactly one
 frame, which is invisible on a static screen (the Dialog-S PSB welcome screen
-needs one frame) and immediate on .147, whose session asks for more. A tap on the
-.110 EGL run reproduced the same two `async present failed` timeouts.
+needs one frame) and immediate on the tetris VM, whose session asks for more. A
+tap in the Dialog-S EGL run reproduced the same two `async present failed`
+timeouts.
 
-The manual transport was verified on .147 with the replacement binary and no
+The manual transport was verified on the tetris VM with the replacement binary and no
 environment overrides (`WAYLAND_DEBUG=1`): 22 `wl_surface.attach` and 21
 `wl_buffer.release`, four `android_wlegl.create_buffer` allocations, zero
 `async present failed` and zero handshake timeouts. That result did not carry
-over to Dialog-S. On .110 the client-buffer path attached two/three native
+over to Dialog-S. On Dialog-S the client-buffer path attached two/three native
 buffers, then Lipstick emitted `wl_surface.leave` and `wl_keyboard.leave`,
 reported `UpdateWindowStatus(MaxNext, 0, 0, 0)` and RuntimeManager terminated
 the application with SIGTERM. The compositor did not report a Wayland protocol
@@ -838,6 +944,290 @@ performance: blit is about 3.7 ms versus 3.9 ms for the shader, with the same
 32–34 FPS. Shader setup takes about 4.6 ms once. Blit therefore remains the
 default and fallback. Comparison log: `target/aurora/maxnext-shader-flip-profile.log`.
 
+## Dialog-S frame-rate measurements (release 413)
+
+`target/aurora/fps110/` holds the measurement tooling and evidence of a
+frame-rate investigation on Dialog-S (MaxNext 0.2.1-404 to
+413, Aurora 5.2.1.200). `fps110-run.sh APP TAG SETTLE [ENV=VALUE ...]` launches
+the installed desktop entry through audb with a temporary `pengudroid.env`,
+samples the per-thread CPU of the ART process and the launcher, scrolls the
+Chats list and copies the new part of the launch log;
+`SAMPLE=1` adds a one-second CPU sampler. `chat-run.sh` opens a channel chat
+and scrolls it. `build-rpm.sh RELEASE` assembles a MaxNext RPM from the
+payload of release 404 plus the freshly cross-built executable and graphics
+shim, and `install-rpm.sh RELEASE` installs it through APM.
+
+`PENGUDROID_PROFILE_GRALLOC=1` now reports where RenderThread spends each
+`eglSwapBuffers`: `pre` (entry until the FBO rebind), `bind`, `hud` (the opt-in
+overlay), `mid`, `slot` (waiting for a presented buffer to be released),
+`finish`, `flip` (the copy into the output buffer), `present` (fence, flush
+and queue), `pace` (the reserved frame-slot sleep) and the remainder.
+`PENGUDROID_PROFILE_EGL=1` adds one line per second from the daemon's EGL
+presenter (`make_current`, `import`, `draw`, `swap`) and a histogram of the
+compositor's repaint intervals; both variables are forwarded to the in-process
+broker. The daemon also logs the window's EGL vendor, version and extensions
+under that switch.
+
+Measured on the Chats list (1080x2460, default environment, 58.5 swaps/s):
+the main thread uses 50-70% of a core, RenderThread 31%, the Mali backend
+14% and the presenter thread 3%. A static list draws no frames at all; the
+low per-second values between two swipes are such idle periods, not stalls.
+
+**The meter was part of the measurement.** The in-frame FPS card drew every
+glyph pixel with its own scissored `glClear`, about 340 clears per frame. On
+this Mali-G68 each clear breaks the guest's render pass: with the meter on,
+MAX ran at 46 swaps/s instead of 58.5 and RenderThread's swap grew from 6.5 to
+10.5 ms. `pengudroid-gleshim/src/hud.rs` batches backdrop, text and frametime
+bars into one `glDrawArrays` through a private program, vertex array and
+streaming buffer, querying and restoring every piece of GL state it touches
+(program, VAO, array buffer, viewport, scissor, masks and the enabled tests).
+The card costs 0.19 ms of CPU per frame now and MAX stays at 58.5 swaps/s with
+the meter on. GLES 2 contexts and a rejected program keep the clear path;
+`PENGUDROID_HUD_CLEAR=1` selects it explicitly. Evidence:
+`target/aurora/fps110/hud.log` (before), `hud-fast.log`, `final-meter.log`.
+
+**Why the guest stops at 58.5.** The presenter thread's loop is
+fence wait (2-8 ms) plus the daemon's reply, and libhybris' Wayland window
+implements `eglSwapBuffers` with a non-zero swap interval as "block until the
+compositor's frame callback for the previous frame has fired". The reply that
+releases the guest's output buffer is therefore sent 7-15 ms after the frame
+reached the daemon (`swap` in the EGL profile), which serialises the guest to
+one compositor repaint per frame. `PENGUDROID_EGL_SWAP_INTERVAL=N` is routed
+by libhybris to the current window's `setSwapInterval` (the daemon calls it
+while its surface is current; the Android driver's own refusal is ignored).
+With 0 the daemon's swap drops to 2.5 ms and the guest reports exactly 60.0
+swaps/s with 6 ms of pacer slack. It is not the default: the compositor's
+repaint histogram shows 50 skipped repaints per 5 s instead of 14-26, and
+fewer repaints in total (253 against 277-286 per 5 s), so more frames are
+produced but fewer are displayed. Evidence: `si0.log`, `hist-si0.log`,
+`hist-si1.log`.
+
+**Rendering straight into the presented buffers** (`PENGUDROID_GRALLOC_RING=1`)
+removes the per-frame full-frame copy. The asynchronous presenter already owns
+three full-screen allocations per surface; on the ring the swap queues the
+buffer HWUI just rendered behind its fence and makes the next one the
+surface's default framebuffer (`ensure_fbo` and `glBindFramebuffer(…, 0)`
+follow the current slot; each context gets its own FBO and depth renderbuffer
+per slot). A buffer is reused two frames later and at most two frames are
+outstanding, so it is never rendered into while the daemon or Lipstick still
+read it. Verified for the Chats list and scrolling: correct pixels, `flip`
+0.01 ms instead of 0.34 ms on the CPU and one complete frame write less on
+the GPU. The compositor cadence of the list is unchanged because the lock-step
+above bounds it; popups, video bubbles and other applications have not been
+exercised on the ring yet, so it stays opt-in. Evidence: `ring.log`,
+`ring-scrolled.png`.
+
+**The frames themselves** are the only witness of what an animation really
+showed. `PENGUDROID_FRAME_CAPTURE=<dir>` (gleshim `capture.rs`) notes every
+frame RenderThread presents: its number, its time since the first captured
+frame and `CLOCK_MONOTONIC` in `<dir>/frames.txt` and a
+`[gleshim:capture] frame N at T ms` line in the launch log, on the input
+trace's clock. With `PENGUDROID_FRAME_CAPTURE_SCALE` (default 2) it also blits
+the frame into a small framebuffer and appends it as RGBA to
+`<dir>/frames.rgba`, at about 5 ms per captured frame; `0` keeps only the
+times and leaves the pacing untouched. `_COUNT` (60) bounds the capture and
+`_TRIGGER` names a file whose existence starts it. The app sandbox sees
+`/dev/shm` but not `/run/user/$UID`, so captures go to `/dev/shm/pdframes`.
+The launch log reaches the file a few seconds late: read it after stopping the
+app, or rely on `frames.txt`.
+
+`tools/frame-rate-chart.py DIR --log LAUNCHLOG` is how often frames came:
+per period (idle, the drag between `Down` and `Up`, the 1.5 s of fling after
+it) the frames per second, median and worst gap, the frames that came more
+than one and more than two refreshes late, and a page (`DIR/rate.html`) with
+the gap before every frame and the rolling one-second rate. `tools/frame-capture-sheet.py DIR [--log LAUNCHLOG]`
+writes every frame the right way up to `DIR/png/`, a contact sheet
+(`DIR/sheet.png`: frame number, gap to the previous frame, share of changed
+pixels) and `DIR/frames.mp4` at the real pacing; with the log of
+`PENGUDROID_TRACE_INPUT_TIMING=1` it also lists the touch events dispatched
+between consecutive frames.
+
+Timing only, through two swipes (release 435): the drag runs at 51 per second
+with a 194 ms stall right at `Down` and a p95 of 26 ms; the fling and the
+animated rows after it at 58; and a list with nothing animating on screen
+draws **no frame at all** — the capture only started at the first touch, and
+ended when the second fling reached the top of the list. The "58.5 in idle"
+of the earlier runs was the animated "live" badges in view, not a property of
+the idle list. Evidence: `target/aurora/fps110/rate-timing/` (`rate.html`),
+`rate-timing.log`.
+
+One swipe through the Chats list (release 433, 70 frames at 270x615):
+frames #0-#4 are identical before the touch; then no frame at all for 184 ms
+while eight `Move` events are dispatched; frame #5 is still the old picture,
+the list first moves in frame #9, and through the 450 ms drag every other
+frame is a stale copy (#10, #11, #13, #16, #20 have new `Move` events between
+them and 0% changed pixels): the main thread delivers a new scroll position
+every second vsync. The fling that follows changes every frame (#24-#51,
+about 55 new pictures per second); from #53 the app keeps swapping identical
+frames for the animated "live" badges. The swap counter reported about 49
+per second throughout. Evidence: `target/aurora/fps110/frames-scroll3/`
+(`sheet.png`, `frames.mp4`, `png/`) and `frames-scroll3.log`.
+
+**Do touch events queue up?** No. With `PENGUDROID_TRACE_INPUT_TIMING=1`
+every single-pointer event prints how long `dispatchInputEvent` took to enqueue
+it (0.2 ms; the pipeline runs it later on the main thread), 23-25 `Move` events
+arrive per 400 ms swipe — about one per frame — and the drags of eight
+consecutive swipes ran at 45-60 frames per second. Two other things cause the
+hitches. The recurring ones (34-75 ms, a few per swipe) are the main thread
+busy: `PENGUDROID_LATE_FRAME_MS=45` makes the launcher print the main thread's
+Java stack *while* no frame has come for that long, and the stacks show
+RecyclerView creating and binding the rows that scroll into view (`TextView`
+constructors, `Paint.getTextBounds` in `onBoundsChange`, `RecyclerView.onLayout`)
+and heavy `syncAndDrawFrame` passes. The first swipe after launch stalls for
+120-270 ms with the main thread *idle* in `MessageQueue.nativePollOnce` while
+other threads use 1.5 cores — the app waits for something asynchronous before
+it starts scrolling, and no traversal is requested meanwhile.
+`tools/guest-threads-sampler.py` (python3 exists on the device; copy it to
+`/dev/shm`) samples the main thread, RenderThread and the process on
+`CLOCK_MONOTONIC`, and `tools/stall-analysis.py LAUNCHLOG SAMPLES` lists each
+frame gap of a drag with the threads' CPU and state during it. Evidence:
+`target/aurora/fps110/stall4.log`, `stall2.log`.
+
+**Fewer hitches: the main thread on the big cores.** MT6877 is two Cortex-A78
+at 2.6 GHz (`cpu_capacity` 1024) and six Cortex-A55 at 2.0 GHz (266). The
+scheduler places a thread by its load over the last few hundred
+milliseconds, and the main thread of a list drawing 55 frames per second
+looks lightly loaded: sampled over eight swipes, it spent 65% of its busy
+time on the A55 cores, where the same row work takes about four times as
+long. `PENGUDROID_BIG_CORES` (default `auto`) now pins the guest's main
+thread to the fastest ARM part read from `/proc/cpuinfo` — the sandbox
+refuses `sched_getaffinity` and hides `cpu_capacity` and cpufreq, but allows
+`sched_setaffinity` — or to the CPUs listed (`6,7`, `4-7`); `0` leaves
+placement to the kernel, nothing is pinned without ARM part numbers, and a
+chip of nothing but efficiency cores (the MT6762 of the ARMv7hl phone is eight
+Cortex-A53, all alike as far as `/proc/cpuinfo` tells) is left to the kernel
+too; the last quarter is only the guess when some parts are unknown. The
+TrustPhone T1 at `.108` (MT6771: four Cortex-A73, four Cortex-A53) runs the
+same AArch64 RPM as Dialog-S and pins to `[4, 5, 6, 7]`.
+Over 32 swipes each: hitches of two refreshes or more fell from 26 to 13 and
+the time lost to them from 1306 to 843 ms; RenderThread already ran on the
+big cores. The guest process is `__art`, so this is the main thread of
+`loop_forever` and nothing else.
+
+What did not help, measured the same way: a third frame in flight
+(`PENGUDROID_ASYNC_DEPTH=3`, now slot-aware: a frame waits for its own output
+buffer rather than for the second-oldest frame) — no difference, so it stays
+opt-in; `PENGUDROID_EGL_SWAP_INTERVAL=0` — the compositor repaints 40-44
+times per second instead of 55 and skips 17-20% of refreshes
+(`tools/repaint-rate.py`); a framework warm-up — `PENGUDROID_WARMUP` (default
+on) formats dates, numbers and `java.time` for the default locale and decodes
+a `Uri` on a thread 1.5 s after the first frame, and builds and measures a
+`TextView` on the main thread after it (`PENGUDROID_WARMUP_DELAY_MS`); it
+removed ICU's 300 ms first-use cost from the stacks but the first swipe still
+stalls for 110-150 ms. Three things remain: that first swipe, where the main
+thread waits in `syncAndDrawFrame` for RenderThread, which waits for the
+compositor's reply (the app itself idles meanwhile); 34-75 ms of RecyclerView
+row creation and binding when rows scroll into view, inherent to the app's
+Views on this CPU; and pauses where the app waits for its own data.
+`tools/hitch-summary.py LAUNCHLOG...` counts the hitches per run.
+
+**The first swipe: HWUI's shader disk cache.** The stall that opened the
+first scroll of every launch (110–150 ms, 790 ms in the worst sample) was
+sampled natively during the stall (`PENGUDROID_LATE_FRAME_RENDER=1` makes the
+late-frame watchdog interrupt RenderThread, the presenter and the main thread
+with a signal every 2 ms and print their program counters and frame-pointer
+chains; `tools/symbolize-samples.py LAUNCHLOG --summary` resolves them against
+the payload, droid-hybris, `/vendor` and the Android 17 sysroot, using the
+`.gnu_debugdata` mini symbol tables). Three things made it up: the main thread
+inflating rows with framework code that is still interpreted (text layout,
+`TextView`, ICU charset registration; the boot class path has no ahead-of-time
+code here, see below), RenderThread waiting in `cmpbe_v2_compile_multiple_shaders`
+for the GPU driver to compile programs Skia had just produced, and
+`ActivityThread` never enabling HWUI's shader disk cache: that happens inside
+`if (getPackageManager().getPackagesForUid(uid) != null)`, and the binder
+shim did not answer `getPackagesForUid` (API-37 code 20; read from the loaded
+`IPackageManager$Stub`, defaulting to 20 because the call comes before the host
+reads the field). It now answers with the hosted package, and the cache —
+`<data>/device_protected/cache/com.android.skia.shaders_cache`, Skia's SkSL
+programs keyed by the GL version string — is written back after the first scroll
+and reused by every later launch: `PENGUDROID_SHADER_CACHE=0` disables it again
+(the property used to be forced off on Hybris because `ShaderCache` faulted
+while hashing the driver identity; that no longer happens on the Dialog-S).
+The driver still compiles the GLSL it is handed at link time, so the first
+scroll keeps a ~40 ms stall; what went away is the SkSL compilation and the
+rest. Over 40 swipes after the cache was warm: hitches of two refreshes or
+more 17, none over 64 ms, first swipe 0–40 ms (before: 110–150 ms).
+
+`PENGUDROID_TRACE_COND=1` prints every Bionic condition-variable operation
+with CLOCK_MONOTONIC time, thread, object and glibc's `wseq`, `g_refs`,
+`g_size`, `wrefs` and `g_signals` words, to line up `DrawFrameTask::postAndWait`
+on the main thread with `unblockUiThread` on RenderThread.
+`tools/gap-threads.py LAUNCHLOG THREADS` lists the threads that ran during
+the largest frame gap of a swipe (`tools/guest-threads-sampler.py` output).
+The native sampler only interrupts a thread that is running or in a futex
+wait: a signal that reaches a thread inside `epoll_wait` makes the syscall
+fail on this kernel, and HWUI treats a failed RenderThread `Looper` poll as
+fatal.
+
+**JIT** (`PENGUDROID_ART_JIT=1`) lowers the main thread from 50-70% to 30-40%
+in the Chats list. Scrolling a channel chat with images, the per-second rate
+never fell below 50 swaps/s with JIT against 21.9 without it. JIT remains
+opt-in.
+
+The daemon's presenter no longer clears its back buffer before drawing the
+guest texture: the opaque full-screen quad replaces it completely, and its
+alpha is forced to 1 because the window is opaque.
+
+## Ahead-of-time compiled DEX (release 431)
+
+`tools/aot-compile-apk.sh APK OUTDIR` compiles an APK's DEX for arm64 on the
+build host, and the package ships the result in
+`apps/oat/arm64/<APK stem>/` (`000-classes.odex`, `.vdex`, `000-classes2.*`,
+...). `tools/build-aurora-maxnext-test.sh` runs it by default
+(`PENGUDROID_AOT=0` skips it); about 100 s for MAX's three DEX files with
+`speed`, 79 MB of odex. The launcher links the files into the DEX cache it
+unpacks (`oat/arm64/` beside the DEX files, where
+`OatFileAssistant::DexLocationToOdexFilename` looks) and omits `-Xint` when it
+finds them; the JIT still compiles what the filter did not, and
+`PENGUDROID_ART_JIT=0` forces the interpreter as before. `PENGUDROID_ART_VM_OPTIONS`
+adds ART options for diagnostics (`-verbose:oat` shows whether an odex is
+`kOatUpToDate` and `executable=1`; `-verbose:signals` the fault handler's work).
+
+What it took to get there, in the order the device rejected the output:
+
+* **Aurora 5 only executes what the package manager installed** (IMA
+  appraisal, `security.ima` on every system binary; `/home` is `noexec`), so
+  dex2oat cannot run on the device. The host runs it instead.
+* The x86_64 `libart.so` of `.toolchain/sysroot-android17` has no arm64 code
+  generator ("Unknown InstructionSet: Arm64" in `JniCallingConvention::Create`),
+  so `speed` runs the arm64 dex2oat of the full runtime tree under
+  `qemu-aarch64-static -R 16G` (without `-R`, ART's low-4-GiB heap
+  reservations depend on the host's mmap layout and fail at random); the
+  native x86_64 dex2oat serves `verify` and `quicken`.
+* liblog only writes to logd: the compile runs in a user and mount namespace
+  whose `/dev/socket/logdw` is `tools/aot-fake-logd.py`, which prints ART's
+  log (`OUTDIR/dex2oat.log`).
+* No boot image exists, so `--boot-image` names the absent APEX location and
+  dex2oat falls back to imageless running. The runtime's default heap reserves
+  twice `-Xmx` below 4 GiB, hence `-Xmx1024m`. The read-barrier configuration
+  must be the device runtime's default one; `-Xgc:CMC` produces
+  "Read barrier state mismatch".
+* Every DEX file is compiled with the preceding ones as its class loader
+  context, spelled with the relative location recorded for the DEX file
+  (`PCL[code_cache/pengudroid-dex-v2/000-classes.dex*186693476]` for the
+  second one); a mismatch is `kOatContextOutOfDate`.
+* ART maps the odex text executable, which `/home` forbids ("Failed to map ELF
+  file segment 2 ... Permission denied"); the launcher therefore *symlinks* the
+  package's copies under `/opt/app`, which are mapped executable like the
+  package's native libraries.
+* The shim's `AddSpecialSignalHandlerFn` stub reported success without
+  installing ART's compiled-code fault handlers. JIT code never needed them
+  (its compiler options use explicit suspend checks), but dex2oat always emits
+  implicit suspend checks (`ldr x21, [x21]`) and null checks for arm64, so the
+  first suspend request killed the guest. The shim now emulates that part of
+  libsigchain: a trampoline is the kernel-level handler for `SIGSEGV` (and
+  `SIGBUS` with the userfaultfd collector), runs ART's handlers first and then
+  the handler that was installed before, normally the pengudroid fault
+  handler; `sigaction` from the guest below the trampoline replaces that
+  fallback instead of the kernel-level handler.
+
+Measured on MAX: ART loads all three odex files executable. Time to the first
+traversal (sum of the launch stages) is 5.8–6.3 s against 7.0 s with the JIT
+and 7.8 s with `-Xint`; `handleBindApplication` takes 0.95 s instead of 1.85 s
+(interpreter 2.1 s). In the Chats list the main thread uses 36% of a core
+(JIT 30%, interpreter 50%); the frame rate stays at the compositor's 58.5.
+Evidence: `target/aurora/fps110/aot.log`, `aot5-list.png`.
+
 ## Lipstick extended-window integration
 
 The daemon optionally binds `qt_surface_extension` and creates a
@@ -854,14 +1244,20 @@ flushes it with a roundtrip. This prevents Lipstick from leaving a newly
 launched Android app visible only as a small cover. Compositors without the
 global keep the existing xdg/wl_shell behavior.
 
-Lipstick draws the system bar. Before ART starts, the launcher reads optional
-`statusbar/height` and `cutout_area/height` values through libdconf. The status
+Lipstick draws the system bar. Before ART starts, the launcher reads
+`statusbar/height`, `icon_size_small`, `padding_small` and `cutout_area/height`
+through libdconf and resolves the status height exactly like aurora_embedder's
+`GetStatusBarHeight()`: a positive `statusbar/height` wins; otherwise the height
+is `2 * (2 * padding_small + padding_small) + icon_size_small` with the Silica
+theme defaults 6 and 32, that is 68 px when nothing is configured. The status
 height is used only when `statusbarAsInset=true`; a visible status bar selects
-`max(statusbar, cutout)`, while an invisible one leaves only the cutout. Missing
-keys contribute zero—there is no device-specific 132-pixel fallback. Thus the
-192.168.1.110 configuration supplies 132 px, while 192.168.1.50 currently has no
-height keys and supplies zero. `PENGUDROID_STATUSBAR_HEIGHT` remains an explicit
-override. A launcher-hosted DConfClient watches the statusbar and cutout
+`max(statusbar, cutout)`, while an invisible one leaves only the cutout. A
+missing cutout key contributes zero—there is no device-specific 132-pixel
+fallback. Thus the Dialog-S configuration supplies 132 px, while the ARMv7 test
+device, which has no height keys, now resolves to the embedder's 68 px
+instead of zero (unit-tested; not yet re-measured on the device).
+`PENGUDROID_STATUSBAR_HEIGHT` remains an explicit
+override. A launcher-hosted DConfClient watches the silica, statusbar and cutout
 directories; on `changed` it recalculates the value and forwards only the final
 i32 through an inherited pipe to ART. The existing main-Looper waker then
 redispatches WindowInsets and adjusts tracked fallback padding in both
@@ -906,14 +1302,30 @@ but was not exercised by this numeric keyboard test.
 Maliit visibility also updates Android's real `WindowInsets.Type.ime` bottom
 inset and visibility flag. The current portrait panel occupies the lower 3/8
 of the Wayland surface (923 px at 2460 px); `PENGUDROID_IME_PANEL_TOP_PX`
-overrides its top for other layouts. After app layout, only unconsumed bottom
-space is added to DecorView and the host-added amount is removed on hide.
-Status-bar dispatch remains root-initial only: repeating it with every IME
-update made Compose add a second top inset. Device verification showed MAX
-search ending at y=1537 immediately above Maliit without extra top space, then
-returning to full-height content after Back. Evidence:
-`target/aurora/maxnext-safearea3-ime.png` and
-`target/aurora/maxnext-safearea3-hidden2.png`.
+overrides its top for other layouts. The status-bar dispatch remains
+root-initial: repeating it with every IME update made Compose add a second top
+inset.
+
+**Who reserves the space follows Android's own rule** (release 421). The host
+reads `PhoneWindow.mDecorFitsSystemWindows` and, for a window whose decor fits
+system windows (legacy windows, dialogs; also when the flag cannot be read),
+reserves after the app's layout what the app left unconsumed: the status bar
+at the top and Maliit's panel at the bottom, as layout margins on
+`android.R.id.content`, removed again when the keyboard hides. An edge-to-edge
+window (`setDecorFitsSystemWindows(false)`, every app targeting Android 15 or
+later) instead receives the real insets and pads itself; the host then adds
+nothing. Before, the reservation was applied to both kinds of window, which
+doubled the insets in MAX's chats: its Compose root padded the status bar and
+its content view padded the keyboard, and on top of that the host shrank the
+frame by 132 px and 923 px. In Chats → Favorites the input field ended up at
+y=614, one keyboard height above Maliit, with the header pushed down by a
+second status bar; now the field sits directly above the keyboard and the
+header keeps its place. `PENGUDROID_SAFE_AREA_FALLBACK=1` restores the old
+always-reserve behaviour, and `PENGUDROID_TRACE_INSETS=1` dumps the view tree's
+frames, padding and margins at every inset dispatch (the dump that located the
+app's own 923 px bottom padding on the Compose view). Evidence:
+`target/aurora/fps110/ime1-ime.png` (before), `ime8-ime.png` (after),
+`ime8.log`.
 
 Kernel touchscreen slots are mapped to stable Android MotionEvent pointer IDs
 1..31 (ID 0 remains the compositor/mouse pointer) and recycled after ACTION_UP.
@@ -996,6 +1408,23 @@ zero. `PENGUDROID_TRACE_NTERP=1` enables recovery diagnostics. Evidence:
 `target/aurora/maxnext-nterp-recover5.log`,
 `target/aurora/maxnext-jit-fixed.log`, and
 `target/aurora/maxnext-jit-fixed-repeat.log`.
+
+Release 412 extends the recovery to Android 17 ARM32 nterp. Instead of relying
+on one copy's `nterp1_op_invoke_virtual+36` offset (the packaged libart contains
+multiple copies), the handler verifies the Thumb receiver-resolution/null-load
+sequence and the helper/trampoline entry opcodes. It then follows ART's ARM
+`NullPointerHandler::Action`: validate the method, push the Thumb return PC, put
+the null address in LR and enter
+`art_quick_throw_null_pointer_exception_from_signal`. JIT now installs this
+handler itself; recovery no longer depends on the unrelated
+`PENGUDROID_CRASH_BT` switch. PSB Mobile release 412 reached
+`MainNoAuthActivity` with JIT and presented frames on both ARMv7 `.50` and
+AArch64 `.108`, with five recovered null checks in each final run. ARMv7 also
+passed a separate cold restart. Evidence:
+`target/aurora/nterp412-arm-recovery.log`,
+`target/aurora/nterp412-arm-recovery-cold.log`, and
+`target/aurora/nterp412-aarch64-recovery.log`. JIT remains opt-in; the normal
+launch default is still `-Xint`.
 
 A controlled Chats-list scroll comparison used the same four 600 ms swipes on
 the device. Interpreter-only execution delivered 30.2 swaps/s with a 34 ms
@@ -1325,6 +1754,18 @@ ID crash and final closure were pixel-verified on device. See
 `target/aurora/SESSION_RESULT_302.md`, `maxnext-296-loading-2s.png`,
 `maxnext-300-digital-10s.png`, and `maxnext-302-stub.log`.
 
+A later stuck-broker case showed that the cleanup itself could keep the CLI
+alive after ART had exited: the main thread blocked forever reading the reply
+to `SetSurfaceStatus` or `DestroySurface`. Final teardown requests and the
+broker handshake/Shutdown pair now have a 500-ms socket timeout; the existing
+bounded broker join remains the last resort. This preserves the ten-second
+crash page when the broker answers, but an unresponsive broker can no longer
+prevent process exit. PSB release 30 on Dialog-S was checked with an
+induced ART SIGABRT: the crash page/cleanup completed and the CLI disappeared
+after 12 seconds, with no PSB CLI, art-test or __art process left behind.
+Evidence: `target/aurora/psb-phone110-release30-art-exit-check.log` and
+`target/aurora/psb-phone110-release30-art-exit.log`.
+
 Release 303 adds a memory-pressure trigger alongside root-retirement GC. A
 worker reads the ART process's aggregate `Pss:` from
 `/proc/self/smaps_rollup` every 15 seconds. At or above 512 MiB PSS it queues
@@ -1526,6 +1967,20 @@ reference. Consequently repeated keyboard show requests do not repeatedly
 apply the 132-px WindowInsets or DecorView fallback. Evidence:
 `target/aurora/maxnext-statusbar-ime-final.log` contains one initial inset and
 multiple subsequent IME show requests without another inset.
+
+Persistent insets subsequently exposed a second MAX-specific geometry issue:
+DecorView applied the 132-px status-bar inset and MAX's own toolbar listener
+applied it again below `android.R.id.content`, while the host safe-area fallback
+kept its margin. Release 390 measures the first visible app view below
+full-content wrappers and suppresses/removes the host top fallback when that
+view already starts at or below the requested safe area. The bottom/IME
+fallback is unchanged. On Dialog-S, fresh launch and Chats, Calls and
+Settings navigation all show one 132-px top inset instead of the previous
+doubled gap; the process remains alive. Before/after evidence:
+`target/aurora/maxnext-389-current.png` and
+`target/aurora/maxnext-390-ready2.png`; navigation checks are
+`target/aurora/maxnext-390-calls.png` and
+`target/aurora/maxnext-390-settings.png`.
 
 ## Wayland output geometry and theme-derived Android density
 
@@ -1773,7 +2228,9 @@ banking operation have been tested.
    EGL/GBM/dma-buf and Firejail. The validated device Compose path uses SHM.
 2. Audit the remaining AArch64 Bionic/glibc ABI boundaries on device. Successful
    cross-compilation does not prove those layouts or ART compatibility.
-3. Replace the `pw-cat`/`aplay` audio assumptions with PulseAudio/libpulse.
+3. Validate audible PulseAudio output on the device. The shared audio backend
+   now uses `libpulse-simple` first, with `pw-cat`/`aplay` fallback and
+   `PENGUDROID_AUDIO_BACKEND=pulseaudio` for an explicit device test.
 4. Re-test NewPipe through the fixed cond/PNG path. Add real text-input support;
    audb pointer input works, while `audb text` currently does not reach Compose.
    Vulkan remains outside this stage.

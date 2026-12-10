@@ -86,7 +86,12 @@ struct SockFprog {
 fn program() -> Vec<SockFilter> {
     let mut prog = Vec::with_capacity(DENIED.len() * 2 + 2);
     // Load seccomp_data.nr (offset 0).
-    prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 });
+    prog.push(SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    });
     for (_, nr) in DENIED {
         // If equal, fall through to the ERRNO return; otherwise skip it.
         prog.push(SockFilter {
@@ -102,7 +107,12 @@ fn program() -> Vec<SockFilter> {
             k: SECCOMP_RET_ERRNO | libc::EPERM as u32,
         });
     }
-    prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    prog.push(SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
     prog
 }
 
@@ -121,7 +131,10 @@ pub fn apply() -> Result<(), String> {
     }
 
     let prog = program();
-    let fprog = SockFprog { len: prog.len() as u16, filter: prog.as_ptr() };
+    let fprog = SockFprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr(),
+    };
     // SAFETY: `fprog` points at `prog`, which outlives the call.
     let rc = unsafe {
         libc::prctl(
@@ -133,7 +146,10 @@ pub fn apply() -> Result<(), String> {
         )
     };
     if rc != 0 {
-        return Err(format!("PR_SET_SECCOMP failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "PR_SET_SECCOMP failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
@@ -170,8 +186,8 @@ mod tests {
             } else {
                 // SAFETY: PTRACE_TRACEME is a plain ptrace request.
                 let rc = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
-                let denied = rc == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                let denied =
+                    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
                 // SAFETY: getpid is always allowed.
                 let alive = unsafe { libc::getpid() } > 0;
                 if denied && alive {

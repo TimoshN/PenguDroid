@@ -1,0 +1,34 @@
+# PenguDroid Packager (`io.github.denizomer10.PenguDroidPackager`)
+
+A standalone Silica application (Qt 5.6 / C++14 / QML, no Rust, no Python) for
+Aurora OS that does one thing: it turns an Android APK into a signed Aurora OS
+RPM that carries the PenguDroid runtime, so the APK can be installed and
+launched as an ordinary Aurora application.
+
+Everything happens on the device:
+
+1. The APK is read (`src/zipreader.cpp`, binary manifest in `src/axml.cpp`,
+   resources in `src/resources.cpp`).
+2. The launcher icon is selected and rendered, including adaptive and vector
+   icons (`src/iconrenderer.cpp`, `src/drawable.cpp`).
+3. The APK's native libraries for the device ABI are extracted and de-bionic'd
+   by the bundled PenguDroid multi-call binary.
+4. The RPM is written directly (`src/rpmwriter.cpp`: lead, headers, cpio, gzip,
+   SHA-256/MD5/SHA-1 digests) — no `rpmbuild` is needed.
+5. The result is signed with the bundled Platform SDK `rpmsign-external` and the
+   public regular developer test key.
+
+The same executable is the worker: the GUI runs it as a child process with
+`--tool …` and reads JSON lines, so the heavy work cannot stall or crash the UI.
+
+```
+packager/
+  io.github.denizomer10.PenguDroidPackager.pro   qmake project (CONFIG += auroraapp)
+  qml/                                          Silica UI (file picker, configure, build, result pages;
+                                                actions in the Aurora.Controls AppBar and buttons)
+  src/                                          C++ sources
+rpm/aurora/packager.spec, packager.desktop, icons/   packaging of the application itself
+tools/build-aurora-packager.sh                  build host orchestration
+```
+
+See `docs/PACKAGER.md` for the package layout, the build and the device flow.

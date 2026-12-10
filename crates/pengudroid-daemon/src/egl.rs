@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use wayland_client::Proxy;
 
@@ -64,6 +66,8 @@ type EglDestroySurface = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
 type EglMakeCurrent =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
 type EglSwapBuffers = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+type EglSwapInterval = unsafe extern "C" fn(*mut c_void, c_int) -> u32;
+type EglQueryString = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
 type EglGetError = unsafe extern "C" fn() -> c_int;
 type EglCreateImageKhr =
     unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const isize) -> *mut c_void;
@@ -114,6 +118,8 @@ struct Api {
     egl_destroy_surface: EglDestroySurface,
     egl_make_current: EglMakeCurrent,
     egl_swap_buffers: EglSwapBuffers,
+    egl_swap_interval: Option<EglSwapInterval>,
+    egl_query_string: Option<EglQueryString>,
     egl_get_error: EglGetError,
     egl_create_image: EglCreateImageKhr,
     egl_destroy_image: EglDestroyImageKhr,
@@ -226,6 +232,12 @@ impl Api {
             egl_destroy_surface: egl_fn!("eglDestroySurface", EglDestroySurface),
             egl_make_current: egl_fn!("eglMakeCurrent", EglMakeCurrent),
             egl_swap_buffers: egl_fn!("eglSwapBuffers", EglSwapBuffers),
+            egl_swap_interval: symbol(egl, "eglSwapInterval")
+                .map(|pointer| cast_function(pointer, "eglSwapInterval"))
+                .transpose()?,
+            egl_query_string: symbol(egl, "eglQueryString")
+                .map(|pointer| cast_function(pointer, "eglQueryString"))
+                .transpose()?,
             egl_get_error: egl_fn!("eglGetError", EglGetError),
             egl_create_image: egl_fn!("eglCreateImageKHR", EglCreateImageKhr),
             egl_destroy_image: egl_fn!("eglDestroyImageKHR", EglDestroyImageKhr),
@@ -534,6 +546,12 @@ impl WlEglWindow {
         self.ptr
     }
 
+    /// Opaque driver data the EGL platform attached to this window.
+    fn driver_private(&self) -> *mut c_void {
+        // SAFETY: the public libwayland-egl ABI, valid while the window lives.
+        unsafe { (*self.ptr).driver_private }
+    }
+
     fn resize(&self, width: i32, height: i32, dx: i32, dy: i32) {
         unsafe { (self.api.resize)(self.ptr, width, height, dx, dy) }
     }
@@ -542,6 +560,132 @@ impl WlEglWindow {
 impl Drop for WlEglWindow {
     fn drop(&mut self) {
         unsafe { (self.api.destroy)(self.ptr) }
+    }
+}
+
+/// The head of the AOSP `ANativeWindow` behind a libhybris Wayland window:
+/// `android_native_base_t common`, then the hooks in their fixed order
+/// (dequeue, cancel, queue, query, perform).
+#[repr(C)]
+struct NativeWindowBase {
+    _magic: u32,
+    _version: u32,
+    _reserved: [*const c_void; 4],
+    _inc_ref: *const c_void,
+    _dec_ref: *const c_void,
+}
+
+#[repr(C)]
+struct NativeWindowHooks {
+    common: NativeWindowBase,
+    _dequeue_buffer: *const c_void,
+    _cancel_buffer: *const c_void,
+    _queue_buffer: *const c_void,
+    query: Option<NativeQuery>,
+    perform: Option<NativePerform>,
+}
+
+
+type NativeQuery = unsafe extern "C" fn(*mut c_void, c_int, *mut c_int) -> c_int;
+type NativePerform = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+
+const NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS: c_int = 3;
+const NATIVE_WINDOW_SET_BUFFER_COUNT: c_int = 4;
+const NATIVE_WINDOW_SET_SWAP_INTERVAL: c_int = 6;
+
+/// Whether `pointer` lies inside a mapped file whose path contains `needle`.
+fn pointer_in_module(pointer: *const c_void, needle: &str) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    let address = pointer as usize;
+    maps.lines()
+        .filter(|line| line.contains(needle) && line.contains("r-xp"))
+        .filter_map(|line| {
+            let (range, _) = line.split_once(' ')?;
+            let (start, end) = range.split_once('-')?;
+            Some((
+                usize::from_str_radix(start, 16).ok()?,
+                usize::from_str_radix(end, 16).ok()?,
+            ))
+        })
+        .any(|(start, end)| address >= start && address < end)
+}
+
+/// Apply the opt-in frame-pacing knobs to the libhybris Wayland window.
+///
+/// `PENGUDROID_EGL_NATIVE_SWAP_INTERVAL=N` and
+/// `PENGUDROID_EGL_NATIVE_BUFFER_COUNT=N` use the window's own `perform` hook,
+/// because libhybris' EGL platform rejects `eglSwapInterval`. Both default to
+/// the platform's verified behaviour; they exist to measure how much of the
+/// guest's present loop is spent waiting for the compositor.
+fn configure_native_window(window: *mut c_void) {
+    // `BaseNativeWindow::_query`/`_perform` are compiled into libhybris'
+    // platformcommon; `common.magic` is deliberately left unset by it.
+    const MODULE: &str = "libhybris-platformcommon";
+    if window.is_null() {
+        return;
+    }
+    // libhybris' `WaylandNativeWindow` is a C++ object with a vtable pointer
+    // in front of its `ANativeWindow m_anative_window` member. Accept both
+    // layouts, but only one whose magic and hooks really are libhybris'.
+    let hooks = [0usize, 8]
+        .into_iter()
+        .filter_map(|offset| {
+            // SAFETY: the window object is at least as large as an ANativeWindow.
+            let hooks: &NativeWindowHooks =
+                unsafe { &*((window as usize + offset) as *const NativeWindowHooks) };
+            let query = hooks.query?;
+            (pointer_in_module(query as *const c_void, MODULE))
+            .then_some((hooks, offset))
+        })
+        .map(|(hooks, offset)| {
+            crate::info!("EGL presenter: libhybris Wayland window at {window:p}+{offset:#x}");
+            hooks
+        })
+        .next();
+    let Some(hooks) = hooks else {
+        crate::warn!(
+            "EGL presenter: {window:p} is not a libhybris Wayland ANativeWindow; native pacing knobs skipped"
+        );
+        return;
+    };
+    let Some(query) = hooks.query else {
+        return;
+    };
+    let mut minimum = -1;
+    // SAFETY: the hook was resolved from libhybris' own window object.
+    unsafe {
+        query(window, NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &mut minimum);
+    }
+    crate::info!("EGL presenter: libhybris window, min undequeued buffers={minimum}");
+    let Some(perform) = hooks.perform else {
+        return;
+    };
+    let setting = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().parse::<c_int>().map_err(|_| value))
+            .transpose()
+            .map_err(|value| format!("{name} is not an integer: {value}"))
+    };
+    if let Ok(Some(count)) = setting("PENGUDROID_EGL_NATIVE_BUFFER_COUNT") {
+        // SAFETY: variadic AOSP hook; the single argument is an int.
+        let status = unsafe { perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, count) };
+        crate::info!("EGL presenter: native window buffer count {count} requested (status {status})");
+    }
+    if let Ok(Some(interval)) = setting("PENGUDROID_EGL_NATIVE_SWAP_INTERVAL") {
+        // SAFETY: as above.
+        let status = unsafe { perform(window, NATIVE_WINDOW_SET_SWAP_INTERVAL, interval) };
+        crate::info!("EGL presenter: native window swap interval {interval} requested (status {status})");
+    }
+    for name in [
+        "PENGUDROID_EGL_NATIVE_BUFFER_COUNT",
+        "PENGUDROID_EGL_NATIVE_SWAP_INTERVAL",
+    ] {
+        if let Err(error) = setting(name) {
+            crate::warn!("EGL presenter: {error}");
+        }
     }
 }
 
@@ -565,8 +709,12 @@ unsafe impl Send for Presenter {}
 
 const VERT: &str = "attribute vec2 aPos; attribute vec2 aUv; varying vec2 vUv;\
     void main(){ vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }";
+/// The presenter's window is opaque: the guest buffer's alpha column is not
+/// meaningful (HWUI renders an RGBX target), so it is never propagated to
+/// the compositor. That also makes a full-screen clear before the draw
+/// redundant.
 const FRAG: &str = "precision mediump float; varying vec2 vUv; uniform sampler2D uTex;\
-    void main(){ gl_FragColor = texture2D(uTex, vUv); }";
+    void main(){ gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0); }";
 
 unsafe fn shader_log(api: &Api, shader: u32) -> String {
     let mut bytes = vec![0u8; 4096];
@@ -689,7 +837,19 @@ unsafe fn import_texture(
     usage: i32,
     reuse_texture: Option<u32>,
 ) -> Result<u32, String> {
-    let mut native = NativeWindowBuffer::new(handle, width, height, stride, format, usage);
+    // Same lifetime rule as gleshim's guest-side import: Mali keeps the
+    // client-buffer pointer in the color buffer's winsys private data and
+    // calls `dec_ref` (offset 48) when the imported texture is released —
+    // including through the deferred texture deletions — which can happen
+    // long after this frame returned. A stack temporary would be a
+    // use-after-return (the guest-side twin of this bug crashed RenderThread
+    // on the MT6771/Hybris phone; the Dialog-S glDeleteTextures crash this
+    // recycler was built around had the same shape). Keep the descriptor
+    // heap-allocated for the process lifetime; imports are bounded by the
+    // guest's pooled buffers and the presenter's texture recycles.
+    let native = Box::leak(Box::new(NativeWindowBuffer::new(
+        handle, width, height, stride, format, usage,
+    )));
     let trace = std::env::var_os("PENGUDROID_TRACE_EGL").is_some();
     if trace {
         eprintln!("[pengudroid-daemon:egl]   import_texture: handle={handle:p} {width}x{height} stride={stride} format={format:#x} usage={usage:#x}");
@@ -698,7 +858,7 @@ unsafe fn import_texture(
         display,
         EGL_NO_CONTEXT,
         EGL_NATIVE_BUFFER_ANDROID,
-        &mut native as *mut NativeWindowBuffer as *mut c_void,
+        native as *mut NativeWindowBuffer as *mut c_void,
         std::ptr::null(),
     );
     if image.is_null() {
@@ -741,6 +901,29 @@ unsafe fn import_texture(
     Ok(texture)
 }
 
+/// `PENGUDROID_EGL_SWAP_INTERVAL=N`: frame pacing of the presenter's own
+/// libhybris window. Unset keeps the platform default (1).
+///
+/// libhybris implements `eglSwapBuffers` for its Wayland window as "block in
+/// `finishSwap` until the compositor's frame callback for the previous frame
+/// has fired" whenever the interval is non-zero, and its `eglSwapInterval`
+/// first routes the value to the *current* window's `setSwapInterval` before
+/// handing it to the Android driver, which rejects it. With interval 1 the
+/// guest therefore waits one compositor repaint per frame for the reply that
+/// releases its output buffer (measured on Dialog-S: 7-15 ms inside the
+/// daemon's swap, serialising the guest's present loop to ~58 FPS).
+fn requested_swap_interval() -> Option<c_int> {
+    std::env::var("PENGUDROID_EGL_SWAP_INTERVAL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse::<c_int>().map_err(|_| value))
+        .transpose()
+        .map_err(|value| format!("PENGUDROID_EGL_SWAP_INTERVAL is not an integer: {value}"))
+        .ok()
+        .flatten()
+}
+
 impl Presenter {
     pub fn new(wl_display: *mut c_void) -> Result<Self, String> {
         let api = unsafe { Api::load()? };
@@ -762,6 +945,26 @@ impl Presenter {
             }
             if (api.egl_bind_api)(EGL_OPENGL_ES_API) != EGL_TRUE {
                 return Err(format!("eglBindAPI failed: {:#x}", api.error()));
+            }
+            if std::env::var_os("PENGUDROID_PROFILE_EGL").is_some() {
+                if let Some(query_string) = api.egl_query_string {
+                    for (name, what) in [("vendor", 0x3053u32), ("version", 0x3054), ("client APIs", 0x308D)] {
+                        let text = query_string(display, what as c_int);
+                        if !text.is_null() {
+                            crate::info!(
+                                "EGL presenter: {name}: {}",
+                                std::ffi::CStr::from_ptr(text.cast()).to_string_lossy()
+                            );
+                        }
+                    }
+                    let extensions = query_string(display, 0x3055); // EGL_EXTENSIONS
+                    if !extensions.is_null() {
+                        crate::info!(
+                            "EGL presenter: extensions: {}",
+                            std::ffi::CStr::from_ptr(extensions.cast()).to_string_lossy()
+                        );
+                    }
+                }
             }
             let attributes = [
                 EGL_SURFACE_TYPE,
@@ -866,6 +1069,7 @@ impl Presenter {
             if std::env::var_os("PENGUDROID_TRACE_EGL").is_some() {
                 mark!("eglCreateWindowSurface ok");
             }
+            configure_native_window(window.driver_private());
 
             // Keep the working libhybris order: window surface first, then the
             // ES2 context and shader program.
@@ -893,6 +1097,29 @@ impl Presenter {
                 }
                 if std::env::var_os("PENGUDROID_TRACE_EGL").is_some() {
                     mark!("eglMakeCurrent ok");
+                }
+                // Only now is the window the current draw surface, which
+                // libhybris needs to find it (see `requested_swap_interval`).
+                if let Some(interval) = requested_swap_interval() {
+                    match api.egl_swap_interval {
+                        Some(set_interval) => {
+                            let accepted = set_interval(self.state.display, interval) == EGL_TRUE;
+                            // A refusal is the Android driver's answer; the
+                            // window has already taken the value. Drop the
+                            // pending error so the first present does not
+                            // mistake it for its own.
+                            let refused = (!accepted).then(|| (api.egl_get_error)());
+                            crate::info!(
+                                "EGL presenter: libhybris window swap interval {interval} requested{}",
+                                refused
+                                    .map(|code| format!(" (driver refused with {code:#x})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        None => crate::warn!(
+                            "EGL presenter: eglSwapInterval is unavailable; window keeps its default pacing"
+                        ),
+                    }
                 }
                 if self.state.program.is_none() {
                     if std::env::var_os("PENGUDROID_TRACE_EGL").is_some() {
@@ -966,6 +1193,7 @@ impl Presenter {
         } = self;
         let surface = surfaces.get_mut(&id).ok_or("EGL surface missing")?;
         let trace = std::env::var_os("PENGUDROID_TRACE_EGL").is_some();
+        let started = std::time::Instant::now();
         let step = |name: &str| {
             if trace {
                 eprintln!("[pengudroid-daemon:egl] present: {name}");
@@ -987,6 +1215,7 @@ impl Presenter {
             {
                 return Err(format!("eglMakeCurrent failed: {:#x}", api.error()));
             }
+            let made_current = Instant::now();
 
             if !pending_textures.is_empty() {
                 let count = pending_textures.len();
@@ -1090,12 +1319,13 @@ impl Presenter {
                 surface.lru.remove(position);
             }
             surface.lru.push(key.clone());
+            let imported = Instant::now();
             let texture = surface.textures.get(&key).unwrap().id;
             let program = state.program.ok_or("GL program missing")?;
             step("draw");
+            // One full-screen, opaque triangle strip replaces the previous
+            // back buffer completely: no clear is needed in front of it.
             (api.gl_viewport)(0, 0, width as c_int, height as c_int);
-            (api.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
-            (api.gl_clear)(GL_COLOR_BUFFER_BIT);
             (api.gl_use_program)(program.id);
             (api.gl_active_texture)(GL_TEXTURE0);
             (api.gl_bind_texture)(GL_TEXTURE_2D, texture);
@@ -1134,7 +1364,14 @@ impl Presenter {
                 return Err(format!("guest textured draw failed: GL error {error:#x}"));
             }
             step("eglSwapBuffers");
+            let drawn = Instant::now();
             let result = swap(api, state.display, surface.surface);
+            record_present_profile(
+                made_current - started,
+                imported - made_current,
+                drawn - imported,
+                drawn.elapsed(),
+            );
             // The daemon serves different connections on different threads.
             // Do not leave this EGLSurface current on a thread that may exit.
             (api.egl_make_current)(
@@ -1294,6 +1531,79 @@ unsafe fn swap(api: &Api, display: *mut c_void, surface: *mut c_void) -> Result<
         return Err(format!("eglSwapBuffers failed: {:#x}", api.error()));
     }
     Ok(())
+}
+
+/// Per-second averages of the guest frame presentation path.
+///
+/// `PENGUDROID_PROFILE_EGL=1` enables it. `swap` is the time spent inside the
+/// daemon's own `eglSwapBuffers`: with Mesa's Wayland EGL and a non-zero swap
+/// interval this is how long the guest waits for Lipstick to repaint, because
+/// the reply that releases the guest's output buffer is sent after it.
+#[derive(Default)]
+struct PresentProfile {
+    count: u32,
+    since: Option<Instant>,
+    make_current: Duration,
+    import: Duration,
+    draw: Duration,
+    swap: Duration,
+    total: Duration,
+}
+
+fn record_present_profile(
+    make_current: Duration,
+    import: Duration,
+    draw: Duration,
+    swap: Duration,
+) {
+    static PROFILE: Mutex<PresentProfile> = Mutex::new(PresentProfile::new());
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("PENGUDROID_PROFILE_EGL").is_some()) {
+        return;
+    }
+    let Ok(mut profile) = PROFILE.lock() else {
+        return;
+    };
+    profile.count += 1;
+    profile.make_current += make_current;
+    profile.import += import;
+    profile.draw += draw;
+    profile.swap += swap;
+    profile.total += make_current + import + draw + swap;
+    let elapsed = profile.since.map(|since| since.elapsed()).unwrap_or_default();
+    if profile.since.is_none() || elapsed >= Duration::from_secs(1) {
+        if !elapsed.is_zero() {
+            let n = f64::from(profile.count);
+            let ms = |value: Duration| value.as_secs_f64() * 1000.0 / n;
+            crate::info!(
+                "EGL present: fps={:.1} make_current={:.2}ms import={:.2}ms draw={:.2}ms swap={:.2}ms total={:.2}ms",
+                n / elapsed.as_secs_f64(),
+                ms(profile.make_current),
+                ms(profile.import),
+                ms(profile.draw),
+                ms(profile.swap),
+                ms(profile.total),
+            );
+        }
+        *profile = PresentProfile {
+            since: Some(Instant::now()),
+            ..Default::default()
+        };
+    }
+}
+
+impl PresentProfile {
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            since: None,
+            make_current: Duration::ZERO,
+            import: Duration::ZERO,
+            draw: Duration::ZERO,
+            swap: Duration::ZERO,
+            total: Duration::ZERO,
+        }
+    }
 }
 
 /// Mirror of `ANativeWindowBuffer` for `EGL_NATIVE_BUFFER_ANDROID` import.

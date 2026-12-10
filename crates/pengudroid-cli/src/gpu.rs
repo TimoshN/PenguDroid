@@ -33,7 +33,10 @@ pub fn info() -> i32 {
             println!("zero-copy ready:  {}", yesno(i.can_export_dmabuf()));
             match std::fs::read_dir("/dev/dri") {
                 Ok(nodes) => {
-                    let mut nodes: Vec<_> = nodes.flatten().filter(|n| n.file_name().to_string_lossy().starts_with("renderD")).collect();
+                    let mut nodes: Vec<_> = nodes
+                        .flatten()
+                        .filter(|n| n.file_name().to_string_lossy().starts_with("renderD"))
+                        .collect();
                     nodes.sort_by_key(|n| n.file_name());
                     for node in nodes {
                         match pengudroid_hostgpu::video::decode_info(&node.path()) {
@@ -49,7 +52,9 @@ pub fn info() -> i32 {
                 }
                 Err(error) => println!("video devices:    unavailable ({error})"),
             }
-            println!("guest video path: Android software Codec2; host hardware decode adapter pending");
+            println!(
+                "guest video path: Android software Codec2; host hardware decode adapter pending"
+            );
             0
         }
         Err(e) => {
@@ -84,7 +89,11 @@ pub fn test() -> i32 {
         }
     };
     if pixels.len() != (W * H * 4) as usize {
-        eprintln!("pengudroid: unexpected readback size {} (want {})", pixels.len(), W * H * 4);
+        eprintln!(
+            "pengudroid: unexpected readback size {} (want {})",
+            pixels.len(),
+            W * H * 4
+        );
         return 1;
     }
 
@@ -134,11 +143,17 @@ pub fn video_test(args: &[String]) -> i32 {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--device" => match args.next() { Some(p) => device = p.into(), None => return 2 },
+            "--device" => match args.next() {
+                Some(p) => device = p.into(),
+                None => return 2,
+            },
             "--verify-gradient" => verify = true,
             "--broker" => broker = true,
             value if !value.starts_with('-') && path.is_none() => path = Some(value.to_owned()),
-            _ => { eprintln!("unknown video-decode-test argument: {arg}"); return 2; }
+            _ => {
+                eprintln!("unknown video-decode-test argument: {arg}");
+                return 2;
+            }
         }
     }
     let result = (|| -> Result<(), String> {
@@ -149,12 +164,18 @@ pub fn video_test(args: &[String]) -> i32 {
         }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         if broker {
-            if verify { return Err("--verify-gradient uses diagnostic readback; run it without --broker".into()); }
+            if verify {
+                return Err(
+                    "--verify-gradient uses diagnostic readback; run it without --broker".into(),
+                );
+            }
             return video_broker_test(&bytes, &device);
         }
         let mut decoder = Decoder::open("h264", &device, &[])?;
         let backend = decoder.backend().unwrap_or("hardware");
-        if decoder.send(&bytes, 123456)? != SendStatus::Accepted { return Err("initial packet was not accepted".into()); }
+        if decoder.send(&bytes, 123456)? != SendStatus::Accepted {
+            return Err("initial packet was not accepted".into());
+        }
         let mut eos = false;
         let mut count = 0;
         loop {
@@ -164,15 +185,23 @@ pub fn video_test(args: &[String]) -> i32 {
                     println!("hardware decoded: {}x{}, pts={} us, fourcc={:#010x}, objects={}, planes={}",
                         frame.width(), frame.height(), frame.pts_us(), frame.fourcc(), frame.object_count(), frame.planes().len());
                     for (index, plane) in frame.planes().iter().enumerate() {
-                        println!("plane {index}: object={} stride={} offset={} modifier={:#x}",
-                            plane.object_index, plane.stride, plane.offset,
-                            frame.object_modifier(plane.object_index as usize).unwrap());
+                        println!(
+                            "plane {index}: object={} stride={} offset={} modifier={:#x}",
+                            plane.object_index,
+                            plane.stride,
+                            plane.offset,
+                            frame.object_modifier(plane.object_index as usize).unwrap()
+                        );
                     }
                     if verify && backend == "vulkan" {
                         // This backend exports RGBA. The fixture's first block is
                         // Y=64 Cb=128 Cr=192, limited range; the bridge uses
                         // BT.709 from 720 lines up and BT.601 below.
-                        let want = if frame.height() >= 720 { [171i32, 22, 56] } else { [158, 4, 56] };
+                        let want = if frame.height() >= 720 {
+                            [171i32, 22, 56]
+                        } else {
+                            [158, 4, 56]
+                        };
                         let pixels = frame.test_rgba()?;
                         let got = [pixels[0] as i32, pixels[1] as i32, pixels[2] as i32];
                         if got.iter().zip(want).any(|(g, w)| (g - w).abs() > 1) {
@@ -181,7 +210,11 @@ pub fn video_test(args: &[String]) -> i32 {
                         println!("diagnostic GPU readback: first pixel rgb={got:?}, verified");
                     } else if verify {
                         let luma = frame.test_luma()?;
-                        if luma != 64 { return Err(format!("gradient verification failed: luma={luma}, expected 64")); }
+                        if luma != 64 {
+                            return Err(format!(
+                                "gradient verification failed: luma={luma}, expected 64"
+                            ));
+                        }
                         println!("diagnostic GPU readback: first luma=64, verified");
                     }
                 }
@@ -192,11 +225,19 @@ pub fn video_test(args: &[String]) -> i32 {
                 _ => return Err("decoder made no progress".into()),
             }
         }
-        if count == 0 { return Err("no hardware-decoded frame received".into()); }
+        if count == 0 {
+            return Err("no hardware-decoded frame received".into());
+        }
         println!("{backend} decode and synchronized GPU export: OK ({count} frames); NewPipe adapter pending");
         Ok(())
     })();
-    match result { Ok(()) => 0, Err(error) => { eprintln!("pengudroid video: {error}"); 1 } }
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("pengudroid video: {error}");
+            1
+        }
+    }
 }
 
 /// Exercise the connection-local packet -> hardware decode -> compositor path.
@@ -205,38 +246,89 @@ fn video_broker_test(bytes: &[u8], device: &std::path::Path) -> Result<(), Strin
     use pengudroid_socket::Connection;
     use std::time::{Duration, Instant};
     let conn = Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
-    conn.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    conn.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
     let exchange = |request: &Message| -> Result<Message, String> {
         conn.send_message(request, &[]).map_err(|e| e.to_string())?;
         let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
-        for fd in fds { unsafe { libc::close(fd); } }
-        if let Message::Error { message, .. } = reply { return Err(message); }
+        for fd in fds {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        if let Message::Error { message, .. } = reply {
+            return Err(message);
+        }
         Ok(reply)
     };
-    match exchange(&Message::Hello { version: PROTO_VERSION, role: Role::Cli, pid: std::process::id() as i32 })? {
-        Message::Welcome { .. } => {}, reply => return Err(format!("unexpected handshake: {reply:?}")),
+    match exchange(&Message::Hello {
+        version: PROTO_VERSION,
+        role: Role::Cli,
+        pid: std::process::id() as i32,
+    })? {
+        Message::Welcome { .. } => {}
+        reply => return Err(format!("unexpected handshake: {reply:?}")),
     }
-    let surface_id = match exchange(&Message::CreateSurface { width: 640, height: 360, title: "PenguDroid GPU video broker".into() })? {
+    let surface_id = match exchange(&Message::CreateSurface {
+        width: 640,
+        height: 360,
+        title: "PenguDroid GPU video broker".into(),
+    })? {
         Message::SurfaceCreated { surface_id, .. } => surface_id,
         reply => return Err(format!("unexpected video surface reply: {reply:?}")),
     };
     let result = (|| -> Result<(), String> {
-        match exchange(&Message::VideoDecoderOpen { surface_id, codec: "h264".into(), device: device.display().to_string(), extra: vec![] })? {
-            Message::VideoDecoderReady => {}, reply => return Err(format!("unexpected decoder reply: {reply:?}")),
+        match exchange(&Message::VideoDecoderOpen {
+            surface_id,
+            codec: "h264".into(),
+            device: device.display().to_string(),
+            extra: vec![],
+        })? {
+            Message::VideoDecoderReady => {}
+            reply => return Err(format!("unexpected decoder reply: {reply:?}")),
         }
-        match exchange(&Message::VideoPacket { pts_us: 123456, data: bytes.to_vec(), end_of_stream: false })? {
-            Message::VideoDecodeStatus { input_accepted: true, .. } => {},
-            reply => return Err(format!("initial video access unit was not accepted: {reply:?}")),
+        match exchange(&Message::VideoPacket {
+            pts_us: 123456,
+            data: bytes.to_vec(),
+            end_of_stream: false,
+        })? {
+            Message::VideoDecodeStatus {
+                input_accepted: true,
+                ..
+            } => {}
+            reply => {
+                return Err(format!(
+                    "initial video access unit was not accepted: {reply:?}"
+                ))
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut eos_sent = false;
         loop {
-            if Instant::now() >= deadline { return Err("hardware decoder broker timed out".into()); }
-            let command = if eos_sent { Message::VideoDecoderPoll }
-                else { Message::VideoPacket { pts_us: 0, data: vec![], end_of_stream: true } };
+            if Instant::now() >= deadline {
+                return Err("hardware decoder broker timed out".into());
+            }
+            let command = if eos_sent {
+                Message::VideoDecoderPoll
+            } else {
+                Message::VideoPacket {
+                    pts_us: 0,
+                    data: vec![],
+                    end_of_stream: true,
+                }
+            };
             match exchange(&command)? {
-                Message::VideoDecodeStatus { input_accepted, decoded, presented, end_of_stream, last_pts_us, .. } => {
-                    if input_accepted { eos_sent = true; }
+                Message::VideoDecodeStatus {
+                    input_accepted,
+                    decoded,
+                    presented,
+                    end_of_stream,
+                    last_pts_us,
+                    ..
+                } => {
+                    if input_accepted {
+                        eos_sent = true;
+                    }
                     if end_of_stream {
                         if decoded == 0 || presented == 0 || last_pts_us != Some(123456) {
                             return Err(format!("incomplete broker video output: decoded={decoded}, submitted={presented}, pts={last_pts_us:?}"));
@@ -254,6 +346,8 @@ fn video_broker_test(bytes: &[u8], device: &std::path::Path) -> Result<(), Strin
     // Explicit cleanup on both success and decoder/import failure.
     let close = exchange(&Message::VideoDecoderClose);
     let destroy = exchange(&Message::DestroySurface { surface_id });
-    result?; close?; destroy?;
+    result?;
+    close?;
+    destroy?;
     Ok(())
 }

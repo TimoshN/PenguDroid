@@ -166,7 +166,8 @@ impl Bundle {
     /// Open a container and classify its members.
     pub fn open(path: &Path) -> Result<Bundle, String> {
         let kind = Kind::detect(path);
-        let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let data =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
 
         if kind == Kind::Apk {
             return Ok(Bundle {
@@ -370,10 +371,22 @@ mod tests {
 
     #[test]
     fn abi_names_map_back_to_android_abis() {
-        assert_eq!(abi_from_name("split_config.arm64_v8a.apk").as_deref(), Some("arm64-v8a"));
-        assert_eq!(abi_from_name("split_config.armeabi_v7a.apk").as_deref(), Some("armeabi-v7a"));
-        assert_eq!(abi_from_name("splits/base-x86_64.apk").as_deref(), Some("x86_64"));
-        assert_eq!(abi_from_name("split_config.x86.apk").as_deref(), Some("x86"));
+        assert_eq!(
+            abi_from_name("split_config.arm64_v8a.apk").as_deref(),
+            Some("arm64-v8a")
+        );
+        assert_eq!(
+            abi_from_name("split_config.armeabi_v7a.apk").as_deref(),
+            Some("armeabi-v7a")
+        );
+        assert_eq!(
+            abi_from_name("splits/base-x86_64.apk").as_deref(),
+            Some("x86_64")
+        );
+        assert_eq!(
+            abi_from_name("split_config.x86.apk").as_deref(),
+            Some("x86")
+        );
         assert_eq!(abi_from_name("split_config.ldpi.apk"), None);
         assert_eq!(abi_from_name("split_asset_pack.apk"), None);
     }
@@ -478,7 +491,10 @@ mod tests {
         assert_eq!(b.splits.len(), 4);
         assert_eq!(b.obb.len(), 1);
         assert_eq!(b.base_bytes().unwrap(), b"BASE");
-        assert_eq!(b.abi_split("arm64-v8a").unwrap().name, "split_config.arm64_v8a.apk");
+        assert_eq!(
+            b.abi_split("arm64-v8a").unwrap().name,
+            "split_config.arm64_v8a.apk"
+        );
 
         // Extracting with an ABI keeps that split and the non-ABI ones.
         let out = dir.join("out");
@@ -528,10 +544,7 @@ mod tests {
         let path2 = dir.join("game2.xapk");
         std::fs::write(
             &path2,
-            make_zip(&[
-                ("aaa.apk", b"FIRST"),
-                ("bbb.apk", b"SECOND"),
-            ]),
+            make_zip(&[("aaa.apk", b"FIRST"), ("bbb.apk", b"SECOND")]),
         )
         .unwrap();
         let b2 = Bundle::open(&path2).unwrap();

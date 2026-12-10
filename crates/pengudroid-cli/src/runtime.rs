@@ -22,27 +22,50 @@ pub enum RuntimeArch {
 
 impl RuntimeArch {
     pub const fn cli_name(self) -> &'static str {
-        match self { Self::X86_64 => "x86_64", Self::Arm64 => "arm64", Self::Arm => "arm" }
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "arm64",
+            Self::Arm => "arm",
+        }
     }
 
     pub const fn label(self) -> &'static str {
-        match self { Self::X86_64 => "x86_64", Self::Arm64 => "ARM64", Self::Arm => "ARM32" }
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "ARM64",
+            Self::Arm => "ARM32",
+        }
     }
 
     pub const fn boot_dir(self) -> &'static str {
-        match self { Self::X86_64 => "x86_64", Self::Arm64 => "arm64", Self::Arm => "arm" }
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "arm64",
+            Self::Arm => "arm",
+        }
     }
 
     pub const fn lib_dir(self) -> &'static str {
-        match self { Self::X86_64 | Self::Arm64 => "lib64", Self::Arm => "lib" }
+        match self {
+            Self::X86_64 | Self::Arm64 => "lib64",
+            Self::Arm => "lib",
+        }
     }
 
     pub const fn elf_class(self) -> u8 {
-        match self { Self::X86_64 | Self::Arm64 => 2, Self::Arm => 1 }
+        match self {
+            Self::X86_64 | Self::Arm64 => 2,
+            Self::Arm => 1,
+        }
     }
 
     pub const fn from_elf_machine(machine: u16) -> Option<Self> {
-        match machine { 62 => Some(Self::X86_64), 183 => Some(Self::Arm64), 40 => Some(Self::Arm), _ => None }
+        match machine {
+            62 => Some(Self::X86_64),
+            183 => Some(Self::Arm64),
+            40 => Some(Self::Arm),
+            _ => None,
+        }
     }
 }
 
@@ -176,7 +199,12 @@ impl Provisioning {
              --sysroot <dir> explicitly"
                 .to_string()
         })?;
-        Ok(Provisioning { script, python: python(), cache_root, download })
+        Ok(Provisioning {
+            script,
+            python: python(),
+            cache_root,
+            download,
+        })
     }
 
     pub fn command(&self) -> Command {
@@ -208,7 +236,10 @@ impl Provisioning {
         }
         let runtime = self.cache_root.join("runtime").join(RUNTIME_DIR);
         if !runtime.is_dir() {
-            return Err(format!("preparation reported success but {} is missing", runtime.display()));
+            return Err(format!(
+                "preparation reported success but {} is missing",
+                runtime.display()
+            ));
         }
         Ok(runtime)
     }
@@ -316,7 +347,10 @@ mod tests {
                 format!("/cache/pengudroid/runtime/{RUNTIME_DIR}"),
             ]
         );
-        let download = Provisioning { download: true, ..plan };
+        let download = Provisioning {
+            download: true,
+            ..plan
+        };
         let args: Vec<String> = download
             .command()
             .get_args()
@@ -327,7 +361,9 @@ mod tests {
 
     #[test]
     fn ancestors_climb_out_of_the_binary_directory() {
-        let seen: Vec<_> = ancestors(Path::new("/repo/target/debug")).map(|p| p.display().to_string()).collect();
+        let seen: Vec<_> = ancestors(Path::new("/repo/target/debug"))
+            .map(|p| p.display().to_string())
+            .collect();
         assert_eq!(seen, ["/repo/target/debug", "/repo/target", "/repo", "/"]);
     }
 }

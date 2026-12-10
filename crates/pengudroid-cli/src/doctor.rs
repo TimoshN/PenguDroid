@@ -81,7 +81,9 @@ impl Report {
 
     /// Whether anything the app references is not implemented.
     pub fn has_gaps(&self) -> bool {
-        self.requirements.iter().any(|r| r.status == Status::Missing)
+        self.requirements
+            .iter()
+            .any(|r| r.status == Status::Missing)
     }
 }
 
@@ -162,9 +164,10 @@ fn analyse_bundle(path: &std::path::Path) -> Result<Report, String> {
     let mut libs = Vec::new();
     for (member, lib) in b.native_libs()? {
         // Read the bytes now: the library lives in a split, not in the base.
-        let data = b.member(&member).ok().and_then(|bytes| {
-            apk::extract_named_bytes(&bytes, &lib.entry).ok()
-        });
+        let data = b
+            .member(&member)
+            .ok()
+            .and_then(|bytes| apk::extract_named_bytes(&bytes, &lib.entry).ok());
         libs.push((lib, data));
     }
     for split in &b.splits {
@@ -188,7 +191,11 @@ fn dex_names(entries: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|e| {
             let number = e.strip_prefix("classes")?.strip_suffix(".dex")?;
-            let index = if number.is_empty() { 1 } else { number.parse::<u32>().ok()? };
+            let index = if number.is_empty() {
+                1
+            } else {
+                number.parse::<u32>().ok()?
+            };
             Some((index, e.clone()))
         })
         .collect();
@@ -233,7 +240,10 @@ fn build_report(
     }
 
     // DEX: count classes from every classesN.dex header.
-    let counts: Vec<u32> = dex.iter().filter_map(|bytes| dex_class_count(bytes)).collect();
+    let counts: Vec<u32> = dex
+        .iter()
+        .filter_map(|bytes| dex_class_count(bytes))
+        .collect();
     if !counts.is_empty() {
         report.dex_classes = Some(counts.iter().sum());
     }
@@ -243,7 +253,9 @@ fn build_report(
     let mut imports: BTreeSet<String> = BTreeSet::new();
     for (lib, data) in libs.iter().filter(|(l, _)| l.abi == host) {
         let Some(bytes) = data.as_ref() else { continue };
-        let Ok(elf) = pengudroid_elf::parse(bytes) else { continue };
+        let Ok(elf) = pengudroid_elf::parse(bytes) else {
+            continue;
+        };
         if elf.exports.iter().any(|s| s == "ANativeActivity_onCreate") {
             report.native_entry = Some(lib.file.clone());
         }
@@ -261,7 +273,9 @@ fn build_report(
         .iter()
         .any(|s| s.starts_with("gl") && !s.starts_with("glib"));
     report.uses_vulkan = imports.iter().any(|s| s.starts_with("vk"));
-    report.uses_opensl = imports.iter().any(|s| s.starts_with("slCreate") || s.starts_with("SL_IID"));
+    report.uses_opensl = imports
+        .iter()
+        .any(|s| s.starts_with("slCreate") || s.starts_with("SL_IID"));
 
     // What the app needs from the platform, read from the libraries that would
     // actually execute: the host's when the APK ships them, otherwise ARM64.
@@ -282,7 +296,10 @@ fn build_report(
         has_keymap_preset: pengudroid_input::presets::packages().contains(&info.package.as_str()),
         ..Default::default()
     };
-    for (lib, data) in libs.iter().filter(|(l, _)| Some(&l.abi) == run_abi.as_ref()) {
+    for (lib, data) in libs
+        .iter()
+        .filter(|(l, _)| Some(&l.abi) == run_abi.as_ref())
+    {
         facts.libs.push(lib.file.clone());
         if let Some(bytes) = data {
             requirements::system_libs_in(bytes, &mut facts.system_libs);
@@ -297,7 +314,9 @@ fn build_report(
         // The import-based flags above only see host-ABI libraries.
         let links = |name: &str| facts.system_libs.contains(&name);
         report.uses_egl = links("libEGL.so");
-        report.uses_gles = ["libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so"].iter().any(|n| links(n));
+        report.uses_gles = ["libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so"]
+            .iter()
+            .any(|n| links(n));
         report.uses_vulkan = links("libvulkan.so");
         report.uses_opensl = links("libOpenSLES.so");
     }
@@ -325,7 +344,14 @@ fn yesno(b: bool) -> &'static str {
 }
 
 fn print_report(r: &Report, path: &str) {
-    println!("package:        {}", if r.package.is_empty() { "<unknown>" } else { &r.package });
+    println!(
+        "package:        {}",
+        if r.package.is_empty() {
+            "<unknown>"
+        } else {
+            &r.package
+        }
+    );
     if let Some(v) = &r.version {
         println!("version:        {v}");
     }
@@ -343,7 +369,14 @@ fn print_report(r: &Report, path: &str) {
         println!("bundle splits:    {}", r.splits);
     }
     println!("native libraries: {}", r.native_libs);
-    println!("ABIs:             {}", if r.abis.is_empty() { "<none>".into() } else { r.abis.join(", ") });
+    println!(
+        "ABIs:             {}",
+        if r.abis.is_empty() {
+            "<none>".into()
+        } else {
+            r.abis.join(", ")
+        }
+    );
     println!("host ABI ({}): {}", host_abi(), yesno(r.host_abi_present));
     if r.native_libs > 0 {
         println!("loadable (host):  {}/{}", r.loadable_libs, r.native_libs);
@@ -356,7 +389,12 @@ fn print_report(r: &Report, path: &str) {
         r.native_entry.as_deref().unwrap_or("not found")
     );
     println!();
-    println!("graphics:         EGL={} GLES={} Vulkan={}", yesno(r.uses_egl), yesno(r.uses_gles), yesno(r.uses_vulkan));
+    println!(
+        "graphics:         EGL={} GLES={} Vulkan={}",
+        yesno(r.uses_egl),
+        yesno(r.uses_gles),
+        yesno(r.uses_vulkan)
+    );
     println!("audio:            OpenSL ES={}", yesno(r.uses_opensl));
     println!(
         "DEX:              {}",
@@ -365,7 +403,11 @@ fn print_report(r: &Report, path: &str) {
             None => "none".into(),
         }
     );
-    println!("assets:           {} files{}", r.assets, if r.has_obb { ", OBB present" } else { "" });
+    println!(
+        "assets:           {} files{}",
+        r.assets,
+        if r.has_obb { ", OBB present" } else { "" }
+    );
     println!();
     if let Some(engine) = r.engine {
         println!("engine:           {}", engine.name());
@@ -443,10 +485,19 @@ mod tests {
 
     #[test]
     fn dex_files_are_listed_in_load_order() {
-        let entries: Vec<String> = ["classes10.dex", "lib/x/classes.dex", "classes.dex", "classes2.dex", "classesX.dex"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(dex_names(&entries), ["classes.dex", "classes2.dex", "classes10.dex"]);
+        let entries: Vec<String> = [
+            "classes10.dex",
+            "lib/x/classes.dex",
+            "classes.dex",
+            "classes2.dex",
+            "classesX.dex",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            dex_names(&entries),
+            ["classes.dex", "classes2.dex", "classes10.dex"]
+        );
     }
 }

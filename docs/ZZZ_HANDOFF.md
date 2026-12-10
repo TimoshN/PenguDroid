@@ -16,7 +16,7 @@ This document records the exact state of Zenless Zone Zero (`com.HoYoverse.Nap` 
 4. **AppImage X11 / catalog compatibility (`tools/package-portable.py`)**:
    - Bundled `libxkbcommon-x11.so.0` (plus `libxkbcommon-x11.so` symlink) into `usr/portable/lib` so `pengudroid-gui` (`winit` / `xkbcommon-dl`) does not fail with `Library libxkbcommon-x11.so could not be loaded` on X11-only / minimal test containers.
 5. **Live run**:
-   - `PENGUDROID_TRACE_VKSHIM=1 ./target/PenguDroid-x86_64.AppImage --cli launch /home/pc/Downloads/Zenless+Zone+Zero_3.3.0_APKPure.xapk` reaches continuous `vkQueuePresentKHR presented 1280x720` (`492` frames by `t=140s`, `failed=0`, no crashes).
+   - `PENGUDROID_TRACE_VKSHIM=1 ./target/PenguDroid-x86_64.AppImage --cli launch "$HOME/Downloads/Zenless+Zone+Zero_3.3.0_APKPure.xapk"` reaches continuous `vkQueuePresentKHR presented 1280x720` (`492` frames by `t=140s`, `failed=0`, no crashes).
 
 ## Open Issues to Solve Next
 

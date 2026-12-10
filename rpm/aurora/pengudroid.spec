@@ -6,7 +6,7 @@
 AutoReqProv:    no
 Name:           io.github.denizomer10.MaxNext
 Version:        0.2.1
-Release:        388.aurora
+Release:        405.aurora
 Summary:        Experimental Android compatibility layer for Aurora OS
 License:        Apache-2.0
 URL:            https://github.com/denizomer10/PenguDroid
@@ -37,6 +37,6 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.MaxNext.png
 
 %changelog
-* Sun Dec 06 2026 PenguDroid contributors - 0.2.1-388.aurora
+* Wed Dec 09 2026 PenguDroid contributors - 0.2.1-405.aurora
 - Add the android_wlegl transport probe (`wlegl-probe`)
 - Initial experimental AArch64 Aurora OS package.

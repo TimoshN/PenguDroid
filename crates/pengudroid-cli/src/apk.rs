@@ -133,17 +133,26 @@ pub fn read_apk_bytes(data: &[u8]) -> Result<ApkInfo, String> {
 /// Replace every `ValueRef` in the manifest's `<meta-data>` with the value it
 /// names in `table`, where that value is a string, integer or boolean.
 pub fn resolve_meta_references(info: &mut ApkInfo, table: &[u8]) {
-    let Ok(table) = ResourceTable::parse(table) else { return };
+    let Ok(table) = ResourceTable::parse(table) else {
+        return;
+    };
     let resolve = |meta: &mut Vec<(String, MetaValue)>| {
         for (_, value) in meta.iter_mut() {
             if let MetaValue::ValueRef(id) = *value {
-                if let Some(resolved) = table.simple_value(id) { *value = resolved; }
+                if let Some(resolved) = table.simple_value(id) {
+                    *value = resolved;
+                }
             }
         }
     };
     resolve(&mut info.application_meta);
-    for component in info.activities.iter_mut().chain(info.services.iter_mut())
-        .chain(info.receivers.iter_mut()).chain(info.providers.iter_mut()) {
+    for component in info
+        .activities
+        .iter_mut()
+        .chain(info.services.iter_mut())
+        .chain(info.receivers.iter_mut())
+        .chain(info.providers.iter_mut())
+    {
         resolve(&mut component.meta);
     }
 }
@@ -158,17 +167,29 @@ struct ResourceTable<'a> {
 }
 impl<'a> ResourceTable<'a> {
     fn parse(data: &'a [u8]) -> Result<Self, String> {
-        if le_u16(data, 0)? != 0x0002 { return Err("not a resource table".into()); }
+        if le_u16(data, 0)? != 0x0002 {
+            return Err("not a resource table".into());
+        }
         let header = le_u16(data, 2)? as usize;
-        let mut table = ResourceTable { data, strings: Vec::new(), packages: Vec::new() };
+        let mut table = ResourceTable {
+            data,
+            strings: Vec::new(),
+            packages: Vec::new(),
+        };
         let mut offset = header;
         while offset + 8 <= data.len() {
             let kind = le_u16(data, offset)?;
             let size = le_u32(data, offset + 4)? as usize;
-            if size < 8 || offset + size > data.len() { break; }
+            if size < 8 || offset + size > data.len() {
+                break;
+            }
             match kind {
-                0x0001 if table.strings.is_empty() => table.strings = parse_string_pool(data, offset)?,
-                0x0200 => table.packages.push((le_u32(data, offset + 8)? as u8, offset)),
+                0x0001 if table.strings.is_empty() => {
+                    table.strings = parse_string_pool(data, offset)?
+                }
+                0x0200 => table
+                    .packages
+                    .push((le_u32(data, offset + 8)? as u8, offset)),
                 _ => {}
             }
             offset += size;
@@ -180,7 +201,9 @@ impl<'a> ResourceTable<'a> {
     fn value(&self, mut id: u32) -> Option<(u8, u32)> {
         for _ in 0..8 {
             let (kind, data) = self.entry(id)?;
-            if kind != TYPE_REFERENCE { return Some((kind, data)); }
+            if kind != TYPE_REFERENCE {
+                return Some((kind, data));
+            }
             id = data;
         }
         None
@@ -196,7 +219,11 @@ impl<'a> ResourceTable<'a> {
         })
     }
     fn entry(&self, id: u32) -> Option<(u8, u32)> {
-        let (package, kind, index) = ((id >> 24) as u8, ((id >> 16) & 0xff) as u8, (id & 0xffff) as usize);
+        let (package, kind, index) = (
+            (id >> 24) as u8,
+            ((id >> 16) & 0xff) as u8,
+            (id & 0xffff) as usize,
+        );
         let &(_, start) = self.packages.iter().find(|(p, _)| *p == package)?;
         let d = self.data;
         let package_size = le_u32(d, start + 4).ok()? as usize;
@@ -205,12 +232,16 @@ impl<'a> ResourceTable<'a> {
         while offset + 8 <= start + package_size {
             let chunk = le_u16(d, offset).ok()?;
             let size = le_u32(d, offset + 4).ok()? as usize;
-            if size < 8 { return None; }
+            if size < 8 {
+                return None;
+            }
             if chunk == 0x0201 && d.get(offset + 8) == Some(&kind) {
                 if let Some(value) = Self::type_entry(d, offset, index) {
                     let config_size = le_u32(d, offset + 20).ok()? as usize;
                     let config = d.get(offset + 24..offset + 20 + config_size)?;
-                    if config.iter().all(|b| *b == 0) { return Some(value); }
+                    if config.iter().all(|b| *b == 0) {
+                        return Some(value);
+                    }
                     fallback.get_or_insert(value);
                 }
             }
@@ -228,18 +259,28 @@ impl<'a> ResourceTable<'a> {
             // FLAG_SPARSE: sorted {u16 index, u16 offset / 4} pairs.
             (0..count).find_map(|i| {
                 let at = offsets + i * 4;
-                (le_u16(d, at).ok()? as usize == index).then(|| le_u16(d, at + 2).ok().map(|o| o as usize * 4)).flatten()
+                (le_u16(d, at).ok()? as usize == index)
+                    .then(|| le_u16(d, at + 2).ok().map(|o| o as usize * 4))
+                    .flatten()
             })?
         } else if flags & 0x02 != 0 {
             // FLAG_OFFSET16: u16 offset / 4, 0xffff for "no entry".
-            if index >= count { return None; }
+            if index >= count {
+                return None;
+            }
             let raw = le_u16(d, offsets + index * 2).ok()?;
-            if raw == 0xffff { return None; }
+            if raw == 0xffff {
+                return None;
+            }
             raw as usize * 4
         } else {
-            if index >= count { return None; }
+            if index >= count {
+                return None;
+            }
             let raw = le_u32(d, offsets + index * 4).ok()?;
-            if raw == NO_INDEX { return None; }
+            if raw == NO_INDEX {
+                return None;
+            }
             raw as usize
         };
         let entry = entries + entry_offset;
@@ -248,7 +289,9 @@ impl<'a> ResourceTable<'a> {
             // FLAG_COMPACT: {u16 key, u16 flags with the type in the high byte, u32 data}.
             return Some(((entry_flags >> 8) as u8, le_u32(d, entry + 4).ok()?));
         }
-        if entry_flags & 0x0001 != 0 { return None; } // FLAG_COMPLEX: a bag
+        if entry_flags & 0x0001 != 0 {
+            return None;
+        } // FLAG_COMPLEX: a bag
         let value = entry + le_u16(d, entry).ok()? as usize;
         Some((*d.get(value + 3)?, le_u32(d, value + 4).ok()?))
     }
@@ -259,12 +302,16 @@ impl<'a> ResourceTable<'a> {
 // ---------------------------------------------------------------------------
 
 fn le_u16(d: &[u8], o: usize) -> Result<u16, String> {
-    let b = d.get(o..o + 2).ok_or_else(|| format!("truncated u16 at offset {o}"))?;
+    let b = d
+        .get(o..o + 2)
+        .ok_or_else(|| format!("truncated u16 at offset {o}"))?;
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn le_u32(d: &[u8], o: usize) -> Result<u32, String> {
-    let b = d.get(o..o + 4).ok_or_else(|| format!("truncated u32 at offset {o}"))?;
+    let b = d
+        .get(o..o + 4)
+        .ok_or_else(|| format!("truncated u32 at offset {o}"))?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -325,7 +372,12 @@ fn read_central_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
             .ok_or_else(|| format!("truncated filename for entry {n}"))?;
         let name = String::from_utf8_lossy(name_bytes).into_owned();
 
-        out.push(ZipEntry { name, method, compressed_size, local_offset });
+        out.push(ZipEntry {
+            name,
+            method,
+            compressed_size,
+            local_offset,
+        });
         off = name_start + name_len + extra_len + comment_len;
     }
     Ok(out)
@@ -355,7 +407,10 @@ fn extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
         0 => Ok(compressed.to_vec()),
         8 => decompress_to_vec(compressed)
             .map_err(|e| format!("inflate failed for `{}`: {e:?}", entry.name)),
-        m => Err(format!("unsupported compression method {m} for `{}`", entry.name)),
+        m => Err(format!(
+            "unsupported compression method {m} for `{}`",
+            entry.name
+        )),
     }
 }
 
@@ -377,7 +432,12 @@ fn dex_source_stamp(path: &str) -> Result<String, String> {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    Ok(format!("{}:{}:{}", canonical.display(), metadata.len(), modified))
+    Ok(format!(
+        "{}:{}:{}",
+        canonical.display(),
+        metadata.len(),
+        modified
+    ))
 }
 
 /// Materialise DEX as ordinary files when ART could not mmap their ZIP payloads
@@ -418,6 +478,7 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
                     "dex-cache: using cached DEX/resources ({} class-path entries); original APK is unchanged",
                     paths.len()
                 );
+                report_precompiled_odex(classpath, &cached);
                 return Ok(Some(cached));
             }
         }
@@ -462,8 +523,7 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
                 .map_err(|error| error.to_string())?
                 .permissions();
             permissions.set_readonly(true);
-            std::fs::set_permissions(&output, permissions)
-                .map_err(|error| error.to_string())?;
+            std::fs::set_permissions(&output, permissions).map_err(|error| error.to_string())?;
             outputs.push(output.display().to_string());
             dex_count += 1;
         }
@@ -479,9 +539,9 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
             }
             let relative = std::path::Path::new(&entry.name);
             if relative.is_absolute()
-                || !relative.components().all(|component| {
-                    matches!(component, std::path::Component::Normal(_))
-                })
+                || !relative
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
             {
                 return Err(format!("unsafe resource path in APK: {}", entry.name));
             }
@@ -503,8 +563,7 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
         return Ok(None);
     }
     let cached_classpath = outputs.join(":");
-    std::fs::write(staging.join("sources-v2"), &manifest)
-        .map_err(|error| error.to_string())?;
+    std::fs::write(staging.join("sources-v2"), &manifest).map_err(|error| error.to_string())?;
     std::fs::write(staging.join("classpath-v2"), &cached_classpath)
         .map_err(|error| error.to_string())?;
     let _ = std::fs::remove_dir_all(&root);
@@ -522,7 +581,124 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
         dex_count,
         started.elapsed().as_millis()
     );
+    report_precompiled_odex(classpath, &cached_classpath);
     Ok(Some(cached_classpath))
+}
+
+fn report_precompiled_odex(classpath: &[String], dex_paths: &str) {
+    match install_precompiled_odex(classpath, dex_paths) {
+        Ok(0) => {}
+        Ok(count) => println!(
+            "dex-cache: {count} precompiled odex/vdex pair(s) installed beside the DEX files"
+        ),
+        Err(error) => eprintln!("dex-cache: {error}"),
+    }
+}
+
+/// `<APK dir>/oat/<isa>/<APK stem>` (`arm64`, or `arm` on the ARMv7hl
+/// phones): where the package ships the build host's ahead-of-time output of
+/// `tools/aot-compile-apk.sh` for this APK (`000-classes.odex`,
+/// `000-classes.vdex`, `000-classes2.odex`, ...).
+pub fn precompiled_odex_dir(apk: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(apk);
+    let stem = path.file_stem()?.to_str()?;
+    Some(path.parent()?.join("oat").join(android_isa()).join(stem))
+}
+
+/// Number of DEX files compiled ahead of time for `apk`.
+pub fn precompiled_odex_count(apk: &str) -> usize {
+    precompiled_odex_dir(apk)
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|x| x == "odex"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The instruction set name ART uses in `oat/<isa>/` paths for this build.
+fn android_isa() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "arm" => "arm",
+        "x86_64" => "x86_64",
+        "x86" => "x86",
+        other => other,
+    }
+}
+
+/// Make the precompiled odex and vdex of every unpacked DEX file available
+/// where ART looks for them.
+///
+/// `OatFileAssistant::DexLocationToOdexFilename` forms the odex name by
+/// replacing the extension with `.odex` and inserting an `oat/<isa>`
+/// directory: `<dex dir>/oat/arm64/000-classes.odex` for `000-classes.dex`.
+/// ART accepts the pair only while the dex checksums, the class loader
+/// context and the boot class path checksums match, which ties it to exactly
+/// the APK the package ships.
+///
+/// The odex is *linked*, not copied: ART maps its code segment executable, and
+/// the DEX cache lives under the user's home directory, which Aurora mounts
+/// `noexec` ("Failed to map ELF file segment 2 ... Permission denied"). The
+/// package's own copy under /opt/app is mapped executable like its native
+/// libraries. Where a link cannot be made the file is copied for hosts whose
+/// home directory allows it.
+pub fn install_precompiled_odex(classpath: &[String], dex_paths: &str) -> Result<usize, String> {
+    let mut installed = 0;
+    for dex in dex_paths.split(':').filter(|path| path.ends_with(".dex")) {
+        let dex_path = PathBuf::from(dex);
+        let Some(name) = dex_path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(dex_dir) = dex_path.parent() else { continue };
+        let oat_dir = dex_dir.join("oat").join(android_isa());
+        // `<class-path index>-<entry>`: the archive the DEX file came from.
+        let Some(index) = name.split('-').next().and_then(|i| i.parse::<usize>().ok()) else {
+            continue;
+        };
+        let Some(apk) = classpath.get(index) else { continue };
+        let Some(source_dir) = precompiled_odex_dir(apk) else {
+            continue;
+        };
+        let stem = name.strip_suffix(".dex").unwrap_or(name);
+        let mut complete = true;
+        for extension in ["odex", "vdex"] {
+            let source = source_dir.join(format!("{stem}.{extension}"));
+            let target = oat_dir.join(format!("{stem}.{extension}"));
+            if std::fs::metadata(&source).is_err() {
+                complete = false;
+                break;
+            }
+            std::fs::create_dir_all(&oat_dir)
+                .map_err(|error| format!("cannot create {}: {error}", oat_dir.display()))?;
+            let current = std::fs::read_link(&target).ok();
+            if current.as_deref() == Some(source.as_path()) {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&target);
+                if std::os::unix::fs::symlink(&source, &target).is_ok() {
+                    continue;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = std::fs::remove_file(&target);
+            std::fs::copy(&source, &target)
+                .map_err(|error| format!("cannot install {}: {error}", target.display()))?;
+            let mut permissions = std::fs::metadata(&target)
+                .map_err(|error| error.to_string())?
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&target, permissions).map_err(|error| error.to_string())?;
+        }
+        if complete {
+            installed += 1;
+        }
+    }
+    Ok(installed)
 }
 
 /// Extract the raw `AndroidManifest.xml` bytes from an APK.
@@ -700,18 +876,17 @@ fn dex_class_descriptors(bytes: &[u8]) -> Option<Vec<String>> {
     let class_defs_off = le_u32(bytes, 0x64).ok()? as usize;
     let mut descriptors = Vec::new();
     for index in 0..class_defs_size {
-        let class_def = bytes.get(class_defs_off + index * 32..class_defs_off + (index + 1) * 32)?;
+        let class_def =
+            bytes.get(class_defs_off + index * 32..class_defs_off + (index + 1) * 32)?;
         let class_index = le_u32(class_def, 0).ok()? as usize;
         if class_index >= type_ids_size {
             return None;
         }
-        let descriptor_index =
-            le_u32(bytes, type_ids_off + class_index * 4).ok()? as usize;
+        let descriptor_index = le_u32(bytes, type_ids_off + class_index * 4).ok()? as usize;
         if descriptor_index >= string_ids_size {
             return None;
         }
-        let string_offset =
-            le_u32(bytes, string_ids_off + descriptor_index * 4).ok()? as usize;
+        let string_offset = le_u32(bytes, string_ids_off + descriptor_index * 4).ok()? as usize;
         // string_data_item begins with a ULEB128 UTF-16 length. Descriptors
         // themselves are ASCII and end at the following NUL byte.
         let mut start = string_offset;
@@ -789,9 +964,15 @@ fn read_utf16_string(data: &[u8], off: usize) -> Result<String, String> {
     let len = le_u16(data, off)? as usize;
     let start = off + 2;
     let end = start + len * 2;
-    let bytes = data.get(start..end).ok_or("truncated UTF-16 string in pool")?;
-    let units = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
-    Ok(char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect())
+    let bytes = data
+        .get(start..end)
+        .ok_or("truncated UTF-16 string in pool")?;
+    let units = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    Ok(char::decode_utf16(units)
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect())
 }
 
 /// Read a length-prefixed UTF-8 string from the pool. Lengths may be encoded in
@@ -815,7 +996,9 @@ fn read_utf8_string(data: &[u8], off: usize) -> Result<String, String> {
     } else {
         b0 as usize
     };
-    let bytes = data.get(p..p + byte_len).ok_or("truncated UTF-8 string in pool")?;
+    let bytes = data
+        .get(p..p + byte_len)
+        .ok_or("truncated UTF-8 string in pool")?;
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -892,7 +1075,10 @@ fn attr_ref(attrs: &[Attr], want: &str) -> Option<u32> {
 /// Read an attribute's value as a boolean (typed `0x12`, or any non-zero int).
 fn attr_bool(attrs: &[Attr], want: &str) -> Option<bool> {
     let a = attrs.iter().find(|a| a.name == want)?;
-    if a.typed_type == TYPE_INT_BOOLEAN || a.typed_type == TYPE_INT_DEC || a.typed_type == TYPE_INT_HEX {
+    if a.typed_type == TYPE_INT_BOOLEAN
+        || a.typed_type == TYPE_INT_DEC
+        || a.typed_type == TYPE_INT_HEX
+    {
         Some(a.typed_data != 0)
     } else {
         None
@@ -926,9 +1112,16 @@ fn parse_attrs(data: &[u8], pool: &[String], chunk_start: usize) -> Result<Vec<A
         let typed_type = *data.get(o + 15).ok_or("truncated attribute record")?;
         let typed_data = le_u32(data, o + 16)?;
 
-        let Some(name) = pool_get(pool, name_index) else { continue };
+        let Some(name) = pool_get(pool, name_index) else {
+            continue;
+        };
         let raw = pool_get(pool, raw_value);
-        out.push(Attr { name, raw, typed_type, typed_data });
+        out.push(Attr {
+            name,
+            raw,
+            typed_type,
+            typed_data,
+        });
     }
     Ok(out)
 }
@@ -1154,7 +1347,9 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
 
                 // A `<meta-data>` child belongs to its enclosing component or
                 // to `<application>`.
-                if let (Some(name), Some(value)) = (frame.meta_name.clone(), frame.meta_value.clone()) {
+                if let (Some(name), Some(value)) =
+                    (frame.meta_name.clone(), frame.meta_value.clone())
+                {
                     if let Some(parent) = stack.last_mut() {
                         parent.meta.push((name, value));
                     }
@@ -1294,9 +1489,72 @@ pub fn resolve_value_reference(arsc: &[u8], res_id: u32) -> Option<i32> {
 mod tests {
     use super::*;
 
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pengudroid-apk-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn precompiled_odex_follows_the_unpacked_dex_names() {
+        let dir = scratch("odex");
+        let apk = dir.join("apps").join("MaxNext.apk");
+        std::fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        std::fs::write(&apk, b"pk").unwrap();
+        let shipped = dir.join("apps").join("oat").join(android_isa()).join("MaxNext");
+        std::fs::create_dir_all(&shipped).unwrap();
+        for name in ["000-classes", "000-classes2"] {
+            std::fs::write(shipped.join(format!("{name}.odex")), b"oat").unwrap();
+            std::fs::write(shipped.join(format!("{name}.vdex")), b"vdex").unwrap();
+        }
+        assert_eq!(precompiled_odex_count(apk.to_str().unwrap()), 2);
+        assert_eq!(
+            precompiled_odex_dir(apk.to_str().unwrap()),
+            Some(shipped.clone())
+        );
+
+        // The DEX cache of the first class-path entry; the third DEX file has
+        // no precompiled code and must not count or fail.
+        let cache = dir.join("cache").join("pengudroid-dex-v2");
+        std::fs::create_dir_all(&cache).unwrap();
+        for name in ["000-classes.dex", "000-classes2.dex", "000-classes3.dex"] {
+            std::fs::write(cache.join(name), b"dex").unwrap();
+        }
+        let dex_paths = [
+            cache.join("000-classes.dex"),
+            cache.join("000-classes2.dex"),
+            cache.join("000-classes3.dex"),
+        ]
+        .map(|path| path.display().to_string())
+        .join(":");
+        let classpath = [apk.display().to_string()];
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
+        let oat_dir = cache.join("oat").join(android_isa());
+        for name in ["000-classes.odex", "000-classes.vdex", "000-classes2.odex", "000-classes2.vdex"] {
+            let target = oat_dir.join(name);
+            assert_eq!(std::fs::read(&target).unwrap(), if name.ends_with("vdex") { &b"vdex"[..] } else { &b"oat"[..] });
+            // A link keeps the code on the package's exec-mounted filesystem.
+            assert!(
+                std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink(),
+                "{name} must be a link"
+            );
+        }
+        assert!(!oat_dir.join("000-classes3.odex").exists());
+        // Installing again is idempotent, and a link follows its package file.
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
+        std::fs::write(shipped.join("000-classes.odex"), b"oat2").unwrap();
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
+        assert_eq!(std::fs::read(oat_dir.join("000-classes.odex")).unwrap(), b"oat2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resolve_rules() {
-        let info = ApkInfo { package: "com.example.app".into(), ..Default::default() };
+        let info = ApkInfo {
+            package: "com.example.app".into(),
+            ..Default::default()
+        };
         assert_eq!(info.resolve(".Main"), "com.example.app.Main");
         assert_eq!(info.resolve("Main"), "com.example.app.Main");
         assert_eq!(info.resolve("a.b.C"), "a.b.C");
@@ -1345,7 +1603,10 @@ mod tests {
 
     impl Axml {
         fn new() -> Self {
-            Axml { strings: Vec::new(), body: Vec::new() }
+            Axml {
+                strings: Vec::new(),
+                body: Vec::new(),
+            }
         }
 
         fn intern(&mut self, s: &str) -> u32 {
@@ -1541,20 +1802,35 @@ mod tests {
                 ("versionCode", A::Int(1)),
             ],
         );
-        b.start("uses-sdk", &[("minSdkVersion", A::Int(21)), ("targetSdkVersion", A::Int(36))]);
+        b.start(
+            "uses-sdk",
+            &[
+                ("minSdkVersion", A::Int(21)),
+                ("targetSdkVersion", A::Int(36)),
+            ],
+        );
         b.end("uses-sdk");
-        b.start("uses-permission", &[("name", A::Str("android.permission.INTERNET"))]);
+        b.start(
+            "uses-permission",
+            &[("name", A::Str("android.permission.INTERNET"))],
+        );
         b.end("uses-permission");
-        b.start("application", &[
-            ("label", A::Str("Demo")),
-            ("networkSecurityConfig", A::Ref(0x7f15_0008)),
-            ("usesCleartextTraffic", A::Bool(true)),
-        ]);
+        b.start(
+            "application",
+            &[
+                ("label", A::Str("Demo")),
+                ("networkSecurityConfig", A::Ref(0x7f15_0008)),
+                ("usesCleartextTraffic", A::Bool(true)),
+            ],
+        );
         b.start("activity", &[("name", A::Str(".MainActivity"))]);
         b.start("intent-filter", &[]);
         b.start("action", &[("name", A::Str("android.intent.action.MAIN"))]);
         b.end("action");
-        b.start("category", &[("name", A::Str("android.intent.category.LAUNCHER"))]);
+        b.start(
+            "category",
+            &[("name", A::Str("android.intent.category.LAUNCHER"))],
+        );
         b.end("category");
         b.end("intent-filter");
         b.end("activity");
@@ -1568,7 +1844,10 @@ mod tests {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.demo"))]);
         b.start("queries", &[]);
-        b.start("provider", &[("authorities", A::Str("ru.pay.flip.authority"))]);
+        b.start(
+            "provider",
+            &[("authorities", A::Str("ru.pay.flip.authority"))],
+        );
         b.end("provider");
         b.end("queries");
         b.start("application", &[]);
@@ -1584,10 +1863,13 @@ mod tests {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.demo"))]);
         b.start("application", &[]);
-        b.start("provider", &[
-            ("name", A::Str(".DisabledProvider")),
-            ("enabled", A::Bool(false)),
-        ]);
+        b.start(
+            "provider",
+            &[
+                ("name", A::Str(".DisabledProvider")),
+                ("enabled", A::Bool(false)),
+            ],
+        );
         b.end("provider");
         b.start("provider", &[("name", A::Str(".DefaultProvider"))]);
         b.end("provider");
@@ -1611,8 +1893,14 @@ mod tests {
         assert_eq!(info.label.as_deref(), Some("Demo"));
         assert_eq!(info.network_security_config, Some(0x7f15_0008));
         assert_eq!(info.uses_cleartext_traffic, Some(true));
-        assert_eq!(info.main_activity.as_deref(), Some("com.example.demo.MainActivity"));
-        assert!(info.permissions.iter().any(|p| p == "android.permission.INTERNET"));
+        assert_eq!(
+            info.main_activity.as_deref(),
+            Some("com.example.demo.MainActivity")
+        );
+        assert!(info
+            .permissions
+            .iter()
+            .any(|p| p == "android.permission.INTERNET"));
 
         let activity = info
             .activities
@@ -1629,7 +1917,8 @@ mod tests {
         let axml = demo_manifest_axml();
         let zip = make_zip("AndroidManifest.xml", &axml);
 
-        let path = std::env::temp_dir().join(format!("pengudroid_apk_test_{}.apk", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("pengudroid_apk_test_{}.apk", std::process::id()));
         let path_str = path.to_str().expect("temp path is UTF-8");
         std::fs::write(&path, &zip).expect("write temp apk");
 
@@ -1652,16 +1941,28 @@ mod tests {
         b.start("manifest", &[("package", A::Str("com.game"))]);
         b.start("application", &[]);
         // sensorLandscape = 6, the value a landscape-only game declares.
-        b.start("activity", &[("name", A::Str(".Game")), ("screenOrientation", A::Int(6))]);
+        b.start(
+            "activity",
+            &[("name", A::Str(".Game")), ("screenOrientation", A::Int(6))],
+        );
         b.end("activity");
         b.start("activity", &[("name", A::Str(".Free"))]);
         b.end("activity");
         // `unspecified` is stored as 0xffffffff.
-        b.start("activity", &[("name", A::Str(".Any")), ("screenOrientation", A::Int(u32::MAX))]);
+        b.start(
+            "activity",
+            &[
+                ("name", A::Str(".Any")),
+                ("screenOrientation", A::Int(u32::MAX)),
+            ],
+        );
         b.end("activity");
         b.start(
             "activity-alias",
-            &[("name", A::Str(".Launcher")), ("targetActivity", A::Str(".Game"))],
+            &[
+                ("name", A::Str(".Launcher")),
+                ("targetActivity", A::Str(".Game")),
+            ],
         );
         b.end("activity-alias");
         b.end("application");
@@ -1677,7 +1978,10 @@ mod tests {
     fn explicit_exported_and_service_default() {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.svc"))]);
-        b.start("service", &[("name", A::Str(".Svc")), ("exported", A::Bool(true))]);
+        b.start(
+            "service",
+            &[("name", A::Str(".Svc")), ("exported", A::Bool(true))],
+        );
         b.end("service");
         b.start("receiver", &[("name", A::Str(".Rec"))]);
         b.end("receiver");
@@ -1719,10 +2023,8 @@ mod tests {
         dex[121..121 + descriptor.len()].copy_from_slice(descriptor);
         // class_def.class_idx at class_defs_off is already zero.
 
-        let path = std::env::temp_dir().join(format!(
-            "pengudroid-dex-index-{}.apk",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("pengudroid-dex-index-{}.apk", std::process::id()));
         std::fs::write(&path, make_zip("classes.dex", &dex)).unwrap();
         let mut index = DexClassIndex::default();
         index.extend_from_apk(path.to_str().unwrap()).unwrap();

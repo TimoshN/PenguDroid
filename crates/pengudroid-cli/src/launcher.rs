@@ -173,7 +173,11 @@ pub fn app_data_dir(package: &str) -> PathBuf {
     if !dir.exists() && legacy.is_dir() && legacy != dir {
         match move_tree(&legacy, &dir) {
             Ok(()) => println!("data: moved {} to {}", legacy.display(), dir.display()),
-            Err(e) => eprintln!("data: could not move {} to {}: {e}", legacy.display(), dir.display()),
+            Err(e) => eprintln!(
+                "data: could not move {} to {}: {e}",
+                legacy.display(),
+                dir.display()
+            ),
         }
     }
     dir
@@ -230,7 +234,8 @@ pub fn default_prefix(package: &str) -> PathBuf {
 pub fn create_prefix(prefix: &Path, package: &str) -> Result<Vec<(String, String)>, String> {
     for sub in ["files", "cache", "code_cache", "shared_prefs"] {
         let dir = prefix.join(sub);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let env_file = prefix.join("pengudroid.env");
     if !env_file.exists() {
@@ -300,7 +305,10 @@ fn offer_runtime_install() -> Option<PathBuf> {
     if std::io::stdin().read_line(&mut answer).is_err() {
         return None;
     }
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "e" | "evet") {
+    if !matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "e" | "evet"
+    ) {
         return None;
     }
     match crate::runtime::provision(true) {
@@ -433,7 +441,12 @@ pub fn launch(args: &[String]) -> i32 {
                 bundle_selected_abi = abi.clone();
                 match b.extract_to(&dir, abi.as_deref()) {
                     Ok(written) => {
-                        println!("  bundle  : {} ({} members -> {})", b.kind.name(), written.len(), dir.display());
+                        println!(
+                            "  bundle  : {} ({} members -> {})",
+                            b.kind.name(),
+                            written.len(),
+                            dir.display()
+                        );
                         if !b.obb.is_empty() {
                             println!("  obb     : {} file(s)", b.obb.len());
                         }
@@ -527,7 +540,8 @@ pub fn launch(args: &[String]) -> i32 {
         }
         Backend::Art => {
             report_launch_stage("1/25 LOCATING ANDROID RUNTIME...");
-            let Some(sysroot) = art_sysroot(sysroot_arg.as_deref()).or_else(offer_runtime_install) else {
+            let Some(sysroot) = art_sysroot(sysroot_arg.as_deref()).or_else(offer_runtime_install)
+            else {
                 eprintln!(
                     "pengudroid launch: this app needs ART; run `pengudroid runtime --download` \
                      once, pass --sysroot <dir>, or set PENGUDROID_ART_SYSROOT"
@@ -657,21 +671,25 @@ pub fn launch(args: &[String]) -> i32 {
             // With no explicit size, Aurora takes the current wl_output mode
             // instead of inventing a fixed phone resolution.
             let use_wayland_output = aurora_hybris_host()
-                && width.is_none() && height.is_none()
+                && width.is_none()
+                && height.is_none()
                 && std::env::var_os(crate::display::DISPLAY_ENV).is_none();
-            let requested_size = if use_wayland_output { (0, 0) } else { surface_size };
+            let requested_size = if use_wayland_output {
+                (0, 0)
+            } else {
+                surface_size
+            };
             let _loading_surface = match precreate_loading_surface(
-                requested_size.0, requested_size.1, &info.package,
+                requested_size.0,
+                requested_size.1,
+                &info.package,
             ) {
                 Ok((client, id, output_size)) => {
                     report_launch_stage_to(id, "3/25 APPLICATION WINDOW READY...");
                     if use_wayland_output {
                         cmd.env(crate::display::SURFACE_W_ENV, output_size.0.to_string());
                         cmd.env(crate::display::SURFACE_H_ENV, output_size.1.to_string());
-                        println!(
-                            "  wayland : output {}x{} px",
-                            output_size.0, output_size.1,
-                        );
+                        println!("  wayland : output {}x{} px", output_size.0, output_size.1,);
                     }
                     cmd.env("PENGUDROID_SURFACE_ID", id.to_string());
                     Some((client, id, output_size))
@@ -711,7 +729,10 @@ pub fn launch(args: &[String]) -> i32 {
                 cmd.env("MANGOHUD", "1");
             }
             if fps_requested && std::env::var_os("MANGOHUD_CONFIG").is_none() {
-                cmd.env("MANGOHUD_CONFIG", "fps,frametime,gpu_stats,position=top-left");
+                cmd.env(
+                    "MANGOHUD_CONFIG",
+                    "fps,frametime,gpu_stats,position=top-left",
+                );
             }
             // Same for app data: resolved against the host's HOME, before the
             // prefix replaces it, so data persists across launches and prefixes.
@@ -727,11 +748,8 @@ pub fn launch(args: &[String]) -> i32 {
             // bridge tree (next to the exe or in the AppImage cache) is found.
             // Native ARM64 payloads need no translation on an AArch64 host.
             // Berberis in this tree is strictly an ARM64-to-x86_64 bridge.
-            let needs_arm64_bridge = cfg!(target_arch = "x86_64") && is_arm64_only_payload(
-                bundle_selected_abi.as_deref(),
-                &app_path,
-                &split_paths,
-            );
+            let needs_arm64_bridge = cfg!(target_arch = "x86_64")
+                && is_arm64_only_payload(bundle_selected_abi.as_deref(), &app_path, &split_paths);
             let explicit_bridge = std::env::var("PENGUDROID_NATIVE_BRIDGE_LIB").ok();
             #[cfg(not(target_arch = "x86_64"))]
             if explicit_bridge.is_some() {
@@ -743,7 +761,9 @@ pub fn launch(args: &[String]) -> i32 {
                 let dir = if path.is_dir() {
                     path.clone()
                 } else {
-                    path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone())
+                    path.parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| path.clone())
                 };
                 let guest = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT")
                     .map(PathBuf::from)
@@ -759,7 +779,8 @@ pub fn launch(args: &[String]) -> i32 {
                 let name = std::env::var("PENGUDROID_NATIVE_BRIDGE_NAME")
                     .unwrap_or_else(|_| "libberberis_arm64.so".to_string());
                 cmd.arg("--native-bridge").arg(name);
-                cmd.arg("--init-bridge").arg(pengudroid_nativebridge::ARM64_ISA);
+                cmd.arg("--init-bridge")
+                    .arg(pengudroid_nativebridge::ARM64_ISA);
                 cmd.arg("--xmx").arg("128m");
                 if std::env::var_os("PENGUDROID_NATIVE_BRIDGE_LIB").is_none() {
                     cmd.env("PENGUDROID_NATIVE_BRIDGE_LIB", &bridge_arg);
@@ -795,22 +816,57 @@ pub fn launch(args: &[String]) -> i32 {
                      (set PENGUDROID_NATIVE_BRIDGE_LIB)"
                 );
             }
-            // JIT improves warm scrolling, but nterp recovery is not reliable
-            // during cold Sailjail launches (and ARM32 cannot create its code
-            // cache). Keep Xint as the safe default; explicit 1 enables the
-            // performance experiment, explicit 0 forces the interpreter.
+            // JIT improves warm scrolling and installs the nterp implicit-null
+            // recovery handler. ARM32 uses ART's anonymous code-cache fallback.
+            // Keep Xint as the predictable default; explicit 1 enables JIT,
+            // explicit 0 forces the interpreter.
             let jit_flag = |value: &str| {
                 let value = value.trim();
-                value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+                value == "1"
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("yes")
             };
-            let jit = std::env::var("PENGUDROID_ART_JIT").ok().map(|v| jit_flag(&v))
-                .or_else(|| env.iter().find(|(key, _)| key == "PENGUDROID_ART_JIT")
-                    .map(|(_, value)| jit_flag(value)))
-                .unwrap_or(false);
-            if !jit {
+            let jit_setting = std::env::var("PENGUDROID_ART_JIT")
+                .ok()
+                .map(|v| jit_flag(&v))
+                .or_else(|| {
+                    env.iter()
+                        .find(|(key, _)| key == "PENGUDROID_ART_JIT")
+                        .map(|(_, value)| jit_flag(value))
+                });
+            let jit = jit_setting.unwrap_or(false);
+            // Code compiled ahead of time on the build host
+            // (tools/aot-compile-apk.sh, shipped in oat/arm64/<APK stem>/)
+            // only executes without -Xint; the JIT covers everything it did
+            // not compile and the nterp recovery handler is installed as for
+            // JIT. An explicit PENGUDROID_ART_JIT keeps its meaning.
+            let precompiled = crate::apk::precompiled_odex_count(&app_path);
+            let aot = precompiled > 0 && jit_setting.is_none();
+            if aot {
+                cmd.env("PENGUDROID_ART_JIT", "1");
+                eprintln!(
+                    "pengudroid launch: {precompiled} precompiled odex file(s) beside the APK; ART runs them without -Xint"
+                );
+            }
+            if !jit && !aot {
                 cmd.arg("--vm-option").arg("-Xint");
-            } else {
+            } else if !aot {
                 eprintln!("pengudroid launch: ART JIT enabled (without -Xint)");
+            }
+            // Diagnostic escape hatch: extra ART options, e.g. `-verbose:oat`.
+            let setting = |key: &str| {
+                std::env::var(key)
+                    .ok()
+                    .or_else(|| {
+                        env.iter()
+                            .find(|(name, _)| name == key)
+                            .map(|(_, value)| value.clone())
+                    })
+            };
+            if let Some(extra) = setting("PENGUDROID_ART_VM_OPTIONS") {
+                for option in extra.split_whitespace() {
+                    cmd.arg("--vm-option").arg(option);
+                }
             }
             if !app_args.is_empty() {
                 cmd.arg("--").args(&app_args);
@@ -835,12 +891,18 @@ pub fn launch(args: &[String]) -> i32 {
 /// Wayland surface (or a last black buffer) looking like a live application.
 /// The caller then shuts down and joins the in-process broker; an externally
 /// supplied daemon remains owned by its harness.
-fn finish_art_application(
-    status: i32,
-    loading_surface: &Option<(crate::Client, u32, (u32, u32))>,
-) {
+fn finish_art_application(status: i32, loading_surface: &Option<(crate::Client, u32, (u32, u32))>) {
     eprintln!("pengudroid launch: ART exited; closing the application (status {status})");
-    let Some((client, surface_id, _)) = loading_surface else { return };
+    let Some((client, surface_id, _)) = loading_surface else {
+        return;
+    };
+    // The broker can be stuck behind a compositor/graphics lock precisely
+    // when ART died. Cleanup is best-effort, but the CLI itself must not stay
+    // alive forever waiting for a reply that can never arrive.
+    if let Err(error) = client.set_request_timeout(Some(std::time::Duration::from_millis(500))) {
+        eprintln!("pengudroid launch: cannot bound ART cleanup requests: {error}");
+        return;
+    }
     let signal = (129..=192).contains(&status).then_some(status - 128);
     let abnormal = !matches!(signal, Some(9 | 15));
     if status != 0 && abnormal {
@@ -883,9 +945,12 @@ fn finish_art_application(
             std::thread::sleep(std::time::Duration::from_secs(10));
         }
     }
-    if let Err(error) = client.request(&pengudroid_proto::Message::DestroySurface { surface_id: *surface_id }) {
+    if let Err(error) = client.request(&pengudroid_proto::Message::DestroySurface {
+        surface_id: *surface_id,
+    }) {
         eprintln!("pengudroid launch: cannot destroy ART surface: {error}");
     }
+    eprintln!("pengudroid launch: ART cleanup finished");
 }
 
 /// Use package-owned executable libraries when running from an Aurora desktop
@@ -900,37 +965,68 @@ fn aurora_package_data_dir() -> Option<PathBuf> {
     // stores its data below /opt/app. The executable name is the package name.
     if let Some(package) = executable.file_name() {
         let data = PathBuf::from("/opt/app").join(package).join("current/data");
-        if data.is_dir() { return Some(data); }
+        if data.is_dir() {
+            return Some(data);
+        }
     }
     let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
     let bin = executable.parent()?;
-    if bin.file_name()? != "bin" { return None; }
+    if bin.file_name()? != "bin" {
+        return None;
+    }
     let data = bin.parent()?.parent()?.join("data");
     data.is_dir().then_some(data)
 }
 
 fn aurora_package_name() -> Option<String> {
     // data -> version -> package
-    Some(aurora_package_data_dir()?.parent()?.parent()?.file_name()?
-        .to_string_lossy().into_owned())
+    Some(
+        aurora_package_data_dir()?
+            .parent()?
+            .parent()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn aurora_application_name() -> Option<String> {
     aurora_package_name()?.rsplit('.').next().map(str::to_owned)
 }
 
+/// The organization part of the installed package's name (`ru.example` of
+/// `ru.example.MyApp`), which is also the sandbox `OrganizationName` that owns
+/// the per-user data directories. Packages built by the PenguDroid Packager
+/// may use any organization, so this is derived rather than hardcoded.
+fn aurora_organization_name() -> Option<String> {
+    let package = aurora_package_name()?;
+    let (organization, _) = package.rsplit_once('.')?;
+    (!organization.is_empty()).then(|| organization.to_string())
+}
+
+/// `~/.local/share/<OrganizationName>/<ApplicationName>` and its cache
+/// counterpart for the running package.
+fn aurora_user_dirs() -> Option<(PathBuf, PathBuf)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let application = aurora_application_name()?;
+    let organization =
+        aurora_organization_name().unwrap_or_else(|| "io.github.denizomer10".to_string());
+    Some((
+        home.join(format!(".local/share/{organization}/{application}")),
+        home.join(format!(".cache/{organization}/{application}")),
+    ))
+}
+
 fn theme_scaled_density_dpi(ratio: f64) -> Option<i32> {
     let dpi = (ratio * 1.5 * 160.0).round();
-    (ratio.is_finite() && ratio > 0.0 && (80.0..=960.0).contains(&dpi))
-        .then_some(dpi as i32)
+    (ratio.is_finite() && ratio > 0.0 && (80.0..=960.0).contains(&dpi)).then_some(dpi as i32)
 }
 
 fn aurora_theme_pixel_ratio_from_libdconf() -> Option<f64> {
     use std::ffi::{c_char, c_double, c_void, CString};
 
     type DconfClientNew = unsafe extern "C" fn() -> *mut c_void;
-    type DconfClientRead =
-        unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    type DconfClientRead = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
     type VariantGetDouble = unsafe extern "C" fn(*mut c_void) -> c_double;
     type Unref = unsafe extern "C" fn(*mut c_void);
 
@@ -951,8 +1047,7 @@ fn aurora_theme_pixel_ratio_from_libdconf() -> Option<f64> {
             };
             let new: DconfClientNew = std::mem::transmute(symbol("dconf_client_new")?);
             let read: DconfClientRead = std::mem::transmute(symbol("dconf_client_read")?);
-            let get_double: VariantGetDouble =
-                std::mem::transmute(symbol("g_variant_get_double")?);
+            let get_double: VariantGetDouble = std::mem::transmute(symbol("g_variant_get_double")?);
             let variant_unref: Unref = std::mem::transmute(symbol("g_variant_unref")?);
             let object_unref: Unref = std::mem::transmute(symbol("g_object_unref")?);
             let key = CString::new("/desktop/sailfish/silica/theme_pixel_ratio").ok()?;
@@ -981,21 +1076,45 @@ fn visible_statusbar_inset(visible: bool, statusbar: i32, cutout: i32) -> i32 {
     statusbar.max(cutout).clamp(0, 4096)
 }
 
-/// Read the optional Lipstick status-bar/cutout heights without a device-
-/// specific fallback. Missing dconf keys contribute zero. The extended app
-/// surface requests a visible status bar; an explicit boolean visibility key,
-/// when present, takes precedence.
+/// Resolve the status-bar height exactly like aurora_embedder's
+/// `GetStatusBarHeight()` (`flutter/shell/platform/aurora/view/
+/// view_behavior_activity.cc`): a positive `statusbar/height` wins; otherwise
+/// the height is `2 * (padding_medium + padding_small) + icon_size_small` with
+/// `padding_medium = 2 * padding_small`, where 32 and 6 are the Silica theme
+/// defaults used when their dconf keys are missing as well.
+fn embedder_statusbar_height(height: Option<i32>, icon_size_small: Option<i32>, padding_small: Option<i32>) -> i32 {
+    if let Some(height) = height.filter(|height| *height > 0) {
+        return height;
+    }
+    let icon_size_small = icon_size_small.unwrap_or(32);
+    let padding_small = padding_small.unwrap_or(6);
+    let padding_medium = 2 * padding_small;
+    2 * (padding_medium + padding_small) + icon_size_small
+}
+
+/// Read the Lipstick status-bar/cutout heights the way aurora_embedder does.
+/// A missing `statusbar/height` falls back to the Silica theme formula in
+/// `embedder_statusbar_height`; a missing cutout contributes zero. There is no
+/// device-specific constant. The extended app surface requests a visible
+/// status bar; an explicit boolean visibility key, when present, takes
+/// precedence.
 fn aurora_top_inset_from_dconf_using(client: *mut std::ffi::c_void) -> Option<i32> {
     use std::ffi::{c_char, c_void, CString};
     type DconfClientNew = unsafe extern "C" fn() -> *mut c_void;
     type DconfClientRead = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
     type VariantGetBoolean = unsafe extern "C" fn(*mut c_void) -> i32;
+    type VariantGetTypeString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    type VariantGetInt16 = unsafe extern "C" fn(*mut c_void) -> i16;
     type VariantGetInt = unsafe extern "C" fn(*mut c_void) -> i32;
+    type VariantGetInt64 = unsafe extern "C" fn(*mut c_void) -> i64;
+    type VariantGetDouble = unsafe extern "C" fn(*mut c_void) -> f64;
     type Unref = unsafe extern "C" fn(*mut c_void);
     unsafe {
         let library = CString::new("libdconf.so.1").ok()?;
         let handle = libc::dlopen(library.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        if handle.is_null() { return None; }
+        if handle.is_null() {
+            return None;
+        }
         let symbol = |name: &str| {
             let name = CString::new(name).ok()?;
             let symbol = libc::dlsym(handle, name.as_ptr());
@@ -1004,12 +1123,19 @@ fn aurora_top_inset_from_dconf_using(client: *mut std::ffi::c_void) -> Option<i3
         let new: DconfClientNew = std::mem::transmute(symbol("dconf_client_new")?);
         let read: DconfClientRead = std::mem::transmute(symbol("dconf_client_read")?);
         let get_boolean: VariantGetBoolean = std::mem::transmute(symbol("g_variant_get_boolean")?);
+        let get_type_string: VariantGetTypeString =
+            std::mem::transmute(symbol("g_variant_get_type_string")?);
+        let get_int16: VariantGetInt16 = std::mem::transmute(symbol("g_variant_get_int16")?);
         let get_int: VariantGetInt = std::mem::transmute(symbol("g_variant_get_int32")?);
+        let get_int64: VariantGetInt64 = std::mem::transmute(symbol("g_variant_get_int64")?);
+        let get_double: VariantGetDouble = std::mem::transmute(symbol("g_variant_get_double")?);
         let variant_unref: Unref = std::mem::transmute(symbol("g_variant_unref")?);
         let object_unref: Unref = std::mem::transmute(symbol("g_object_unref")?);
         let owned = client.is_null();
         let client = if owned { new() } else { client };
-        if client.is_null() { return None; }
+        if client.is_null() {
+            return None;
+        }
         let read_variant = |key: &str| {
             let key = CString::new(key).ok()?;
             let value = read(client, key.as_ptr());
@@ -1021,24 +1147,41 @@ fn aurora_top_inset_from_dconf_using(client: *mut std::ffi::c_void) -> Option<i3
             variant_unref(value);
             Some(result)
         };
+        // aurora_embedder's dconf::IntConverter accepts int16, int32, int64 and
+        // double values; any other type reads as a missing key.
         let read_int = |key: &str| {
             let value = read_variant(key)?;
-            let result = get_int(value);
+            let result = match *get_type_string(value) as u8 {
+                b'n' => i32::from(get_int16(value)),
+                b'i' => get_int(value),
+                b'x' => get_int64(value) as i32,
+                b'd' => get_double(value) as i32,
+                _ => {
+                    variant_unref(value);
+                    return None;
+                }
+            };
             variant_unref(value);
             Some(result)
         };
-        let as_inset = read_bool(
-            "/desktop/sailfish/silica/statusbar/statusbarAsInset",
-        ).unwrap_or(false);
-        let statusbar = if as_inset {
-            read_int("/desktop/sailfish/silica/statusbar/height").unwrap_or(0)
-        } else { 0 };
+        let configured_height = read_int("/desktop/sailfish/silica/statusbar/height");
+        let statusbar_height = embedder_statusbar_height(
+            configured_height,
+            read_int("/desktop/sailfish/silica/icon_size_small"),
+            read_int("/desktop/sailfish/silica/padding_small"),
+        );
+        let as_inset =
+            read_bool("/desktop/sailfish/silica/statusbar/statusbarAsInset").unwrap_or(false);
+        let statusbar = if as_inset { statusbar_height } else { 0 };
         let cutout = read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0);
         let visible = read_bool("/desktop/sailfish/silica/statusbar/visible").unwrap_or(true);
-        if owned { object_unref(client); }
+        if owned {
+            object_unref(client);
+        }
         let inset = visible_statusbar_inset(visible, statusbar, cutout);
         println!(
-            "pengudroid launch: dconf statusbarAsInset={as_inset} statusbar={statusbar}px cutout={cutout}px visible={visible} -> top inset={inset}px"
+            "pengudroid launch: dconf statusbarAsInset={as_inset} statusbar={statusbar}px (height key: {}) cutout={cutout}px visible={visible} -> top inset={inset}px",
+            configured_height.map_or("unset".to_string(), |value| value.to_string())
         );
         Some(inset)
     }
@@ -1048,18 +1191,20 @@ pub(crate) fn aurora_top_inset_from_dconf() -> Option<i32> {
     aurora_top_inset_from_dconf_using(std::ptr::null_mut())
 }
 
-pub(crate) fn aurora_top_inset_from_dconf_client(
-    client: *mut std::ffi::c_void,
-) -> Option<i32> {
+pub(crate) fn aurora_top_inset_from_dconf_client(client: *mut std::ffi::c_void) -> Option<i32> {
     aurora_top_inset_from_dconf_using(client)
 }
 
 unsafe extern "C" fn dconf_inset_changed(
-    client: *mut std::ffi::c_void, _prefix: *const std::ffi::c_char,
-    _changes: *const *const std::ffi::c_char, _tag: *const std::ffi::c_char,
+    client: *mut std::ffi::c_void,
+    _prefix: *const std::ffi::c_char,
+    _changes: *const *const std::ffi::c_char,
+    _tag: *const std::ffi::c_char,
     user_data: *mut std::ffi::c_void,
 ) {
-    let Some(height) = aurora_top_inset_from_dconf_client(client) else { return };
+    let Some(height) = aurora_top_inset_from_dconf_client(client) else {
+        return;
+    };
     let fd = user_data as usize as i32;
     let bytes = height.to_le_bytes();
     if libc::write(fd, bytes.as_ptr() as *const std::ffi::c_void, bytes.len()) == 4 {
@@ -1078,15 +1223,19 @@ fn spawn_aurora_dconf_inset_listener(write_fd: i32) {
             type LoopNew = unsafe extern "C" fn(*mut c_void, i32) -> *mut c_void;
             type LoopRun = unsafe extern "C" fn(*mut c_void);
             type SignalConnect = unsafe extern "C" fn(
-                *mut c_void, *const c_char, *mut c_void, *mut c_void,
-                *mut c_void, i32,
+                *mut c_void,
+                *const c_char,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                i32,
             ) -> u64;
             unsafe {
                 let library = CString::new("libdconf.so.1").ok()?;
-                let handle = libc::dlopen(
-                    library.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL,
-                );
-                if handle.is_null() { return None; }
+                let handle = libc::dlopen(library.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    return None;
+                }
                 let symbol = |name: &str| {
                     let name = CString::new(name).ok()?;
                     let symbol = libc::dlsym(handle, name.as_ptr());
@@ -1094,20 +1243,30 @@ fn spawn_aurora_dconf_inset_listener(write_fd: i32) {
                 };
                 let new: New = std::mem::transmute(symbol("dconf_client_new")?);
                 let watch: Watch = std::mem::transmute(symbol("dconf_client_watch_sync")?);
-                let connect: SignalConnect =
-                    std::mem::transmute(symbol("g_signal_connect_data")?);
+                let connect: SignalConnect = std::mem::transmute(symbol("g_signal_connect_data")?);
                 let loop_new: LoopNew = std::mem::transmute(symbol("g_main_loop_new")?);
                 let loop_run: LoopRun = std::mem::transmute(symbol("g_main_loop_run")?);
                 let client = new();
-                if client.is_null() { return None; }
-                let signal = CString::new("changed").ok()?;
-                if connect(
-                    client, signal.as_ptr(), dconf_inset_changed as *mut c_void,
-                    write_fd as usize as *mut c_void, std::ptr::null_mut(), 0,
-                ) == 0 {
+                if client.is_null() {
                     return None;
                 }
+                let signal = CString::new("changed").ok()?;
+                if connect(
+                    client,
+                    signal.as_ptr(),
+                    dconf_inset_changed as *mut c_void,
+                    write_fd as usize as *mut c_void,
+                    std::ptr::null_mut(),
+                    0,
+                ) == 0
+                {
+                    return None;
+                }
+                // The silica directory itself holds icon_size_small and
+                // padding_small, the two theme keys behind the embedder's
+                // status-bar height fallback.
                 for path in [
+                    "/desktop/sailfish/silica/",
                     "/desktop/sailfish/silica/statusbar/",
                     "/desktop/sailfish/silica/cutout_area/",
                 ] {
@@ -1115,7 +1274,9 @@ fn spawn_aurora_dconf_inset_listener(write_fd: i32) {
                     watch(client, path.as_ptr());
                 }
                 let main_loop = loop_new(std::ptr::null_mut(), 0);
-                if main_loop.is_null() { return None; }
+                if main_loop.is_null() {
+                    return None;
+                }
                 println!("pengudroid launch: listening for dconf status-bar/cutout changes");
                 loop_run(main_loop);
             }
@@ -1136,7 +1297,11 @@ fn aurora_theme_density_dpi() -> Option<(f64, i32)> {
         if !output.status.success() {
             return None;
         }
-        std::str::from_utf8(&output.stdout).ok()?.trim().parse::<f64>().ok()
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
     })?;
     theme_scaled_density_dpi(ratio).map(|dpi| (ratio, dpi))
 }
@@ -1165,7 +1330,9 @@ const HYBRIS_STATIC_TLS_TUNABLE: &str = "glibc.rtld.optional_static_tls=32768";
 /// Append the surplus tunable unless the caller already tuned it explicitly.
 fn add_static_tls_surplus(tunables: &str) -> Option<String> {
     if tunables.split(':').any(|entry| {
-        entry.trim_start().starts_with("glibc.rtld.optional_static_tls=")
+        entry
+            .trim_start()
+            .starts_with("glibc.rtld.optional_static_tls=")
     }) {
         return None;
     }
@@ -1185,7 +1352,9 @@ fn ensure_hybris_static_tls_surplus() {
         return;
     }
     let current = std::env::var("GLIBC_TUNABLES").unwrap_or_default();
-    let Some(merged) = add_static_tls_surplus(&current) else { return };
+    let Some(merged) = add_static_tls_surplus(&current) else {
+        return;
+    };
     // SAFETY: option parsing has finished and no thread has started yet; the
     // daemon and the ART helper are spawned from this process later.
     unsafe { std::env::set_var("GLIBC_TUNABLES", merged) };
@@ -1199,23 +1368,29 @@ fn apply_aurora_package_env(
     if !cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
         return;
     }
-    let Some(lib) = aurora_package_data_dir().map(|data| data.join("lib")) else { return };
+    let Some(lib) = aurora_package_data_dir().map(|data| data.join("lib")) else {
+        return;
+    };
     if !lib.join("libart.so").is_file() {
         return;
     }
     let overridden = |name: &str| {
-        std::env::var_os(name).is_some()
-            || configured_env.iter().any(|(key, _)| key == name)
+        std::env::var_os(name).is_some() || configured_env.iter().any(|(key, _)| key == name)
     };
     let flagged = |name: &str| -> bool {
         std::env::var(name)
             .ok()
-            .or_else(|| configured_env.iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone()))
+            .or_else(|| {
+                configured_env
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+            })
             .is_some_and(|value| {
                 let value = value.trim();
-                value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+                value == "1"
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("yes")
             })
     };
     cmd.env("PENGUDROID_ART_LIBS", &lib);
@@ -1232,10 +1407,14 @@ fn apply_aurora_package_env(
         // The daemon already inherited the surplus from this process; merge an
         // application-configured value so an explicit GLIBC_TUNABLES is
         // extended, never replaced or lost.
-        if let Some(merged) = std::env::var("GLIBC_TUNABLES").ok()
-            .or_else(|| configured_env.iter()
-                .find(|(key, _)| key == "GLIBC_TUNABLES")
-                .map(|(_, value)| value.clone()))
+        if let Some(merged) = std::env::var("GLIBC_TUNABLES")
+            .ok()
+            .or_else(|| {
+                configured_env
+                    .iter()
+                    .find(|(key, _)| key == "GLIBC_TUNABLES")
+                    .map(|(_, value)| value.clone())
+            })
             .as_deref()
             .and_then(add_static_tls_surplus)
         {
@@ -1258,6 +1437,27 @@ fn apply_aurora_package_env(
             let enabled = if package == "ru.oneme.app" { "0" } else { "1" };
             cmd.env("PENGUDROID_CLEAR_FOCUS_ON_OUTSIDE", enabled);
         }
+        if cfg!(target_arch = "arm") {
+            // Bionic's ARM32 pthread key functions read their TLS through the
+            // thread pointer, which is meaningless on a glibc thread: the
+            // async presenter's first EGL call died in egl_tls_t::getError.
+            // The Bionic pthread preload routes every pthread key operation
+            // in Hybris' namespace to the base glibc. It is only loaded when
+            // the package library directory is on HYBRIS_LD_LIBRARY_PATH
+            // (crates/pengudroid-hybris-pthread/README.md), after the
+            // droid-hybris system directories that name the vendor driver.
+            if !overridden("PENGUDROID_HYBRIS_BIONIC_PRELOAD") {
+                cmd.env("PENGUDROID_HYBRIS_BIONIC_PRELOAD", "1");
+            }
+            if !overridden("HYBRIS_LD_LIBRARY_PATH") {
+                let paths = format!(
+                    "/usr/libexec/droid-hybris/system/lib:/system/lib:/odm/lib:/vendor/lib:{}",
+                    lib.display()
+                );
+                println!("pengudroid launch: HYBRIS_LD_LIBRARY_PATH={paths}");
+                cmd.env("HYBRIS_LD_LIBRARY_PATH", paths);
+            }
+        }
         if !overridden("PENGUDROID_DENSITY_DPI") {
             if let Some((ratio, dpi)) = aurora_theme_density_dpi() {
                 // Match the physical panel size across apps, but derive the
@@ -1269,8 +1469,7 @@ fn apply_aurora_package_env(
             }
         }
     }
-    let force_shm = overridden("PENGUDROID_FORCE_SHM")
-        && !overridden("PENGUDROID_FORCE_DMABUF");
+    let force_shm = overridden("PENGUDROID_FORCE_SHM") && !overridden("PENGUDROID_FORCE_DMABUF");
     if hybris && !force_shm && !overridden("PENGUDROID_FORCE_DMABUF") {
         // This Lipstick exposes neither linux-dmabuf nor wl_drm. Native gralloc
         // with an fd-backed wl_shm pool avoids the costly glReadPixels path.
@@ -1326,16 +1525,19 @@ fn apply_aurora_package_env(
         cmd.env("PENGUDROID_STATUSBAR_HEIGHT", height.to_string());
         let watch_disabled = std::env::var_os("PENGUDROID_DCONF_STATUSBAR_WATCH").as_deref()
             == Some(std::ffi::OsStr::new("0"))
-            || configured_env.iter().any(|(key, value)| {
-                key == "PENGUDROID_DCONF_STATUSBAR_WATCH" && value == "0"
-            });
+            || configured_env
+                .iter()
+                .any(|(key, value)| key == "PENGUDROID_DCONF_STATUSBAR_WATCH" && value == "0");
         if !watch_disabled {
             let mut fds = [0; 2];
             if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
                 cmd.env("PENGUDROID_DCONF_INSET_FD", fds[0].to_string());
                 spawn_aurora_dconf_inset_listener(fds[1]);
             } else {
-                eprintln!("pengudroid launch: cannot create dconf inset pipe: {}", std::io::Error::last_os_error());
+                eprintln!(
+                    "pengudroid launch: cannot create dconf inset pipe: {}",
+                    std::io::Error::last_os_error()
+                );
             }
         }
     }
@@ -1347,20 +1549,32 @@ fn apply_aurora_package_env(
 }
 
 fn configure_aurora_user_dirs() {
-    let Some(package_data) = aurora_package_data_dir() else { return };
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
-    let Some(application) = aurora_application_name() else { return };
-    let data = home.join(format!(".local/share/io.github.denizomer10/{application}"));
-    let cache = home.join(format!(".cache/io.github.denizomer10/{application}"));
+    let Some(package_data) = aurora_package_data_dir() else {
+        return;
+    };
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let Some((data, cache)) = aurora_user_dirs() else {
+        return;
+    };
     // Environment mutation is process-global. This happens on the launcher
     // thread before any runtime, daemon or render thread has been created.
     unsafe {
         std::env::set_var("XDG_DATA_HOME", &data);
         std::env::set_var("XDG_CACHE_HOME", &cache);
     }
-    let packaged = package_data.join("runtime").join(crate::runtime::RUNTIME_DIR);
-    let runtime = home.join(format!("Documents/PenguDroid/runtime/{}", crate::runtime::RUNTIME_DIR));
-    let private_runtime = cache.join(format!("pengudroid/runtime/{}", crate::runtime::RUNTIME_DIR));
+    let packaged = package_data
+        .join("runtime")
+        .join(crate::runtime::RUNTIME_DIR);
+    let runtime = home.join(format!(
+        "Documents/PenguDroid/runtime/{}",
+        crate::runtime::RUNTIME_DIR
+    ));
+    let private_runtime = cache.join(format!(
+        "pengudroid/runtime/{}",
+        crate::runtime::RUNTIME_DIR
+    ));
     // New RPMs contain the framework directly. Prefer that read-only tree and
     // never unpack it at launch; legacy extracted trees remain usable overrides
     // for existing installations and development packages.
@@ -1375,13 +1589,9 @@ fn configure_aurora_user_dirs() {
 
 fn aurora_cache_dir() -> Option<PathBuf> {
     aurora_package_data_dir()?;
-    let application = aurora_application_name()?;
     // The application home cache is whitelisted in every Firejail instance
     // and needs no privileged /srv/shared provisioning.
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(format!(".cache/io.github.denizomer10/{application}/cache"))
-    })
+    aurora_user_dirs().map(|(_, cache)| cache.join("cache"))
 }
 
 /// Capture both the launcher and its child in a persistent per-user log. A
@@ -1403,7 +1613,10 @@ fn enable_launch_log(path: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
     unsafe { std::env::set_var("PENGUDROID_DAEMON_KEEP_LOG", "1") };
     for fd in [1, 2] {
         if unsafe { libc::dup2(file.as_raw_fd(), fd) } < 0 {
@@ -1416,9 +1629,13 @@ fn enable_launch_log(path: &str) -> std::io::Result<()> {
 /// Expand a literal `$HOME/` or `~/` supplied by a desktop Exec entry. Desktop
 /// launchers do not run a shell, so the launcher itself performs this mapping.
 fn expand_user_path(path: String) -> String {
-    let suffix = path.strip_prefix("$HOME/").or_else(|| path.strip_prefix("~/"));
+    let suffix = path
+        .strip_prefix("$HOME/")
+        .or_else(|| path.strip_prefix("~/"));
     let Some(suffix) = suffix else { return path };
-    let Some(home) = std::env::var_os("HOME") else { return path };
+    let Some(home) = std::env::var_os("HOME") else {
+        return path;
+    };
     PathBuf::from(home).join(suffix).display().to_string()
 }
 
@@ -1508,11 +1725,7 @@ fn bundle_abi(b: &crate::bundle::Bundle, backend: Backend) -> Option<String> {
 }
 
 /// True when the payload ships `arm64-v8a` native libraries and no `x86_64` ones.
-fn is_arm64_only_payload(
-    bundle_abi: Option<&str>,
-    app_path: &str,
-    split_paths: &[String],
-) -> bool {
+fn is_arm64_only_payload(bundle_abi: Option<&str>, app_path: &str, split_paths: &[String]) -> bool {
     if let Some(abi) = bundle_abi {
         return abi == "arm64-v8a";
     }
@@ -1806,7 +2019,11 @@ fn precreate_loading_surface(
         _ => format!("PenguDroid: {package}"),
     };
     let (reply, _fds) = client
-        .request(&Message::CreateSurface { width, height, title })
+        .request(&Message::CreateSurface {
+            width,
+            height,
+            title,
+        })
         .map_err(|e| e.to_string())?;
     match reply {
         Message::SurfaceCreated { surface_id, .. } => {
@@ -1844,18 +2061,19 @@ fn acquire_launch_lock(package: &str) -> std::io::Result<Option<std::fs::File>> 
     use std::os::fd::AsRawFd;
     let socket = pengudroid_proto::default_socket_path();
     let runtime_dir = socket.parent().unwrap_or_else(|| Path::new("/tmp"));
-    let dir = match (std::env::var_os("HOME"), aurora_application_name()) {
-        (Some(home), Some(application)) if aurora_package_data_dir().is_some() => {
+    let dir = match aurora_user_dirs() {
+        Some((_, cache)) if aurora_package_data_dir().is_some() => {
             // Unlike /run/user, this whitelisted home directory is shared by
             // all Firejail instances of the same standalone application.
-            PathBuf::from(home)
-                .join(format!(".cache/io.github.denizomer10/{application}/cache"))
+            cache.join("cache")
         }
         _ => runtime_dir.to_path_buf(),
     };
     std::fs::create_dir_all(&dir)?;
     let file = std::fs::OpenOptions::new()
-        .read(true).write(true).create(true)
+        .read(true)
+        .write(true)
+        .create(true)
         .open(dir.join(format!("launch-{package}.lock")))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
@@ -1897,8 +2115,14 @@ mod data_dir_tests {
         let to = base.join("disk/data/pkg");
         // copy_tree is what a cross-device move falls back to.
         copy_tree(&from, &to).unwrap();
-        assert_eq!(std::fs::read_to_string(to.join("shared_prefs/login.xml")).unwrap(), "token");
-        assert_eq!(std::fs::read_link(to.join("link")).unwrap(), PathBuf::from("shared_prefs/login.xml"));
+        assert_eq!(
+            std::fs::read_to_string(to.join("shared_prefs/login.xml")).unwrap(),
+            "token"
+        );
+        assert_eq!(
+            std::fs::read_link(to.join("link")).unwrap(),
+            PathBuf::from("shared_prefs/login.xml")
+        );
         std::fs::remove_dir_all(&to).unwrap();
         move_tree(&from, &to).unwrap();
         assert!(!from.exists());
@@ -1963,4 +2187,18 @@ mod tests {
         assert_eq!(visible_statusbar_inset(true, 0, 0), 0);
     }
 
+    #[test]
+    fn statusbar_height_matches_aurora_embedder_getstatusbarheight() {
+        // A positive configured height always wins over the theme constants.
+        assert_eq!(embedder_statusbar_height(Some(132), None, None), 132);
+        assert_eq!(embedder_statusbar_height(Some(132), Some(48), Some(8)), 132);
+        // Missing, zero or negative height: 2 * (2 * padding_small + padding_small) + icon_size_small.
+        assert_eq!(embedder_statusbar_height(None, None, None), 68);
+        assert_eq!(embedder_statusbar_height(Some(0), None, None), 68);
+        assert_eq!(embedder_statusbar_height(Some(-1), None, None), 68);
+        assert_eq!(embedder_statusbar_height(None, Some(48), None), 84);
+        assert_eq!(embedder_statusbar_height(None, None, Some(8)), 80);
+        assert_eq!(embedder_statusbar_height(None, Some(48), Some(8)), 96);
+        assert_eq!(embedder_statusbar_height(Some(0), Some(48), Some(8)), 96);
+    }
 }

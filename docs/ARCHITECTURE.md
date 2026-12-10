@@ -137,30 +137,34 @@ acked before the first attach, and window-close events are tracked.
 
 ## 4. Audio
 
-`AudioBroker` owns a 48 kHz / stereo / S16_LE ring buffer as an ashmem region and
-reports the available sink. Output is a genuine PipeWire stream: rather than bind
-`libpipewire` (whose C ABI needs many structs and headers), PenguDroid drives the
-session's own **`pw-cat`** over a pipe — `pw-cat -p -a --rate 48000 --channels 2
---format s16 -` reads raw PCM on stdin — with `aplay` as a fallback. The
-`AudioSink` type and `pengudroid audio-test` exercise it (silence by default,
-`--tone` for a quiet 440 Hz sine).
+The shared `pengudroid-audio` crate owns host output for the shim, daemon and
+CLI. It first opens **PulseAudio** through `libpulse-simple.so.0` (`pa_simple_new`,
+`pa_simple_write`, `pa_simple_drain`, `pa_simple_free`), loaded with `dlopen` so
+no development package or link-time dependency is needed. This also supports a
+PipeWire server's PulseAudio-compatible interface. If PulseAudio cannot be
+opened, it falls back to **`pw-cat`** over a raw-PCM stdin pipe, then **`aplay`**
+for ALSA. `PENGUDROID_AUDIO_BACKEND=auto|pulseaudio|pipewire|alsa` selects the
+policy; an explicit non-auto backend does not silently fall back.
+
+`AudioBroker` separately owns a 48 kHz / stereo / S16_LE ring buffer as an
+ashmem region. The `AudioSink` type and `pengudroid audio-test` exercise all
+backends (silence by default, `--tone` for a quiet 440 Hz sine).
 
 On top of that, the Bionic shim implements the **OpenSL ES** buffer-queue player:
 `slCreateEngine`, `SLObjectItf_`, `SLEngineItf` (output mix + audio player),
 `SLPlayItf`, and `SLAndroidSimpleBufferQueueItf`. `Enqueue` forwards the buffer
-to a lazily-started per-player `pw-cat`. `fixtures/opensl-app` compiles against
+to a lazily opened per-player host sink. `fixtures/opensl-app` compiles against
 the canonical OpenSL ES headers, so the hand-written vtables are checked against
 the real ABI. Recorders, prefetch, effects and the remaining interfaces return
 `SL_RESULT_FEATURE_UNSUPPORTED`.
 
 The daemon half is implemented: a client asks for the ring (`GetAudioRing`, fd
 attached), writes PCM into it, and sends `AudioWrite { offset, len }`; the daemon
-maps the ring and forwards that slice to the sink, starting `pw-cat` on first
-use. `AudioBroker::write_ring` validates the range against the ring size.
+maps the ring and forwards that slice to the host sink on first use. `AudioBroker::write_ring` validates the range against the ring size.
 
 The OpenSL ES layer is implemented on top: `slCreateEngine`, the object model
 (`SLObjectItf_`), the engine/output-mix/player interfaces, and the Android simple
-buffer queue (`Enqueue` forwards each buffer to the player's `pw-cat`).
+buffer queue (`Enqueue` forwards each buffer to the player's host sink).
 `fixtures/opensl-app` compiles against the canonical headers, so the vtables are
 verified against the real ABI.
 
@@ -412,7 +416,7 @@ gets the *full* GLES entry-point surface rather than the handful the shim
 exports. (Apps that resolve GL through `eglGetProcAddress` get host pointers
 anyway.)
 `libOpenSLES.so` resolves to the Bionic shim, which implements the buffer-queue
-player (engine, output mix, audio player, `Enqueue` → `pw-cat`) in addition to
+player (engine, output mix, audio player, `Enqueue` → host PCM sink) in addition to
 exporting `slCreateEngine` and the `SL_IID_*` identifiers.
 
 With those mappings and the fortify/NDK stubs, real application libraries load:

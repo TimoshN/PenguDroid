@@ -713,6 +713,10 @@ const IPM_GET_PROVIDER_INFO: u32 = 15;
 /// the API-37 framework: it invokes `IPackageManager.resolveContentProvider`
 /// as code 41.
 const IPM_RESOLVE_CONTENT_PROVIDER: u32 = 41;
+/// `IPackageManager.setComponentEnabledSetting`, API 37.
+const IPM_SET_COMPONENT_ENABLED_SETTING: u32 = 90;
+/// `IPackageManager.getComponentEnabledSetting`, API 37.
+const IPM_GET_COMPONENT_ENABLED_SETTING: u32 = 92;
 
 /// `IActivityTaskManager` transaction code for `getActivityClientController`.
 ///
@@ -865,6 +869,26 @@ pub extern "C" fn __pengudroid_binder_set_package_transactions(
     *RESOLVE_CONTENT_PROVIDER_CODE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = resolve_content_provider;
+    true
+}
+
+static IPM_GET_PACKAGES_FOR_UID: Mutex<u32> = Mutex::new(20);
+
+/// `IPackageManager.getPackagesForUid`, read from the loaded Stub.
+///
+/// `ActivityThread.handleBindApplication` sets up HWUI's shader disk cache
+/// (`HardwareRenderer.setupDiskCache`, Skia programs and the driver's program
+/// binaries) only inside `if (getPackageManager().getPackagesForUid(uid) != null)`.
+/// Unanswered, the call throws, the block is skipped, and every launch
+/// compiles the programs again — an 80–120 ms stall on MAX's first scroll.
+/// The call comes early in `handleBindApplication`, before the host has read
+/// the Stub's field, so the API-37 code (20) is the default.
+#[no_mangle]
+pub extern "C" fn __pengudroid_binder_set_packages_for_uid_transaction(code: u32) -> bool {
+    if code == 0 || code >= 0x00ff_fffe {
+        return false;
+    }
+    *IPM_GET_PACKAGES_FOR_UID.lock().unwrap_or_else(|e| e.into_inner()) = code;
     true
 }
 
@@ -1842,6 +1866,16 @@ static DISPLAY_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
 /// parcel layout exactly right instead of hand-rolling a version-specific one.
 static PACKAGE_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Explicit launcher-component states, keyed by `(package, class)`.
+///
+/// Android persists these in PackageManager. Keeping them only for the hosted
+/// process is sufficient to stop icon managers from repeatedly switching an
+/// alias and restarting the foreground activity because the next query has
+/// already forgotten the change.
+static COMPONENT_ENABLED_SETTINGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<(String, String), i32>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
 /// A serialized `ApplicationInfo`, for `IPackageManager.getApplicationInfo`.
 static APPLICATION_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
@@ -3460,6 +3494,24 @@ fn read_string8(data: &[u8], at: usize) -> Option<(Option<String>, usize)> {
     Some((Some(String::from_utf8_lossy(payload).into_owned()), next))
 }
 
+/// Read a typed `ComponentName` argument from an IPackageManager transaction.
+///
+/// The API-37 request starts with the usual 12-byte strict-mode header, the
+/// interface descriptor, a typed-object presence word and two String16 fields.
+/// The returned offset is the first argument after the component.
+fn package_component_argument(data: &[u8]) -> Option<(String, String, usize)> {
+    let (descriptor, at) = read_string16(data, 12)?;
+    if descriptor.as_deref() != Some("android.content.pm.IPackageManager") {
+        return None;
+    }
+    if u32_at(data, at)? != 1 {
+        return None;
+    }
+    let (package, next) = read_string16(data, at + 4)?;
+    let (class, next) = read_string16(data, next)?;
+    Some((package?, class?, next))
+}
+
 /// Walk one `Intent.mData` field: either a null type id or `[type id][String8]`.
 fn intent_uri_end(data: &[u8], at: usize) -> Option<usize> {
     match u32_at(data, at)? {
@@ -4876,6 +4928,52 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             }
         }
     }
+    if tr.target_handle == handle_for("package")
+        && matches!(
+            tr.code,
+            IPM_SET_COMPONENT_ENABLED_SETTING | IPM_GET_COMPONENT_ENABLED_SETTING
+        )
+    {
+        let data = if tr.data_size > 0 && tr.data_ptr != 0 {
+            unsafe { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) }
+        } else {
+            &[][..]
+        };
+        let Some((package, class, after_component)) = package_component_argument(data) else {
+            return Reply::unknown_transaction(tr, "invalid ComponentName argument");
+        };
+        let key = (package, class);
+        if tr.code == IPM_SET_COMPONENT_ENABLED_SETTING {
+            let Some(state) = u32_at(data, after_component).map(|value| value as i32) else {
+                return Reply::unknown_transaction(tr, "missing component enabled state");
+            };
+            COMPONENT_ENABLED_SETTINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), state);
+            unsafe {
+                diag(&format!(
+                    "[binder] component enabled setting {}/{} := {state}\n",
+                    key.0, key.1
+                ));
+            }
+            // setComponentEnabledSetting returns void: only the Status word.
+        } else {
+            let state = COMPONENT_ENABLED_SETTINGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .copied()
+                .unwrap_or(0); // COMPONENT_ENABLED_SETTING_DEFAULT
+            parcel.extend_from_slice(&state.to_ne_bytes());
+            unsafe {
+                diag(&format!(
+                    "[binder] component enabled setting {}/{} = {state}\n",
+                    key.0, key.1
+                ));
+            }
+        }
+    }
     if tr.target_handle == handle_for("package") && tr.code == IPM_GET_PACKAGE_INFO {
         let webview = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
         let cached_app = PACKAGE_INFO.lock().unwrap_or_else(|e| e.into_inner());
@@ -5453,6 +5551,20 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     "[binder]   -> ActivityInfo ({} bytes)\n",
                     cached.len()
                 ));
+            }
+        }
+    }
+    if tr.target_handle == handle_for("package") && tr.code == *IPM_GET_PACKAGES_FOR_UID.lock().unwrap_or_else(|e| e.into_inner())
+    {
+        let hosted = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(package) = hosted {
+            // `readException()` (none), then `createStringArray()`: the one
+            // package that runs under this uid.
+            parcel.extend_from_slice(&0i32.to_ne_bytes());
+            parcel.extend_from_slice(&1i32.to_ne_bytes());
+            parcel.extend_from_slice(&string16(&package));
+            if trace_enabled() {
+                diag(&format!("[binder]   -> getPackagesForUid: {package}\n"));
             }
         }
     }
@@ -8247,6 +8359,57 @@ mod tests {
         for data in [vec![], service_request("not.IInputManager", "")] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, 203, &data), 1) });
         }
+    }
+
+    #[test]
+    fn package_component_enabled_settings_round_trip() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = reset_table(
+            &COMPONENT_ENABLED_SETTINGS,
+            std::collections::BTreeMap::new(),
+        );
+        let mut request = service_request("android.content.pm.IPackageManager", "");
+        request.truncate(request.len() - 8); // remove the empty trailing String16
+        request.extend_from_slice(&1u32.to_ne_bytes()); // ComponentName presence
+        request.extend_from_slice(&string16("logo.com.mbanking"));
+        request.extend_from_slice(&string16(
+            "psb.com.mbanking.common.alias.CloneDefaultIconAlias",
+        ));
+        let after_component = request.len();
+        let parsed = package_component_argument(&request).unwrap();
+        assert_eq!(parsed.0, "logo.com.mbanking");
+        assert_eq!(
+            parsed.1,
+            "psb.com.mbanking.common.alias.CloneDefaultIconAlias"
+        );
+        assert_eq!(parsed.2, after_component);
+
+        let mut set = request.clone();
+        set.extend_from_slice(&1u32.to_ne_bytes()); // COMPONENT_ENABLED_SETTING_ENABLED
+        set.extend_from_slice(&1u32.to_ne_bytes()); // DONT_KILL_APP
+        set.extend_from_slice(&0u32.to_ne_bytes()); // userId
+        let reply = unsafe {
+            make_reply(
+                &transaction(
+                    handle_for("package"),
+                    IPM_SET_COMPONENT_ENABLED_SETTING,
+                    &set,
+                ),
+                1,
+            )
+        };
+        assert_eq!(reply.parcel.len(), 8); // Status word, padded to the parcel alignment
+        let reply = unsafe {
+            make_reply(
+                &transaction(
+                    handle_for("package"),
+                    IPM_GET_COMPONENT_ENABLED_SETTING,
+                    &request,
+                ),
+                1,
+            )
+        };
+        assert_eq!(&reply.parcel[4..8], &1u32.to_ne_bytes());
     }
 
     #[test]

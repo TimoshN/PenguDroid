@@ -93,6 +93,8 @@ use pengudroid_proto::abi::{
 
 mod aaudio;
 mod ahardwarebuffer;
+
+pub(crate) use pengudroid_audio::AudioSink as Sink;
 mod android_native;
 mod audiofocus;
 mod audiotrack;
@@ -359,8 +361,7 @@ fn dump_thread_after_suspend_timeout(text: &str) {
             continue;
         };
         let comm = comm.trim();
-        let matches = comm == name
-            || (comm.len() >= 6 && name.contains(comm));
+        let matches = comm == name || (comm.len() >= 6 && name.contains(comm));
         if !matches {
             continue;
         }
@@ -373,7 +374,10 @@ fn dump_thread_after_suspend_timeout(text: &str) {
         if let Some(owner) = pthread_sync::dump_boringssl_destructors_mutex_owner() {
             let comm = std::fs::read_to_string(format!("/proc/self/task/{owner}/comm"))
                 .unwrap_or_else(|_| "<exited>".into());
-            eprintln!("[pengudroid] BoringSSL mutex owner tid={owner} comm={}", comm.trim());
+            eprintln!(
+                "[pengudroid] BoringSSL mutex owner tid={owner} comm={}",
+                comm.trim()
+            );
             if owner != tid {
                 let owner_rc = unsafe { __pengudroid_dump_native_thread(owner) };
                 eprintln!("[pengudroid] requested owner stack tid={owner}, rc={owner_rc}");
@@ -384,7 +388,8 @@ fn dump_thread_after_suspend_timeout(text: &str) {
             let current = unsafe { libc::gettid() };
             if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
                 for task in tasks.flatten() {
-                    let Ok(other) = task.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                    let Ok(other) = task.file_name().to_string_lossy().parse::<libc::pid_t>()
+                    else {
                         continue;
                     };
                     if other != current && other != tid {
@@ -515,6 +520,150 @@ pub unsafe extern "C" fn __pengudroid_dump_native_thread(tid: libc::pid_t) -> c_
     libc::tgkill(libc::getpid(), tid, THREAD_DUMP_SIGNAL)
 }
 
+/// One native sample of a thread: where its program counter and the return
+/// addresses of its frame-pointer chain were when a signal interrupted it.
+#[repr(C)]
+pub struct ThreadSample {
+    pub tid: libc::pid_t,
+    pub pc: u64,
+    pub sp: u64,
+    /// Return addresses from the innermost frame outwards; `0` ends the list.
+    pub frames: [u64; 24],
+}
+
+impl ThreadSample {
+    const EMPTY: ThreadSample = ThreadSample {
+        tid: 0,
+        pc: 0,
+        sp: 0,
+        frames: [0; 24],
+    };
+}
+
+static mut SAMPLE_SLOT: ThreadSample = ThreadSample::EMPTY;
+static SAMPLE_SEQUENCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Interrupt one thread, keep its registers and chain, let it continue.
+///
+/// Unlike [`pengudroid_thread_dump_handler`] this does no unwinding, no
+/// `dladdr` and no I/O inside the handler: the watchdog sends it hundreds of
+/// times per stall, from whatever code the thread is in, including the GPU
+/// driver with its locks held.
+extern "C" fn pengudroid_thread_sample_handler(_sig: c_int, _info: *mut c_void, ctx: *mut c_void) {
+    let sample = sample_from_context(ctx, unsafe { libc::gettid() });
+    // Odd sequence: a write is in progress.
+    SAMPLE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        SAMPLE_SLOT = sample;
+    }
+    SAMPLE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn sample_from_context(ctx: *mut c_void, tid: libc::pid_t) -> ThreadSample {
+    let pc = unsafe { fault_rip(ctx) };
+    let sp = unsafe { fault_rsp(ctx) };
+    let mut rbp = unsafe { fault_rbp(ctx) };
+    let mut sample = ThreadSample {
+        tid,
+        pc,
+        sp,
+        frames: [0; 24],
+    };
+    // A thread stack is at most a few MiB; a frame record is 16 bytes of
+    // {caller fp, return address} above the stack pointer, and the chain only
+    // ever moves towards the stack top.
+    let limit = sp.saturating_add(16 << 20);
+    let mut floor = sp;
+    let mut depth = 0;
+    while depth < sample.frames.len() && rbp & 7 == 0 && rbp >= floor && rbp.saturating_add(16) <= limit
+    {
+        let slot = rbp as *const u64;
+        // SAFETY: `rbp` is aligned and inside `[floor, limit)`; the volatile
+        // reads cannot be elided or reordered.
+        let (next, ret) = unsafe { (std::ptr::read_volatile(slot), std::ptr::read_volatile(slot.add(1))) };
+        if ret < 0x10000 {
+            break;
+        }
+        sample.frames[depth] = ret;
+        depth += 1;
+        if next <= rbp {
+            break;
+        }
+        floor = rbp;
+        rbp = next;
+    }
+    sample
+}
+
+/// SIGRTMAX: neither ART, Bionic, libhybris nor this shim use it.
+fn thread_sample_signal() -> c_int {
+    libc::SIGRTMAX()
+}
+
+/// Sample `tid` of this process into `out`: sends the sample signal and waits
+/// up to `timeout_us` for the handler to run. Returns 0, `-ESRCH` when the
+/// thread is gone, `-EINVAL` when the handler could not be installed or
+/// `-ETIMEDOUT` when the thread did not take the signal in time (it may have
+/// it blocked). `out` stays untouched on failure.
+///
+/// # Safety
+/// `out` must point to writable memory for one [`ThreadSample`].
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_sample_thread(
+    tid: libc::pid_t,
+    out: *mut ThreadSample,
+    timeout_us: u32,
+) -> c_int {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    INSTALL.call_once(|| unsafe {
+        let Some(real_sigaction) = dlsym_next::<RealSigaction>(b"sigaction\0") else {
+            return;
+        };
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = pengudroid_thread_sample_handler as usize;
+        // SA_RESTART: a sampled thread blocked in poll/futex/ioctl resumes it.
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        INSTALLED.store(
+            real_sigaction(thread_sample_signal(), &sa, std::ptr::null_mut()) == 0,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    });
+    if tid <= 0 || out.is_null() {
+        return libc::EINVAL;
+    }
+    if !INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return libc::EINVAL;
+    }
+    let before = SAMPLE_SEQUENCE.load(std::sync::atomic::Ordering::SeqCst);
+    if libc::tgkill(libc::getpid(), tid, thread_sample_signal()) != 0 {
+        return -libc::ESRCH;
+    }
+    let started = std::time::Instant::now();
+    loop {
+        let now = SAMPLE_SEQUENCE.load(std::sync::atomic::Ordering::SeqCst);
+        if now != before && now % 2 == 0 {
+            std::ptr::copy_nonoverlapping(&raw const SAMPLE_SLOT, out, 1);
+            return 0;
+        }
+        if started.elapsed().as_micros() >= timeout_us.max(100) as u128 {
+            return -libc::ETIMEDOUT;
+        }
+        // SAFETY: a short, plain nanosleep.
+        unsafe {
+            libc::nanosleep(
+                &libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 20_000,
+                },
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
 /// Signals the last-resort handler takes over.
 const CRASH_SIGNALS: [c_int; 5] = [
     libc::SIGSEGV,
@@ -543,6 +692,13 @@ const NO_HANDLER: SavedHandler = SavedHandler {
 /// lock-free (a mutex in a signal handler can deadlock).
 static mut SAVED_HANDLERS: [SavedHandler; CRASH_SIGNALS.len()] = [NO_HANDLER; CRASH_SIGNALS.len()];
 
+/// `PENGUDROID_CRASH_BT_FRAMES=1`: the fault handler skips the libc unwinder,
+/// which itself faults on frames without unwind information (JIT and AOT code
+/// end the process with a nested fault before anything is printed), and
+/// instead dumps the registers, the mappings of PC and LR, and the
+/// frame-pointer chain. Written once from the installer before any fault.
+static SKIP_UNWINDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Install a last-resort fault handler that prints a native backtrace.
 ///
 /// The previous handler is *chained to*, not replaced. ART installs handlers
@@ -553,6 +709,10 @@ static mut SAVED_HANDLERS: [SavedHandler; CRASH_SIGNALS.len()] = [NO_HANDLER; CR
 /// through to the dump below.
 #[no_mangle]
 pub extern "C" fn __pengudroid_install_crash_handler() {
+    SKIP_UNWINDER.store(
+        std::env::var_os("PENGUDROID_CRASH_BT_FRAMES").is_some(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     if std::env::var_os("PENGUDROID_TRACE_EARLY_NATIVE").is_some() {
         // Early loader probe: ART has not replaced unexpected-signal handlers
         // yet. A non-positive TID installs the handler without sending a signal.
@@ -588,35 +748,317 @@ pub extern "C" fn __pengudroid_install_crash_handler() {
         real_sigaltstack(&ss, std::ptr::null_mut());
         std::mem::forget(stack);
         for (i, &sig) in CRASH_SIGNALS.iter().enumerate() {
-            let mut old: libc::sigaction = std::mem::zeroed();
-            if real_sigaction(sig, std::ptr::null(), &mut old) == 0 {
-                let prior = SavedHandler {
-                    action: old.sa_sigaction,
-                    flags: old.sa_flags,
-                };
-                // Ignore `SIG_DFL`/`SIG_IGN` and a re-install over ourselves.
-                SAVED_HANDLERS[i] =
-                    if prior.action > 1 && prior.action != pengudroid_fault_handler as usize {
-                        prior
-                    } else {
-                        NO_HANDLER
+            // Below ART's trampoline the kernel-level handler is not ours, and
+            // what runs before ours is kept in the trampoline's fallback.
+            if !special_trampoline_active(sig) {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if real_sigaction(sig, std::ptr::null(), &mut old) == 0 {
+                    let prior = SavedHandler {
+                        action: old.sa_sigaction,
+                        flags: old.sa_flags,
                     };
+                    // Ignore `SIG_DFL`/`SIG_IGN` and a re-install over ourselves.
+                    SAVED_HANDLERS[i] =
+                        if prior.action > 1 && prior.action != pengudroid_fault_handler as usize {
+                            prior
+                        } else {
+                            NO_HANDLER
+                        };
+                }
             }
-            real_sigaction(sig, &sa, std::ptr::null_mut());
+            install_user_handler(real_sigaction, sig, &sa, std::ptr::null_mut());
         }
         if std::env::var_os("PENGUDROID_DEBUG_FAULTS").is_some() {
             let mut now: libc::sigaction = std::mem::zeroed();
             let ours = pengudroid_fault_handler as usize;
-            for &sig in CRASH_SIGNALS.iter() {
-                let installed = real_sigaction(sig, std::ptr::null(), &mut now) == 0
-                    && now.sa_sigaction == ours;
+            for (i, &sig) in CRASH_SIGNALS.iter().enumerate() {
+                let installed = if special_trampoline_active(sig) {
+                    SPECIAL[special_index(sig).unwrap()].fallback.load(std::sync::atomic::Ordering::Acquire)
+                        == ours
+                } else {
+                    real_sigaction(sig, std::ptr::null(), &mut now) == 0
+                        && now.sa_sigaction == ours
+                };
                 eprintln!(
-                    "[pengudroid] fault hook sig={sig} installed={installed} now={:#x} ours={ours:#x}",
-                    now.sa_sigaction
+                    "[pengudroid] fault hook sig={sig} installed={installed} now={:#x} ours={ours:#x} art-first={}",
+                    now.sa_sigaction,
+                    special_trampoline_active(sig)
                 );
             }
         }
     }
+}
+
+/// ART's handler for a fault in generated code, as registered through
+/// `AddSpecialSignalHandlerFn`: it returns whether it resolved the fault (an
+/// implicit null check becomes an exception, an implicit suspend check calls
+/// `art_quick_implicit_suspend`), in which case the interrupted thread resumes
+/// at the entry point the handler installed in the signal context.
+type SpecialHandler = unsafe extern "C" fn(c_int, *mut c_void, *mut c_void) -> bool;
+
+/// The signals ART registers handlers for: `SIGSEGV` always, `SIGBUS` for the
+/// userfaultfd collector.
+const SPECIAL_SIGNALS: [c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
+const MAX_SPECIAL_HANDLERS: usize = 4;
+
+/// One signal's chain. Everything the signal handler reads is atomic and is
+/// published before any fault can arrive; the mutex only serialises
+/// registration and is never taken from the handler.
+struct SpecialTable {
+    /// ART's handlers in registration order, as raw function pointers (0 =
+    /// free slot), so that the handler can read them lock-free.
+    handlers: [std::sync::atomic::AtomicUsize; MAX_SPECIAL_HANDLERS],
+    /// What runs when they all decline: the handler that was installed before
+    /// ART's (normally [`pengudroid_fault_handler`]), raw pointer and flags.
+    fallback: std::sync::atomic::AtomicUsize,
+    fallback_flags: std::sync::atomic::AtomicI32,
+    /// Whether the kernel-level handler is currently the trampoline.
+    trampoline: std::sync::atomic::AtomicBool,
+    registration: std::sync::Mutex<()>,
+}
+
+impl SpecialTable {
+    const fn new() -> Self {
+        Self {
+            handlers: [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_SPECIAL_HANDLERS],
+            fallback: std::sync::atomic::AtomicUsize::new(0),
+            fallback_flags: std::sync::atomic::AtomicI32::new(0),
+            trampoline: std::sync::atomic::AtomicBool::new(false),
+            registration: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+static SPECIAL: [SpecialTable; SPECIAL_SIGNALS.len()] =
+    [SpecialTable::new(), SpecialTable::new()];
+
+fn special_index(sig: c_int) -> Option<usize> {
+    SPECIAL_SIGNALS.iter().position(|&s| s == sig)
+}
+
+fn special_trampoline_active(sig: c_int) -> bool {
+    special_index(sig).is_some_and(|index| {
+        SPECIAL[index]
+            .trampoline
+            .load(std::sync::atomic::Ordering::Acquire)
+    })
+}
+
+/// Run ART's handlers first; a fault they leave unresolved goes to the handler
+/// that was installed before them.
+unsafe extern "C" fn special_trampoline(sig: c_int, info: *mut c_void, ctx: *mut c_void) {
+    if let Some(index) = special_index(sig) {
+        let table = &SPECIAL[index];
+        for slot in table.handlers.iter() {
+            let raw = slot.load(std::sync::atomic::Ordering::Acquire);
+            if raw == 0 {
+                continue;
+            }
+            let handler: SpecialHandler = std::mem::transmute::<usize, SpecialHandler>(raw);
+            if handler(sig, info, ctx) {
+                return;
+            }
+        }
+        let fallback = table.fallback.load(std::sync::atomic::Ordering::Acquire);
+        if fallback > 1 {
+            let flags = table.fallback_flags.load(std::sync::atomic::Ordering::Acquire);
+            if flags & libc::SA_SIGINFO != 0 {
+                let f: unsafe extern "C" fn(c_int, *mut c_void, *mut c_void) =
+                    std::mem::transmute::<usize, unsafe extern "C" fn(c_int, *mut c_void, *mut c_void)>(
+                        fallback,
+                    );
+                f(sig, info, ctx);
+            } else {
+                let f: unsafe extern "C" fn(c_int) =
+                    std::mem::transmute::<usize, unsafe extern "C" fn(c_int)>(fallback);
+                f(sig);
+            }
+            return;
+        }
+        // Nobody's handler: restore the default disposition, so that the
+        // faulting instruction terminates the process when it re-executes.
+        let mut default: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut default.sa_mask);
+        libc::sigaction(sig, &default, std::ptr::null_mut());
+    }
+}
+
+/// Install a handler for `sig` *below* ART's special handlers. While the
+/// trampoline is the kernel-level handler, `sa` only replaces what runs after
+/// ART's handlers decline, and the previous such handler is reported back, as
+/// libsigchain does for the application's own `sigaction` calls. Otherwise it
+/// is a plain `sigaction`.
+unsafe fn install_user_handler(
+    real_sigaction: RealSigaction,
+    sig: c_int,
+    sa: *const libc::sigaction,
+    old: *mut libc::sigaction,
+) -> c_int {
+    if let Some(index) = special_index(sig) {
+        let table = &SPECIAL[index];
+        if table.trampoline.load(std::sync::atomic::Ordering::Acquire) {
+            let _guard = table
+                .registration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let requested = if sa.is_null() {
+                0
+            } else {
+                (*sa).sa_sigaction
+            };
+            let requested_flags = if sa.is_null() {
+                0
+            } else {
+                (*sa).sa_flags
+            };
+            let previous_action = table
+                .fallback
+                .swap(requested, std::sync::atomic::Ordering::SeqCst);
+            let previous_flags = table
+                .fallback_flags
+                .swap(requested_flags, std::sync::atomic::Ordering::SeqCst);
+            if !old.is_null() {
+                (*old) = std::mem::zeroed();
+                (*old).sa_sigaction = previous_action;
+                (*old).sa_flags = previous_flags;
+                libc::sigemptyset(&mut (*old).sa_mask);
+            }
+            return 0;
+        }
+    }
+    real_sigaction(sig, sa, old)
+}
+
+/// `AddSpecialSignalHandlerFn(signal, action)` — Android's `libsigchain`.
+///
+/// ART installs its handlers for faults in generated code through this chain:
+/// implicit null checks, implicit suspend checks (`ldr x21, [x21]` in arm64
+/// code) and stack overflow checks only work when `art_sigsegv_handler` runs
+/// on `SIGSEGV`. Bionic's libsigchain does so with Bionic TLS and its own
+/// alternate stack, which corrupts a glibc thread; the shim installs a plain
+/// trampoline instead, which runs ART's handlers and then the handler that
+/// was there before (normally [`pengudroid_fault_handler`]).
+///
+/// The stub used to report success without installing anything, which left
+/// ahead-of-time compiled code — always built with implicit checks — crashing
+/// on its first suspend check.
+#[no_mangle]
+pub unsafe extern "C" fn AddSpecialSignalHandlerFn(signal: c_int, action: *const c_void) -> bool {
+    let Some(index) = special_index(signal) else {
+        return false;
+    };
+    if action.is_null() {
+        return false;
+    }
+    // `SigchainAction` begins with the Bionic `struct sigaction`, whose first
+    // member is the handler.
+    let handler = unsafe { *(action as *const usize) };
+    if handler < 2 {
+        return false;
+    }
+    let Some(real_sigaction) = dlsym_next::<RealSigaction>(b"sigaction\0") else {
+        return false;
+    };
+    let table = &SPECIAL[index];
+    let _guard = table
+        .registration
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut free = None;
+    for (slot_index, slot) in table.handlers.iter().enumerate() {
+        let current = slot.load(std::sync::atomic::Ordering::SeqCst);
+        if current == handler {
+            return true;
+        }
+        if current == 0 && free.is_none() {
+            free = Some(slot_index);
+        }
+    }
+    let Some(free) = free else {
+        return false;
+    };
+    if !table.trampoline.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = special_trampoline as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigfillset(&mut sa.sa_mask);
+        // The mask ART asks for: everything but the synchronous faults.
+        for allowed in [libc::SIGABRT, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGSEGV] {
+            libc::sigdelset(&mut sa.sa_mask, allowed);
+        }
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if real_sigaction(signal, &sa, &mut old) != 0 {
+            return false;
+        }
+        let prior = old.sa_sigaction;
+        if prior > 1 && prior != special_trampoline as usize {
+            table
+                .fallback
+                .store(prior, std::sync::atomic::Ordering::Release);
+            table
+                .fallback_flags
+                .store(old.sa_flags, std::sync::atomic::Ordering::Release);
+        }
+        table
+            .trampoline
+            .store(true, std::sync::atomic::Ordering::Release);
+        if std::env::var_os("PENGUDROID_DEBUG_FAULTS").is_some() {
+            eprintln!(
+                "[pengudroid] ART special handler {handler:#x} first on sig={signal}; previous {prior:#x} kept as fallback"
+            );
+        }
+    }
+    table.handlers[free].store(handler, std::sync::atomic::Ordering::Release);
+    true
+}
+
+/// `RemoveSpecialSignalHandlerFn(signal, action)` — see
+/// [`AddSpecialSignalHandlerFn`]. Removing the last handler gives the signal
+/// back to the handler ART found installed.
+#[no_mangle]
+pub unsafe extern "C" fn RemoveSpecialSignalHandlerFn(
+    signal: c_int,
+    action: *const c_void,
+) -> bool {
+    let Some(index) = special_index(signal) else {
+        return false;
+    };
+    let handler = if action.is_null() {
+        0
+    } else {
+        unsafe { *(action as *const usize) }
+    };
+    let Some(real_sigaction) = dlsym_next::<RealSigaction>(b"sigaction\0") else {
+        return false;
+    };
+    let table = &SPECIAL[index];
+    let _guard = table
+        .registration
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut removed = false;
+    for slot in table.handlers.iter() {
+        if slot.load(std::sync::atomic::Ordering::SeqCst) == handler {
+            slot.store(0, std::sync::atomic::Ordering::Release);
+            removed = true;
+        }
+    }
+    if removed
+        && table.handlers.iter().all(|s| s.load(std::sync::atomic::Ordering::SeqCst) == 0)
+        && table.trampoline.swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        let fallback = table.fallback.load(std::sync::atomic::Ordering::SeqCst);
+        let mut restored: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut restored.sa_mask);
+        if fallback > 1 {
+            restored.sa_sigaction = fallback;
+            restored.sa_flags = table
+                .fallback_flags
+                .load(std::sync::atomic::Ordering::SeqCst);
+        }
+        real_sigaction(signal, &restored, std::ptr::null_mut());
+    }
+    removed
 }
 
 /// Give the handler that was installed before ours a chance to resolve `sig`.
@@ -714,8 +1156,98 @@ unsafe fn recover_nterp_null(ctx: *mut c_void, fault_address: u64) -> bool {
     true
 }
 
+#[cfg(target_arch = "arm")]
+static NTERP_ARM_BASE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Recognize the implicit receiver null check in the Android 17 ARM32 nterp.
+/// There are multiple code copies in the packaged libart, so an offset allowlist
+/// misses the active one. Match the complete local instruction sequence instead:
+/// resolve the receiver, load its vtable/null object, then fetch the method.
+/// Helper/trampoline opcodes are checked as well because their offsets are from
+/// BuildId 998eefb714df4a5a062f2f108e02a65b.
+#[cfg(target_arch = "arm")]
+unsafe fn is_nterp_virtual_null(pc: u64) -> bool {
+    let mut info: libc::Dl_info = std::mem::zeroed();
+    if pc < 4
+        || libc::dladdr(pc as *const c_void, &mut info) == 0
+        || info.dli_fbase.is_null()
+        || info.dli_fname.is_null()
+        || !std::ffi::CStr::from_ptr(info.dli_fname)
+            .to_bytes()
+            .ends_with(b"/libart.so")
+    {
+        return false;
+    }
+    let pc = pc as usize;
+    let null_check = std::ptr::read_unaligned((pc - 4) as *const u32) == 0x1021f855
+        && std::ptr::read_unaligned(pc as *const u16) == 0x680a
+        && std::ptr::read_unaligned((pc + 2) as *const u32) == 0x0274f102
+        && std::ptr::read_unaligned((pc + 6) as *const u32) == 0x0020f852;
+    if !null_check {
+        return false;
+    }
+    let base = info.dli_fbase as usize;
+    let valid_method_entry = (base + 0x307d90) as *const u32;
+    let npe_entry = (base + 0xd4c60) as *const u32;
+    if std::ptr::read_unaligned(valid_method_entry) != 0x41f0e92d
+        || std::ptr::read_unaligned(npe_entry) != 0x1fffe92d
+    {
+        return false;
+    }
+    NTERP_ARM_BASE.store(base, std::sync::atomic::Ordering::Release);
+    true
+}
+
+#[cfg(target_arch = "arm")]
+unsafe fn recover_nterp_null(ctx: *mut c_void, fault_address: u64) -> bool {
+    // ART's implicit null checks are restricted to the zero page. Be stricter
+    // here: all verified nterp invoke_virtual failures use address zero.
+    if ctx.is_null() || fault_address != 0 {
+        return false;
+    }
+    let base = NTERP_ARM_BASE.load(std::sync::atomic::Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let uc = ctx as *mut libc::ucontext_t;
+    let mc = &mut (*uc).uc_mcontext;
+    let sp = mc.arm_sp as *mut u32;
+    if sp.is_null() || (sp as usize) % std::mem::size_of::<u32>() != 0 {
+        return false;
+    }
+    type ValidMethod = unsafe extern "C" fn(usize) -> bool;
+    // mini-debuginfo symbols contain the even Thumb function address; BLX
+    // requires bit zero to select Thumb mode.
+    let valid_method: ValidMethod = std::mem::transmute(base + 0x307d90 + 1);
+    let method = std::ptr::read(sp) as usize;
+    if !valid_method(method) {
+        return false;
+    }
+    if std::env::var_os("PENGUDROID_TRACE_NTERP").is_some() {
+        eprintln!(
+            "[nterp-null] ARM32 pc={:#x} sp={sp:p} method={method:#x}",
+            mc.arm_pc
+        );
+    }
+
+    // NullPointerHandler::Action on ARM: the faulting ldr r2,[r1] is a
+    // 16-bit Thumb instruction. Push its return PC with the Thumb bit, pass
+    // the null address in LR and enter ART's own exception trampoline.
+    let return_pc = (mc.arm_pc + 2) | 1;
+    mc.arm_sp -= std::mem::size_of::<u32>() as u32;
+    std::ptr::write(mc.arm_sp as *mut u32, return_pc);
+    mc.arm_lr = fault_address as u32;
+    mc.arm_pc = (base + 0xd4c60 + 1) as u32;
+    mc.arm_cpsr |= 1 << 5;
+    if std::env::var_os("PENGUDROID_TRACE_NTERP").is_some() {
+        eprintln!("[nterp-null] ARM32 recovered through ART NPE entrypoint");
+    }
+    true
+}
+
 extern "C" fn pengudroid_fault_handler(sig: c_int, info: *mut c_void, ctx: *mut c_void) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if sig == libc::SIGSEGV && unsafe { is_nterp_virtual_null(fault_rip(ctx)) } {
         let address = if info.is_null() {
             0
@@ -762,55 +1294,68 @@ extern "C" fn pengudroid_fault_handler(sig: c_int, info: *mut c_void, ctx: *mut 
     unsafe { libc::write(2, out.as_ptr() as *const c_void, n) };
     n = 0;
     unsafe {
-        let mut frames = [std::ptr::null_mut::<c_void>(); 48];
-        let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int).max(0) as usize;
-        for (i, &frame) in frames[..count].iter().enumerate() {
-            if frame.is_null() {
-                continue;
-            }
-            let mut info: libc::Dl_info = std::mem::zeroed();
-            let mut line = format!("[pengudroid]   #{i} {frame:p}");
-            if libc::dladdr(frame, &mut info) != 0 {
-                if !info.dli_fbase.is_null() {
-                    line.push_str(&format!(
-                        " +{:#x}",
-                        frame as usize - info.dli_fbase as usize
-                    ));
-                }
-                if !info.dli_sname.is_null() {
-                    line.push(' ');
-                    line.push_str(&std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy());
-                }
-                if !info.dli_fname.is_null() {
-                    line.push_str(" (");
-                    line.push_str(&std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy());
-                    line.push(')');
-                }
-            }
-            line.push('\n');
-            append(&mut out, &mut n, &line);
-            if n >= out.len() {
-                break;
-            }
-        }
-        append(&mut out, &mut n, "[pengudroid] end of backtrace\n");
+        append_fault_details(&mut out, &mut n, ctx, rip);
+        libc::write(2, out.as_ptr() as *const c_void, n);
+    }
+    n = 0;
+    if SKIP_UNWINDER.load(std::sync::atomic::Ordering::Relaxed) {
         append(
             &mut out,
             &mut n,
-            "[pengudroid] frame-pointer chain (interrupted thread):\n",
+            "[pengudroid] unwinder skipped (PENGUDROID_CRASH_BT_FRAMES)\n",
         );
+    } else {
+        append(&mut out, &mut n, "[pengudroid] unwinding with libc backtrace()\n");
+        unsafe {
+            libc::write(2, out.as_ptr() as *const c_void, n);
+        }
+        n = 0;
+        unsafe {
+            let mut frames = [std::ptr::null_mut::<c_void>(); 48];
+            let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int).max(0) as usize;
+            for (i, &frame) in frames[..count].iter().enumerate() {
+                if frame.is_null() {
+                    continue;
+                }
+                let mut info: libc::Dl_info = std::mem::zeroed();
+                let mut line = format!("[pengudroid]   #{i} {frame:p}");
+                if libc::dladdr(frame, &mut info) != 0 {
+                    if !info.dli_fbase.is_null() {
+                        line.push_str(&format!(
+                            " +{:#x}",
+                            frame as usize - info.dli_fbase as usize
+                        ));
+                    }
+                    if !info.dli_sname.is_null() {
+                        line.push(' ');
+                        line.push_str(&std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy());
+                    }
+                    if !info.dli_fname.is_null() {
+                        line.push_str(" (");
+                        line.push_str(&std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy());
+                        line.push(')');
+                    }
+                }
+                line.push('\n');
+                append(&mut out, &mut n, &line);
+                if n >= out.len() {
+                    break;
+                }
+            }
+            append(&mut out, &mut n, "[pengudroid] end of backtrace\n");
+        }
+    }
+    append(
+        &mut out,
+        &mut n,
+        "[pengudroid] frame-pointer chain (interrupted thread):\n",
+    );
+    unsafe {
         append_frame_chain(&mut out, &mut n, fault_rbp(ctx), rsp);
         append(&mut out, &mut n, "[pengudroid] end of frame chain\n");
         libc::write(2, out.as_ptr() as *const c_void, n);
         libc::_exit(128 + sig);
     }
-}
-
-fn append(out: &mut [u8], n: &mut usize, text: &str) {
-    let bytes = text.as_bytes();
-    let take = bytes.len().min(out.len() - *n);
-    out[*n..*n + take].copy_from_slice(&bytes[..take]);
-    *n += take;
 }
 
 /// Read the interrupted program counter out of a `SA_SIGINFO` signal frame.
@@ -938,33 +1483,131 @@ unsafe fn append_frame_chain(out: &mut [u8], n: &mut usize, mut rbp: u64, mut rs
         if ret < 0x10000 {
             return;
         }
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        let mut line = format!("[pengudroid]   fp#{depth} {ret:#x}");
-        if unsafe { libc::dladdr(ret as *const c_void, &mut info) } != 0 {
-            if !info.dli_fbase.is_null() {
-                line.push_str(&format!(" +{:#x}", ret - info.dli_fbase as u64));
-            }
-            if !info.dli_sname.is_null() {
-                line.push(' ');
-                line.push_str(
-                    &unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy(),
-                );
-            }
-            if !info.dli_fname.is_null() {
-                line.push_str(" (");
-                line.push_str(
-                    &unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy(),
-                );
-                line.push(')');
-            }
-        }
-        line.push('\n');
-        append(out, n, &line);
-        if *n >= out.len() {
-            return;
-        }
-        rsp = rbp;
+        // No `dladdr` here: it takes the dynamic loader's lock, which the
+        // interrupted thread may hold. The mapping says libart, JIT cache or
+        // odex just as well.
+        unsafe { append_mapping(out, n, &format!("fp#{depth}"), ret) };
         rbp = next;
+        rsp += std::mem::size_of::<usize>() as u64 * 2;
+    }
+}
+
+fn append(out: &mut [u8], n: &mut usize, text: &str) {
+    let bytes = text.as_bytes();
+    let take = bytes.len().min(out.len() - *n);
+    out[*n..*n + take].copy_from_slice(&bytes[..take]);
+    *n += take;
+}
+
+/// Registers of the interrupted thread and the mappings its PC and return
+/// address lie in: enough to place a fault in libart, a JIT cache or an odex
+/// without an unwinder.
+///
+/// # Safety
+/// `ctx` must be the `ucontext_t*` from the signal frame or null.
+#[allow(unused_variables)]
+unsafe fn append_fault_details(out: &mut [u8], n: &mut usize, ctx: *mut c_void, rip: u64) {
+    let mut link_register = 0u64;
+    #[cfg(target_arch = "aarch64")]
+    if !ctx.is_null() {
+        let regs = &(*(ctx as *const libc::ucontext_t)).uc_mcontext.regs;
+        link_register = regs[30];
+        let group = |label: usize, values: &[u64; 6]| {
+            format!(
+                "[pengudroid]   x{label}={} x{}={} x{}={} x{}={} x{}={} x{}={}\n",
+                values[0],
+                label + 1,
+                values[1],
+                label + 2,
+                values[2],
+                label + 3,
+                values[3],
+                label + 4,
+                values[4],
+                label + 5,
+                values[5],
+            )
+        };
+        for text in [
+            group(0, &[regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]]),
+            group(19, &[regs[19], regs[20], regs[21], regs[22], regs[23], regs[24]]),
+            group(25, &[regs[25], regs[26], regs[27], regs[28], regs[29], regs[30]]),
+        ] {
+            append(out, n, &text);
+        }
+    }
+    append_mapping(out, n, "pc", rip);
+    if link_register != 0 {
+        append_mapping(out, n, "lr", link_register);
+    }
+}
+
+/// Append the `/proc/self/maps` line containing `address`.
+///
+/// # Safety
+/// Only `open`/`read`/`close` and stack buffers: usable from the handler.
+unsafe fn append_mapping(out: &mut [u8], n: &mut usize, what: &str, address: u64) {
+    let path = b"/proc/self/maps\0";
+    let fd = libc::open(path.as_ptr() as *const c_char, libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return;
+    }
+    let mut chunk = [0u8; 4096];
+    let mut line = [0u8; 1024];
+    let mut line_len = 0usize;
+    let mut found = false;
+    loop {
+        let got = libc::read(fd, chunk.as_mut_ptr() as *mut c_void, chunk.len());
+        if got <= 0 {
+            break;
+        }
+        for &byte in &chunk[..got as usize] {
+            if byte != b'\n' {
+                if line_len < line.len() {
+                    line[line_len] = byte;
+                    line_len += 1;
+                }
+                continue;
+            }
+            let text = &line[..line_len];
+            line_len = 0;
+            let Some(dash) = text.iter().position(|&b| b == b'-') else { continue };
+            let hex = |slice: &[u8]| -> Option<u64> {
+                let mut value = 0u64;
+                for &b in slice {
+                    let digit = match b {
+                        b'0'..=b'9' => b - b'0',
+                        b'a'..=b'f' => b - b'a' + 10,
+                        _ => return None,
+                    };
+                    value = value.checked_mul(16)?.checked_add(digit as u64)?;
+                }
+                Some(value)
+            };
+            let end_dash = text[dash + 1..]
+                .iter()
+                .position(|&b| b == b' ')
+                .map_or(text.len(), |at| dash + 1 + at);
+            let (Some(start), Some(end)) = (hex(&text[..dash]), hex(&text[dash + 1..end_dash])) else {
+                continue;
+            };
+            if start <= address && address < end {
+                append(out, n, &format!("[pengudroid]   {what} {address:#x} in "));
+                let take = text.len().min(out.len().saturating_sub(*n));
+                out[*n..*n + take].copy_from_slice(&text[..take]);
+                *n += take;
+                append(out, n, "\n");
+                found = true;
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+    libc::close(fd);
+    if !found {
+        append(out, n, &format!("[pengudroid]   {what} {address:#x} has no mapping\n"));
     }
 }
 
@@ -2236,15 +2879,26 @@ fn default_props_with_overrides(
         props.insert((*key).to_string(), (*value).to_string());
     }
     // Hybris shares its Android graphics stack with the guest RenderThread.
-    // HWUI's disk shader cache currently crashes in that configuration while
-    // hashing the driver identity; the framework's emulator path disables only
-    // this optional disk cache, not GL rendering or application behaviour.
+    // HWUI's disk shader cache used to crash in that configuration while
+    // hashing the driver identity (`glGetString(GL_VERSION)`); the framework's
+    // emulator path disables only this optional disk cache, not GL rendering
+    // or application behaviour.
     let hybris_egl = if cfg!(target_arch = "arm") {
         "/usr/libexec/droid-hybris/system/lib/libEGL.so"
     } else {
         "/usr/libexec/droid-hybris/system/lib64/libEGL.so"
     };
+    // AArch64 Dialog-S (release 469): the cache is created and read back
+    // without a fault, so it stays enabled there; `PENGUDROID_SHADER_CACHE=0`
+    // restores the emulator path for a device where the driver identity
+    // still does not hash.
+    let disable_shader_cache = match std::env::var("PENGUDROID_SHADER_CACHE").as_deref() {
+        Ok("1") => false,
+        Ok(_) => true,
+        Err(_) => cfg!(target_arch = "arm"),
+    };
     if cfg!(any(target_arch = "aarch64", target_arch = "arm"))
+        && disable_shader_cache
         && std::path::Path::new("/usr/lib/libhybris-common.so.1").is_file()
         && std::path::Path::new(hybris_egl).is_file()
     {
@@ -3608,6 +4262,189 @@ const fn build_ctype() -> [u8; 257] {
 #[no_mangle]
 pub static _ctype_: [u8; 257] = build_ctype();
 
+/// Bionic's case tables use 16-bit entries: EOF at index zero, followed by the
+/// mapping for each byte. The exported data symbols are pointers to those
+/// tables (four bytes on ARMv7), not inline arrays.
+const fn build_case_table(to_lower: bool) -> [i16; 257] {
+    let mut table = [0i16; 257];
+    table[0] = -1; // EOF
+    let mut index = 0usize;
+    while index < 256 {
+        let value = index as u8;
+        let mapped = if to_lower && value >= b'A' && value <= b'Z' {
+            value + (b'a' - b'A')
+        } else if !to_lower && value >= b'a' && value <= b'z' {
+            value - (b'a' - b'A')
+        } else {
+            value
+        };
+        table[index + 1] = mapped as i16;
+        index += 1;
+    }
+    table
+}
+
+static BIONIC_TOLOWER: [i16; 257] = build_case_table(true);
+static BIONIC_TOUPPER: [i16; 257] = build_case_table(false);
+
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static mut _tolower_tab_: *const i16 = BIONIC_TOLOWER.as_ptr();
+
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static mut _toupper_tab_: *const i16 = BIONIC_TOUPPER.as_ptr();
+
+#[cfg(test)]
+mod bionic_case_table_tests {
+    use super::*;
+
+    #[test]
+    fn case_tables_have_the_bionic_eof_and_ascii_layout() {
+        unsafe {
+            assert_eq!(*_tolower_tab_, -1);
+            assert_eq!(*_toupper_tab_, -1);
+            assert_eq!(*_tolower_tab_.add(b'A' as usize + 1), b'a' as i16);
+            assert_eq!(*_toupper_tab_.add(b'z' as usize + 1), b'Z' as i16);
+            assert_eq!(*_tolower_tab_.add(256), 255);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bionic floating-point classification ABI
+// ---------------------------------------------------------------------------
+
+/// FP_* values shared by Bionic and glibc: NAN, INFINITE, ZERO, SUBNORMAL,
+/// NORMAL. These functions return the classification itself, not a boolean.
+fn fp_class_to_bionic(class: std::num::FpCategory) -> c_int {
+    match class {
+        std::num::FpCategory::Nan => 0,
+        std::num::FpCategory::Infinite => 1,
+        std::num::FpCategory::Zero => 2,
+        std::num::FpCategory::Subnormal => 3,
+        std::num::FpCategory::Normal => 4,
+    }
+}
+
+// Android ARM32 uses the softfp convention even though the Aurora host is
+// hard-float: double/float arguments arrive in core registers, not d0/s0.
+// Integer bit containers preserve that calling convention without VFP thunk
+// assembly; on the other targets the ordinary C floating-point ABI applies.
+#[cfg(target_arch = "arm")]
+type BionicDouble = u64;
+#[cfg(not(target_arch = "arm"))]
+type BionicDouble = f64;
+#[cfg(target_arch = "arm")]
+type BionicFloat = u32;
+#[cfg(not(target_arch = "arm"))]
+type BionicFloat = f32;
+
+#[cfg(target_arch = "arm")]
+fn bionic_double(value: BionicDouble) -> f64 {
+    f64::from_bits(value)
+}
+#[cfg(not(target_arch = "arm"))]
+fn bionic_double(value: BionicDouble) -> f64 {
+    value
+}
+#[cfg(target_arch = "arm")]
+fn bionic_float(value: BionicFloat) -> f32 {
+    f32::from_bits(value)
+}
+#[cfg(not(target_arch = "arm"))]
+fn bionic_float(value: BionicFloat) -> f32 {
+    value
+}
+
+#[no_mangle]
+pub extern "C" fn __fpclassify(value: BionicDouble) -> c_int {
+    __fpclassifyd(value)
+}
+
+#[no_mangle]
+pub extern "C" fn __fpclassifyd(value: BionicDouble) -> c_int {
+    fp_class_to_bionic(bionic_double(value).classify())
+}
+
+#[no_mangle]
+pub extern "C" fn __fpclassifyf(value: BionicFloat) -> c_int {
+    fp_class_to_bionic(bionic_float(value).classify())
+}
+
+#[no_mangle]
+pub extern "C" fn __isnan(value: BionicDouble) -> c_int {
+    bionic_double(value).is_nan() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isnanf(value: BionicFloat) -> c_int {
+    bionic_float(value).is_nan() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isinf(value: BionicDouble) -> c_int {
+    bionic_double(value).is_infinite() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isinff(value: BionicFloat) -> c_int {
+    bionic_float(value).is_infinite() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isfinite(value: BionicDouble) -> c_int {
+    bionic_double(value).is_finite() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isfinitef(value: BionicFloat) -> c_int {
+    bionic_float(value).is_finite() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isnormal(value: BionicDouble) -> c_int {
+    bionic_double(value).is_normal() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __isnormalf(value: BionicFloat) -> c_int {
+    bionic_float(value).is_normal() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __signbit(value: BionicDouble) -> c_int {
+    bionic_double(value).is_sign_negative() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn __signbitf(value: BionicFloat) -> c_int {
+    bionic_float(value).is_sign_negative() as c_int
+}
+
+#[cfg(test)]
+mod bionic_fp_tests {
+    use super::*;
+
+    #[test]
+    fn bionic_fp_classification_and_signs() {
+        assert_eq!(__fpclassifyd(f64::NAN), 0);
+        assert_eq!(__fpclassifyd(f64::INFINITY), 1);
+        assert_eq!(__fpclassifyd(0.0), 2);
+        assert_eq!(__fpclassifyd(f64::from_bits(1)), 3);
+        assert_eq!(__fpclassifyd(1.0), 4);
+        assert_eq!(__fpclassifyf(f32::NAN), 0);
+        assert_eq!(__isnan(f64::NAN), 1);
+        assert_eq!(__isfinite(1.0), 1);
+        assert_eq!(__isfinitef(f32::INFINITY), 0);
+        assert_eq!(__isnormal(1.0), 1);
+        assert_eq!(__isnormalf(0.0), 0);
+        assert_eq!(__isinff(f32::NEG_INFINITY), 1);
+        assert_eq!(__signbit(-0.0), 1);
+        assert_eq!(__signbitf(1.0), 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CFI runtime
 // ---------------------------------------------------------------------------
@@ -4784,7 +5621,8 @@ pub unsafe extern "C" fn sigaction(
         Some(sigaction_to_glibc(&*act))
     };
     let mut gold: libc::sigaction = std::mem::zeroed();
-    let rc = real(
+    let rc = install_user_handler(
+        real,
         signum,
         gact.as_ref().map_or(std::ptr::null(), |a| a as *const _),
         if oldact.is_null() {
@@ -4812,7 +5650,7 @@ pub unsafe extern "C" fn sigaction(
                 ours.sa_sigaction = pengudroid_fault_handler as usize;
                 ours.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
                 libc::sigemptyset(&mut ours.sa_mask);
-                real(signum, &ours, std::ptr::null_mut());
+                install_user_handler(real, signum, &ours, std::ptr::null_mut());
             }
         }
     }
@@ -5740,27 +6578,6 @@ const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 ///
 /// Returns `None` when the host libc does not export the symbol, letting each
 /// wrapper fall back gracefully instead of crashing.
-/// `AddSpecialSignalHandlerFn(signal, action)` — Android's `libsigchain`.
-///
-/// ART installs its fault handlers through this Bionic-specific chain, which
-/// manipulates Bionic TLS and an alternate signal stack. On glibc that corrupts
-/// the caller's stack, so the shim reports success without installing anything:
-/// ART's own `sigaction`-based handlers still work, and startup proceeds.
-#[no_mangle]
-pub unsafe extern "C" fn AddSpecialSignalHandlerFn(_signal: c_int, _action: *const c_void) -> bool {
-    true
-}
-
-/// `RemoveSpecialSignalHandlerFn(signal, action)` — see
-/// [`AddSpecialSignalHandlerFn`].
-#[no_mangle]
-pub unsafe extern "C" fn RemoveSpecialSignalHandlerFn(
-    _signal: c_int,
-    _action: *const c_void,
-) -> bool {
-    true
-}
-
 #[cfg(target_arch = "aarch64")]
 unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
     debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
@@ -5768,14 +6585,22 @@ unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
         b"libnativedisplay.so\0".as_ptr() as *const c_char,
         libc::RTLD_NOW | libc::RTLD_NOLOAD,
     );
-    if handle.is_null() { return None; }
+    if handle.is_null() {
+        return None;
+    }
     let p = libc::dlsym(handle, name.as_ptr() as *const c_char);
-    if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&p))
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 fn trace_surface_texture(stage: &str, operation: &str, call: u32, started: std::time::Instant) {
-    if std::env::var_os("PENGUDROID_TRACE_SURFACE_TEXTURE").is_none() { return; }
+    if std::env::var_os("PENGUDROID_TRACE_SURFACE_TEXTURE").is_none() {
+        return;
+    }
     let elapsed = started.elapsed();
     if call < 64 || elapsed >= std::time::Duration::from_millis(50) {
         eprintln!(
@@ -5831,7 +6656,9 @@ pub unsafe extern "C" fn _ZN7android39ASurfaceTexture_getCurrentTextureTargetEP1
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
     trace_surface_texture("enter", "getTarget", call, started);
-    let Some(real) = surface_texture_real::<Real>(b"_ZN7android39ASurfaceTexture_getCurrentTextureTargetEP15ASurfaceTexture\0") else {
+    let Some(real) = surface_texture_real::<Real>(
+        b"_ZN7android39ASurfaceTexture_getCurrentTextureTargetEP15ASurfaceTexture\0",
+    ) else {
         return 0;
     };
     let result = real(surface);
@@ -6231,8 +7058,8 @@ extern "C" fn pengudroid_init() {
 //     -> GetInterface(SL_IID_ANDROIDSIMPLEBUFFERQUEUE)
 //     -> SetPlayState(PLAYING) -> Enqueue(PCM)
 //
-// Enqueued PCM is written to a lazily spawned `pw-cat` (or `aplay`) sink, which
-// plays it through PipeWire/ALSA. The object/interface layering follows the
+// Enqueued PCM is written to a lazily opened PulseAudio sink, with `pw-cat`
+// (PipeWire) and `aplay` (ALSA) as fallbacks. The object/interface layering follows the
 // canonical Khronos headers exactly: an `SLObjectItf`/`SLEngineItf`/`SLPlayItf`
 // /`SLAndroidSimpleBufferQueueItf` is a pointer to a pointer to a vtable, so the
 // first field of every structure below is that vtable pointer. Field order is
@@ -6240,8 +7067,7 @@ extern "C" fn pengudroid_init() {
 //
 // `SL_IID_*` are opaque interface identifiers; callers only pass them back to
 // us, so unique non-null values suffice (they are never dereferenced).
-use std::io::Write as _;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use pengudroid_audio::Backend as AudioBackend;
 
 const SL_RESULT_SUCCESS: u32 = 0;
 const SL_RESULT_PARAMETER_INVALID: u32 = 2;
@@ -6475,22 +7301,6 @@ enum ObjKind {
     Engine = 0,
     OutputMix = 1,
     AudioPlayer = 2,
-}
-
-/// Both `ChildStdin` and `Child` are dropped by `Sink`'s `Drop`.
-struct Sink {
-    child: Child,
-    pub(crate) stdin: Option<ChildStdin>,
-}
-
-impl Drop for Sink {
-    fn drop(&mut self) {
-        // Closing stdin signals EOF; kill+wait guarantees we reap even if the
-        // player ignores EOF (e.g. pw-cat waiting on a stalled server).
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// An `SLObjectItf` value. The first field *must* stay first: the guest treats
@@ -6996,53 +7806,24 @@ thread_local! {
     static IN_BQ_CALLBACK: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
-/// Host helpers must use host libraries: inheriting the guest's LD_PRELOAD
-/// would inject Bionic interpositions into pw-cat/aplay and its plugins.
-fn host_sink_command(program: &str) -> Command {
-    let mut command = Command::new(program);
-    command
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH");
-    command
-}
-
-/// Spawn `pw-cat` (preferred) or `aplay` reading S16 PCM from stdin.
+/// Open PulseAudio through libpulse-simple, or a host PCM helper as fallback.
 pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
-    let rate = rate.to_string();
-    let channels = channels.to_string();
-
-    let pw_cat = host_sink_command("pw-cat")
-        .args([
-            "-p",
-            "-a",
-            "--rate",
-            &rate,
-            "--channels",
-            &channels,
-            "--format",
-            "s16",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn();
-    let child = match pw_cat {
-        Ok(child) => Some(child),
-        Err(_) => host_sink_command("aplay")
-            .args([
-                "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", &channels, "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .ok(),
-    }?;
-
-    let mut child = child;
-    let stdin = child.stdin.take();
-    Some(Sink { child, stdin })
+    let channels = u16::try_from(channels).ok()?;
+    match Sink::spawn(rate, channels) {
+        Ok(sink) => {
+            static REPORTED_BACKEND: Mutex<Option<AudioBackend>> = Mutex::new(None);
+            let mut reported = REPORTED_BACKEND.lock().unwrap_or_else(|e| e.into_inner());
+            if *reported != Some(sink.backend()) {
+                eprintln!("audio: host sink = {}", sink.backend().name());
+                *reported = Some(sink.backend());
+            }
+            Some(sink)
+        }
+        Err(error) => {
+            eprintln!("audio: {error}");
+            None
+        }
+    }
 }
 
 unsafe extern "C" fn bq_enqueue(self_: *mut c_void, p_buffer: *const c_void, size: u32) -> u32 {
@@ -7063,11 +7844,8 @@ unsafe extern "C" fn bq_enqueue(self_: *mut c_void, p_buffer: *const c_void, siz
 
     let bytes = std::slice::from_raw_parts(p_buffer as *const u8, size as usize);
     if let Some(sink) = obj.sink.as_mut() {
-        if let Some(stdin) = sink.stdin.as_mut() {
-            // A broken pipe (player exited) is not fatal to the app.
-            let _ = stdin.write_all(bytes);
-            let _ = stdin.flush();
-        }
+        // A disconnected host stream is not fatal to the app.
+        let _ = sink.write_all(bytes);
     }
 
     obj.bq_count = obj.bq_count.saturating_add(1);
@@ -7634,20 +8412,6 @@ mod tests {
             assert!(error.contains("ro.build.version.sdk_full"), "{error}");
             assert_eq!(props, original);
         }
-    }
-
-    #[test]
-    fn host_audio_helpers_do_not_inherit_the_guest_loader() {
-        let command = host_sink_command("pw-cat");
-        for name in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
-            let entry = command
-                .get_envs()
-                .find(|(key, _)| *key == std::ffi::OsStr::new(name));
-            assert_eq!(entry.map(|(_, value)| value), Some(None));
-        }
-        assert!(!command
-            .get_envs()
-            .any(|(key, _)| key == std::ffi::OsStr::new("XDG_RUNTIME_DIR")));
     }
 
     #[test]

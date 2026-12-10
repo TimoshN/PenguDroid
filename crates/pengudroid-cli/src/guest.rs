@@ -57,14 +57,24 @@ fn parse_args(args: &[String]) -> Result<GuestArgs, String> {
             "--title" => g.title = val().ok_or("--title needs a value")?,
             "--apk" => g.apk = Some(val().ok_or("--apk needs a value")?),
             "--width" => {
-                g.width = val().ok_or("--width needs a value")?.parse().map_err(|_| "bad width")?
+                g.width = val()
+                    .ok_or("--width needs a value")?
+                    .parse()
+                    .map_err(|_| "bad width")?
             }
             "--height" => {
-                g.height = val().ok_or("--height needs a value")?.parse().map_err(|_| "bad height")?
+                g.height = val()
+                    .ok_or("--height needs a value")?
+                    .parse()
+                    .map_err(|_| "bad height")?
             }
             "--density" => {
-                g.density =
-                    Some(val().ok_or("--density needs a value")?.parse().map_err(|_| "bad density")?)
+                g.density = Some(
+                    val()
+                        .ok_or("--density needs a value")?
+                        .parse()
+                        .map_err(|_| "bad density")?,
+                )
             }
             _ => {}
         }
@@ -95,7 +105,10 @@ pub fn guest_main(args: &[String]) -> i32 {
                     g.package = info.package.clone();
                 }
                 if g.component.is_empty() {
-                    g.component = info.main_activity_name().map(str::to_string).unwrap_or_default();
+                    g.component = info
+                        .main_activity_name()
+                        .map(str::to_string)
+                        .unwrap_or_default();
                 }
                 if g.title == "PenguDroid app" {
                     g.title = info.label.clone().unwrap_or_else(|| info.package.clone());
@@ -155,9 +168,13 @@ pub fn guest_main(args: &[String]) -> i32 {
         }
     };
     let (surface_id, stride, size, shm_name) = match reply {
-        Message::SurfaceCreated { surface_id, stride, size, shm_name, .. } => {
-            (surface_id, stride, size, shm_name)
-        }
+        Message::SurfaceCreated {
+            surface_id,
+            stride,
+            size,
+            shm_name,
+            ..
+        } => (surface_id, stride, size, shm_name),
         Message::Error { code, message } => {
             eprintln!("guest: daemon error {code}: {message}");
             return 1;
@@ -273,7 +290,9 @@ pub fn guest_main(args: &[String]) -> i32 {
     // Close our part of the loop first: the daemon then drops this guest's
     // entry from `ps` and destroys the toplevel, so an exited guest never
     // leaves an orphaned window or a phantom process behind.
-    let _ = client.request(&Message::UnregisterProc { pid: std::process::id() as i32 });
+    let _ = client.request(&Message::UnregisterProc {
+        pid: std::process::id() as i32,
+    });
     let _ = client.send(&Message::Goodbye);
     println!("guest pid {}: exiting", std::process::id());
     0
@@ -319,7 +338,10 @@ impl Mmap {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Mmap { ptr: ptr as *mut u8, len })
+        Ok(Mmap {
+            ptr: ptr as *mut u8,
+            len,
+        })
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {

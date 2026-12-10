@@ -373,7 +373,10 @@ pub unsafe fn resolve(
         let mut name = [0 as c_char; 16];
         unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr(), name.len()) };
         let thread = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy();
-        eprintln!("[network-host] tid={} thread={thread} host={host}", unsafe { libc::gettid() });
+        eprintln!(
+            "[network-host] tid={} thread={thread} host={host}",
+            unsafe { libc::gettid() }
+        );
     }
     let gh = hints_to_glibc(hints);
     let hints_ptr = match &gh {
@@ -588,7 +591,12 @@ mod tests {
         hints.ai_socktype = libc::SOCK_STREAM;
         let mut res: *mut BionicAddrinfo = std::ptr::null_mut();
         let rc = unsafe { resolve(host.as_ptr(), std::ptr::null(), &hints, &mut res) };
-        assert_eq!(rc, EAI_NONAME);
+        // Which error a resolver reports for a name that does not exist depends
+        // on the host: NXDOMAIN gives EAI_NONAME, a failing upstream EAI_AGAIN.
+        assert!(
+            rc == EAI_NONAME || rc == EAI_AGAIN || rc == EAI_FAIL,
+            "rc = {rc}"
+        );
         assert!(res.is_null());
     }
 }

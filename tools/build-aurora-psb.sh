@@ -210,7 +210,7 @@ for ARCH in $ARCH_LIST; do
         stage_system_libraries "$GSI_ROOT" "$GSI_LIBDIR" "$LIB"
 
         for library in libpengudroid_shim.so libpengudroid_gleshim.so \
-                       libpengudroid_hybris_pthread.so libpengudroid_vkshim.so; do
+                       libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
             install -m0644 "$ARTIFACTS/$library" "$LIB/$library"
         done
         # Host graphics and audio stand-ins, matching prepare_art_libs().

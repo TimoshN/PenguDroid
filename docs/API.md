@@ -29,9 +29,20 @@ This document describes PenguDroid's control protocol and CLI. See [LIMITATIONS.
 | `pengudroid deps lib.so` | Report Bionic import coverage. | Working |
 | `pengudroid nativelib …`, `libpath`, `de-bionic` | Load APK native libraries on glibc and prepare the compatibility library path. | Working |
 | `pengudroid gpu-info`, `gpu-test` | Inspect host EGL/GLES and test dma-buf export. | Working |
+| `pengudroid audio-test [--seconds N] [--tone] [--via-daemon]` | Play silence (or a quiet tone) through the selected host audio backend. | Working |
 | `pengudroid-daemon --wayland-selftest` | Test the Wayland connection and dma-buf extensions. | Working |
 | `pengudroid-daemon --dmabuf-selftest` | Render on the GPU and submit the dma-buf to the compositor. | Working |
 | `pengudroid video-decode-test <one-frame.h264> [--device NODE] [--verify-gradient]` | Require VA-API H.264 decode and synchronized multi-plane GPU export; optional fixture readback. | Host-only test; guest Codec2 adapter pending |
+
+## Host audio backend
+
+Audio output defaults to PulseAudio through a dynamically loaded
+`libpulse-simple.so.0`, then falls back to PipeWire's `pw-cat` and ALSA's
+`aplay`. Set `PENGUDROID_AUDIO_BACKEND=pulseaudio`, `pipewire`, or `alsa` to
+require one backend without fallback, or `auto` for the default order. For
+example, `PENGUDROID_AUDIO_BACKEND=pulseaudio pengudroid audio-test` opens a
+PulseAudio stream and plays half a second of silence. The setting is shared by
+AudioTrack, AAudio, OpenSL ES, the daemon ring, and the direct CLI test.
 
 ## Runtime keymapper preference
 

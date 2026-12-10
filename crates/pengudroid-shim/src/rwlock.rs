@@ -25,12 +25,16 @@ fn enabled() -> bool {
 }
 
 fn host_lock(guest: *mut c_void, create: bool) -> *mut AtomicU32 {
-    if guest.is_null() { return std::ptr::null_mut(); }
+    if guest.is_null() {
+        return std::ptr::null_mut();
+    }
     let mut map = HOST_RWLOCKS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(lock) = map.get_mut(&(guest as usize)) {
         return lock.as_mut() as *mut AtomicU32;
     }
-    if !create { return std::ptr::null_mut(); }
+    if !create {
+        return std::ptr::null_mut();
+    }
     let lock = Box::new(AtomicU32::new(0));
     let pointer = lock.as_ref() as *const AtomicU32 as *mut AtomicU32;
     map.insert(guest as usize, lock);
@@ -61,7 +65,10 @@ fn wait(
         if seconds < 0 || (seconds == 0 && nanos <= 0) {
             return libc::ETIMEDOUT;
         }
-        relative = libc::timespec { tv_sec: seconds, tv_nsec: nanos };
+        relative = libc::timespec {
+            tv_sec: seconds,
+            tv_nsec: nanos,
+        };
         &relative
     };
     unsafe {
@@ -104,7 +111,9 @@ fn read_lock_impl(
     loop {
         let current = state.load(Ordering::Acquire);
         if current & (WRITER | PENDING_WRITER) == 0 {
-            if current & READERS == READERS { return libc::EAGAIN; }
+            if current & READERS == READERS {
+                return libc::EAGAIN;
+            }
             if state
                 .compare_exchange(current, current + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
@@ -114,7 +123,9 @@ fn read_lock_impl(
             continue;
         }
         let result = wait(state, current, clock, timeout);
-        if result != 0 { return result; }
+        if result != 0 {
+            return result;
+        }
     }
 }
 
@@ -146,7 +157,9 @@ fn write_lock_impl(
             }
         }
         let result = wait(state, current, clock, timeout);
-        if result != 0 { return result; }
+        if result != 0 {
+            return result;
+        }
     }
 }
 
@@ -163,7 +176,9 @@ fn try_read_lock_impl(state: &AtomicU32) -> c_int {
 
 fn try_write_lock_impl(state: &AtomicU32) -> c_int {
     let current = state.load(Ordering::Acquire);
-    if current != 0 && current != PENDING_WRITER { return libc::EBUSY; }
+    if current != 0 && current != PENDING_WRITER {
+        return libc::EBUSY;
+    }
     state
         .compare_exchange(current, WRITER, Ordering::Acquire, Ordering::Relaxed)
         .map(|_| 0)
@@ -184,14 +199,18 @@ fn unlock_impl(state: &AtomicU32) -> c_int {
             }
             continue;
         }
-        if current & READERS == 0 { return libc::EINVAL; }
+        if current & READERS == 0 {
+            return libc::EINVAL;
+        }
         let new = current - 1;
         let last_reader = new & READERS == 0;
         if state
             .compare_exchange(current, new, Ordering::Release, Ordering::Relaxed)
             .is_ok()
         {
-            if last_reader { wake_all(state); }
+            if last_reader {
+                wake_all(state);
+            }
             return 0;
         }
     }
@@ -213,11 +232,8 @@ macro_rules! real_rw_timed {
 
 macro_rules! real_rw_clock {
     ($symbol:literal) => {{
-        type Real = unsafe extern "C" fn(
-            *mut c_void,
-            libc::clockid_t,
-            *const libc::timespec,
-        ) -> c_int;
+        type Real =
+            unsafe extern "C" fn(*mut c_void, libc::clockid_t, *const libc::timespec) -> c_int;
         dlsym_next::<Real>($symbol)
     }};
 }
@@ -234,13 +250,20 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_init(
         };
         return unsafe { real(guest, attr) };
     }
-    if guest.is_null() || host_lock(guest, true).is_null() { libc::EINVAL } else { 0 }
+    if guest.is_null() || host_lock(guest, true).is_null() {
+        libc::EINVAL
+    } else {
+        0
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_destroy(guest: *mut c_void) -> c_int {
     if !enabled() {
-        let Some(real) = real_rw_lock!(__pengudroid_bionic_pthread_rwlock_destroy, b"pthread_rwlock_destroy\0") else {
+        let Some(real) = real_rw_lock!(
+            __pengudroid_bionic_pthread_rwlock_destroy,
+            b"pthread_rwlock_destroy\0"
+        ) else {
             return libc::ENOSYS;
         };
         return unsafe { real(guest) };
@@ -256,65 +279,90 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_destroy(guest: *mut 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_rdlock(guest: *mut c_void) -> c_int {
     if !enabled() {
-        let Some(real) = real_rw_lock!(__pengudroid_bionic_pthread_rwlock_rdlock, b"pthread_rwlock_rdlock\0") else {
+        let Some(real) = real_rw_lock!(
+            __pengudroid_bionic_pthread_rwlock_rdlock,
+            b"pthread_rwlock_rdlock\0"
+        ) else {
             return libc::ENOSYS;
         };
         return unsafe { real(guest) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     read_lock_impl(unsafe { &*lock }, libc::CLOCK_REALTIME, std::ptr::null())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_wrlock(guest: *mut c_void) -> c_int {
     if !enabled() {
-        let Some(real) = real_rw_lock!(__pengudroid_bionic_pthread_rwlock_wrlock, b"pthread_rwlock_wrlock\0") else {
+        let Some(real) = real_rw_lock!(
+            __pengudroid_bionic_pthread_rwlock_wrlock,
+            b"pthread_rwlock_wrlock\0"
+        ) else {
             return libc::ENOSYS;
         };
         return unsafe { real(guest) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     write_lock_impl(unsafe { &*lock }, libc::CLOCK_REALTIME, std::ptr::null())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_tryrdlock(guest: *mut c_void) -> c_int {
     if !enabled() {
-        let Some(real) = real_rw_lock!(__pengudroid_bionic_pthread_rwlock_tryrdlock, b"pthread_rwlock_tryrdlock\0") else {
+        let Some(real) = real_rw_lock!(
+            __pengudroid_bionic_pthread_rwlock_tryrdlock,
+            b"pthread_rwlock_tryrdlock\0"
+        ) else {
             return libc::ENOSYS;
         };
         return unsafe { real(guest) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     try_read_lock_impl(unsafe { &*lock })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_trywrlock(guest: *mut c_void) -> c_int {
     if !enabled() {
-        let Some(real) = real_rw_lock!(__pengudroid_bionic_pthread_rwlock_trywrlock, b"pthread_rwlock_trywrlock\0") else {
+        let Some(real) = real_rw_lock!(
+            __pengudroid_bionic_pthread_rwlock_trywrlock,
+            b"pthread_rwlock_trywrlock\0"
+        ) else {
             return libc::ENOSYS;
         };
         return unsafe { real(guest) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     try_write_lock_impl(unsafe { &*lock })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_unlock(guest: *mut c_void) -> c_int {
     if !enabled() {
-        let Some(real) = real_rw_lock!(__pengudroid_bionic_pthread_rwlock_unlock, b"pthread_rwlock_unlock\0") else {
+        let Some(real) = real_rw_lock!(
+            __pengudroid_bionic_pthread_rwlock_unlock,
+            b"pthread_rwlock_unlock\0"
+        ) else {
             return libc::ENOSYS;
         };
         return unsafe { real(guest) };
     }
     let lock = host_lock(guest, false);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     unlock_impl(unsafe { &*lock })
 }
 
@@ -330,7 +378,9 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_timedrdlock(
         return unsafe { real(guest, timeout) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     read_lock_impl(unsafe { &*lock }, libc::CLOCK_REALTIME, timeout)
 }
 
@@ -346,7 +396,9 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_timedwrlock(
         return unsafe { real(guest, timeout) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     write_lock_impl(unsafe { &*lock }, libc::CLOCK_REALTIME, timeout)
 }
 
@@ -363,7 +415,9 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_clockrdlock(
         return unsafe { real(guest, clock, timeout) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     read_lock_impl(unsafe { &*lock }, clock, timeout)
 }
 
@@ -380,7 +434,9 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_rwlock_clockwrlock(
         return unsafe { real(guest, clock, timeout) };
     }
     let lock = host_lock(guest, true);
-    if lock.is_null() { return libc::EINVAL; }
+    if lock.is_null() {
+        return libc::EINVAL;
+    }
     write_lock_impl(unsafe { &*lock }, clock, timeout)
 }
 
@@ -389,9 +445,7 @@ pub unsafe extern "C" fn pthread_rwlock_timedrdlock_monotonic_np(
     guest: *mut c_void,
     timeout: *const libc::timespec,
 ) -> c_int {
-    unsafe {
-        __pengudroid_bionic_pthread_rwlock_clockrdlock(guest, libc::CLOCK_MONOTONIC, timeout)
-    }
+    unsafe { __pengudroid_bionic_pthread_rwlock_clockrdlock(guest, libc::CLOCK_MONOTONIC, timeout) }
 }
 
 #[no_mangle]
@@ -399,9 +453,7 @@ pub unsafe extern "C" fn pthread_rwlock_timedwrlock_monotonic_np(
     guest: *mut c_void,
     timeout: *const libc::timespec,
 ) -> c_int {
-    unsafe {
-        __pengudroid_bionic_pthread_rwlock_clockwrlock(guest, libc::CLOCK_MONOTONIC, timeout)
-    }
+    unsafe { __pengudroid_bionic_pthread_rwlock_clockwrlock(guest, libc::CLOCK_MONOTONIC, timeout) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -436,9 +488,14 @@ mod tests {
                 scope.spawn(move || {
                     let state = unsafe { &*(state_ptr as *const AtomicU32) };
                     for _ in 0..5000 {
-                        assert_eq!(write_lock_impl(state, libc::CLOCK_REALTIME, std::ptr::null()), 0);
+                        assert_eq!(
+                            write_lock_impl(state, libc::CLOCK_REALTIME, std::ptr::null()),
+                            0
+                        );
                         assert_eq!(try_write_lock_impl(state), libc::EBUSY);
-                        unsafe { *(counter_ptr as *mut usize) += 1; }
+                        unsafe {
+                            *(counter_ptr as *mut usize) += 1;
+                        }
                         assert_eq!(unlock_impl(state), 0);
                     }
                 });
@@ -446,7 +503,10 @@ mod tests {
         });
         assert_eq!(counter, 20000);
         assert_eq!(state.load(Ordering::Acquire), 0);
-        assert_eq!(read_lock_impl(&state, libc::CLOCK_REALTIME, std::ptr::null()), 0);
+        assert_eq!(
+            read_lock_impl(&state, libc::CLOCK_REALTIME, std::ptr::null()),
+            0
+        );
         assert_eq!(try_write_lock_impl(&state), libc::EBUSY);
         assert_eq!(unlock_impl(&state), 0);
     }

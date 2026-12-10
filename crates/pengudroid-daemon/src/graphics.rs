@@ -158,6 +158,16 @@ mod imp {
     }
 
     /// Per-surface compositor clock: one outstanding `wl_surface.frame`.
+    /// Upper bounds (milliseconds) of the compositor repaint interval buckets.
+    const VSYNC_HISTOGRAM_EDGES: [i64; 7] = [8, 12, 15, 19, 25, 40, 80];
+
+    mod profile {
+        pub fn enabled() -> bool {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var_os("PENGUDROID_PROFILE_EGL").is_some())
+        }
+    }
+
     struct VsyncState {
         callback: Option<wl_callback::WlCallback>,
         /// Last callback time in CLOCK_MONOTONIC nanoseconds.
@@ -330,6 +340,8 @@ mod imp {
         vsync_enabled: bool,
         vsync_stats: (u32, Instant),
         vsync_enabled_explicit: bool,
+        /// Compositor repaint intervals per bucket (`PENGUDROID_PROFILE_EGL`).
+        vsync_histogram: [u32; VSYNC_HISTOGRAM_EDGES.len() + 1],
     }
 
     impl Default for State {
@@ -406,6 +418,7 @@ mod imp {
                 vsync_enabled: false,
                 vsync_stats: (0, Instant::now()),
                 vsync_enabled_explicit: false,
+                vsync_histogram: [0; VSYNC_HISTOGRAM_EDGES.len() + 1],
             }
         }
     }
@@ -438,6 +451,18 @@ mod imp {
                     if (1_000_000..=1_000_000_000).contains(&delta) {
                         self.vsync_interval_ns = delta;
                     }
+                    // Repaints at a steady 60 Hz keep every interval in the
+                    // 15-19 ms bucket. A guest clock that drifts against the
+                    // compositor shows up as a ~33 ms interval (a repaint was
+                    // skipped) next to a short one.
+                    if profile::enabled() {
+                        let millis = delta / 1_000_000;
+                        let bucket = VSYNC_HISTOGRAM_EDGES
+                            .iter()
+                            .position(|&edge| millis < edge)
+                            .unwrap_or(VSYNC_HISTOGRAM_EDGES.len());
+                        self.vsync_histogram[bucket] += 1;
+                    }
                 }
                 let interval = self.vsync_interval_ns.max(1_000_000);
                 send = Some(vsync_input_event(id, now, interval));
@@ -448,6 +473,28 @@ mod imp {
             self.vsync_stats.0 += 1;
             let elapsed = self.vsync_stats.1.elapsed();
             if elapsed.as_secs() >= 5 {
+                if profile::enabled() {
+                    let mut lower = 0;
+                    let buckets: Vec<String> = self
+                        .vsync_histogram
+                        .iter()
+                        .enumerate()
+                        .map(|(index, count)| match VSYNC_HISTOGRAM_EDGES.get(index) {
+                            Some(&upper) => {
+                                let text = format!("{lower}-{upper}ms:{count}");
+                                lower = upper;
+                                text
+                            }
+                            None => format!(">={lower}ms:{count}"),
+                        })
+                        .collect();
+                    crate::info!(
+                        "compositor vsync: {} callbacks/5s, repaint intervals {}",
+                        self.vsync_stats.0,
+                        buckets.join(" ")
+                    );
+                    self.vsync_histogram = [0; VSYNC_HISTOGRAM_EDGES.len() + 1];
+                }
                 crate::info!(
                     "compositor vsync: {} callbacks/5s, interval {} ns, surfaces {}",
                     self.vsync_stats.0,
@@ -1786,31 +1833,22 @@ mod imp {
             width: u32,
             height: u32,
         ) -> Option<u32> {
-            // Popup EGL teardown on Mali/Dialog-S jumps through a null/corrupt
-            // driver pointer, even after eglDestroySurface returns. Keep one
-            // hidden child per parent and reuse it for the next popup instead
-            // of churning wl_egl_window/EGLSurface objects on every menu.
+            // A hidden Android popup owns a wl_egl_window and a daemon
+            // EGLSurface. Reusing that pair after attach(NULL) deadlocks the
+            // Dialog-S/Mali eglSwapBuffers path on the next dialog frame. The
+            // old reuse was a workaround for a driver crash caused by our
+            // stack-lived NativeWindowBuffer; that descriptor now outlives the
+            // import, so retire the hidden pair and create a fresh popup.
             self.drain_wayland();
-            let reusable = self.state.surfaces.iter().find_map(|(id, surface)| {
+            let retired = self.state.surfaces.iter().find_map(|(id, surface)| {
                 (surface.parent_id == Some(parent)
                     && surface.subsurface.is_some()
                     && surface.closed)
                     .then_some(*id)
             });
-            if let Some(id) = reusable {
-                let surface = self.state.surfaces.get_mut(&id)?;
-                surface.closed = false;
-                surface.position = (x, y);
-                surface.width = width.max(1);
-                surface.height = height.max(1);
-                surface.display_width = width.max(1);
-                surface.display_height = height.max(1);
-                if let Some(subsurface) = &surface.subsurface {
-                    subsurface.set_position(x, y);
-                }
-                surface.wl_surface.commit();
-                crate::info!("reused subsurface {id} of {parent} at {x},{y} size={width}x{height}");
-                return Some(id);
+            if let Some(id) = retired {
+                crate::info!("destroying hidden Android popup subsurface {id} before replacement");
+                self.destroy_surface(id);
             }
             let subcompositor = self.state.subcompositor.clone()?;
             let compositor = self.state.compositor.clone()?;

@@ -79,9 +79,6 @@ const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
 const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
-const GL_SCISSOR_BOX: u32 = 0x0C10;
-const GL_COLOR_CLEAR_VALUE: u32 = 0x0C22;
-const GL_COLOR_WRITEMASK: u32 = 0x0C23;
 const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
 
 // ---------------------------------------------------------------------------
@@ -143,6 +140,8 @@ type GlClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
 type GlFinish = unsafe extern "C" fn();
 type GlFlush = unsafe extern "C" fn();
 type GlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+type GlPixelStorei = unsafe extern "C" fn(u32, i32);
+type GlBindBuffer = unsafe extern "C" fn(u32, u32);
 type GlEGLImageTargetTexture2D = unsafe extern "C" fn(u32, EGLImageKHR);
 type GlBlitFramebuffer = unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
 type GlGenRenderbuffers = unsafe extern "C" fn(c_int, *mut u32);
@@ -222,6 +221,8 @@ struct Host {
     gl_finish: Option<GlFinish>,
     gl_flush: Option<GlFlush>,
     gl_read_pixels: Option<GlReadPixels>,
+    gl_pixel_storei: Option<GlPixelStorei>,
+    gl_bind_buffer: Option<GlBindBuffer>,
     gl_gen_renderbuffers: Option<GlGenRenderbuffers>,
     gl_bind_renderbuffer: Option<GlBindRenderbuffer>,
     gl_renderbuffer_storage: Option<GlRenderbufferStorage>,
@@ -435,6 +436,8 @@ impl Host {
             gl_finish: gl_proc("glFinish").and_then(cast_fn),
             gl_flush: gl_proc("glFlush").and_then(cast_fn),
             gl_read_pixels: gl_proc("glReadPixels").and_then(cast_fn),
+            gl_pixel_storei: gl_proc("glPixelStorei").and_then(cast_fn),
+            gl_bind_buffer: gl_proc("glBindBuffer").and_then(cast_fn),
             gl_gen_renderbuffers: gl_proc("glGenRenderbuffers").and_then(cast_fn),
             gl_bind_renderbuffer: gl_proc("glBindRenderbuffer").and_then(cast_fn),
             gl_renderbuffer_storage: gl_proc("glRenderbufferStorage").and_then(cast_fn),
@@ -565,9 +568,319 @@ fn mapped_elf_base(path: &str) -> Option<usize> {
 
 mod dmabuf;
 mod gralloc;
+mod capture;
+mod hud;
 mod hybris_tls;
 
 pub use dmabuf::{export_surface_dmabuf, DmabufExport};
+
+/// Ask Hybris' internal Android linker to preload the freestanding Bionic
+/// companion. The host DSO's shared table contains process-lifetime glibc
+/// wrappers and counters, so no glibc object needs to be loaded by Bionic.
+///
+/// This remains an explicit experiment until coverage is verified on every
+/// supported vendor stack. The old glibc namespace bridge and the explicit
+/// rekey fallback are unaffected when the switch is absent.
+/// Whether the Bionic pthread preload is loaded into Hybris' namespace.
+///
+/// Opt-in on AArch64 (`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`); on ARM32 it is
+/// the default, because Bionic's `pthread_getspecific` on a glibc thread
+/// reads its TLS slot through the thread pointer, which is garbage there: the
+/// asynchronous presenter died in `egl_tls_t::getError` at its first EGL
+/// call. `PENGUDROID_HYBRIS_BIONIC_PRELOAD=0` restores the plain bridge.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+fn bionic_preload_enabled() -> bool {
+    match std::env::var("PENGUDROID_HYBRIS_BIONIC_PRELOAD") {
+        Ok(value) => !value.is_empty() && value != "0",
+        Err(_) => cfg!(target_arch = "arm"),
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+unsafe fn configure_bionic_preload(bridge: *mut c_void, host_path: &std::path::Path) {
+    if !bionic_preload_enabled() {
+        return;
+    }
+    type SharedState = unsafe extern "C" fn() -> *mut c_void;
+    let Some(shared_state) = sym_ptr(bridge, "__pengudroid_hybris_pthread_shared_state")
+        .and_then(cast_fn::<SharedState>)
+    else {
+        eprintln!("[gleshim] Hybris pthread bridge has no shared-state export");
+        return;
+    };
+    let state = shared_state();
+    if state.is_null() {
+        return;
+    }
+    type BindHost = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> c_int;
+    let Some(bind_host) =
+        sym_ptr(bridge, "__pengudroid_hybris_pthread_bind_host").and_then(cast_fn::<BindHost>)
+    else {
+        eprintln!("[gleshim] Hybris pthread bridge has no base-host binding export");
+        return;
+    };
+    let version = if cfg!(target_arch = "arm") {
+        c"GLIBC_2.4"
+    } else {
+        c"GLIBC_2.34"
+    };
+    let mut addresses = [0usize; 5];
+    for (index, name) in [
+        c"pthread_key_create",
+        c"pthread_key_delete",
+        c"pthread_getspecific",
+        c"pthread_setspecific",
+        c"pthread_once",
+    ]
+    .iter()
+    .enumerate()
+    {
+        // This lookup is performed by gleshim in the base namespace, not by
+        // the dlmopen'd bridge. All Bionic and ART callers must share this
+        // glibc allocator rather than a second namespace-local glibc.
+        let address = libc::dlvsym(libc::RTLD_DEFAULT, name.as_ptr(), version.as_ptr());
+        if address.is_null() {
+            eprintln!("[gleshim] base glibc misses {}", name.to_string_lossy());
+            return;
+        }
+        addresses[index] = address as usize;
+    }
+    if bind_host(
+        addresses[0],
+        addresses[1],
+        addresses[2],
+        addresses[3],
+        addresses[4],
+    ) != 0
+    {
+        return;
+    }
+    let bionic_path = host_path.with_file_name("libpengudroid_hybris_pthread_bionic.so");
+    if !bionic_path.is_file() {
+        eprintln!(
+            "[gleshim] Bionic pthread preload is missing: {}",
+            bionic_path.display()
+        );
+        return;
+    }
+    let bionic_path = bionic_path.to_string_lossy().into_owned();
+    // Do not mutate the process environment here: ART threads may already be
+    // calling getenv. The freestanding preload reads this per-PID file through
+    // direct Linux syscalls instead.
+    let state_path = format!(
+        "/tmp/pengudroid-hybris-pthread-{}.state",
+        std::process::id()
+    );
+    if let Err(error) = std::fs::write(&state_path, format!("{state:p}")) {
+        eprintln!("[gleshim] cannot write Bionic shared state {state_path}: {error}");
+        return;
+    }
+    eprintln!("[gleshim] Hybris Bionic preload state ready: {bionic_path}");
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+static HYBRIS_PTHREAD_HOOKS: [std::sync::atomic::AtomicUsize; 5] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+unsafe extern "C" fn hybris_pthread_hook(
+    symbol: *const c_char,
+    _requester: *const c_char,
+) -> *mut c_void {
+    if symbol.is_null() {
+        return std::ptr::null_mut();
+    }
+    let symbol = std::ffi::CStr::from_ptr(symbol).to_bytes();
+    for (index, name) in [
+        b"pthread_key_create".as_slice(),
+        b"pthread_key_delete".as_slice(),
+        b"pthread_getspecific".as_slice(),
+        b"pthread_setspecific".as_slice(),
+        b"pthread_once".as_slice(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if symbol == *name {
+            return HYBRIS_PTHREAD_HOOKS[index].load(std::sync::atomic::Ordering::Acquire)
+                as *mut c_void;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Hybris consults this callback while relocating every undefined symbol. It
+/// runs before vendor code and covers both versioned and unversioned pthread
+/// references without patching Bionic libc's executable pages.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+unsafe fn install_bionic_hooks(common: *mut c_void, preload: *mut c_void) {
+    type HybrisDlsym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    type SetHook = unsafe extern "C" fn(
+        Option<unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void>,
+    );
+    let Some(dlsym) = sym_ptr(common, "hybris_dlsym").and_then(cast_fn::<HybrisDlsym>) else {
+        return;
+    };
+    for (index, name) in [
+        c"pthread_key_create",
+        c"pthread_key_delete",
+        c"pthread_getspecific",
+        c"pthread_setspecific",
+        c"pthread_once",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let address = dlsym(preload, name.as_ptr());
+        if address.is_null() {
+            eprintln!("[gleshim] Bionic preload misses {}", name.to_string_lossy());
+            return;
+        }
+        HYBRIS_PTHREAD_HOOKS[index].store(address as usize, std::sync::atomic::Ordering::Release);
+    }
+    let Some(set_hook) = sym_ptr(common, "hybris_set_hook_callback").and_then(cast_fn::<SetHook>)
+    else {
+        eprintln!("[gleshim] Hybris does not export hybris_set_hook_callback");
+        return;
+    };
+    set_hook(Some(hybris_pthread_hook));
+    eprintln!("[gleshim] installed Hybris pthread relocation hooks");
+}
+
+/// Load the companion into Hybris' Bionic namespace before any vendor EGL/GLES
+/// library. Hybris parses HYBRIS_LD_PRELOAD in android_linker_init, but unlike
+/// the real executable startup path it does not actually load that list. An
+/// explicit hybris_dlopen is therefore the reliable coverage boundary.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+unsafe fn load_bionic_preload(common: *mut c_void) {
+    if !bionic_preload_enabled() {
+        return;
+    }
+    let Some(gleshim) = std::env::var_os("PENGUDROID_GLESHIM") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(gleshim)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("libpengudroid_hybris_pthread_bionic.so");
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    type HybrisDlopen = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    let Some(dlopen) = sym_ptr(common, "hybris_dlopen").and_then(cast_fn::<HybrisDlopen>) else {
+        eprintln!("[gleshim] Hybris does not export hybris_dlopen");
+        return;
+    };
+    let package_lib = std::path::Path::new(path.to_string_lossy().as_ref())
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_string_lossy()
+        .into_owned();
+    // `/usr/share/<package>/lib` is a directory of symlinks into the installed
+    // release directory, so the configured entry and the canonicalised one
+    // differ: compare a member instead.
+    let preload_name = std::path::Path::new(path.to_string_lossy().as_ref())
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("libpengudroid_hybris_pthread_bionic.so"));
+    let permitted = std::env::var("HYBRIS_LD_LIBRARY_PATH")
+        .ok()
+        .is_some_and(|paths| {
+            paths.split(':').any(|path| {
+                path == package_lib
+                    || std::fs::canonicalize(std::path::Path::new(path).join(&preload_name))
+                        .is_ok_and(|canonical| {
+                            canonical
+                                .parent()
+                                .is_some_and(|parent| parent.to_string_lossy() == package_lib)
+                        })
+            })
+        });
+    if !permitted {
+        eprintln!(
+            "[gleshim] package lib is absent from HYBRIS_LD_LIBRARY_PATH before exec: {package_lib}"
+        );
+        return;
+    }
+    // Bionic LP32 is historically incompatible with glibc flag values:
+    // RTLD_NOW is 0 and RTLD_GLOBAL is 2 (the same bit). LP64 uses the
+    // conventional 2 | 0x100 values, like glibc.
+    let flags = if cfg!(target_arch = "arm") {
+        2
+    } else {
+        libc::RTLD_NOW | libc::RTLD_GLOBAL
+    };
+    let handle = dlopen(path.as_ptr(), flags);
+
+    if handle.is_null() {
+        type HybrisDlerror = unsafe extern "C" fn() -> *const c_char;
+        let detail = sym_ptr(common, "hybris_dlerror")
+            .and_then(cast_fn::<HybrisDlerror>)
+            .map(|dlerror| unsafe { dlerror() })
+            .filter(|error| !error.is_null())
+            .map(|error| unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy())
+            .unwrap_or_else(|| "no Hybris linker error".into());
+        eprintln!(
+            "[gleshim] cannot load Bionic pthread preload: {}: {detail}",
+            path.to_string_lossy()
+        );
+    } else {
+        eprintln!("[gleshim] loaded Bionic pthread preload through hybris_dlopen");
+        install_bionic_hooks(common, handle);
+        run_bionic_probe(common);
+    }
+}
+
+/// Optional end-to-end symbol-interposition probe. This separate DSO has no
+/// pthread implementation of its own, so its calls must resolve through the
+/// same Hybris namespace as vendor libraries.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+unsafe fn run_bionic_probe(common: *mut c_void) {
+    if std::env::var_os("PENGUDROID_HYBRIS_BIONIC_PROBE").is_none() {
+        return;
+    }
+    let Some(gleshim) = std::env::var_os("PENGUDROID_GLESHIM") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(gleshim)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("libpengudroid_hybris_pthread_probe.so");
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    type HybrisDlopen = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    type HybrisDlsym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    type Probe = unsafe extern "C" fn() -> c_int;
+    let Some(dlopen) = sym_ptr(common, "hybris_dlopen").and_then(cast_fn::<HybrisDlopen>) else {
+        return;
+    };
+    let Some(dlsym) = sym_ptr(common, "hybris_dlsym").and_then(cast_fn::<HybrisDlsym>) else {
+        return;
+    };
+    let flags = if cfg!(target_arch = "arm") {
+        2
+    } else {
+        libc::RTLD_NOW | libc::RTLD_GLOBAL
+    };
+    let library = dlopen(path.as_ptr(), flags);
+    if library.is_null() {
+        eprintln!(
+            "[gleshim] cannot load Bionic pthread probe: {}",
+            path.to_string_lossy()
+        );
+        return;
+    }
+    let symbol = dlsym(library, c"__pengudroid_hybris_bionic_probe".as_ptr());
+    if symbol.is_null() {
+        eprintln!("[gleshim] Bionic pthread probe symbol is missing");
+        return;
+    }
+    let probe: Probe = std::mem::transmute(symbol);
+    eprintln!("[gleshim] Bionic pthread probe result={}", probe());
+}
 
 /// Publish the hosted SDR configuration before loading Hybris EGL. Loading
 /// libhybris-common first also gives EGL/GLES the same isolated namespace.
@@ -599,9 +912,11 @@ fn configure_hybris_sdr_properties(namespace: &mut libc::Lmid_t) {
                         namespace as *mut libc::Lmid_t as *mut c_void,
                     )
                 } == 0
-                    && std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some()
                 {
-                    eprintln!("[gleshim] loaded Hybris pthread bridge in ns={namespace}");
+                    if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
+                        eprintln!("[gleshim] loaded Hybris pthread bridge in ns={namespace}");
+                    }
+                    unsafe { configure_bionic_preload(bridge, &path) };
                 }
             } else if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
                 eprintln!(
@@ -629,6 +944,7 @@ fn configure_hybris_sdr_properties(namespace: &mut libc::Lmid_t) {
     {
         return;
     }
+    unsafe { load_bionic_preload(common) };
     // Hybris' own linker logs every dlopen it serves together with the
     // caller, but only at its DEBUG level, which is set programmatically.
     // On the MT6771 device a vendor module's loader work is what issues the
@@ -929,6 +1245,9 @@ struct SurfaceRec {
     child_of_early: bool,
     /// Android ViewRoot window type; separates main and popup recycling pools.
     window_type: i32,
+    /// Popup buffer origin in the parent window, including surface insets.
+    window_x: i32,
+    window_y: i32,
     /// Whether this record acquired one reference to the surface's input pump.
     input_subscribed: bool,
     /// Process-unique identity of this EGLSurface. Android can reuse a
@@ -957,6 +1276,9 @@ struct Target {
     flip: Option<gralloc::GrallocFlip>,
     /// `(context serial, fbo)`.
     fbos: Vec<(u64, u32)>,
+    /// Present-path state of `PENGUDROID_GRALLOC_RING`, created at the first
+    /// queued frame.
+    ring: Option<gralloc::Ring>,
 }
 
 /// A retired gralloc target whose Mali texture/import is intentionally kept
@@ -1149,6 +1471,9 @@ fn drop_gl_deletes_of(serial: u64) {
     let mut pool = target_pool().lock().unwrap_or_else(|e| e.into_inner());
     for entry in pool.iter_mut() {
         entry.target.fbos.retain(|(owner, _)| *owner != serial);
+        if let Some(ring) = entry.target.ring.as_mut() {
+            ring.fbos.retain(|(owner, _, _, _)| *owner != serial);
+        }
     }
     pool.retain(|entry| live.contains(&entry.target.group));
 }
@@ -1179,6 +1504,8 @@ fn forget_context(context: usize) {
         .remove(&context);
     if let Some(info) = info {
         drop_gl_deletes_of(info.serial);
+        hud::forget_context(info.serial);
+        capture::forget_context(info.serial);
     }
 }
 /// A context created elsewhere (straight through the host EGL) is its own group.
@@ -1256,6 +1583,13 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
                 info.group, rec.window_type, rec.w, rec.h
             );
             rec.targets.push(target);
+        }
+    }
+    // On the ring the surface's default framebuffer is the current output
+    // slot, not its own allocation.
+    if let Some(target) = rec.targets.iter_mut().find(|t| t.group == info.group) {
+        if let Some(resolved) = gralloc::ring_resolve(target, info.serial, rec.w, rec.h, host) {
+            return Ok(resolved);
         }
     }
     if let Some(target) = rec.targets.iter().find(|t| t.group == info.group) {
@@ -1368,6 +1702,7 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
                 gralloc,
                 flip: None,
                 fbos: Vec::new(),
+                ring: None,
             });
             (tex, depth_rbo)
         }
@@ -1455,17 +1790,22 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
         }
         if gralloc::async_requested() {
             let flip = target.flip.as_mut().unwrap();
-            if flip.buffers.len() == 1 {
+            // One output buffer per frame that may be in flight.
+            while flip.buffers.len() < gralloc::async_output_buffers() {
                 match gralloc::create_gralloc_flip_buffer(host, rec.w, rec.h) {
                     Ok(buffer) => {
                         eprintln!(
-                            "[gleshim:gralloc] async double buffering enabled through second fd={} fbo={}",
-                            buffer.target.fd, buffer.fbo,
+                            "[gleshim:gralloc] async buffering: output buffer {} of {} enabled through fd={} fbo={}",
+                            flip.buffers.len(),
+                            gralloc::async_output_buffers(),
+                            buffer.target.fd,
+                            buffer.fbo,
                         );
                         flip.buffers.push(buffer);
                     }
                     Err(error) => {
-                        eprintln!("[gleshim:gralloc] second flip buffer unavailable: {error}")
+                        eprintln!("[gleshim:gralloc] flip buffer unavailable: {error}");
+                        break;
                     }
                 }
             }
@@ -1522,9 +1862,12 @@ fn is_default_framebuffer(name: u32, serial: u64) -> bool {
     surfaces.into_iter().any(|surface| {
         // SAFETY: live surfaces are SurfaceRecs owned by this shim.
         let rec = unsafe { &*(surface as *const SurfaceRec) };
-        rec.targets
-            .iter()
-            .any(|t| t.fbos.iter().any(|&(s, fbo)| s == serial && fbo == name))
+        rec.targets.iter().any(|t| {
+            t.fbos.iter().any(|&(s, fbo)| s == serial && fbo == name)
+                || t.ring.iter().any(|ring| {
+                    ring.fbos.iter().any(|&(s, _, fbo, _)| s == serial && fbo == name)
+                })
+        })
     })
 }
 
@@ -1667,7 +2010,16 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
         {
             result = query(native_window - 16);
         }
-        let pending = matches!(&result, Ok(Message::WindowLayer { window_type: 0, .. }));
+        let pending = match &result {
+            Ok(Message::WindowLayer { window_type: 0, .. }) => true,
+            Ok(Message::WindowLayer {
+                window_type,
+                visible: true,
+                frame,
+                ..
+            }) if *window_type > 1 && *frame == [0; 4] => true,
+            _ => false,
+        };
         if !pending || std::time::Instant::now() >= deadline {
             break;
         }
@@ -1678,13 +2030,29 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
             window_type,
             visible,
             root_id,
+            frame,
+            surface_insets,
             ..
         }) => {
-            eprintln!("[gleshim] Android layer native={native_window:#x} root={root_id} type={window_type} visible={visible}");
+            eprintln!("[gleshim] Android layer native={native_window:#x} root={root_id} type={window_type} visible={visible} frame={frame:?} surface_insets={surface_insets:?}");
             rec.window_type = window_type;
             if window_type > 1 && visible {
                 rec.child_of_early = true;
                 rec.surface_id = 0;
+                let [left, top, right, bottom] = surface_insets.map(|value| value.max(0));
+                let valid_frame = frame[2] > frame[0] && frame[3] > frame[1];
+                let (content_w, content_h) = if valid_frame {
+                    ((frame[2] - frame[0]) as u32, (frame[3] - frame[1]) as u32)
+                } else {
+                    (
+                        rec.w.saturating_sub((left + right) as u32),
+                        rec.h.saturating_sub((top + bottom) as u32),
+                    )
+                };
+                rec.window_x = if valid_frame { frame[0] } else { 0 } - left;
+                rec.window_y = if valid_frame { frame[1] } else { 0 } - top;
+                rec.w = (content_w + (left + right) as u32).max(1);
+                rec.h = (content_h + (top + bottom) as u32).max(1);
             }
             Ok(())
         }
@@ -1751,7 +2119,7 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
             // The launcher may have created an early loading surface. Attach
             // input and preferences just as for a guest-created surface.
             if let Some(conn) = st.conn.as_ref() {
-                let fps_meter = mangohud_enabled();
+                let fps_meter = hud::mangohud_enabled();
                 conn.send_message(
                     &Message::SetSurfaceOptions {
                         surface_id: id,
@@ -1779,8 +2147,8 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
     let request = if rec.child_of_early {
         Message::CreateSubsurface {
             parent_pid: std::process::id() as i32,
-            x: 0,
-            y: 0,
+            x: rec.window_x,
+            y: rec.window_y,
             width: w,
             height: h,
             native_window: rec.native_window as u64,
@@ -1830,7 +2198,7 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
                 std::env::set_var("PENGUDROID_LAST_SURFACE_ID", surface_id.to_string());
             }
             if let Some(conn) = st.conn.as_ref() {
-                let fps_meter = mangohud_enabled();
+                let fps_meter = hud::mangohud_enabled();
                 if let Err(e) = conn.send_message(
                     &Message::SetSurfaceOptions {
                         surface_id,
@@ -1887,6 +2255,16 @@ static TOUCH_DEBUG_STATE: Mutex<TouchDebugState> = Mutex::new(TouchDebugState {
     pressed: false,
     last_ms: 0,
 });
+
+/// `CLOCK_MONOTONIC` (ms) of the latest `eglSwapBuffers` on any surface, for
+/// the launcher's late-frame watchdog (`PENGUDROID_LATE_FRAME_MS`).
+static LAST_SWAP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The time of the last swap in milliseconds since boot; 0 before the first.
+#[no_mangle]
+pub extern "C" fn __pengudroid_last_swap_ms() -> u64 {
+    LAST_SWAP_MS.load(std::sync::atomic::Ordering::Acquire)
+}
 
 fn input_trace_now_ms() -> u64 {
     let mut ts = libc::timespec {
@@ -4070,6 +4448,8 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         layer_resolved: false,
         child_of_early: false,
         window_type: 0,
+        window_x: 0,
+        window_y: 0,
         input_subscribed: early_surface.is_some(),
         presenter_serial: next_presenter_serial(),
     });
@@ -4161,6 +4541,16 @@ unsafe fn destroy_surface_gl(host: &Host, rec: &mut SurfaceRec) {
             for &(serial, fbo) in &target.fbos {
                 pending.fbos.push((serial, fbo));
             }
+            if let Some(ring) = &target.ring {
+                for &(serial, _, fbo, depth) in &ring.fbos {
+                    if fbo != 0 {
+                        pending.fbos.push((serial, fbo));
+                    }
+                    if depth != 0 {
+                        pending.rbos.push(depth);
+                    }
+                }
+            }
             defer_gl_deletes(target.group, pending);
         }
         return;
@@ -4187,6 +4577,23 @@ unsafe fn destroy_surface_gl(host: &Host, rec: &mut SurfaceRec) {
                     if buffer.owner == info.serial && buffer.fbo != 0 {
                         delete(1, &buffer.fbo);
                         deleted_fbos += 1;
+                    }
+                }
+            }
+            if let Some(ring) = &target.ring {
+                for &(serial, _, fbo, _) in &ring.fbos {
+                    if serial == info.serial && fbo != 0 {
+                        delete(1, &fbo);
+                        deleted_fbos += 1;
+                    }
+                }
+            }
+        }
+        if let Some(delete) = host.gl_delete_renderbuffers {
+            if let Some(ring) = &target.ring {
+                for &(serial, _, _, depth) in &ring.fbos {
+                    if serial == info.serial && depth != 0 {
+                        delete(1, &depth);
                     }
                 }
             }
@@ -4315,6 +4722,8 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         layer_resolved: true,
         child_of_early: false,
         window_type: 0,
+        window_x: 0,
+        window_y: 0,
         input_subscribed: false,
         presenter_serial: next_presenter_serial(),
     });
@@ -4816,366 +5225,10 @@ fn env_truthy(name: &str) -> bool {
     })
 }
 
-fn mangohud_config_value(key: &str) -> Option<String> {
-    let raw = std::env::var("MANGOHUD_CONFIG").ok()?;
-    for item in raw.split(',') {
-        let item = item.trim();
-        if item == key {
-            return Some(String::new());
-        }
-        if let Some((k, v)) = item.split_once('=') {
-            if k.trim() == key {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-fn mangohud_enabled() -> bool {
-    if mangohud_config_value("no_display").is_some() {
-        return false;
-    }
-    env_truthy("PENGUDROID_FPS_METER")
-        || env_truthy("MANGOHUD")
-        || std::env::var_os("MANGOHUD_CONFIG").is_some_and(|v| !v.is_empty())
-}
-
-struct MangoHudStats {
-    last_frame: std::time::Instant,
-    window_start: std::time::Instant,
-    frames: u32,
-    fps: f32,
-    last_ms: f32,
-    history: [f32; 24],
-    cursor: usize,
-}
-
-fn record_mangohud_sample(surface: usize) -> (u32, f32, [f32; 24], usize) {
-    use std::time::Instant;
-    static STATS: OnceLock<Mutex<std::collections::HashMap<usize, MangoHudStats>>> =
-        OnceLock::new();
-    let now = Instant::now();
-    let mut map = STATS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if map.len() > 64 {
-        map.clear();
-    }
-    let entry = map.entry(surface).or_insert_with(|| MangoHudStats {
-        last_frame: now,
-        window_start: now,
-        frames: 0,
-        fps: 60.0,
-        last_ms: 16.7,
-        history: [16.7; 24],
-        cursor: 0,
-    });
-    let dt_ms = (now.duration_since(entry.last_frame).as_secs_f32() * 1000.0).clamp(0.1, 250.0);
-    entry.last_frame = now;
-    entry.last_ms = dt_ms;
-    entry.history[entry.cursor] = dt_ms;
-    entry.cursor = (entry.cursor + 1) % entry.history.len();
-    entry.frames += 1;
-    let elapsed = now.duration_since(entry.window_start).as_secs_f32();
-    if elapsed >= 0.5 {
-        entry.fps = entry.frames as f32 / elapsed;
-        entry.frames = 0;
-        entry.window_start = now;
-    } else if entry.fps <= 0.0 {
-        entry.fps = 1000.0 / dt_ms;
-    }
-    (
-        entry.fps.round().clamp(0.0, 9999.0) as u32,
-        entry.last_ms,
-        entry.history,
-        entry.cursor,
-    )
-}
-
-fn glyph_3x5(ch: char) -> [u8; 5] {
-    match ch.to_ascii_uppercase() {
-        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
-        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-        'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
-        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
-        'N' => [0b111, 0b101, 0b101, 0b101, 0b101],
-        'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-        'P' => [0b111, 0b101, 0b111, 0b100, 0b100],
-        'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
-        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
-        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
-        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
-        _ => [0; 5],
-    }
-}
-
-/// Render the most recent touch as a ring and crosshair into the surface FBO.
-/// This deliberately uses the same state-preserving glScissor/glClear approach
-/// as the performance HUD, so no Android shader, texture or VAO state is changed.
-unsafe fn draw_touch_debug_overlay(surface: EGLSurface, host: &Host) {
-    if std::env::var_os("PENGUDROID_TOUCH_DEBUG").is_none() {
-        return;
-    }
-    let state = *TOUCH_DEBUG_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if state.last_ms == 0 || input_trace_now_ms().saturating_sub(state.last_ms) > 750 {
-        return;
-    }
-    let rec = &*(surface as *const SurfaceRec);
-    let (w, h) = (rec.w as i32, rec.h as i32);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let (
-        Some(enable),
-        Some(disable),
-        Some(is_enabled),
-        Some(scissor),
-        Some(clear_color),
-        Some(clear),
-        Some(get_int),
-        Some(get_float),
-        Some(get_bool),
-        Some(color_mask),
-    ) = (
-        host.gl_enable,
-        host.gl_disable,
-        host.gl_is_enabled,
-        host.gl_scissor,
-        host.gl_clear_color,
-        host.gl_clear,
-        host.gl_get_integerv,
-        host.gl_get_floatv,
-        host.gl_get_booleanv,
-        host.gl_color_mask,
-    )
-    else {
-        return;
-    };
-    let was_scissor = is_enabled(GL_SCISSOR_TEST) != 0;
-    let mut prev_box = [0i32; 4];
-    get_int(GL_SCISSOR_BOX, prev_box.as_mut_ptr());
-    let mut prev_clear = [0f32; 4];
-    get_float(GL_COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
-    let mut prev_mask = [1u8; 4];
-    get_bool(GL_COLOR_WRITEMASK, prev_mask.as_mut_ptr());
-    enable(GL_SCISSOR_TEST);
-    color_mask(1, 1, 1, 1);
-    let flipped = std::env::var_os("PENGUDROID_NO_PRESENT_FLIP").is_none();
-    let (r, g, b) = if state.pressed {
-        (1.0, 0.45, 0.08)
-    } else {
-        (0.15, 0.85, 1.0)
-    };
-    clear_color(r, g, b, 1.0);
-    let cx = state.x.round() as i32;
-    let cy = state.y.round() as i32;
-    let radius = if state.pressed { 42 } else { 30 };
-    let pixel = 4;
-    let mut fill = |x: i32, y: i32, rw: i32, rh: i32| {
-        if rw <= 0 || rh <= 0 || x < 0 || y < 0 || x + rw > w || y + rh > h {
-            return;
-        }
-        let gl_y = if flipped { h - y - rh } else { y };
-        scissor(x, gl_y, rw, rh);
-        clear(GL_COLOR_BUFFER_BIT);
-    };
-    for dy in (-radius..=radius).step_by(pixel as usize) {
-        for dx in (-radius..=radius).step_by(pixel as usize) {
-            let d2 = dx * dx + dy * dy;
-            if d2 <= radius * radius && d2 >= (radius - pixel) * (radius - pixel) {
-                fill(cx + dx, cy + dy, pixel, pixel);
-            }
-        }
-    }
-    fill(cx - 2, cy - 14, 4, 28);
-    fill(cx - 14, cy - 2, 28, 4);
-    color_mask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
-    clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
-    scissor(prev_box[0], prev_box[1], prev_box[2], prev_box[3]);
-    if !was_scissor {
-        disable(GL_SCISSOR_TEST);
-    }
-}
-
-/// Render an in-frame MangoHud-style performance overlay into the surface FBO.
-///
-/// Uses `glScissor` + `glClear` so it works identically on GLES 1/2/3 without
-/// disturbing shader programs, vertex arrays, or texture bindings.
-unsafe fn draw_mangohud_overlay(surface: EGLSurface, host: &Host) {
-    if !mangohud_enabled() {
-        return;
-    }
-    let rec = &*(surface as *const SurfaceRec);
-    if rec.w < 240 || rec.h < 120 {
-        return;
-    }
-    let (
-        Some(enable),
-        Some(disable),
-        Some(is_enabled),
-        Some(scissor),
-        Some(clear_color),
-        Some(clear),
-        Some(get_int),
-        Some(get_float),
-        Some(get_bool),
-        Some(color_mask),
-    ) = (
-        host.gl_enable,
-        host.gl_disable,
-        host.gl_is_enabled,
-        host.gl_scissor,
-        host.gl_clear_color,
-        host.gl_clear,
-        host.gl_get_integerv,
-        host.gl_get_floatv,
-        host.gl_get_booleanv,
-        host.gl_color_mask,
-    )
-    else {
-        return;
-    };
-
-    let (fps, ms, history, cursor) = record_mangohud_sample(surface as usize);
-    let was_scissor = is_enabled(GL_SCISSOR_TEST) != 0;
-    let mut prev_box = [0i32; 4];
-    get_int(GL_SCISSOR_BOX, prev_box.as_mut_ptr());
-    let mut prev_clear = [0f32; 4];
-    get_float(GL_COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
-    let mut prev_mask = [1u8; 4];
-    get_bool(GL_COLOR_WRITEMASK, prev_mask.as_mut_ptr());
-
-    enable(GL_SCISSOR_TEST);
-    color_mask(1, 1, 1, 1);
-
-    let w = rec.w as i32;
-    let h = rec.h as i32;
-    let flipped = std::env::var_os("PENGUDROID_NO_PRESENT_FLIP").is_none();
-    let scale: i32 = if rec.w >= 1600 { 3 } else { 2 };
-    let line1 = format!("MANGOHUD {fps:3} FPS");
-    let line2 = format!("MESA {ms:5.1} MS");
-    let chars = line1.len().max(line2.len()) as i32;
-    let pad = 4 * scale;
-    let char_step = 4 * scale;
-    let box_w = (chars * char_step + pad * 2).min(w - 16);
-    let graph_h = 8 * scale;
-    let box_h = (5 * scale) * 2 + 4 * scale + graph_h + pad * 2;
-    let pos = mangohud_config_value("position").unwrap_or_default();
-    let margin = 12;
-    let box_x = if pos.contains("right") {
-        (w - box_w - margin).max(4)
-    } else {
-        margin
-    };
-    let box_y = if pos.contains("bottom") {
-        (h - box_h - margin).max(4)
-    } else {
-        margin
-    };
-
-    let fill_rect = |sx: i32, sy: i32, rw: i32, rh: i32, r: f32, g: f32, b: f32| {
-        if rw <= 0 || rh <= 0 {
-            return;
-        }
-        let gl_y = if flipped { h - sy - rh } else { sy };
-        scissor(sx.clamp(0, w), gl_y.clamp(0, h), rw, rh);
-        clear_color(r, g, b, 1.0);
-        clear(GL_COLOR_BUFFER_BIT);
-    };
-
-    let draw_text = |text: &str, tx: i32, ty: i32, r: f32, g: f32, b: f32| {
-        clear_color(r, g, b, 1.0);
-        for (idx, ch) in text.chars().enumerate() {
-            let rows = glyph_3x5(ch);
-            let gx = tx + idx as i32 * char_step;
-            for (ry, bits) in rows.iter().enumerate() {
-                for rx in 0..3i32 {
-                    if (bits >> (2 - rx)) & 1 != 0 {
-                        let px = gx + rx * scale;
-                        let py = ty + ry as i32 * scale;
-                        let gl_y = if flipped { h - py - scale } else { py };
-                        scissor(px.clamp(0, w), gl_y.clamp(0, h), scale, scale);
-                        clear(GL_COLOR_BUFFER_BIT);
-                    }
-                }
-            }
-        }
-    };
-
-    // Panel backdrop + left MangoHud orange accent strip
-    fill_rect(box_x, box_y, box_w, box_h, 0.06, 0.07, 0.09);
-    fill_rect(box_x, box_y, scale + 1, box_h, 0.96, 0.45, 0.12);
-
-    let (fps_r, fps_g, fps_b) = if fps >= 50 {
-        (0.45, 0.95, 0.45)
-    } else if fps >= 30 {
-        (0.98, 0.78, 0.25)
-    } else {
-        (0.96, 0.30, 0.30)
-    };
-    draw_text(&line1, box_x + pad, box_y + pad, fps_r, fps_g, fps_b);
-    draw_text(
-        &line2,
-        box_x + pad,
-        box_y + pad + 7 * scale,
-        0.55,
-        0.86,
-        0.98,
-    );
-
-    // Mini frametime graph along bottom of HUD card
-    let gx0 = box_x + pad;
-    let gy0 = box_y + box_h - pad - graph_h;
-    let bar_w = ((box_w - pad * 2) / history.len() as i32).max(2);
-    for i in 0..history.len() {
-        let sample = history[(cursor + i) % history.len()];
-        let bh = ((sample / 33.3) * graph_h as f32)
-            .round()
-            .clamp(1.0, graph_h as f32) as i32;
-        let (br, bg, bb) = if sample <= 18.5 {
-            (0.35, 0.85, 0.45)
-        } else if sample <= 34.0 {
-            (0.95, 0.72, 0.22)
-        } else {
-            (0.92, 0.28, 0.28)
-        };
-        fill_rect(
-            gx0 + i as i32 * bar_w,
-            gy0 + (graph_h - bh),
-            (bar_w - 1).max(1),
-            bh,
-            br,
-            bg,
-            bb,
-        );
-    }
-
-    color_mask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
-    clear_color(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
-    scissor(prev_box[0], prev_box[1], prev_box[2], prev_box[3]);
-    if !was_scissor {
-        disable(GL_SCISSOR_TEST);
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -> u32 {
     let profile_started = std::time::Instant::now();
+    LAST_SWAP_MS.store(input_trace_now_ms(), std::sync::atomic::Ordering::Release);
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
         static SWAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5207,6 +5260,8 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     }
     // Bind this surface's FBO: `ensure_fbo` alone leaves whatever the last
     // `eglMakeCurrent` bound, and two windows share one render thread.
+    let bind_started = std::time::Instant::now();
+    let pre_elapsed = bind_started - profile_started;
     if let Err(e) = bind_surface_fbo(surface, host) {
         log_once(format_args!("eglSwapBuffers: {e}"));
         return EGL_FALSE;
@@ -5218,8 +5273,20 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         gralloc::probe_gralloc_once();
     }
     trace_touch_swap();
-    draw_mangohud_overlay(surface, host);
-    draw_touch_debug_overlay(surface, host);
+    let bind_elapsed = bind_started.elapsed();
+    let hud_started = std::time::Instant::now();
+    hud::draw_mangohud_overlay(surface, host);
+    hud::draw_touch_debug_overlay(surface, host);
+    let hud_elapsed = hud_started.elapsed();
+    if capture::enabled() {
+        // The frame is complete and bound for presentation: keep a copy.
+        let current = host
+            .get_current_context
+            .map(|f| f() as usize)
+            .filter(|c| *c != 0)
+            .unwrap_or_else(|| CURRENT_CONTEXT.with(|c| c.get()));
+        capture::capture_frame(surface, context_info(current).serial, host);
+    }
     // Requesting gralloc is not enough: use it only after this surface's
     // allocation succeeded. Otherwise the same binary continues with the
     // active Linux/Hybris driver's dma-buf export path.
@@ -5228,9 +5295,14 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     let async_gralloc = gralloc_active
         && gralloc::async_requested()
         && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some();
+    let slot_started = std::time::Instant::now();
+    let mid_elapsed = slot_started - hud_started - hud_elapsed;
     if async_gralloc {
         gralloc::wait_gralloc_async_slot(surface);
     }
+    // RenderThread's wait for the daemon to release an output buffer that is
+    // still being presented: GPU/compositor back-pressure, not guest work.
+    let slot_elapsed = slot_started.elapsed();
     let finish_started = std::time::Instant::now();
     // Diagnostic readback still requires synchronous source pixels. Normal
     // async swaps instead use a real host fence after the output flip.
@@ -5255,7 +5327,16 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         let present_started = std::time::Instant::now();
         let presented = if async_gralloc {
             match gralloc::queue_gralloc_async(surface, host) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // HWUI leaves the default framebuffer bound across the
+                    // swap; on the ring that is already the next slot.
+                    if gralloc::ring_in_use(surface) {
+                        if let Err(e) = bind_surface_fbo(surface, host) {
+                            log_once(format_args!("eglSwapBuffers ring rebind: {e}"));
+                        }
+                    }
+                    Ok(())
+                }
                 Err(error) => {
                     eprintln!("[gleshim:gralloc] async queue failed, using synchronous fence fallback: {error}");
                     if let Some(finish) = host.gl_finish {
@@ -5322,10 +5403,17 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         }
         if std::env::var_os("PENGUDROID_PROFILE_GRALLOC").is_some() {
             gralloc::profile_gralloc(
-                finish_elapsed,
-                flip_elapsed,
-                present_elapsed,
-                pace_elapsed,
+                gralloc::SwapParts {
+                    pre: pre_elapsed,
+                    bind: bind_elapsed,
+                    hud: hud_elapsed,
+                    mid: mid_elapsed,
+                    slot: slot_elapsed,
+                    finish: finish_elapsed,
+                    flip: flip_elapsed,
+                    present: present_elapsed,
+                    pace: pace_elapsed,
+                },
                 profile_started.elapsed(),
             );
         }
@@ -5487,7 +5575,7 @@ fn pace_swap(surface: usize) {
         std::env::var("PENGUDROID_MAX_FPS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .or_else(|| mangohud_config_value("fps_limit").and_then(|v| v.parse().ok()))
+            .or_else(|| hud::mangohud_config_value("fps_limit").and_then(|v| v.parse().ok()))
             .unwrap_or(60)
     });
     let Some(gap) = frame_gap_micros(max_fps) else {

@@ -234,7 +234,9 @@ fn probe(env: &JniEnv) -> Option<()> {
     {
         return None;
     }
-    println!("activity: generated API-37 startActivity proxy preserved component, action, URI, flags and extras");
+    println!(
+        "activity: generated API-37 startActivity proxy preserved component, action, URI, flags and extras"
+    );
 
     env.call_object(
         intent,
@@ -317,7 +319,9 @@ fn probe(env: &JniEnv) -> Option<()> {
     {
         return None;
     }
-    println!("activity: finishActivity identifies two distinct registered tokens; unknown token rejected");
+    println!(
+        "activity: finishActivity identifies two distinct registered tokens; unknown token rejected"
+    );
 
     let take_wakeup: unsafe extern "C" fn() -> bool =
         unsafe { std::mem::transmute(shim_symbol("__pengudroid_binder_take_activity_wakeup")?) };

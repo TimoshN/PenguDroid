@@ -103,7 +103,10 @@ impl TouchState {
                 let (starts_gesture, action) = if idx == 0 {
                     (true, ACTION_DOWN)
                 } else {
-                    (false, ACTION_POINTER_DOWN | ((idx as i32) << ACTION_POINTER_INDEX_SHIFT))
+                    (
+                        false,
+                        ACTION_POINTER_DOWN | ((idx as i32) << ACTION_POINTER_INDEX_SHIFT),
+                    )
                 };
                 Some(Frame {
                     action,
@@ -347,7 +350,11 @@ impl GamepadState {
     }
 
     /// Integrate an event from a physical Linux gamepad (`/dev/input/eventN`).
-    pub fn apply_physical_event(&mut self, keymap: Option<&Keymap>, ev: GamepadHostEvent) -> GamepadOutput {
+    pub fn apply_physical_event(
+        &mut self,
+        keymap: Option<&Keymap>,
+        ev: GamepadHostEvent,
+    ) -> GamepadOutput {
         let mut out = GamepadOutput::default();
         let before = self.compute_axes();
         match ev {
@@ -408,7 +415,10 @@ mod tests {
         assert!((out.axes.rt - 0.0).abs() < 1e-5);
 
         let map = Keymap::parse("PAD_A = key SPACE\n").unwrap();
-        let ev = GamepadHostEvent::Button { code: 0x130, pressed: true };
+        let ev = GamepadHostEvent::Button {
+            code: 0x130,
+            pressed: true,
+        };
         let out = pad.apply_physical_event(Some(&map), ev);
         assert_eq!(out.key_events, vec![(57, true)]);
         assert!(out.pad_buttons.is_empty());
@@ -433,15 +443,42 @@ mod tests {
     #[test]
     fn multi_touch_state_tracks_concurrent_kernel_fingers() {
         let mut ts = TouchState::default();
-        let f1 = ts.apply(TouchEvent::Down { id: 0, x: 10.0, y: 20.0 }).unwrap();
+        let f1 = ts
+            .apply(TouchEvent::Down {
+                id: 0,
+                x: 10.0,
+                y: 20.0,
+            })
+            .unwrap();
         assert_eq!(f1.action, ACTION_DOWN);
         assert!(f1.starts_gesture);
-        let f2 = ts.apply(TouchEvent::Down { id: 1, x: 50.0, y: 60.0 }).unwrap();
-        assert_eq!(f2.action, ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT));
+        let f2 = ts
+            .apply(TouchEvent::Down {
+                id: 1,
+                x: 50.0,
+                y: 60.0,
+            })
+            .unwrap();
+        assert_eq!(
+            f2.action,
+            ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT)
+        );
         assert!(!f2.starts_gesture);
-        let f3 = ts.apply(TouchEvent::Up { id: 0, x: 10.0, y: 20.0 }).unwrap();
+        let f3 = ts
+            .apply(TouchEvent::Up {
+                id: 0,
+                x: 10.0,
+                y: 20.0,
+            })
+            .unwrap();
         assert_eq!(f3.action, ACTION_POINTER_UP);
-        let f4 = ts.apply(TouchEvent::Up { id: 1, x: 50.0, y: 60.0 }).unwrap();
+        let f4 = ts
+            .apply(TouchEvent::Up {
+                id: 1,
+                x: 50.0,
+                y: 60.0,
+            })
+            .unwrap();
         assert_eq!(f4.action, ACTION_UP);
         assert!(ts.is_idle());
     }

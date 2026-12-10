@@ -94,6 +94,10 @@ pub fn apply_configured_environment(configured: &[(String, String)]) {
         "PENGUDROID_WLEGL_CLIENT",
         "PENGUDROID_VSYNC_COMPOSITOR",
         "PENGUDROID_TRACE_EGL",
+        "PENGUDROID_PROFILE_EGL",
+        "PENGUDROID_EGL_SWAP_INTERVAL",
+        "PENGUDROID_EGL_NATIVE_SWAP_INTERVAL",
+        "PENGUDROID_EGL_NATIVE_BUFFER_COUNT",
         "PENGUDROID_DEPRECATED_WLSHM",
         "PENGUDROID_NO_PRESENT_FLIP",
         "WAYLAND_DEBUG",
@@ -187,10 +191,7 @@ impl Broker {
                 let listener = match pengudroid_socket::Listener::bind_or_abstract(&socket) {
                     Ok(listener) => listener,
                     Err(e) => {
-                        let _ = ready.send(Err(format!(
-                            "cannot bind {}: {e}",
-                            socket.display()
-                        )));
+                        let _ = ready.send(Err(format!("cannot bind {}: {e}", socket.display())));
                         return;
                     }
                 };
@@ -242,7 +243,14 @@ impl Broker {
             .is_some_and(|thread| !thread.is_finished())
         {
             if let Ok(client) = crate::client::Client::connect_to(&self.socket) {
-                if client.handshake(Role::Cli).is_ok() {
+                // Do not replace one stuck teardown request with an unbounded
+                // handshake/Shutdown pair. Once ART is gone the launcher must
+                // reach process exit even if the broker can no longer answer.
+                if client
+                    .set_request_timeout(Some(Duration::from_millis(500)))
+                    .is_ok()
+                    && client.handshake(Role::Cli).is_ok()
+                {
                     let _ = client.request(&Message::Shutdown);
                 }
             }

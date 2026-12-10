@@ -67,15 +67,26 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--lib" => out.lib = Some(it.next().ok_or("--lib needs a PATH")?.clone()),
             "--abi" => out.abi = Some(it.next().ok_or("--abi needs a NAME")?.clone()),
             "--width" => {
-                out.width = it.next().ok_or("--width needs a number")?.parse().map_err(|_| "bad --width")?
+                out.width = it
+                    .next()
+                    .ok_or("--width needs a number")?
+                    .parse()
+                    .map_err(|_| "bad --width")?
             }
             "--height" => {
-                out.height =
-                    it.next().ok_or("--height needs a number")?.parse().map_err(|_| "bad --height")?
+                out.height = it
+                    .next()
+                    .ok_or("--height needs a number")?
+                    .parse()
+                    .map_err(|_| "bad --height")?
             }
             "--seconds" => {
-                out.seconds =
-                    Some(it.next().ok_or("--seconds needs a number")?.parse().map_err(|_| "bad --seconds")?)
+                out.seconds = Some(
+                    it.next()
+                        .ok_or("--seconds needs a number")?
+                        .parse()
+                        .map_err(|_| "bad --seconds")?,
+                )
             }
             "--title" => out.title = it.next().ok_or("--title needs a value")?.clone(),
             "--isolate" => out.isolate = true,
@@ -169,7 +180,10 @@ pub fn native(args: &[String]) -> i32 {
     let preload = format!("{}:{}", shim.display(), gleshim.display());
     let ld_path = format!("{}:{}", compat.display(), libdir.display());
     cmd.env("LD_PRELOAD", preload)
-        .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
+        .env(
+            "LD_LIBRARY_PATH",
+            crate::runtime::host_library_path(&ld_path),
+        )
         // Absolute shim path for the GL forwarders, which resolve their slots by
         // soname and would otherwise only reach host Mesa.
         .env("PENGUDROID_GLESHIM", &gleshim)
@@ -245,9 +259,18 @@ fn find_gleshim() -> Option<PathBuf> {
             return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         }
     }
+    if let Some(dir) = find_shim().and_then(|shim| shim.parent().map(std::path::Path::to_path_buf))
+    {
+        let candidate = dir.join("libpengudroid_gleshim.so");
+        if candidate.exists() {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
     let exe = std::env::current_exe().ok()?;
     let candidate = exe.parent()?.join("libpengudroid_gleshim.so");
-    candidate.exists().then(|| std::fs::canonicalize(&candidate).unwrap_or(candidate))
+    candidate
+        .exists()
+        .then(|| std::fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 /// Extract (or copy) the app's libraries, strip Android versioning, and pick the
@@ -257,14 +280,19 @@ fn prepare_library(args: &Args, work: &Path) -> Result<(PathBuf, PathBuf, Option
         let data = std::fs::read(lib).map_err(|e| format!("cannot read {lib}: {e}"))?;
         let info = pengudroid_elf::parse(&data).map_err(|e| format!("{lib}: {e}"))?;
         host_can_load(&info)?;
-        let stripped = pengudroid_elf::strip_android_versions(&data)
-            .map_err(|e| format!("{lib}: {e}"))?;
+        let stripped =
+            pengudroid_elf::strip_android_versions(&data).map_err(|e| format!("{lib}: {e}"))?;
         let dir = work.join("single");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let out = dir.join(
-            Path::new(lib).file_name().map(|s| s.to_os_string()).unwrap_or_else(|| "libmain.so".into()),
+            Path::new(lib)
+                .file_name()
+                .map(|s| s.to_os_string())
+                .unwrap_or_else(|| "libmain.so".into()),
         );
-        std::fs::write(&out, &stripped).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        std::fs::write(&out, &stripped)
+            .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
         if !info.exports.iter().any(|s| s == ENTRY_SYMBOL) {
             return Err(format!("{lib} does not export {ENTRY_SYMBOL}"));
         }
@@ -429,7 +457,10 @@ pub fn native_main(args: &[String]) -> i32 {
 
     // The shim (preloaded) owns the finish flag and the asset manager.
     let should_finish: Option<ShouldFinish> = unsafe {
-        let p = libc::dlsym(libc::RTLD_DEFAULT, c"__pengudroid_native_should_finish".as_ptr());
+        let p = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"__pengudroid_native_should_finish".as_ptr(),
+        );
         if p.is_null() {
             None
         } else {
@@ -437,7 +468,10 @@ pub fn native_main(args: &[String]) -> i32 {
         }
     };
     let reset_finish: Option<ResetFinish> = unsafe {
-        let p = libc::dlsym(libc::RTLD_DEFAULT, c"__pengudroid_native_reset_finish".as_ptr());
+        let p = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"__pengudroid_native_reset_finish".as_ptr(),
+        );
         if p.is_null() {
             None
         } else {
@@ -464,24 +498,25 @@ pub fn native_main(args: &[String]) -> i32 {
     let data_path = CString::new(data_dir.to_string_lossy().as_bytes()).unwrap_or_default();
 
     // The callbacks table must outlive the activity, so it is leaked.
-    let callbacks: &'static mut ANativeActivityCallbacks = Box::leak(Box::new(ANativeActivityCallbacks {
-        on_start: None,
-        on_resume: None,
-        on_save_instance_state: None,
-        on_pause: None,
-        on_stop: None,
-        on_destroy: None,
-        on_window_focus_changed: None,
-        on_native_window_created: None,
-        on_native_window_resized: None,
-        on_native_window_redraw_needed: None,
-        on_native_window_destroyed: None,
-        on_input_queue_created: None,
-        on_input_queue_destroyed: None,
-        on_content_rect_changed: None,
-        on_configuration_changed: None,
-        on_low_memory: None,
-    }));
+    let callbacks: &'static mut ANativeActivityCallbacks =
+        Box::leak(Box::new(ANativeActivityCallbacks {
+            on_start: None,
+            on_resume: None,
+            on_save_instance_state: None,
+            on_pause: None,
+            on_stop: None,
+            on_destroy: None,
+            on_window_focus_changed: None,
+            on_native_window_created: None,
+            on_native_window_resized: None,
+            on_native_window_redraw_needed: None,
+            on_native_window_destroyed: None,
+            on_input_queue_created: None,
+            on_input_queue_destroyed: None,
+            on_content_rect_changed: None,
+            on_configuration_changed: None,
+            on_low_memory: None,
+        }));
 
     let mut activity = ANativeActivity {
         callbacks,
@@ -528,7 +563,9 @@ pub fn native_main(args: &[String]) -> i32 {
         f(activity_ptr, window);
     }
 
-    let deadline = args.seconds.map(|s| Instant::now() + Duration::from_secs(s));
+    let deadline = args
+        .seconds
+        .map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_redraw = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
         if let Some(should) = should_finish {
@@ -595,8 +632,13 @@ mod tests {
         assert_eq!(a.seconds, Some(3));
         assert_eq!((a.width, a.height), (DEFAULT_W, DEFAULT_H));
 
-        let b = parse_args(&["--lib".into(), "libmain.so".into(), "--width".into(), "800".into()])
-            .unwrap();
+        let b = parse_args(&[
+            "--lib".into(),
+            "libmain.so".into(),
+            "--width".into(),
+            "800".into(),
+        ])
+        .unwrap();
         assert_eq!(b.lib.as_deref(), Some("libmain.so"));
         assert_eq!(b.width, 800);
 

@@ -1,0 +1,286 @@
+#!/bin/bash
+# Ahead-of-time compile an APK's DEX for the Aurora runtime (arm64 or arm).
+#
+# Aurora 5 only executes files the package manager installed (IMA appraisal),
+# so dex2oat cannot run on the device. The build host runs the Android 17
+# dex2oat of the runtime (build CP2A.260605.012) through Android's own
+# linker and compiles for the guest ISA. Aurora's runtime has no boot image,
+# so the compile is imageless, exactly like the runtime that loads it.
+#
+# ART's x86_64 libart carries no arm64 or arm code generator ("Unknown
+# InstructionSet: Arm64" in JniCallingConvention::Create), so the native
+# x86_64 dex2oat of .toolchain/sysroot-android17 only serves filters that
+# generate no machine code (verify, quicken). `speed` and the other codegen
+# filters run the dex2oat of the runtime tree under qemu-user
+# (qemu-aarch64-static, or qemu-arm-static for `--arch arm` with the 32-bit
+# dex2oat32 of the multilib GSI; PENGUDROID_AOT_QEMU=0 forbids the emulator
+# and makes such a filter fail fast).
+#
+# The output mirrors prepare_runtime_dex_class_path() in
+# crates/pengudroid-cli/src/apk.rs: the launcher unpacks classes.dex,
+# classes2.dex, ... of the first class-path entry as 000-classes.dex,
+# 000-classes2.dex, ... and ART looks for each DEX's odex/vdex next to it. A
+# PathClassLoader opens element N with the preceding elements as its class
+# loader context, whose element names are the locations recorded in the DEX
+# files' own odex files (verified with -verbose:oat on the device), so every
+# DEX is compiled with the preceding ones as its context.
+#
+# usage: tools/aot-compile-apk.sh [--arch arm64|arm] APK OUTDIR
+#   -> OUTDIR/000-classes.odex .vdex, OUTDIR/000-classes2.odex .vdex, ...
+#      OUTDIR/dex2oat.log (ART's own log of every compile)
+#
+# PENGUDROID_AOT_ARCH     arm64 (default) or arm, the 32-bit ARMv7hl phones
+# PENGUDROID_AOT_FILTER   compiler filter, default `speed`
+# PENGUDROID_AOT_JOBS     dex2oat threads, default: nproc (arm64) or 1 (arm)
+# PENGUDROID_AOT_RUNTIME  runtime tree supplying the boot class path,
+#                         default: the packaged minimal runtime of the arch
+# PENGUDROID_AOT_XMX      dex2oat heap, default 1024m (arm64) / 768m (arm)
+# PENGUDROID_AOT_DEX_DIR  location recorded for the DEX files (diagnostics only;
+#                         ART matches odex files by checksum, not by location)
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ARCH=${PENGUDROID_AOT_ARCH:-arm64}
+if [ "${1:-}" = "--arch" ]; then
+    shift
+    ARCH=${1:?--arch needs arm64 or arm}
+    shift
+fi
+case "$ARCH" in
+    arm64)
+        RUNTIME=${PENGUDROID_AOT_RUNTIME:-$ROOT/target/aurora/android17-arm64-minimal/android17-arm64}
+        [ -d "$RUNTIME/system" ] || [ -d "$RUNTIME" ] || RUNTIME=$ROOT/target/aurora/android17-arm64-full/android17-arm64
+        ANDROID_ISA=arm64
+        XMX_DEFAULT=1024m
+        QEMU_BIN=qemu-aarch64-static
+        # -R makes the emulator allocate guest memory bottom-up from address 0
+        # inside a reserved range, so ART's "low 4 GiB" heap reservations land
+        # there instead of depending on the host's mmap layout.
+        QEMU_VA=${PENGUDROID_AOT_QEMU_VA-0x400000000}
+        LIBDIR=lib64 ;;
+    arm)
+        RUNTIME=${PENGUDROID_AOT_RUNTIME:-$ROOT/target/aurora/android17-armv7-minimal/android17-armv7}
+        [ -d "$RUNTIME/system" ] || [ -d "$RUNTIME" ] || RUNTIME=$ROOT/target/aurora/android17-arm-full/android17-arm
+        ANDROID_ISA=arm
+        # A 32-bit guest has one 4 GiB address space for code, heap and the
+        # compiler's own allocations; 1 GiB of heap does not fit beside them.
+        XMX_DEFAULT=768m
+        QEMU_BIN=qemu-arm-static
+        # qemu-arm already reserves the whole 32-bit space on a 64-bit host.
+        QEMU_VA=${PENGUDROID_AOT_QEMU_VA-}
+        LIBDIR=lib ;;
+    *) echo "error: unsupported --arch: $ARCH" >&2; exit 2 ;;
+esac
+FILTER=${PENGUDROID_AOT_FILTER:-speed}
+QEMU=()
+case "$FILTER" in
+    verify|quicken|assume-verified|extract)
+        TOOLCHAIN=${PENGUDROID_AOT_TOOLCHAIN:-$ROOT/.toolchain/sysroot-android17/system} ;;
+    *)
+        # Machine code needs the guest's code generator: the dex2oat of the
+        # runtime tree, under the user-mode emulator.
+        TOOLCHAIN=${PENGUDROID_AOT_TOOLCHAIN:-$ROOT/target/aurora/android17-arm64-full/android17-arm64/system}
+        QEMU=("$QEMU_BIN")
+        [ -z "$QEMU_VA" ] || QEMU+=(-R "$QEMU_VA")
+        [ "${PENGUDROID_AOT_QEMU:-1}" != 0 ] || { echo "error: --compiler-filter=$FILTER needs $QEMU_BIN (PENGUDROID_AOT_QEMU=0)" >&2; exit 1; } ;;
+esac
+# Under qemu-arm the parallel compile of the larger DEX files died with
+# nested fatal signals inside ART's own fault handler (dex2oat32, 12 threads,
+# classes2.dex of MAX); one thread compiles all of them in about two minutes.
+if [ "$ARCH" = arm ]; then
+    JOBS=${PENGUDROID_AOT_JOBS:-1}
+else
+    JOBS=${PENGUDROID_AOT_JOBS:-$(nproc)}
+fi
+DEX_DIR=${PENGUDROID_AOT_DEX_DIR:-code_cache/pengudroid-dex-v2}
+XMX=${PENGUDROID_AOT_XMX:-$XMX_DEFAULT}
+LINKER=$TOOLCHAIN/bin/linker
+DEX2OAT=$TOOLCHAIN/apex/com.android.art/bin/dex2oat32
+if [ "$ARCH" = arm64 ]; then
+    LINKER=$TOOLCHAIN/bin/linker64
+    DEX2OAT=$TOOLCHAIN/apex/com.android.art/bin/dex2oat64
+fi
+BOOT_IMAGE=${PENGUDROID_AOT_BOOT_IMAGE:-/apex/com.android.art/javalib/$ANDROID_ISA/boot.art}
+
+[ -f "${1:-}" ] || { echo "usage: $0 [--arch arm64|arm] APK OUTDIR" >&2; exit 2; }
+APK=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
+OUT=$(CDPATH= cd -- "$(dirname -- "$2")" && pwd)/$(basename -- "$2")
+mkdir -p "$OUT"
+# A world-writable directory: the compile runs as root inside a user namespace.
+WORK=$(mktemp -d -t pengudroid-aot.XXXXXX)
+# PENGUDROID_AOT_KEEP=1 keeps the scratch directory (unpacked DEX, ART log).
+[ "${PENGUDROID_AOT_KEEP:-0}" = 1 ] || trap 'rm -rf "$WORK"' EXIT
+chmod 755 "$WORK"
+
+[ -x "$LINKER" ] && [ -f "$DEX2OAT" ] || {
+    echo "error: $TOOLCHAIN has no Android 17 $(basename "$DEX2OAT")/$(basename "$LINKER")" >&2
+    exit 1
+}
+if [ "${#QEMU[@]}" -gt 0 ]; then
+    command -v "${QEMU[0]}" >/dev/null || { echo "error: ${QEMU[0]} not found (apt install qemu-user-static)" >&2; exit 1; }
+    echo "aot: $ARCH dex2oat under ${QEMU[*]} (compiler filter $FILTER, -Xmx$XMX)"
+fi
+[ -f "$RUNTIME/system/framework/framework.jar" ] || {
+    echo "error: $RUNTIME is not an Android 17 runtime tree for $ARCH" >&2
+    exit 1
+}
+
+# The boot class path exactly as the launcher derives it on the device.
+CLI=$ROOT/target/debug/pengudroid
+[ -x "$CLI" ] || (cd "$ROOT" && cargo +1.93 build -q -p pengudroid-cli --offline)
+# The check exits non-zero when it misses files the device does not need
+# (boot image, linker); only the class path it prints matters here.
+"$CLI" sysroot "$RUNTIME" > "$WORK/sysroot.txt" 2>&1 || true
+sed -n '/^boot classpath/,/^$/p' "$WORK/sysroot.txt" | sed -n 's/^  //p' > "$WORK/boot.txt"
+BOOTCP=$(paste -sd: "$WORK/boot.txt")
+# Host tree path -> location the runtime reports: <tree>/system/apex/<a>/...
+# is /apex/<a>/..., <tree>/system/framework/x.jar is /system/framework/x.jar.
+BOOTLOC=$(sed "s|^$RUNTIME/system/apex/|/apex/|; t; s|^$RUNTIME/system/|/system/|" "$WORK/boot.txt" | paste -sd:)
+if [ -z "$BOOTCP" ]; then
+    echo "error: pengudroid sysroot $RUNTIME printed no boot class path:" >&2
+    tail -n 5 "$WORK/sysroot.txt" >&2
+    exit 1
+fi
+echo "aot: $(wc -l < "$WORK/boot.txt") boot class path jars from $RUNTIME"
+
+# DEX entries in ZIP order, named as prepare_runtime_dex_class_path() names them.
+python3 - "$APK" "$WORK" <<'PY'
+import re, sys, zipfile
+apk, work = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(apk) as archive:
+    names = [entry.filename for entry in archive.infolist()
+             if re.fullmatch(r"classes\d*\.dex", entry.filename)]
+    if not names:
+        sys.exit("error: no classes*.dex in " + apk)
+    for name in names:
+        with archive.open(name) as source, open(f"{work}/000-{name}", "wb") as target:
+            target.write(source.read())
+with open(f"{work}/dex-list.txt", "w") as out:
+    out.write("\n".join("000-" + name for name in names) + "\n")
+print("aot: " + str(len(names)) + " dex files: " + ", ".join(names))
+PY
+chmod a-w "$WORK"/000-*.dex
+
+LIBS=$(find "$TOOLCHAIN" -type d -name "$LIBDIR" -not -path "*/bootstrap/*" -not -path "*/hwasan/*" | tr '\n' ':')
+export ANDROID_ROOT="$TOOLCHAIN"
+export ANDROID_DATA="$WORK/data"
+export ANDROID_RUNTIME_ROOT="$TOOLCHAIN/apex/com.android.runtime"
+export ANDROID_ART_ROOT="$TOOLCHAIN/apex/com.android.art"
+export ANDROID_I18N_ROOT="$TOOLCHAIN/apex/com.android.i18n"
+export ANDROID_TZDATA_ROOT="$TOOLCHAIN/apex/com.android.tzdata"
+mkdir -p "$ANDROID_DATA"
+
+# liblog only writes to logd. In a private user+mount namespace /dev gets a
+# tmpfs with a fake logdw socket whose datagrams aot-fake-logd.py prints, so
+# dex2oat's diagnostics (and its usage errors) are not lost. Without user
+# namespaces the compile still runs, only silently.
+# Bionic's 32-bit pthread_mutex_t keeps the owning pid in 16 bits, and the
+# host numbers its processes far above 65535: the ARM32 dex2oat aborts at its
+# first lock ("32-bit pthread_mutex_t only supports pids <= 65535"). A private
+# PID namespace numbers the compile from 1.
+PIDNS=""
+if unshare -r -m -f -p --mount-proc true 2>/dev/null; then
+    PIDNS="-f -p --mount-proc"
+fi
+if [ "$ARCH" = arm ] && [ -z "$PIDNS" ]; then
+    echo "error: --arch arm needs user, mount and pid namespaces (unshare -r -m -f -p --mount-proc)" >&2
+    exit 1
+fi
+LOGD=""
+if [ "${PENGUDROID_AOT_LOGD:-1}" != 0 ] && unshare -r -m true 2>/dev/null && command -v python3 >/dev/null; then
+    LOGD=$WORK/logd
+    mkdir -p "$LOGD"
+fi
+run_command_file() {
+    if [ -n "$LOGD" ]; then
+        # shellcheck disable=SC2086
+        unshare -r -m $PIDNS bash -c '
+            set -eu
+            mount -t tmpfs tmpfs "$1"
+            mkdir -p "$1/socket"
+            for node in null zero random urandom; do
+                : > "$1/$node"
+                mount --bind "/dev/$node" "$1/$node"
+            done
+            mount --bind "$1" /dev
+            python3 "$2" /dev/socket/logdw >> "$3" 2>&1 &
+            logd=$!
+            trap "kill \$logd 2>/dev/null" EXIT
+            sleep 0.3
+            LD_LIBRARY_PATH="$4" bash "$5"
+            rc=$?
+            exit $rc' bash "$LOGD" "$ROOT/tools/aot-fake-logd.py" "$WORK/dex2oat.log" "$LIBS" "$1"
+    elif [ -n "$PIDNS" ]; then
+        # shellcheck disable=SC2086
+        unshare -r -m $PIDNS bash -c 'LD_LIBRARY_PATH="$1" bash "$2"' bash "$LIBS" "$1"
+    else
+        LD_LIBRARY_PATH="$LIBS" bash "$1"
+    fi
+}
+
+context=${PENGUDROID_AOT_CONTEXT-}
+# The context's relative element names resolve inside the scratch directory.
+mkdir -p "$WORK/$DEX_DIR"
+for dex in $(cat "$WORK/dex-list.txt"); do
+    ln "$WORK/$dex" "$WORK/$DEX_DIR/$dex"
+done
+started=$(date +%s)
+while read -r dex; do
+    [ -n "$dex" ] || continue
+    base=${dex%.dex}
+    command=("${QEMU[@]}" "$LINKER" "$DEX2OAT"
+        # No feature list: the generic variant's baseline (ARMv8.0, ARMv7-A
+        # with the generic features) is what every device accepts;
+        # `--instruction-set-features=none` is rejected.
+        "--instruction-set=$ANDROID_ISA" --instruction-set-variant=generic
+        "--compiler-filter=$FILTER" --copy-dex-files=false "-j$JOBS" --no-generate-build-id
+        "--dex-file=$WORK/$dex" "--dex-location=$DEX_DIR/$dex"
+        "--boot-image=$BOOT_IMAGE" \
+        "--oat-file=$OUT/$base.odex" "--output-vdex=$OUT/$base.vdex"
+        "--class-loader-context=PCL[$context]" "--classpath-dir=$WORK"
+        "--android-root=$RUNTIME/system"
+        --runtime-arg "-Xbootclasspath:$BOOTCP" --runtime-arg "-Xbootclasspath-locations:$BOOTLOC"
+        # ART's default concurrent-copying heap reserves twice the capacity
+        # below 4 GiB on target builds, so -Xmx stays small. The
+        # generated code must carry the same read-barrier configuration as the
+        # device runtime ("Read barrier state mismatch" otherwise), which is
+        # the default one; PENGUDROID_AOT_XGC can override the collector.
+        --runtime-arg -Xms512m --runtime-arg "-Xmx$XMX" --dump-timings)
+    if [ -n "${PENGUDROID_AOT_XGC:-}" ]; then
+        command+=(--runtime-arg "-Xgc:$PENGUDROID_AOT_XGC")
+    fi
+    printf '%q ' "${command[@]}" > "$WORK/command.sh"
+    echo >> "$WORK/command.sh"
+    echo "aot: compiling $dex ($FILTER, context PCL[$context])"
+    # ART picks ASLR-dependent start addresses for its low-4GiB heap
+    # reservations and gives up when one does not fit; such a run is retried.
+    attempt=1
+    until run_command_file "$WORK/command.sh"; do
+        if [ $attempt -ge 10 ]; then
+            echo "error: dex2oat failed for $dex" >&2
+            [ -n "$LOGD" ] && grep -E "^[EF]/" "$WORK/dex2oat.log" | tail -n 20 >&2
+            exit 1
+        fi
+        if [ -n "$LOGD" ] && ! grep -q "low-memory space\|cannot fit in low_4gb" "$WORK/dex2oat.log"; then
+            echo "error: dex2oat failed for $dex" >&2
+            grep -E "^[EF]/" "$WORK/dex2oat.log" | tail -n 20 >&2
+            exit 1
+        fi
+        echo "aot: $dex: heap reservation did not fit below 4 GiB in this address-space layout (attempt $attempt); retrying"
+        rm -f "$OUT/$base.odex" "$OUT/$base.vdex"
+        attempt=$((attempt + 1))
+    done
+    [ -s "$OUT/$base.odex" ] && [ -s "$OUT/$base.vdex" ] || {
+        echo "error: dex2oat produced no output for $dex" >&2
+        exit 1
+    }
+    chmod 0444 "$OUT/$base.odex" "$OUT/$base.vdex"
+    [ -z "$context" ] || context="$context:"
+    context="$context$DEX_DIR/$dex"
+done < "$WORK/dex-list.txt"
+
+if [ -n "$LOGD" ]; then
+    grep -E "dex2oat took|^[WEF]/|class loader context|Setup compiler" "$WORK/dex2oat.log" > "$OUT/dex2oat.log" || true
+fi
+echo "aot: $(ls "$OUT"/*.odex | wc -l) odex files in $OUT ($(( $(date +%s) - started )) s)"
+ls -la "$OUT"

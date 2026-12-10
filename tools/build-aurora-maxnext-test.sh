@@ -50,7 +50,7 @@ for library in "$PAYLOAD"/lib/ru.oneme.app/*.so; do
     install -m0644 "$library" "$LIB/ru.oneme.app/${library##*/}"
 done
 for library in libpengudroid_shim.so libpengudroid_gleshim.so \
-               libpengudroid_hybris_pthread.so libpengudroid_vkshim.so; do
+               libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
     install -m0644 "$ARTIFACTS/$library" "$LIB/$library"
 done
 install -m0644 "$LIB/libpengudroid_gleshim.so" "$LIB/libEGL.so"
@@ -66,6 +66,17 @@ cp -a "$ROOT/target/aurora/android17-arm64-minimal/android17-arm64" \
 test -f "$LIB/libart.so"
 test -f "$STAGE/usr/share/$PKG/apps/MaxNext.apk"
 test -f "$STAGE/usr/share/$PKG/runtime/android17-arm64/system/framework/framework.jar"
+
+# 3b. Ahead-of-time compile the APK for arm64 on the build host (about 8
+# minutes for MAX with `speed`: the arm64 dex2oat under qemu-aarch64). The
+# launcher installs the result beside the DEX files it unpacks and omits
+# -Xint. PENGUDROID_AOT=0 skips the step.
+OAT="$STAGE/usr/share/$PKG/apps/oat/arm64/MaxNext"
+if [ "${PENGUDROID_AOT:-1}" != 0 ]; then
+    rm -rf "$STAGE/usr/share/$PKG/apps/oat"
+    tools/aot-compile-apk.sh "$STAGE/usr/share/$PKG/apps/MaxNext.apk" "$OAT"
+    test -s "$OAT/000-classes.odex"
+fi
 
 # 4. Pack and sign. APM requires a strictly newer Release.
 # Drop rpms from previous builds, otherwise each run leaves another Release

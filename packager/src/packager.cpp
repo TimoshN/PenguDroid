@@ -1,0 +1,1290 @@
+/*
+ * The packaging pipeline. See packager.h.
+ *
+ * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
+ */
+#include "packager.h"
+#include "apkinfo.h"
+#include "rpmwriter.h"
+#include "zipreader.h"
+
+#include <QBuffer>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QSysInfo>
+#include <QVector>
+
+namespace Packager {
+
+using namespace Apk;
+using namespace Rpm;
+
+const char *const kVersion = "0.3.0";
+const char *const kPackageName = "io.github.denizomer10.PenguDroidPackager";
+
+namespace {
+
+const int kChunk = 256 * 1024;
+const int kIconSizes[] = {86, 108, 128, 172};
+const int kIconPreviewSize = 256;
+
+/** Forwards writes to a sink while hashing them. */
+class HashingSink : public QIODevice
+{
+    Q_OBJECT
+public:
+    HashingSink(QIODevice *sink, QCryptographicHash::Algorithm algorithm, QObject *parent = nullptr)
+        : QIODevice(parent)
+        , m_sink(sink)
+        , m_hash(algorithm)
+    {
+        setOpenMode(QIODevice::WriteOnly | QIODevice::Unbuffered);
+    }
+    QByteArray result() { return m_hash.result(); }
+    qint64 bytesWrittenTotal() const { return m_total; }
+
+protected:
+    qint64 readData(char *, qint64) override { return -1; }
+    qint64 writeData(const char *data, qint64 len) override
+    {
+        qint64 written = 0;
+        while (written < len) {
+            const qint64 n = m_sink->write(data + written, len - written);
+            if (n < 0)
+                return -1;
+            if (n == 0)
+                break;
+            m_hash.addData(QByteArray(data + written, int(n)));
+            written += n;
+        }
+        m_total += written;
+        return written;
+    }
+    bool isSequential() const override { return true; }
+
+private:
+    QIODevice *m_sink;
+    QCryptographicHash m_hash;
+    qint64 m_total = 0;
+};
+
+bool removeDir(const QString &path, QString *error)
+{
+    if (!QDir(path).exists())
+        return true;
+    if (!QDir(path).removeRecursively()) {
+        *error = QStringLiteral("cannot remove %1").arg(path);
+        return false;
+    }
+    return true;
+}
+
+bool writeFile(const QString &path, const QByteArray &bytes, QString *error)
+{
+    QDir().mkpath(QFileInfo(path).path());
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        *error = QStringLiteral("cannot write %1: %2").arg(path, file.errorString());
+        return false;
+    }
+    if (file.write(bytes) != bytes.size()) {
+        *error = QStringLiteral("cannot write %1: %2").arg(path, file.errorString());
+        return false;
+    }
+    file.close();
+    return true;
+}
+
+/** All regular files below `root`, relative paths sorted, with directories
+ *  created implicitly in order (a parent sorts before its children). */
+struct TreeEntry {
+    QString relativePath;
+    QString absolutePath;
+    bool isDir;
+};
+
+QVector<TreeEntry> walkTree(const QString &root, QString *error)
+{
+    QVector<TreeEntry> out;
+    QDirIterator it(root, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        QFileInfo info = it.fileInfo();
+        if (info.isSymLink()) {
+            const QString target = info.canonicalFilePath();
+            if (target.isEmpty()) {
+                *error = QStringLiteral("dangling symlink %1").arg(info.filePath());
+                return {};
+            }
+            info = QFileInfo(target);
+        }
+        TreeEntry entry;
+        entry.absolutePath = info.absoluteFilePath();
+        entry.relativePath = QDir(root).relativeFilePath(entry.absolutePath);
+        entry.isDir = info.isDir();
+        out.append(entry);
+    }
+    std::sort(out.begin(), out.end(), [](const TreeEntry &a, const TreeEntry &b) {
+        return a.relativePath < b.relativePath;
+    });
+    return out;
+}
+
+qint64 treeSize(const QVector<TreeEntry> &entries)
+{
+    qint64 total = 0;
+    for (const TreeEntry &entry : entries)
+        if (!entry.isDir)
+            total += QFileInfo(entry.absolutePath).size();
+    return total;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Paths and names
+// ---------------------------------------------------------------------------
+
+QString deviceArch()
+{
+    // The userland architecture decides, not the kernel: armv7hl Aurora images
+    // also run on 64-bit kernels, where uname() reports aarch64. The packager
+    // itself is built for the userland it runs on, so its build architecture
+    // is the right source; the generated packages share it.
+    QString cpu = QSysInfo::buildCpuArchitecture();
+    if (cpu.isEmpty() || cpu == QLatin1String("unknown"))
+        cpu = QSysInfo::currentCpuArchitecture();
+    if (cpu == QLatin1String("arm64"))
+        return QStringLiteral("aarch64");
+    if (cpu == QLatin1String("arm"))
+        return QStringLiteral("armv7hl");
+    if (cpu == QLatin1String("x86_64"))
+        return QStringLiteral("x86_64");
+    if (cpu == QLatin1String("i386") || cpu == QLatin1String("i486") || cpu == QLatin1String("i586")
+        || cpu == QLatin1String("i686"))
+        return QStringLiteral("i486");
+    return cpu;
+}
+
+QString hostAbi()
+{
+    const QString arch = deviceArch();
+    if (arch == QLatin1String("aarch64"))
+        return QStringLiteral("arm64-v8a");
+    if (arch == QLatin1String("armv7hl"))
+        return QStringLiteral("armeabi-v7a");
+    if (arch == QLatin1String("x86_64"))
+        return QStringLiteral("x86_64");
+    return QStringLiteral("x86");
+}
+
+QString defaultOutputDir()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + QStringLiteral("/PenguDroid");
+}
+
+QString safeDirName(const QString &name)
+{
+    QString out;
+    bool lastSpace = false;
+    for (const QChar c : name.trimmed()) {
+        const ushort u = c.unicode();
+        const bool keep = (u >= 0x30 && u <= 0x39) || (u >= 0x41 && u <= 0x5a) || (u >= 0x61 && u <= 0x7a)
+                          || u >= 0x80 // letters of any script
+                          || c == QLatin1Char(' ') || c == QLatin1Char('-') || c == QLatin1Char('_')
+                          || c == QLatin1Char('.') || c == QLatin1Char('+') || c == QLatin1Char('(')
+                          || c == QLatin1Char(')') || c == QLatin1Char('\'');
+        const bool space = c.isSpace();
+        if (space) {
+            if (!out.isEmpty() && !lastSpace)
+                out += QLatin1Char(' ');
+            lastSpace = true;
+            continue;
+        }
+        lastSpace = false;
+        if (!keep) {
+            out += QLatin1Char('_');
+            continue;
+        }
+        out += c;
+    }
+    while (out.startsWith(QLatin1Char('.')))
+        out.remove(0, 1);
+    while (out.endsWith(QLatin1Char('.')))
+        out.chop(1);
+    if (out.size() > 80)
+        out = out.left(80).trimmed();
+    return out;
+}
+
+QString outputDirFor(const BuildConfig &config)
+{
+    QString name = safeDirName(config.displayName);
+    if (name.isEmpty())
+        name = safeDirName(config.applicationName());
+    if (name.isEmpty())
+        name = config.package;
+    return defaultOutputDir() + QLatin1Char('/') + name;
+}
+
+QString defaultTemplateRoot()
+{
+    // Inside the application sandbox the package data lives below /opt/app;
+    // outside it (ssh, developer shell) the RPM install path is visible.
+    const QString packaged = QStringLiteral("/opt/app/%1/current/data").arg(QLatin1String(kPackageName));
+    if (QFileInfo::exists(packaged + QStringLiteral("/template")))
+        return packaged;
+    return QStringLiteral("/usr/share/%1").arg(QLatin1String(kPackageName));
+}
+
+QString defaultWorkDir()
+{
+    // CacheLocation is only defined once the application name is set; the
+    // `--tool` child process and ssh runs may not have it.
+    QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cache.isEmpty() || !QDir::home().exists())
+        cache = QDir::home().filePath(QStringLiteral(".cache/io.github.denizomer10/PenguDroidPackager"));
+    return cache + QStringLiteral("/packager");
+}
+
+bool validatePackageId(const QString &id, QString *error)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("^[A-Za-z][A-Za-z0-9]*(\\.[A-Za-z][A-Za-z0-9]*){2,}$"));
+    if (id.size() > 100) {
+        *error = QStringLiteral("package id is too long");
+        return false;
+    }
+    if (!pattern.match(id).hasMatch()) {
+        *error = QStringLiteral(
+                     "package id must look like ru.example.MyApp: latin letters and digits, at least "
+                     "three dot-separated parts, each starting with a letter");
+        return false;
+    }
+    return true;
+}
+
+QString suggestPackageId(const QString &label, const QString &androidPackage)
+{
+    QString source = label;
+    if (source.isEmpty())
+        source = androidPackage.section(QLatin1Char('.'), -1);
+    QString camel;
+    bool upper = true;
+    for (const QChar c : source) {
+        if (c.isLetterOrNumber() && c.unicode() < 128) {
+            camel.append(upper ? c.toUpper() : c);
+            upper = false;
+        } else {
+            upper = true;
+        }
+    }
+    if (camel.isEmpty() || !camel.at(0).isLetter())
+        camel = QStringLiteral("AndroidApp");
+    return QStringLiteral("io.github.denizomer10.%1").arg(camel);
+}
+
+QString sanitizeVersion(const QString &versionName, quint64 versionCode)
+{
+    QString digits;
+    bool lastDot = true;
+    for (const QChar c : versionName) {
+        if (c.isDigit()) {
+            digits.append(c);
+            lastDot = false;
+        } else if (!lastDot && c != QChar::Null && !digits.isEmpty()) {
+            digits.append(QLatin1Char('.'));
+            lastDot = true;
+        }
+    }
+    while (digits.endsWith(QLatin1Char('.')))
+        digits.chop(1);
+    static const QRegularExpression pattern(QStringLiteral("^\\d+(\\.\\d+){0,2}$"));
+    if (pattern.match(digits).hasMatch() && digits.size() <= 20)
+        return digits;
+    return QString::number(versionCode > 0 ? versionCode : 1);
+}
+
+QString sanitizeRelease(const QString &release)
+{
+    QString out;
+    for (const QChar c : release)
+        if (c.isDigit() || c == QLatin1Char('.') || c == QLatin1Char('_'))
+            out.append(c);
+    return out.isEmpty() ? QStringLiteral("1") : out;
+}
+
+QString orientationFromAndroid(qint32 screenOrientation)
+{
+    switch (screenOrientation) {
+    case 0: // landscape
+    case 6: // sensorLandscape
+    case 8: // reverseLandscape
+    case 10: // userLandscape
+        return QStringLiteral("Landscape");
+    case 1: // portrait
+    case 7: // sensorPortrait
+    case 9: // reversePortrait
+    case 11: // userPortrait
+    case 14: // locked
+        return QStringLiteral("Portrait");
+    default:
+        return QStringLiteral("All");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Template
+// ---------------------------------------------------------------------------
+
+Template Template::discover(const QString &root)
+{
+    Template t;
+    t.root = root;
+    t.runtimeName = deviceArch() == QLatin1String("armv7hl") ? QStringLiteral("android17-arm")
+                                                              : QStringLiteral("android17-arm64");
+    t.pengudroidBinary = root + QStringLiteral("/template/pengudroid");
+    t.licenseFile = root + QStringLiteral("/template/LICENSE");
+    t.libDir = root + QStringLiteral("/template/lib");
+    t.runtimeDir = root + QStringLiteral("/template/runtime/") + t.runtimeName;
+    t.signTool = root + QStringLiteral("/bin/rpmsign-external");
+    t.keyFile = root + QStringLiteral("/keys/regular_key.pem");
+    t.certFile = root + QStringLiteral("/keys/regular_cert.pem");
+    return t;
+}
+
+bool Template::validate(QString *error) const
+{
+    if (!QFileInfo(pengudroidBinary).isFile()) {
+        *error = QStringLiteral("PenguDroid binary %1 is missing").arg(pengudroidBinary);
+        return false;
+    }
+    if (!QFileInfo(licenseFile).isFile()) {
+        *error = QStringLiteral("license file %1 is missing").arg(licenseFile);
+        return false;
+    }
+    if (!QFileInfo(libDir).isDir()) {
+        *error = QStringLiteral("library directory %1 is missing").arg(libDir);
+        return false;
+    }
+    if (!QFileInfo::exists(runtimeDir + QStringLiteral("/system/framework/framework.jar"))) {
+        *error = QStringLiteral("Android runtime %1 is incomplete").arg(runtimeDir);
+        return false;
+    }
+    return true;
+}
+
+QJsonObject Template::toJson() const
+{
+    QJsonObject out;
+    out.insert(QStringLiteral("root"), root);
+    out.insert(QStringLiteral("pengudroidBinary"), pengudroidBinary);
+    out.insert(QStringLiteral("pengudroidBinaryPresent"), QFileInfo::exists(pengudroidBinary));
+    out.insert(QStringLiteral("libDir"), libDir);
+    out.insert(QStringLiteral("libDirPresent"), QFileInfo::exists(libDir));
+    out.insert(QStringLiteral("runtimeDir"), runtimeDir);
+    out.insert(QStringLiteral("runtimePresent"),
+               QFileInfo::exists(runtimeDir + QStringLiteral("/system/framework/framework.jar")));
+    out.insert(QStringLiteral("licensePresent"), QFileInfo::exists(licenseFile));
+    out.insert(QStringLiteral("signTool"), signTool);
+    out.insert(QStringLiteral("signToolPresent"), QFileInfo::exists(signTool));
+    out.insert(QStringLiteral("keyPresent"), QFileInfo::exists(keyFile));
+    out.insert(QStringLiteral("certPresent"), QFileInfo::exists(certFile));
+    out.insert(QStringLiteral("arch"), deviceArch());
+    out.insert(QStringLiteral("hostAbi"), hostAbi());
+    out.insert(QStringLiteral("version"), QString::fromLatin1(kVersion));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Analyze
+// ---------------------------------------------------------------------------
+
+QJsonObject AnalyzeResult::toJson() const
+{
+    QJsonObject out;
+    out.insert(QStringLiteral("ok"), ok);
+    out.insert(QStringLiteral("error"), error);
+    out.insert(QStringLiteral("path"), path);
+    out.insert(QStringLiteral("size"), double(size));
+    out.insert(QStringLiteral("androidPackage"), androidPackage);
+    out.insert(QStringLiteral("label"), label);
+    out.insert(QStringLiteral("versionName"), versionName);
+    out.insert(QStringLiteral("versionCode"), QString::number(versionCode));
+    out.insert(QStringLiteral("minSdk"), int(minSdk));
+    out.insert(QStringLiteral("targetSdk"), int(targetSdk));
+    out.insert(QStringLiteral("mainActivity"), mainActivity);
+    out.insert(QStringLiteral("orientation"), orientation);
+    out.insert(QStringLiteral("abis"), QJsonArray::fromStringList(abis));
+    out.insert(QStringLiteral("nativeLibs"), QJsonArray::fromStringList(nativeLibs));
+    out.insert(QStringLiteral("nativeLibCount"), nativeLibs.size());
+    out.insert(QStringLiteral("hostAbi"), hostAbi);
+    out.insert(QStringLiteral("hostAbiPresent"), hostAbiPresent);
+    out.insert(QStringLiteral("permissions"), QJsonArray::fromStringList(permissions));
+    out.insert(QStringLiteral("suggestedPermissions"), QJsonArray::fromStringList(suggestedPermissions));
+    out.insert(QStringLiteral("iconSource"), iconSource);
+    out.insert(QStringLiteral("iconPreview"), iconPreview);
+    out.insert(QStringLiteral("suggestedPackage"), suggestedPackage);
+    out.insert(QStringLiteral("suggestedVersion"), suggestedVersion);
+    out.insert(QStringLiteral("entryCount"), entryCount);
+    return out;
+}
+
+bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *result,
+             const LogCallback &log, QString *error)
+{
+    ZipReader zip;
+    if (!zip.open(apkPath, error))
+        return false;
+    // The GUI passes its work directory explicitly; command line runs fall
+    // back to the default one.
+    const QString workDir = workDirIn.isEmpty() ? defaultWorkDir() : workDirIn;
+    if (!QDir().mkpath(workDir + QStringLiteral("/analyze"))) {
+        *error = QStringLiteral("cannot create %1/analyze").arg(workDir);
+        return false;
+    }
+    AnalyzeResult r;
+    r.path = apkPath;
+    r.size = QFileInfo(apkPath).size();
+    r.entryCount = zip.entries().size();
+    r.hostAbi = hostAbi();
+
+    QString innerError;
+    const QByteArray axml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, &innerError);
+    Manifest manifest;
+    if (axml.isEmpty() || !manifest.parse(axml, &innerError)) {
+        *error = QStringLiteral("%1: %2").arg(QFileInfo(apkPath).fileName(), innerError);
+        return false;
+    }
+    ResourceTable table;
+    table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
+    r.androidPackage = manifest.package;
+    r.label = manifest.resolvedLabel(&table);
+    r.versionName = manifest.versionName;
+    r.versionCode = manifest.versionCode;
+    r.minSdk = manifest.minSdk;
+    r.targetSdk = manifest.targetSdk;
+    r.orientation = QStringLiteral("All");
+    if (const ActivityInfo *launcher = manifest.launcherActivity()) {
+        r.mainActivity = launcher->name;
+        r.orientation = orientationFromAndroid(launcher->screenOrientation);
+    }
+    QStringList abis;
+    for (const ZipEntry &entry : zip.entriesWithPrefix(QStringLiteral("lib/"))) {
+        const QStringList parts = entry.name.split(QLatin1Char('/'));
+        if (parts.size() != 3 || !parts.at(2).endsWith(QLatin1String(".so")))
+            continue;
+        if (!abis.contains(parts.at(1)))
+            abis.append(parts.at(1));
+        if (parts.at(1) == r.hostAbi)
+            r.nativeLibs.append(parts.at(2));
+    }
+    abis.sort();
+    r.abis = abis;
+    r.hostAbiPresent = abis.isEmpty() || abis.contains(r.hostAbi);
+    r.permissions = manifest.permissions;
+    r.suggestedPermissions = suggestedPermissions(manifest.permissions);
+    r.suggestedPackage = suggestPackageId(r.label, r.androidPackage);
+    r.suggestedVersion = sanitizeVersion(r.versionName, r.versionCode);
+
+    IconRenderer renderer(zip, &table);
+    IconSource source;
+    QString iconError;
+    renderer.select(manifest, &source, &iconError);
+    if (!iconError.isEmpty())
+        log(iconError);
+    r.iconSource = source.toString();
+    QByteArray preview;
+    QString renderError;
+    if (!renderer.render(source, kIconPreviewSize, &preview, &renderError)) {
+        *error = QStringLiteral("cannot render the launcher icon: %1").arg(renderError);
+        return false;
+    }
+    const QString previewPath = workDir + QStringLiteral("/analyze/") + manifest.package
+                                + QStringLiteral("/icon-preview.png");
+    if (!writeFile(previewPath, preview, error))
+        return false;
+    r.iconPreview = previewPath;
+    r.ok = true;
+    *result = r;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// BuildConfig
+// ---------------------------------------------------------------------------
+
+QStringList jsonArrayToStringList(const QJsonValue &value)
+{
+    QStringList out;
+    if (value.isArray())
+        for (const QJsonValue &v : value.toArray())
+            out.append(v.toString());
+    return out;
+}
+
+BuildConfig BuildConfig::fromJson(const QJsonObject &json)
+{
+    BuildConfig c;
+    auto s = [&](const char *key) { return json.value(QLatin1String(key)).toString(); };
+    c.apkPath = s("apkPath");
+    c.package = s("package");
+    c.displayName = s("displayName");
+    c.version = s("version");
+    c.release = s("release");
+    c.summary = s("summary");
+    c.license = s("license");
+    c.url = s("url");
+    c.categories = jsonArrayToStringList(json.value(QStringLiteral("categories")));
+    c.orientation = s("orientation");
+    c.iconMode = s("iconMode");
+    c.permissions = jsonArrayToStringList(json.value(QStringLiteral("permissions")));
+    c.customIconPath = s("customIconPath");
+    c.outputDir = s("outputDir");
+    c.templateRoot = s("templateRoot");
+    c.workDir = s("workDir");
+    c.gzipLevel = json.value(QStringLiteral("gzipLevel")).toInt(c.gzipLevel);
+    c.sign = json.value(QStringLiteral("sign")).toBool(true);
+    c.verify = json.value(QStringLiteral("verify")).toBool(true);
+    c.keyFile = s("keyFile");
+    c.certFile = s("certFile");
+    return c;
+}
+
+QString BuildConfig::applicationName() const
+{
+    return package.section(QLatin1Char('.'), -1);
+}
+
+QString BuildConfig::organizationName() const
+{
+    const int cut = package.lastIndexOf(QLatin1Char('.'));
+    return cut > 0 ? package.left(cut) : QString();
+}
+
+QString BuildConfig::apkFileName() const
+{
+    QString name = applicationName();
+    if (!name.isEmpty())
+        name[0] = name.at(0).toLower();
+    return name + QStringLiteral(".apk");
+}
+
+bool BuildConfig::validate(QString *error) const
+{
+    if (apkPath.isEmpty() || !QFileInfo::exists(apkPath)) {
+        *error = QStringLiteral("APK %1 does not exist").arg(apkPath);
+        return false;
+    }
+    if (!validatePackageId(package, error))
+        return false;
+    static const QRegularExpression versionPattern(QStringLiteral("^\\d+(\\.\\d+){0,2}$"));
+    if (version.isEmpty() || version.size() > 20 || !versionPattern.match(version).hasMatch()) {
+        *error = QStringLiteral("version must be X, X.Y or X.Y.Z with digits only (1-20 characters)");
+        return false;
+    }
+    if (sanitizeRelease(release).isEmpty()) {
+        *error = QStringLiteral("release must contain digits");
+        return false;
+    }
+    if (displayName.trimmed().isEmpty()) {
+        *error = QStringLiteral("display name is empty");
+        return false;
+    }
+    if (!orientation.isEmpty() && orientation != QLatin1String("Portrait") && orientation != QLatin1String("Landscape")
+        && orientation != QLatin1String("All")) {
+        *error = QStringLiteral("orientation must be Portrait, Landscape or All");
+        return false;
+    }
+    if (iconMode != QLatin1String("Scale") && iconMode != QLatin1String("Crop")) {
+        *error = QStringLiteral("icon mode must be Scale or Crop");
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Desktop file
+// ---------------------------------------------------------------------------
+
+QString desktopValue(const QString &value)
+{
+    QString out = value;
+    out.replace(QLatin1Char('\n'), QLatin1String("\\n"));
+    out.replace(QLatin1Char('\r'), QString());
+    return out;
+}
+
+QString desktopFile(const BuildConfig &config)
+{
+    QStringList permissions;
+    for (const QString &permission : config.permissions)
+        if (!permission.trimmed().isEmpty())
+            permissions.append(permission.trimmed());
+    QStringList categories;
+    for (const QString &category : config.categories)
+        if (!category.trimmed().isEmpty())
+            categories.append(category.trimmed());
+    QString categoryLine = categories.join(QLatin1Char(';'));
+    if (!categoryLine.isEmpty() && !categoryLine.endsWith(QLatin1Char(';')))
+        categoryLine += QLatin1Char(';');
+    QString summary = config.summary.trimmed().isEmpty() ? config.displayName.trimmed() : config.summary.trimmed();
+    QString text;
+    text += QStringLiteral("[Desktop Entry]\n");
+    text += QStringLiteral("Type=Application\n");
+    text += QStringLiteral("X-Nemo-Application-Type=silica-qt5\n");
+    text += QStringLiteral("Name=%1\n").arg(desktopValue(config.displayName.trimmed()));
+    text += QStringLiteral("GenericName=Android application\n");
+    text += QStringLiteral("Comment=%1 through PenguDroid\n").arg(desktopValue(summary));
+    text += QStringLiteral("Exec=%1 --cli launch %2 --backend art --log %3.launch.log\n")
+                .arg(config.package, config.apkFileName(), config.applicationName());
+    text += QStringLiteral("Icon=%1\n").arg(config.package);
+    text += QStringLiteral("Terminal=false\n");
+    text += QStringLiteral("Categories=%1\n").arg(categoryLine);
+    text += QStringLiteral("X-Nemo-Single-Instance=yes\n");
+    text += QStringLiteral("\n[X-Application]\n");
+    text += QStringLiteral("Permissions=%1\n").arg(permissions.join(QLatin1Char(';')));
+    text += QStringLiteral("OrganizationName=%1\n").arg(config.organizationName());
+    text += QStringLiteral("ApplicationName=%1\n").arg(config.applicationName());
+    text += QStringLiteral("\n[X-Aurora-Application]\n");
+    text += QStringLiteral("Orientation=%1\n").arg(config.orientation.isEmpty() ? QStringLiteral("All") : config.orientation);
+    text += QStringLiteral("IconMode=%1\n").arg(config.iconMode);
+    return text;
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers
+// ---------------------------------------------------------------------------
+
+QStringList imageReaderFormats()
+{
+    QStringList out;
+    for (const QByteArray &format : QImageReader::supportedImageFormats())
+        out.append(QString::fromLatin1(format));
+    return out;
+}
+
+/** Runs a program that ships without the executable bit (the regular security
+ *  profile only allows `/usr/bin/<package>` to be executable) through the
+ *  dynamic loader, which maps it regardless of the file mode. */
+QStringList commandLine(const QString &program, const QStringList &args)
+{
+    if (QFileInfo(program).isExecutable())
+        return QStringList() << program << args;
+    QString loader = QStringLiteral("/lib/ld-linux-aarch64.so.1");
+    if (!QFileInfo::exists(loader))
+        loader = QStringLiteral("/lib/ld-linux-armhf.so.3");
+    return QStringList() << loader << program << args;
+}
+
+bool runProcess(const QString &program, const QStringList &args, const QString &workDir,
+                QByteArray *output, QString *error)
+{
+    QProcess process;
+    process.setProcessChannelMode(QProcess::MergedChannels);
+    if (!workDir.isEmpty())
+        process.setWorkingDirectory(workDir);
+    const QStringList command = commandLine(program, args);
+    process.start(command.first(), command.mid(1));
+    if (!process.waitForStarted(30000)) {
+        *error = QStringLiteral("cannot start %1: %2").arg(program, process.errorString());
+        return false;
+    }
+    if (!process.waitForFinished(-1)) {
+        *error = QStringLiteral("%1 did not finish: %2").arg(program, process.errorString());
+        process.kill();
+        return false;
+    }
+    const QByteArray bytes = process.readAll();
+    if (output)
+        *output = bytes;
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        *error = QStringLiteral("%1 failed (exit %2): %3")
+                     .arg(QFileInfo(program).fileName())
+                     .arg(process.exitCode())
+                     .arg(QString::fromUtf8(bytes).trimmed());
+        return false;
+    }
+    return true;
+}
+
+bool signRpm(const QString &rpm, const QString &signTool, const QString &key, const QString &cert,
+             QString *output, QString *error)
+{
+    if (!QFileInfo::exists(signTool)) {
+        *error = QStringLiteral("signing tool %1 is not installed").arg(signTool);
+        return false;
+    }
+    if (!QFileInfo::exists(key) || !QFileInfo::exists(cert)) {
+        *error = QStringLiteral("signing key or certificate is missing");
+        return false;
+    }
+    QByteArray bytes;
+    if (!runProcess(signTool, {QStringLiteral("sign"), QStringLiteral("--force"), QStringLiteral("--key"), key,
+                               QStringLiteral("--cert"), cert, rpm},
+                    QString(), &bytes, error))
+        return false;
+    if (output)
+        *output = QString::fromUtf8(bytes).trimmed();
+    return true;
+}
+
+bool describeSignature(const QString &rpm, const QString &signTool, QString *output, QString *error)
+{
+    QByteArray bytes;
+    if (!runProcess(signTool, {QStringLiteral("dump"), rpm}, QString(), &bytes, error))
+        return false;
+    if (output)
+        *output = QString::fromUtf8(bytes).trimmed();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Build
+// ---------------------------------------------------------------------------
+
+QJsonObject BuildResult::toJson() const
+{
+    QJsonObject out;
+    out.insert(QStringLiteral("ok"), ok);
+    out.insert(QStringLiteral("error"), error);
+    out.insert(QStringLiteral("rpmPath"), rpmPath);
+    out.insert(QStringLiteral("outputDir"), outputDir);
+    out.insert(QStringLiteral("nevra"), nevra);
+    out.insert(QStringLiteral("rpmSize"), double(rpmSize));
+    out.insert(QStringLiteral("sha256"), sha256);
+    out.insert(QStringLiteral("fileCount"), fileCount);
+    out.insert(QStringLiteral("iconSource"), iconSource);
+    out.insert(QStringLiteral("signed"), signedOk);
+    out.insert(QStringLiteral("signOutput"), signOutput);
+    out.insert(QStringLiteral("signature"), signKeyInfo);
+    out.insert(QStringLiteral("warnings"), QJsonArray::fromStringList(warnings));
+    return out;
+}
+
+namespace {
+
+struct StagedLibrary {
+    QString name;
+    QString path;
+};
+
+/** Extracts and de-bionic's the APK's native libraries for the host ABI. */
+bool stageNativeLibs(ZipReader &zip, const Template &tpl, const QString &workDir, const QString &abi,
+                     const LogCallback &log, QList<StagedLibrary> *out, QString *error)
+{
+    const QString stageDir = workDir + QStringLiteral("/stage");
+    if (!removeDir(stageDir, error))
+        return false;
+    QDir().mkpath(stageDir + QStringLiteral("/lib"));
+    const QList<ZipEntry> entries = zip.entriesWithPrefix(QStringLiteral("lib/") + abi + QLatin1Char('/'));
+    int index = 0;
+    for (const ZipEntry &entry : entries) {
+        const QString name = entry.name.section(QLatin1Char('/'), 2, 2);
+        if (!name.endsWith(QLatin1String(".so")))
+            continue;
+        QString innerError;
+        const QByteArray bytes = zip.readEntry(entry, 512 << 20, &innerError);
+        if (bytes.isEmpty()) {
+            *error = QStringLiteral("cannot read %1: %2").arg(entry.name, innerError);
+            return false;
+        }
+        const QString input = stageDir + QStringLiteral("/in-%1.so").arg(index);
+        const QString output = stageDir + QStringLiteral("/lib/") + name;
+        if (!writeFile(input, bytes, error))
+            return false;
+        QByteArray commandOutput;
+        if (!runProcess(tpl.pengudroidBinary, {QStringLiteral("de-bionic"), input, output}, stageDir,
+                        &commandOutput, error)) {
+            *error = QStringLiteral("cannot prepare %1: %2").arg(name, *error);
+            return false;
+        }
+        QFile::remove(input);
+        StagedLibrary staged;
+        staged.name = name;
+        staged.path = output;
+        out->append(staged);
+        ++index;
+        log(QStringLiteral("prepared %1 (%2 bytes)").arg(name, QString::number(bytes.size())));
+    }
+    return true;
+}
+
+bool hashFile(const QString &path, QByteArray *sha256, QString *error)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        *error = file.errorString();
+        return false;
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray buffer(kChunk, '\0');
+    while (true) {
+        const qint64 n = file.read(buffer.data(), kChunk);
+        if (n < 0) {
+            *error = file.errorString();
+            return false;
+        }
+        if (n == 0)
+            break;
+        hash.addData(buffer.constData(), int(n));
+    }
+    *sha256 = hash.result().toHex();
+    return true;
+}
+
+bool openFile(QIODevice **device, const QString &path, QString *error)
+{
+    QFile *file = new QFile(path);
+    if (!file->open(QIODevice::ReadOnly)) {
+        *error = QStringLiteral("cannot read %1: %2").arg(path, file->errorString());
+        delete file;
+        return false;
+    }
+    *device = file;
+    return true;
+}
+
+} // namespace
+
+bool build(const BuildConfig &config, BuildResult *result, const ProgressCallback &progress,
+           const LogCallback &log, QString *error)
+{
+    Q_UNUSED(log);
+    QString innerError;
+    if (!config.validate(&innerError)) {
+        *error = innerError;
+        return false;
+    }
+    const Template tpl = Template::discover(config.templateRoot.isEmpty() ? defaultTemplateRoot()
+                                                                          : config.templateRoot);
+    if (!tpl.validate(&innerError)) {
+        *error = innerError;
+        return false;
+    }
+    BuildConfig cfg = config;
+    cfg.release = sanitizeRelease(cfg.release);
+    cfg.orientation = cfg.orientation.isEmpty() ? QStringLiteral("All") : cfg.orientation;
+    if (cfg.outputDir.isEmpty())
+        cfg.outputDir = outputDirFor(cfg);
+    if (cfg.workDir.isEmpty())
+        cfg.workDir = defaultWorkDir();
+    const QString arch = deviceArch();
+    const QString workDir = cfg.workDir + QStringLiteral("/") + cfg.package + QLatin1Char('-') + cfg.version;
+    if (!removeDir(workDir, error))
+        return false;
+    QDir().mkpath(workDir);
+    if (!QDir().mkpath(cfg.outputDir)) {
+        *error = QStringLiteral("cannot create %1").arg(cfg.outputDir);
+        return false;
+    }
+
+    BuildResult r;
+    ZipReader zip;
+    if (!zip.open(cfg.apkPath, error))
+        return false;
+    const QByteArray axml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, &innerError);
+    Manifest manifest;
+    if (axml.isEmpty() || !manifest.parse(axml, &innerError)) {
+        *error = innerError;
+        return false;
+    }
+    ResourceTable table;
+    table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
+    log(QStringLiteral("APK %1 %2 (%3)").arg(manifest.package, manifest.versionName, cfg.apkPath));
+
+    // 1. Icons.
+    progress(QStringLiteral("icons"), QStringLiteral("Rendering icons"), 0, 4);
+    QMap<int, QByteArray> icons;
+    {
+        QImage source;
+        if (!cfg.customIconPath.isEmpty()) {
+            source = QImage(cfg.customIconPath).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            if (source.isNull()) {
+                *error = QStringLiteral("cannot read custom icon %1").arg(cfg.customIconPath);
+                return false;
+            }
+            r.iconSource = QStringLiteral("custom:") + cfg.customIconPath;
+        }
+        IconRenderer renderer(zip, &table);
+        IconSource iconSource;
+        QString iconError;
+        renderer.select(manifest, &iconSource, &iconError);
+        if (source.isNull()) {
+            r.iconSource = iconSource.toString();
+            if (iconSource.kind == IconSource::None)
+                r.warnings.append(QStringLiteral("the APK has no usable launcher icon; a placeholder was used"));
+        }
+        int done = 0;
+        for (int size : kIconSizes) {
+            QImage image;
+            if (!source.isNull()) {
+                // Custom icon: centre-crop to a square, then scale.
+                const QImage expanded = source.scaled(size, size, Qt::KeepAspectRatioByExpanding,
+                                                      Qt::SmoothTransformation);
+                image = expanded.copy((expanded.width() - size) / 2, (expanded.height() - size) / 2, size, size);
+            } else {
+                image = renderer.renderImage(iconSource, size, &iconError);
+            }
+            if (image.isNull()) {
+                *error = QStringLiteral("cannot render the %1px icon: %2").arg(size).arg(iconError);
+                return false;
+            }
+            if (!IconRenderer::encodePng(image, &icons[size])) {
+                *error = QStringLiteral("cannot encode the %1px icon").arg(size);
+                return false;
+            }
+            progress(QStringLiteral("icons"), QStringLiteral("Rendered the %1px icon").arg(size), ++done, 4);
+        }
+    }
+
+    // 2. Native libraries for this device.
+    const QString abi = hostAbi();
+    const int libCount = zip.entriesWithPrefix(QStringLiteral("lib/") + abi + QLatin1Char('/')).size();
+    progress(QStringLiteral("libraries"), QStringLiteral("Preparing native libraries"), 0, libCount);
+    QList<StagedLibrary> staged;
+    if (!stageNativeLibs(zip, tpl, workDir, abi,
+                         [&](const QString &message) {
+                             log(message);
+                             progress(QStringLiteral("libraries"), message, staged.size() + 1, libCount);
+                         },
+                         &staged, error))
+        return false;
+    progress(QStringLiteral("libraries"), QStringLiteral("Prepared %1 native libraries").arg(staged.size()),
+             libCount, libCount);
+    if (libCount == 0 && !zip.entriesWithPrefix(QStringLiteral("lib/")).isEmpty())
+        r.warnings.append(QStringLiteral("the APK ships no native libraries for %1; it may not run").arg(abi));
+
+    // 3. Payload: cpio inside gzip inside a hashing sink.
+    QString walkError;
+    const QVector<TreeEntry> libTree = walkTree(tpl.libDir, &walkError);
+    if (!walkError.isEmpty()) {
+        *error = walkError;
+        return false;
+    }
+    walkError.clear();
+    const QVector<TreeEntry> runtimeTree = walkTree(tpl.runtimeDir, &walkError);
+    if (!walkError.isEmpty()) {
+        *error = walkError;
+        return false;
+    }
+    const QString dataDir = QStringLiteral("usr/share/") + cfg.package;
+    const QString payloadPath = workDir + QStringLiteral("/payload.gz");
+    QFile payloadFile(payloadPath);
+    if (!payloadFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        *error = QStringLiteral("cannot create %1: %2").arg(payloadPath, payloadFile.errorString());
+        return false;
+    }
+    HashingSink sink(&payloadFile, QCryptographicHash::Sha256);
+    GzipEncoder gzip(&sink, qBound(0, cfg.gzipLevel, 9));
+    if (!gzip.open(&innerError)) {
+        *error = innerError;
+        return false;
+    }
+    CpioWriter cpio(&gzip);
+    const QString apkName = cfg.apkFileName();
+    const QString apkTarget = dataDir + QStringLiteral("/apps/") + apkName;
+    const QString desktopPath = dataDir.left(dataDir.lastIndexOf(QLatin1Char('/'))) + QStringLiteral("/applications/")
+                                + cfg.package + QStringLiteral(".desktop");
+    qint64 total = QFileInfo(cfg.apkPath).size() + QFileInfo(tpl.pengudroidBinary).size()
+                   + QFileInfo(tpl.licenseFile).size() + treeSize(libTree) + treeSize(runtimeTree);
+    for (const StagedLibrary &lib : staged)
+        total += QFileInfo(lib.path).size();
+    qint64 done = 0;
+    auto addFile = [&](const QString &target, quint32 mode, const QString &source) -> bool {
+        QIODevice *device = nullptr;
+        if (!openFile(&device, source, error))
+            return false;
+        const bool ok = cpio.addFile(target, mode, QFileInfo(source).size(), device, error);
+        delete device;
+        done += QFileInfo(source).size();
+        progress(QStringLiteral("payload"), target, done, total);
+        return ok;
+    };
+    auto addBytes = [&](const QString &target, quint32 mode, const QByteArray &bytes) -> bool {
+        if (!cpio.addBytes(target, mode, bytes, error))
+            return false;
+        progress(QStringLiteral("payload"), target, done, total);
+        return true;
+    };
+    const quint32 dirMode = 0000755;
+    const quint32 fileMode = 0000644;
+
+    bool ok = true;
+    ok = ok && addFile(QStringLiteral("usr/bin/") + cfg.package, 0000755, tpl.pengudroidBinary);
+    ok = ok && addBytes(desktopPath, fileMode, desktopFile(cfg).toUtf8());
+    for (int size : kIconSizes) {
+        const QString target = QStringLiteral("usr/share/icons/hicolor/%1x%2/apps/%3.png")
+                                   .arg(size)
+                                   .arg(size)
+                                   .arg(cfg.package);
+        ok = ok && addBytes(target, fileMode, icons.value(size));
+    }
+    ok = ok && cpio.addDirectory(dataDir, dirMode, error);
+    ok = ok && addFile(dataDir + QStringLiteral("/LICENSE"), fileMode, tpl.licenseFile);
+    ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/apps"), dirMode, error);
+    ok = ok && addFile(apkTarget, 0000444, cfg.apkPath);
+    ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/lib"), dirMode, error);
+    for (const TreeEntry &entry : libTree) {
+        if (!ok)
+            break;
+        const QString target = dataDir + QStringLiteral("/lib/") + entry.relativePath;
+        if (entry.isDir)
+            ok = cpio.addDirectory(target, dirMode, error);
+        else
+            ok = addFile(target, fileMode, entry.absolutePath);
+    }
+    if (!staged.isEmpty()) {
+        ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/lib/") + manifest.package, dirMode, error);
+        for (const StagedLibrary &lib : staged) {
+            if (!ok)
+                break;
+            ok = ok && addFile(dataDir + QStringLiteral("/lib/") + manifest.package + QLatin1Char('/') + lib.name,
+                               fileMode, lib.path);
+        }
+    }
+    ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/runtime"), dirMode, error);
+    for (const TreeEntry &entry : runtimeTree) {
+        if (!ok)
+            break;
+        const QString target = dataDir + QStringLiteral("/runtime/") + tpl.runtimeName + QLatin1Char('/')
+                               + entry.relativePath;
+        if (entry.isDir)
+            ok = cpio.addDirectory(target, dirMode, error);
+        else
+            ok = addFile(target, fileMode, entry.absolutePath);
+    }
+    if (!ok) {
+        *error = QStringLiteral("cannot write the payload: %1").arg(*error);
+        return false;
+    }
+    if (!cpio.finish(error) || !gzip.finish(error)) {
+        *error = QStringLiteral("cannot finish the payload: %1").arg(*error);
+        return false;
+    }
+    payloadFile.close();
+    r.fileCount = cpio.entries().size();
+    progress(QStringLiteral("payload"), QStringLiteral("Payload written (%1 files)").arg(r.fileCount), total, total);
+
+    PayloadInfo payload;
+    payload.compressedSize = qint64(gzip.compressedSize());
+    payload.uncompressedSize = cpio.uncompressedSize();
+    payload.sha256Compressed = sink.result().toHex();
+    payload.sha256Uncompressed = cpio.uncompressedSha256();
+    if (payload.compressedSize != payloadFile.size()) {
+        *error = QStringLiteral("payload size mismatch (%1 vs %2)")
+                     .arg(payload.compressedSize)
+                     .arg(payloadFile.size());
+        return false;
+    }
+    log(QStringLiteral("payload: %1 bytes compressed from %2")
+            .arg(payload.compressedSize)
+            .arg(payload.uncompressedSize));
+
+    // 4. Package metadata.
+    PackageInfo info;
+    info.name = cfg.package;
+    info.version = cfg.version;
+    info.release = cfg.release;
+    info.arch = arch;
+    info.summary = cfg.summary.trimmed().isEmpty()
+                       ? QStringLiteral("%1 (Android)").arg(cfg.displayName.trimmed())
+                       : cfg.summary.trimmed();
+    info.description = QStringLiteral("%1 %2 (Android package %3) packaged with PenguDroid Packager.\n")
+                           .arg(cfg.displayName.trimmed(), manifest.versionName, manifest.package)
+                       + QStringLiteral("The original APK is included unchanged together with the PenguDroid runtime.");
+    info.license = cfg.license.trimmed().isEmpty() ? QStringLiteral("Proprietary") : cfg.license.trimmed();
+    info.url = cfg.url.trimmed();
+    info.group = QStringLiteral("Unspecified");
+    info.packager = QStringLiteral("PenguDroid Packager");
+    info.buildHost = QSysInfo::machineHostName();
+    if (info.buildHost.isEmpty())
+        info.buildHost = QStringLiteral("localhost");
+    info.buildTime = quint32(QDateTime::currentDateTimeUtc().toTime_t());
+    info.sourceRpm = QStringLiteral("%1-%2-%3.src.rpm").arg(info.name, info.version, info.release);
+    info.platform = arch + QStringLiteral("-aurora-linux");
+    info.rpmVersion = QStringLiteral("pengudroid-packager %1").arg(QLatin1String(kVersion));
+    info.payloadCompressor = QStringLiteral("gzip");
+    info.payloadFlags = QString::number(qBound(0, cfg.gzipLevel, 9));
+    info.provides = info.selfProvides();
+    info.requires = PackageInfo::standardRpmlibRequires();
+    ChangelogEntry entry;
+    entry.time = info.buildTime;
+    entry.name = QStringLiteral("PenguDroid Packager - %1").arg(info.evr());
+    entry.text = QStringLiteral("- Packaged %1 %2 from the original APK.").arg(cfg.displayName.trimmed(), manifest.versionName);
+    info.changelog.append(entry);
+
+    // 5. Write the RPM.
+    const QString rpmName = QStringLiteral("%1-%2-%3.%4.rpm")
+                                .arg(info.name, info.version, info.release, arch);
+    const QString rpmPath = cfg.outputDir + QLatin1Char('/') + rpmName;
+    QFile rpmFile(rpmPath);
+    if (!rpmFile.open(QIODevice::ReadWrite | QIODevice::Truncate)) {
+        *error = QStringLiteral("cannot create %1: %2").arg(rpmPath, rpmFile.errorString());
+        return false;
+    }
+    RpmWriter *writer = RpmWriter::create(&rpmFile, info, cpio.entries(), payload, error);
+    if (!writer)
+        return false;
+    progress(QStringLiteral("rpm"), QStringLiteral("Writing %1").arg(rpmName), 0, payload.compressedSize);
+    {
+        QFile source(payloadPath);
+        if (!source.open(QIODevice::ReadOnly)) {
+            *error = source.errorString();
+            return false;
+        }
+        QByteArray buffer(kChunk, '\0');
+        qint64 copied = 0;
+        while (true) {
+            const qint64 n = source.read(buffer.data(), kChunk);
+            if (n < 0) {
+                *error = source.errorString();
+                return false;
+            }
+            if (n == 0)
+                break;
+            if (writer->write(buffer.constData(), n) != n) {
+                *error = QStringLiteral("cannot write %1: %2").arg(rpmName, writer->errorString());
+                return false;
+            }
+            copied += n;
+            if (copied % (16 << 20) < kChunk)
+                progress(QStringLiteral("rpm"), QStringLiteral("Writing %1").arg(rpmName), copied,
+                         payload.compressedSize);
+        }
+    }
+    if (!writer->finish(error)) {
+        delete writer;
+        return false;
+    }
+    delete writer;
+    rpmFile.close();
+    r.rpmPath = rpmPath;
+    r.outputDir = cfg.outputDir;
+    r.nevra = info.nevra();
+    r.rpmSize = QFileInfo(rpmPath).size();
+    r.ok = true;
+
+    // 6. Verify the digests of what we wrote before signing it.
+    if (cfg.verify) {
+        progress(QStringLiteral("verify"), QStringLiteral("Verifying the package"), 0, 0);
+        QJsonObject report;
+        QString verifyError;
+        if (!inspectRpm(rpmPath, true, &report, &verifyError)) {
+            *error = QStringLiteral("verification failed: %1").arg(verifyError);
+            return false;
+        }
+        const QJsonArray checks = report.value(QStringLiteral("checks")).toArray();
+        for (const QJsonValue &value : checks) {
+            const QJsonObject check = value.toObject();
+            if (!check.value(QStringLiteral("ok")).toBool()) {
+                *error = QStringLiteral("digest check failed: %1").arg(check.value(QStringLiteral("name")).toString());
+                return false;
+            }
+        }
+    }
+    QByteArray digest;
+    if (!hashFile(rpmPath, &digest, error))
+        return false;
+    r.sha256 = QString::fromLatin1(digest);
+
+    // 7. Sign with the bundled key, then describe the signature.
+    if (cfg.sign) {
+        progress(QStringLiteral("sign"), QStringLiteral("Signing the package"), 0, 0);
+        QString signError;
+        const QString key = cfg.keyFile.isEmpty() ? tpl.keyFile : cfg.keyFile;
+        const QString cert = cfg.certFile.isEmpty() ? tpl.certFile : cfg.certFile;
+        if (signRpm(rpmPath, tpl.signTool, key, cert, &r.signOutput, &signError)) {
+            r.signedOk = true;
+            QString dumpError;
+            describeSignature(rpmPath, tpl.signTool, &r.signKeyInfo, &dumpError);
+            r.rpmSize = QFileInfo(rpmPath).size();
+            QByteArray signedDigest;
+            if (!hashFile(rpmPath, &signedDigest, error))
+                return false;
+            r.sha256 = QString::fromLatin1(signedDigest);
+        } else {
+            r.warnings.append(QStringLiteral("the package is unsigned: %1").arg(signError));
+            log(r.warnings.last());
+        }
+    } else {
+        r.warnings.append(QStringLiteral("the package is unsigned (signing was disabled)"));
+    }
+
+    // 8. Clean the work directory; the analysis preview lives elsewhere.
+    removeDir(workDir, nullptr);
+    progress(QStringLiteral("done"), r.rpmPath, 1, 1);
+    *result = r;
+    return true;
+}
+
+bool inspectRpm(const QString &rpm, bool verify, QJsonObject *out, QString *error)
+{
+    Rpm::PackageFile package;
+    if (!Rpm::PackageFile::readFile(rpm, &package, error))
+        return false;
+    QJsonObject report;
+    report.insert(QStringLiteral("path"), rpm);
+    report.insert(QStringLiteral("size"), double(QFileInfo(rpm).size()));
+    report.insert(QStringLiteral("leadName"), package.lead.name);
+    report.insert(QStringLiteral("name"), package.tagStr(Rpm::Tag::Name));
+    report.insert(QStringLiteral("version"), package.tagStr(Rpm::Tag::Version));
+    report.insert(QStringLiteral("release"), package.tagStr(Rpm::Tag::Release));
+    report.insert(QStringLiteral("arch"), package.tagStr(Rpm::Tag::Arch));
+    report.insert(QStringLiteral("summary"), package.header.get(Rpm::Tag::Summary)
+                                                  ? QString::fromUtf8(package.header.get(Rpm::Tag::Summary)->asStringList().value(0))
+                                                  : QString());
+    report.insert(QStringLiteral("description"), package.header.get(Rpm::Tag::Description)
+                                                  ? QString::fromUtf8(package.header.get(Rpm::Tag::Description)->asStringList().value(0))
+                                                  : QString());
+    report.insert(QStringLiteral("license"), package.tagStr(Rpm::Tag::License));
+    report.insert(QStringLiteral("payloadOffset"), double(package.payloadOffset));
+    QJsonArray files;
+    qint64 installed = 0;
+    for (const Rpm::FileInfo &info : package.files()) {
+        if (!info.isDir)
+            installed += qint64(info.size);
+        QJsonObject file;
+        file.insert(QStringLiteral("path"), info.path);
+        file.insert(QStringLiteral("mode"), QString::number(info.mode, 8));
+        file.insert(QStringLiteral("size"), double(info.size));
+        file.insert(QStringLiteral("dir"), info.isDir);
+        files.append(file);
+    }
+    report.insert(QStringLiteral("files"), files);
+    report.insert(QStringLiteral("installedSize"), double(installed));
+    // Aurora's rpmsign-external stores its CMS in the 1008 slot of the signature header.
+    const Rpm::HeaderValue *sig = package.signature.get(1008);
+    report.insert(QStringLiteral("hasAuroraSignature"), sig && sig->isBinary() && !sig->asBytes().isEmpty()
+                                                        && sig->asBytes() != QByteArray(sig->asBytes().size(), '\0'));
+    if (verify) {
+        QList<QPair<QString, bool>> checks;
+        if (!Rpm::verifyFile(rpm, &checks, error))
+            return false;
+        QJsonArray array;
+        for (const auto &check : checks) {
+            QJsonObject item;
+            item.insert(QStringLiteral("name"), check.first);
+            item.insert(QStringLiteral("ok"), check.second);
+            array.append(item);
+        }
+        report.insert(QStringLiteral("checks"), array);
+    }
+    *out = report;
+    return true;
+}
+
+} // namespace Packager
+
+#include "packager.moc"

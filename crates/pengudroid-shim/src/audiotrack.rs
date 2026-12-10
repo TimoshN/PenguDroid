@@ -8,7 +8,7 @@
 //! The adapter validates the complete AudioTrack native declaration set before
 //! installing any pointers. All instance natives are hosted: a Java long holding
 //! one of our integer handles must never reach libaudioclient's C++ pointer code.
-//! PCM goes to the existing pw-cat/aplay sink through a bounded streaming queue.
+//! PCM goes to the shared PulseAudio/PipeWire/ALSA sink through a bounded queue.
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};

@@ -32,24 +32,96 @@ struct Method {
 
 /// The `ITelephony` subset the daemon implements, in AIDL declaration order.
 const METHODS: &[Method] = &[
-    Method { code: 3, name: "isRadioOn", kind: Kind::Bool },
-    Method { code: 34, name: "getCallState", kind: Kind::Int },
-    Method { code: 36, name: "getDataActivity", kind: Kind::Int },
-    Method { code: 38, name: "getDataState", kind: Kind::Int },
-    Method { code: 40, name: "getActivePhoneType", kind: Kind::Int },
-    Method { code: 64, name: "getNetworkTypeForSubscriber", kind: Kind::Int },
-    Method { code: 65, name: "getDataNetworkType", kind: Kind::Int },
-    Method { code: 67, name: "getVoiceNetworkTypeForSubscriber", kind: Kind::Int },
-    Method { code: 68, name: "hasIccCard", kind: Kind::Bool },
-    Method { code: 69, name: "hasIccCardUsingSlotIndex", kind: Kind::Bool },
-    Method { code: 72, name: "getAllCellInfo", kind: Kind::List },
-    Method { code: 146, name: "getDeviceId", kind: Kind::String },
-    Method { code: 147, name: "getDeviceIdWithFeature", kind: Kind::String },
-    Method { code: 148, name: "getImeiForSlot", kind: Kind::String },
-    Method { code: 149, name: "getPrimaryImei", kind: Kind::String },
-    Method { code: 151, name: "getMeidForSlot", kind: Kind::String },
-    Method { code: 159, name: "getServiceStateForSlot", kind: Kind::Parcelable },
-    Method { code: 190, name: "getSignalStrength", kind: Kind::Parcelable },
+    Method {
+        code: 3,
+        name: "isRadioOn",
+        kind: Kind::Bool,
+    },
+    Method {
+        code: 34,
+        name: "getCallState",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 36,
+        name: "getDataActivity",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 38,
+        name: "getDataState",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 40,
+        name: "getActivePhoneType",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 64,
+        name: "getNetworkTypeForSubscriber",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 65,
+        name: "getDataNetworkType",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 67,
+        name: "getVoiceNetworkTypeForSubscriber",
+        kind: Kind::Int,
+    },
+    Method {
+        code: 68,
+        name: "hasIccCard",
+        kind: Kind::Bool,
+    },
+    Method {
+        code: 69,
+        name: "hasIccCardUsingSlotIndex",
+        kind: Kind::Bool,
+    },
+    Method {
+        code: 72,
+        name: "getAllCellInfo",
+        kind: Kind::List,
+    },
+    Method {
+        code: 146,
+        name: "getDeviceId",
+        kind: Kind::String,
+    },
+    Method {
+        code: 147,
+        name: "getDeviceIdWithFeature",
+        kind: Kind::String,
+    },
+    Method {
+        code: 148,
+        name: "getImeiForSlot",
+        kind: Kind::String,
+    },
+    Method {
+        code: 149,
+        name: "getPrimaryImei",
+        kind: Kind::String,
+    },
+    Method {
+        code: 151,
+        name: "getMeidForSlot",
+        kind: Kind::String,
+    },
+    Method {
+        code: 159,
+        name: "getServiceStateForSlot",
+        kind: Kind::Parcelable,
+    },
+    Method {
+        code: 190,
+        name: "getSignalStrength",
+        kind: Kind::Parcelable,
+    },
 ];
 
 /// Decode a reply `Parcel` into a printable string.
@@ -146,7 +218,12 @@ pub fn run(_args: &[String]) -> i32 {
     println!("{:<32} {:>5}  {}", "METHOD", "CODE", "REPLY");
     let mut failures = 0;
     for m in METHODS {
-        let req = Message::BinderTransact { handle, code: m.code, flags: 0, data: Vec::new() };
+        let req = Message::BinderTransact {
+            handle,
+            code: m.code,
+            flags: 0,
+            data: Vec::new(),
+        };
         match client.request(&req) {
             Ok((Message::BinderReply { status, data }, _)) => {
                 if status == 0 {

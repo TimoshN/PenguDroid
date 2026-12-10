@@ -15,7 +15,7 @@ use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 
-use crate::jni::{JClass, JMethodId, JniEnv, JObject, JNI_OK};
+use crate::jni::{JClass, JMethodId, JObject, JniEnv, JNI_OK};
 
 type IdentityResult<T> = Result<T, &'static str>;
 type CriticalIdentityQuery = unsafe extern "C" fn() -> i32;
@@ -113,10 +113,18 @@ fn guest_query(query: Query) -> i32 {
 }
 
 // CriticalNative callbacks must remain allocation-free and must not call JNI.
-unsafe extern "C" fn native_getuid() -> i32 { guest_query(Query::Uid) }
-unsafe extern "C" fn native_geteuid() -> i32 { guest_query(Query::Euid) }
-unsafe extern "C" fn native_getgid() -> i32 { guest_query(Query::Gid) }
-unsafe extern "C" fn native_getegid() -> i32 { guest_query(Query::Egid) }
+unsafe extern "C" fn native_getuid() -> i32 {
+    guest_query(Query::Uid)
+}
+unsafe extern "C" fn native_geteuid() -> i32 {
+    guest_query(Query::Euid)
+}
+unsafe extern "C" fn native_getgid() -> i32 {
+    guest_query(Query::Gid)
+}
+unsafe extern "C" fn native_getegid() -> i32 {
+    guest_query(Query::Egid)
+}
 
 #[repr(C)]
 struct NativeMethod {
@@ -146,27 +154,46 @@ pub fn install(env: &JniEnv, app_uid: i32) -> bool {
         }
         Err(error) => {
             env.describe_exception();
-            eprintln!("process-identity: {error}; requested uid={app_uid}, host={:?}", HostIds::current());
+            eprintln!(
+                "process-identity: {error}; requested uid={app_uid}, host={:?}",
+                HostIds::current()
+            );
             false
         }
     }
 }
 
 fn install_checked(env: &JniEnv, app_uid: i32) -> IdentityResult<()> {
-    let _installation = INSTALL_LOCK.lock().map_err(|_| "identity installation lock poisoned")?;
+    let _installation = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "identity installation lock poisoned")?;
     let previous = APP_UID.load(Ordering::Acquire);
     // Reject root before touching Java classes or native registrations.
     validate_install(HostIds::current(), app_uid, previous)?;
-    let _frame = env.local_frame(24).ok_or("cannot allocate identity local frame")?;
+    let _frame = env
+        .local_frame(24)
+        .ok_or("cannot allocate identity local frame")?;
     require_api37(env)?;
-    let linux = env.find_class("libcore/io/Linux").ok_or("API-37 libcore.io.Linux missing")?;
-    let method_class = env.find_class("java/lang/reflect/Method").ok_or("reflection Method missing")?;
-    let get_modifiers = env.method_id(method_class, "getModifiers", "()I").ok_or("Method.getModifiers missing")?;
+    let linux = env
+        .find_class("libcore/io/Linux")
+        .ok_or("API-37 libcore.io.Linux missing")?;
+    let method_class = env
+        .find_class("java/lang/reflect/Method")
+        .ok_or("reflection Method missing")?;
+    let get_modifiers = env
+        .method_id(method_class, "getModifiers", "()I")
+        .ok_or("Method.getModifiers missing")?;
     for (wrapper, native, _) in QUERIES {
-        let _method_frame = env.local_frame(8).ok_or("cannot allocate identity method frame")?;
-        let method = env.method_id(linux, wrapper, "()I").ok_or("API-37 Linux Java identity wrapper missing")?;
+        let _method_frame = env
+            .local_frame(8)
+            .ok_or("cannot allocate identity method frame")?;
+        let method = env
+            .method_id(linux, wrapper, "()I")
+            .ok_or("API-37 Linux Java identity wrapper missing")?;
         check_modifiers(env, linux, method, false, get_modifiers)?;
-        let method = env.static_method_id(linux, native, "()I").ok_or("API-37 Linux native identity backing method missing")?;
+        let method = env
+            .static_method_id(linux, native, "()I")
+            .ok_or("API-37 Linux native identity backing method missing")?;
         check_modifiers(env, linux, method, true, get_modifiers)?;
     }
     // CriticalNative annotations are build-visible in this DEX, not reflection
@@ -200,28 +227,52 @@ fn install_checked(env: &JniEnv, app_uid: i32) -> IdentityResult<()> {
 }
 
 fn require_api37(env: &JniEnv) -> IdentityResult<()> {
-    let version = env.find_class("android/os/Build$VERSION").ok_or("Build.VERSION missing")?;
-    let sdk = env.static_field_id(version, "SDK_INT", "I").ok_or("SDK_INT missing")?;
+    let version = env
+        .find_class("android/os/Build$VERSION")
+        .ok_or("Build.VERSION missing")?;
+    let sdk = env
+        .static_field_id(version, "SDK_INT", "I")
+        .ok_or("SDK_INT missing")?;
     let value = env.static_int_field(version, sdk);
-    if !env.exception_check() || value != 37 { return Err("process identity requires API 37"); }
-    let process = env.find_class("android/os/Process").ok_or("Process missing")?;
-    for (name, expected) in [("FIRST_APPLICATION_UID", FIRST_APP_UID), ("LAST_APPLICATION_UID", LAST_APP_UID)] {
-        let field = env.static_field_id(process, name, "I").ok_or("API-37 app UID range missing")?;
+    if !env.exception_check() || value != 37 {
+        return Err("process identity requires API 37");
+    }
+    let process = env
+        .find_class("android/os/Process")
+        .ok_or("Process missing")?;
+    for (name, expected) in [
+        ("FIRST_APPLICATION_UID", FIRST_APP_UID),
+        ("LAST_APPLICATION_UID", LAST_APP_UID),
+    ] {
+        let field = env
+            .static_field_id(process, name, "I")
+            .ok_or("API-37 app UID range missing")?;
         let value = env.static_int_field(process, field);
-        if !env.exception_check() || value != expected { return Err("unexpected API-37 application UID range"); }
+        if !env.exception_check() || value != expected {
+            return Err("unexpected API-37 application UID range");
+        }
     }
     Ok(())
 }
 
-fn check_modifiers(env: &JniEnv, class: JClass, method: JMethodId, native: bool,
-    get_modifiers: JMethodId) -> IdentityResult<()> {
+fn check_modifiers(
+    env: &JniEnv,
+    class: JClass,
+    method: JMethodId,
+    native: bool,
+    get_modifiers: JMethodId,
+) -> IdentityResult<()> {
     // SAFETY: JNI slot 9 is ToReflectedMethod. The method ID belongs to class;
     // the isStatic argument matches the instance/static lookup used above.
     let reflect: unsafe extern "C" fn(*mut c_void, JClass, JMethodId, u8) -> JObject =
         unsafe { jni_function(env, 9) };
     let reflected = unsafe { reflect(env.0, class, method, u8::from(native)) };
-    if !env.exception_check() || reflected.is_null() { return Err("cannot reflect identity method"); }
-    let modifiers = env.call_int(reflected, get_modifiers, &[]).ok_or("cannot inspect identity method modifiers")?;
+    if !env.exception_check() || reflected.is_null() {
+        return Err("cannot reflect identity method");
+    }
+    let modifiers = env
+        .call_int(reflected, get_modifiers, &[])
+        .ok_or("cannot inspect identity method modifiers")?;
     let expected = if native { ACC_STATIC | ACC_NATIVE } else { 0 };
     if modifiers & (ACC_STATIC | ACC_NATIVE) != expected {
         return Err("identity method does not match the exact API-37 wrapper/static-native layout");
@@ -254,32 +305,60 @@ pub fn probe(env: &JniEnv) -> bool {
 }
 
 fn probe_checked(env: &JniEnv) -> IdentityResult<()> {
-    let _frame = env.local_frame(16).ok_or("cannot allocate identity probe frame")?;
-    if !install(env, PROBE_APP_UID) { return Err("identity installation rejected"); }
-    let linux_class = env.find_class("libcore/io/Linux").ok_or("probe Linux missing")?;
-    let ctor = env.method_id(linux_class, "<init>", "()V").ok_or("Linux constructor missing")?;
-    let linux = env.new_object(linux_class, ctor, &[]).filter(|value| !value.is_null()).ok_or("cannot construct Linux")?;
+    let _frame = env
+        .local_frame(16)
+        .ok_or("cannot allocate identity probe frame")?;
+    if !install(env, PROBE_APP_UID) {
+        return Err("identity installation rejected");
+    }
+    let linux_class = env
+        .find_class("libcore/io/Linux")
+        .ok_or("probe Linux missing")?;
+    let ctor = env
+        .method_id(linux_class, "<init>", "()V")
+        .ok_or("Linux constructor missing")?;
+    let linux = env
+        .new_object(linux_class, ctor, &[])
+        .filter(|value| !value.is_null())
+        .ok_or("cannot construct Linux")?;
     let os = env.find_class("android/system/Os").ok_or("Os missing")?;
-    let process = env.find_class("android/os/Process").ok_or("Process missing")?;
-    let my_uid = env.static_method_id(process, "myUid", "()I").ok_or("Process.myUid missing")?;
+    let process = env
+        .find_class("android/os/Process")
+        .ok_or("Process missing")?;
+    let my_uid = env
+        .static_method_id(process, "myUid", "()I")
+        .ok_or("Process.myUid missing")?;
     for _ in 0..2 {
-        let _iteration = env.local_frame(8).ok_or("cannot allocate identity probe iteration frame")?;
+        let _iteration = env
+            .local_frame(8)
+            .ok_or("cannot allocate identity probe iteration frame")?;
         for (name, _, _) in QUERIES {
-            let method = env.method_id(linux_class, name, "()I").ok_or("Linux identity wrapper missing")?;
-            let value = env.call_int(linux, method, &[]).ok_or("Linux identity query threw")?;
+            let method = env
+                .method_id(linux_class, name, "()I")
+                .ok_or("Linux identity wrapper missing")?;
+            let value = env
+                .call_int(linux, method, &[])
+                .ok_or("Linux identity query threw")?;
             if value != PROBE_APP_UID {
-                eprintln!("process-identity: Linux.{name} returned {value}, expected {PROBE_APP_UID}");
+                eprintln!(
+                    "process-identity: Linux.{name} returned {value}, expected {PROBE_APP_UID}"
+                );
                 return Err("Linux identity mismatch");
             }
-            let method = env.static_method_id(os, name, "()I").ok_or("Os identity query missing")?;
-            let value = env.call_static_int(os, method, &[]).ok_or("Os identity query threw")?;
+            let method = env
+                .static_method_id(os, name, "()I")
+                .ok_or("Os identity query missing")?;
+            let value = env
+                .call_static_int(os, method, &[])
+                .ok_or("Os identity query threw")?;
             if value != PROBE_APP_UID {
                 eprintln!("process-identity: Os.{name} returned {value}, expected {PROBE_APP_UID}");
                 return Err("Os identity mismatch");
             }
         }
         if env.call_static_int(process, my_uid, &[]) != Some(PROBE_APP_UID)
-            || APP_UID.load(Ordering::Acquire) != PROBE_APP_UID {
+            || APP_UID.load(Ordering::Acquire) != PROBE_APP_UID
+        {
             return Err("Process.myUid disagrees with the stable configured app UID");
         }
     }
@@ -291,7 +370,10 @@ unsafe fn jni_function<F: Copy>(env: &JniEnv, slot: usize) -> F {
     // SAFETY: callers supply the exact fixed JNI slot and its function type.
     let table = unsafe { *(env.0 as *const *const *const c_void) };
     let pointer = unsafe { *table.add(slot) };
-    debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*const c_void>());
+    debug_assert_eq!(
+        std::mem::size_of::<F>(),
+        std::mem::size_of::<*const c_void>()
+    );
     unsafe { std::mem::transmute_copy(&pointer) }
 }
 
@@ -302,7 +384,12 @@ mod tests {
     // All policy tests use synthetic snapshots, never process credential setters
     // or the global installation state; they are independent of the test UID.
     fn ordinary_host() -> HostIds {
-        HostIds { uid: 1000, euid: 1001, gid: 2000, egid: 2001 }
+        HostIds {
+            uid: 1000,
+            euid: 1001,
+            gid: 2000,
+            egid: 2001,
+        }
     }
 
     #[test]
@@ -310,24 +397,47 @@ mod tests {
         for uid in [10_000, 10_001, 19_999] {
             assert_eq!(validate_install(ordinary_host(), uid, UNINSTALLED), Ok(()));
         }
-        for uid in [i32::MIN, -1, 0, 1000, 9999, 20_000, 90_000, 99_999, 110_000, i32::MAX] {
-            assert!(validate_install(ordinary_host(), uid, UNINSTALLED).is_err(), "accepted uid {uid}");
+        for uid in [
+            i32::MIN,
+            -1,
+            0,
+            1000,
+            9999,
+            20_000,
+            90_000,
+            99_999,
+            110_000,
+            i32::MAX,
+        ] {
+            assert!(
+                validate_install(ordinary_host(), uid, UNINSTALLED).is_err(),
+                "accepted uid {uid}"
+            );
         }
     }
 
     #[test]
     fn rejects_real_or_effective_root_even_after_installation() {
         for (uid, euid) in [(0, 0), (0, 1000), (1000, 0)] {
-            let host = HostIds { uid, euid, ..ordinary_host() };
+            let host = HostIds {
+                uid,
+                euid,
+                ..ordinary_host()
+            };
             for installed in [UNINSTALLED, PROBE_APP_UID] {
-                assert!(validate_install(host, PROBE_APP_UID, installed).unwrap_err().contains("root"));
+                assert!(validate_install(host, PROBE_APP_UID, installed)
+                    .unwrap_err()
+                    .contains("root"));
             }
         }
     }
 
     #[test]
     fn installed_guest_uid_is_immutable() {
-        assert_eq!(validate_install(ordinary_host(), PROBE_APP_UID, PROBE_APP_UID), Ok(()));
+        assert_eq!(
+            validate_install(ordinary_host(), PROBE_APP_UID, PROBE_APP_UID),
+            Ok(())
+        );
         assert!(validate_install(ordinary_host(), PROBE_APP_UID + 1, PROBE_APP_UID).is_err());
     }
 
@@ -343,7 +453,11 @@ mod tests {
     #[test]
     fn later_root_credentials_are_never_hidden() {
         for (uid, euid) in [(0, 0), (0, 1000), (1000, 0)] {
-            let host = HostIds { uid, euid, ..ordinary_host() };
+            let host = HostIds {
+                uid,
+                euid,
+                ..ordinary_host()
+            };
             for (_, _, query) in QUERIES {
                 assert_eq!(query_value(host, PROBE_APP_UID, query), host.query(query));
             }
@@ -362,7 +476,13 @@ mod tests {
 
     #[test]
     fn native_method_record_has_jni_layout() {
-        assert_eq!(std::mem::size_of::<NativeMethod>(), 3 * std::mem::size_of::<*const c_void>());
-        assert_eq!(std::mem::align_of::<NativeMethod>(), std::mem::align_of::<*const c_void>());
+        assert_eq!(
+            std::mem::size_of::<NativeMethod>(),
+            3 * std::mem::size_of::<*const c_void>()
+        );
+        assert_eq!(
+            std::mem::align_of::<NativeMethod>(),
+            std::mem::align_of::<*const c_void>()
+        );
     }
 }

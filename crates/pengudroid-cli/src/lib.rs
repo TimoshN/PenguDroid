@@ -10,29 +10,29 @@
 //! pengudroid daemon           start the daemon if it is not running
 //! ```
 
-mod compat;
 mod apk;
 mod apphost;
 mod audio;
+mod bind_trace;
 mod broker;
 mod bundle;
-mod bind_trace;
 mod client;
+mod compat;
 mod deps;
 mod display;
 mod doctor;
 mod geometry;
 mod gpu;
-mod input;
 mod guest;
+mod input;
 mod isolate;
 mod jni;
-mod launcher;
 mod keyboard;
 mod keymap_gesture;
+mod launcher;
 mod main_thread_probe;
-mod nativelib;
 mod native;
+mod nativelib;
 mod process_identity;
 mod psb_compat;
 mod requirements;
@@ -238,9 +238,15 @@ fn cmd_ps() -> i32 {
             if procs.is_empty() {
                 println!("no guest processes running");
             } else {
-                println!("{:<8} {:<28} {:<8} {}", "PID", "PACKAGE", "SURFACE", "COMPONENT");
+                println!(
+                    "{:<8} {:<28} {:<8} {}",
+                    "PID", "PACKAGE", "SURFACE", "COMPONENT"
+                );
                 for p in procs {
-                    println!("{:<8} {:<28} {:<8} {}", p.pid, p.package, p.surface_id, p.component);
+                    println!(
+                        "{:<8} {:<28} {:<8} {}",
+                        p.pid, p.package, p.surface_id, p.component
+                    );
                 }
             }
             0
@@ -280,7 +286,9 @@ fn cmd_window(args: &[String]) -> i32 {
         let mut found = 0;
         for id in 1..=MAX_SURFACE_PROBES {
             let Ok(Some((buffer_w, buffer_h, display_w, display_h))) = client.surface_geometry(id)
-            else { continue };
+            else {
+                continue;
+            };
             found += 1;
             let g = crate::geometry::Geometry::phone().for_resize(display_w, display_h);
             println!(
@@ -400,7 +408,11 @@ fn cmd_tap(args: &[String]) -> i32 {
 /// Inject a physical Linux key through the same daemon queue as Wayland.
 /// A down/up pair is the default; explicit states allow modifier chords.
 fn cmd_key(args: &[String]) -> i32 {
-    let Some(code) = args.first().and_then(|v| v.parse::<u32>().ok()).filter(|v| *v <= 0x2ff) else {
+    let Some(code) = args
+        .first()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v <= 0x2ff)
+    else {
         eprintln!("usage: pengudroid key <linux-keycode> [down|up]");
         return 2;
     };
@@ -420,7 +432,10 @@ fn cmd_key(args: &[String]) -> i32 {
     for &pressed in states {
         let message = Message::InputEvent {
             surface_id: 0,
-            event: InputKind::Key { keycode: code, pressed },
+            event: InputKind::Key {
+                keycode: code,
+                pressed,
+            },
         };
         match client.request(&message) {
             Ok((Message::Ack, _)) => {}
@@ -493,8 +508,9 @@ fn cmd_keymap_preset(args: &[String]) -> i32 {
         },
         None => display::Geometry::LANDSCAPE,
     };
-    let map = pengudroid_input::presets::for_package(package, size.width as f32, size.height as f32)
-        .unwrap_or_else(pengudroid_input::presets::default_xbox_pc_preset);
+    let map =
+        pengudroid_input::presets::for_package(package, size.width as f32, size.height as f32)
+            .unwrap_or_else(pengudroid_input::presets::default_xbox_pc_preset);
     println!("# {package} Xbox 360 PC control preset");
     println!(
         "# save as {}",
@@ -601,13 +617,11 @@ fn cmd_extract(args: &[String]) -> i32 {
         return 2;
     };
     let path = std::path::Path::new(&src);
-    let out = dest
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("extracted"))
-        });
+    let out = dest.map(std::path::PathBuf::from).unwrap_or_else(|| {
+        path.file_stem()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("extracted"))
+    });
 
     let b = match bundle::Bundle::open(path) {
         Ok(b) => b,
@@ -698,7 +712,10 @@ fn cmd_setprop(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    match client.request(&Message::SetProp { name: args[0].clone(), value: args[1].clone() }) {
+    match client.request(&Message::SetProp {
+        name: args[0].clone(),
+        value: args[1].clone(),
+    }) {
         Ok((Message::Ack, _)) => 0,
         Ok((other, _)) => fail(&format!("unexpected reply: {other:?}")),
         Err(e) => fail(&e),
@@ -840,7 +857,8 @@ fn print_help() {
          \x20   gpu-test                                    render offscreen on the GPU + export a dmabuf\n\
          \x20   wlegl-probe [--width W] [--height H] [--seconds S] [--hold]\n\
          \x20                [--window|--egl|--shm]         test GPU presentation; --window paints red without wl_shm\n\
-         \x20   audio-test [--seconds N] [--tone]           play silence (or a tone) through PipeWire\n\
+         \x20   audio-test [--seconds N] [--tone] [--via-daemon]\n\
+         \x20                                              play silence/a tone through PulseAudio/PipeWire/ALSA\n\
          \x20   nativelib <lib.so> [--call SYM] [--lib-dir D]  de-bionic + dlopen (+ call) a .so\n\
          \x20   nativelib --apk <app.apk> [--abi <abi>]      load an APK's own native libraries\n\
          \x20   native <app.apk> [--seconds N]              run a NativeActivity app (no ART)\n\

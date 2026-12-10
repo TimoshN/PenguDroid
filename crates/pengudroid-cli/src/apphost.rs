@@ -4119,9 +4119,182 @@ pub fn prepare_main_thread(env: &JniEnv) -> bool {
     true
 }
 
+/// `PENGUDROID_BIG_CORES=LIST|auto|0`: keep the calling (main) thread on the
+/// big CPU cores.
+///
+/// The Dialog-S (MT6877) has six Cortex-A55 at 2.0 GHz and two Cortex-A78 at
+/// 2.6 GHz (`cpu_capacity` 266 against 1024). The scheduler places a thread
+/// by its load over the last few hundred milliseconds, and the main thread of
+/// a list that draws at 55 frames per second looks lightly loaded: measured
+/// over eight swipes, about half of its busy time was spent on the A55 cores,
+/// where a RecyclerView row costs about four times as much as on an A78.
+/// Restricting the thread to the big cores removes those placements; the
+/// kernel still time-slices it with RenderThread, which already ran there.
+/// `auto` (the default) picks the CPUs with the highest `cpu_capacity`,
+/// a list such as `6,7` or `6-7` picks those, `0` leaves it to the kernel.
+fn pin_to_big_cores() {
+    let spec = std::env::var("PENGUDROID_BIG_CORES").unwrap_or_else(|_| "auto".to_string());
+    let spec = spec.trim().to_string();
+    if spec == "0" {
+        return;
+    }
+    let requested: Vec<usize> = if spec == "auto" {
+        match std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|info| big_cores_from_cpuinfo(&info))
+        {
+            Some(cpus) => cpus,
+            None => {
+                eprintln!(
+                    "apphost: PENGUDROID_BIG_CORES=auto cannot tell the big cores from /proc/cpuinfo; set the list"
+                );
+                return;
+            }
+        }
+    } else {
+        parse_cpu_list(&spec)
+    };
+    if requested.is_empty() {
+        eprintln!("apphost: PENGUDROID_BIG_CORES={spec}: no CPU to pin to");
+        return;
+    }
+    // Raw syscalls: the CPU mask is 128 bytes on Linux, whatever the libc's
+    // `cpu_set_t` is.
+    let mut allowed = [0u8; 128];
+    // SAFETY: plain syscalls on buffers of the size passed in.
+    let restricted = unsafe {
+        libc::syscall(libc::SYS_sched_getaffinity, 0usize, allowed.len(), allowed.as_mut_ptr()) == 0
+    };
+    if !restricted {
+        // The app sandbox's seccomp filter may refuse the query; assume
+        // every CPU is allowed and let the set call tell.
+        allowed.iter_mut().for_each(|byte| *byte = 0xff);
+    }
+    let mut mask = [0u8; 128];
+    let chosen: Vec<usize> = requested
+        .into_iter()
+        .filter(|cpu| *cpu < 1024 && allowed[*cpu / 8] & (1 << (cpu % 8)) != 0)
+        .inspect(|cpu| mask[cpu / 8] |= 1 << (cpu % 8))
+        .collect();
+    if chosen.is_empty() {
+        eprintln!("apphost: PENGUDROID_BIG_CORES={spec}: none of the requested CPUs is allowed here");
+        return;
+    }
+    // SAFETY: as above; 0 addresses the calling thread.
+    let pinned = unsafe {
+        libc::syscall(libc::SYS_sched_setaffinity, 0usize, mask.len(), mask.as_ptr()) == 0
+    };
+    if pinned {
+        if !restricted {
+            println!("apphost: sched_getaffinity is refused in this sandbox; sched_setaffinity worked");
+        }
+        println!("apphost: thread pinned to the big cores {chosen:?} (PENGUDROID_BIG_CORES={spec})");
+    } else {
+        eprintln!(
+            "apphost: cannot pin to {chosen:?}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// ARM's efficiency cores: a newer part number does not mean a faster core.
+const LITTLE_CORE_PARTS: [u32; 6] = [
+    0xd01, // Cortex-A32
+    0xd03, // Cortex-A53
+    0xd04, // Cortex-A35
+    0xd05, // Cortex-A55
+    0xd46, // Cortex-A510
+    0xd82, // Cortex-A520
+];
+
+/// The performance cores, from `/proc/cpuinfo`.
+///
+/// The app sandbox exposes neither the scheduler's `cpu_capacity` nor the
+/// cpufreq maximums, only `/proc/cpuinfo`: per processor the ARM implementer
+/// and part. Among ARM's cores the newest part on a chip is its fastest once
+/// the efficiency cores are set aside. A chip of nothing but efficiency cores
+/// (the MT6762 of the ARMv7hl phone is eight Cortex-A53) has no core to
+/// prefer, so the scheduler keeps the whole chip; when the parts are missing
+/// on some processors, the last quarter is the guess, since SoC vendors
+/// enumerate the performance cores last.
+fn big_cores_from_cpuinfo(info: &str) -> Option<Vec<usize>> {
+    let mut part_of: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut arm = false;
+    for line in info.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match name.trim() {
+            "processor" => {
+                if let Ok(index) = value.parse::<usize>() {
+                    part_of.push((index, None));
+                    arm = false;
+                }
+            }
+            "CPU implementer" => arm = value.eq_ignore_ascii_case("0x41"),
+            "CPU part" => {
+                let part = u32::from_str_radix(value.trim_start_matches("0x"), 16)
+                    .ok()
+                    .filter(|_| arm);
+                if let Some(last) = part_of.last_mut() {
+                    last.1 = part;
+                }
+            }
+            _ => {}
+        }
+    }
+    let count = part_of.len();
+    if count == 0 || part_of.iter().all(|(_, part)| part.is_none()) {
+        // No ARM part numbers at all (another architecture): nothing to go by.
+        return None;
+    }
+    let last_quarter = ((count - count / 4).max(count.saturating_sub(4))..count).collect();
+    let big = part_of
+        .iter()
+        .filter_map(|(_, part)| *part)
+        .filter(|part| !LITTLE_CORE_PARTS.contains(part))
+        .max();
+    match big {
+        Some(fastest) if part_of.iter().all(|(_, part)| part.is_some()) => Some(
+            part_of
+                .iter()
+                .filter(|(_, part)| *part == Some(fastest))
+                .map(|(cpu, _)| *cpu)
+                .collect(),
+        ),
+        // Every part number read is an efficiency core: all cores are alike.
+        None if part_of.iter().all(|(_, part)| part.is_some()) => None,
+        _ => Some(last_quarter),
+    }
+}
+
+/// `6,7`, `4-7` or both mixed: the CPUs the list names.
+fn parse_cpu_list(spec: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in spec.split(',') {
+        match part.split_once('-') {
+            Some((from, to)) => {
+                if let (Ok(from), Ok(to)) = (from.trim().parse::<usize>(), to.trim().parse::<usize>()) {
+                    cpus.extend(from..=to);
+                }
+            }
+            None => {
+                if let Ok(cpu) = part.trim().parse::<usize>() {
+                    cpus.push(cpu);
+                }
+            }
+        }
+    }
+    cpus
+}
+
 /// Enter the main `Looper`. Never returns for a GUI app.
 pub fn loop_forever(env: &JniEnv) {
+    pin_to_big_cores();
     spawn_draw_monitor(env);
+    spawn_late_frame_watchdog(env);
+    spawn_framework_warmup(env);
     spawn_input_pump(env);
     spawn_service_host(env);
     spawn_resized_pump(env);
@@ -4463,6 +4636,30 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
             return false;
         }
     };
+    // Keep the launch parameters visible: PSB's unauthenticated restart loop
+    // can originate either in its auto-logout/AppRestartRouter path or in an
+    // ordinary navigation Intent, and the flags distinguish those sources.
+    if let Some(intent_class) = env.find_class("android/content/Intent") {
+        let flags = env
+            .method_id(intent_class, "getFlags", "()I")
+            .and_then(|method| env.call_int(intent, method, &[]))
+            .unwrap_or(0);
+        let action = env
+            .method_id(intent_class, "getAction", "()Ljava/lang/String;")
+            .and_then(|method| env.call_object(intent, method, &[]))
+            .and_then(|value| env.get_string(value));
+        let is_app_start = env
+            .method_id(intent_class, "hasExtra", "(Ljava/lang/String;)Z")
+            .and_then(|method| {
+                let key = env.new_string("IsAppStart");
+                env.call_boolean(intent, method, &[JValue { l: key }])
+            })
+            .unwrap_or(false);
+        println!(
+            "apphost: startActivity {} intent flags={flags:#x} action={action:?} IsAppStart={is_app_start}",
+            request.class
+        );
+    }
     let mut guard = HOSTED_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = guard.as_mut() else {
         eprintln!(
@@ -5695,6 +5892,11 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut pressed = false;
         let mut last = (0.0f32, 0.0f32);
         let mut buf = [0u8; 16];
+        // A tap is one gesture even when Android replaces the popup's native
+        // Surface between DOWN and UP. Keep the same ViewRootImpl for the whole
+        // gesture; selecting the current root independently for each event
+        // splits clicks during exactly that replacement.
+        let gesture_root = std::cell::Cell::new(0usize);
 
         // Deliver a single-pointer event (`TOOL_TYPE_FINGER` for touch, `ACTION_HOVER_MOVE` via 6-arg).
         let inject = |action: i32, x: f32, y: f32, down_time: i64| {
@@ -5709,9 +5911,30 @@ fn spawn_input_pump(env: &JniEnv) {
             if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                 println!("input: synthetic action={action} at {x:.0},{y:.0} -> {count} root(s)");
             }
-            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
-                return;
+            let root = if matches!(action, ACTION_MOVE | ACTION_UP) && gesture_root.get() != 0 {
+                gesture_root.get() as JObject
+            } else {
+                let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
+                    return;
+                };
+                root
             };
+            if action == ACTION_DOWN {
+                if gesture_root.get() != 0 {
+                    env.delete_global_ref(gesture_root.get() as JObject);
+                }
+                gesture_root.set(
+                    env.new_global_ref(root)
+                        .map(|global| global as usize)
+                        .unwrap_or(0),
+                );
+            }
+            let (origin_x, origin_y) = window_origin(&env, root_class, root);
+            let x = x - origin_x;
+            let y = y - origin_y;
+            if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
+                println!("input: window origin {origin_x:.0},{origin_y:.0}; local {x:.0},{y:.0}");
+            }
             let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
             let event = if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE) {
                 multi_touch.as_ref().and_then(|multi| {
@@ -5740,12 +5963,21 @@ fn spawn_input_pump(env: &JniEnv) {
                 )
             });
             if let Some(event) = event {
-                if !event.is_null()
-                    && !env.call_void(root, dispatch, &[JValue { l: event }])
-                    && std::env::var_os("PENGUDROID_TRACE_INPUT").is_some()
-                {
-                    eprintln!("input: dispatchInputEvent threw for action={action}");
+                if !event.is_null() {
+                    // `dispatchInputEvent` runs the input stage pipeline
+                    // synchronously here on the main thread: the call's length
+                    // is what the event cost the application.
+                    let started = std::time::Instant::now();
+                    let dispatched = env.call_void(root, dispatch, &[JValue { l: event }]);
+                    let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    println!(
+                        "input: dispatch action={action} root={root:p} local={x:.0},{y:.0} ok={dispatched} took={took_ms:.1}ms"
+                    );
                 }
+            }
+            if action == ACTION_UP && gesture_root.get() != 0 {
+                env.delete_global_ref(gesture_root.get() as JObject);
+                gesture_root.set(0);
             }
         };
 
@@ -6020,9 +6252,7 @@ fn spawn_input_pump(env: &JniEnv) {
                                         .store(show, std::sync::atomic::Ordering::Release);
                                     IME_INSET_PENDING
                                         .store(true, std::sync::atomic::Ordering::Release);
-                                    println!(
-                                        "apphost: focused editor tap soft-input show={show}"
-                                    );
+                                    println!("apphost: focused editor tap soft-input show={show}");
                                 }
                             }
                             outside_focus_armed.set(false);
@@ -6073,12 +6303,26 @@ fn spawn_input_pump(env: &JniEnv) {
                 }
                 return;
             };
-            let Some(frame) = touch_state.borrow_mut().apply(event) else {
+            let Some(mut frame) = touch_state.borrow_mut().apply(event) else {
                 return;
             };
             let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
             if frame.starts_gesture {
                 gesture_down.set(now);
+            }
+            // Android dialogs are particularly sensitive to the full
+            // multi-pointer MotionEvent metadata. A single contact uses the
+            // same short MotionEvent.obtain overload as the working app path;
+            // reserve the 14-argument form for actual multi-touch.
+            if frame.pointers.len() == 1 {
+                let pointer = frame.pointers[0];
+                match frame.action {
+                    0 => inject(ACTION_DOWN, pointer.x, pointer.y, gesture_down.get()),
+                    1 => inject(ACTION_UP, pointer.x, pointer.y, gesture_down.get()),
+                    2 => inject(ACTION_MOVE, pointer.x, pointer.y, gesture_down.get()),
+                    _ => {}
+                }
+                return;
             }
             let Some(_frame_refs) = env.local_frame(64 + 2 * frame.pointers.len() as i32) else {
                 return;
@@ -6093,6 +6337,11 @@ fn spawn_input_pump(env: &JniEnv) {
             let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
                 return;
             };
+            let (origin_x, origin_y) = window_origin(&env, root_class, root);
+            for pointer in &mut frame.pointers {
+                pointer.x -= origin_x;
+                pointer.y -= origin_y;
+            }
             if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                 println!(
                     "input: kernel touch action={:#x} pointers={:?}",
@@ -6100,14 +6349,11 @@ fn spawn_input_pump(env: &JniEnv) {
                 );
             }
             if let Some(event) = multi.obtain(&env, motion_class, &frame, gesture_down.get(), now) {
-                if !env.call_void(root, dispatch, &[JValue { l: event }])
-                    && std::env::var_os("PENGUDROID_TRACE_INPUT").is_some()
-                {
-                    eprintln!(
-                        "input: dispatchInputEvent threw for kernel action={:#x}",
-                        frame.action
-                    );
-                }
+                let dispatched = env.call_void(root, dispatch, &[JValue { l: event }]);
+                println!(
+                    "input: kernel dispatch action={} root={root:p} pointers={:?} ok={dispatched}",
+                    frame.action, frame.pointers
+                );
             }
             if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
                 println!(
@@ -7181,11 +7427,18 @@ fn focused_soft_input_allowed(env: &JniEnv) -> Option<bool> {
     let root = current_keyboard_root(env)?;
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let view_class = env.find_class("android/view/View")?;
-    let view = env.object_field(root, env.field_id(root_class, "mView", "Landroid/view/View;")?);
+    let view = env.object_field(
+        root,
+        env.field_id(root_class, "mView", "Landroid/view/View;")?,
+    );
     if view.is_null() {
         return Some(false);
     }
-    let focused = env.call_object(view, env.method_id(view_class, "findFocus", "()Landroid/view/View;")?, &[])?;
+    let focused = env.call_object(
+        view,
+        env.method_id(view_class, "findFocus", "()Landroid/view/View;")?,
+        &[],
+    )?;
     soft_input_allowed(env, view_class, focused)
 }
 
@@ -7413,14 +7666,369 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) ->
     )?;
     let build = env.method_id(builder_class, "build", "()Landroid/view/WindowInsets;")?;
     let window_insets = env.call_object(builder, build, &[])?;
-    env.call_object(view, dispatch, &[JValue { l: window_insets }])?;
+    let remaining = env.call_object(view, dispatch, &[JValue { l: window_insets }])?;
+    // An edge-to-edge Compose screen pads the keyboard area itself and reports
+    // the IME inset as consumed. The layout fallback must then leave the
+    // content frame alone: shrinking it as well lifts the input field one
+    // keyboard height above Maliit (MAX's Favorites chat, release 413).
+    let ime_consumed = ime_height > 0 && ime_inset_consumed(env, remaining, ime)?;
+    IME_INSET_CONSUMED_BY_APP.store(ime_consumed, std::sync::atomic::Ordering::Release);
+    trace_insets_hierarchy(env, root, "dispatched");
     // Keep the window-manager reply in sync with the live dispatch. Future
     // relayouts and replacement DecorViews then inherit the same persistent
     // InsetsState instead of starting again with an empty one.
     update_window_relayout_result(env, false);
 
-    println!("apphost: applied safe-area insets top={height}px ime={ime_height}px");
+    println!(
+        "apphost: applied safe-area insets top={height}px ime={ime_height}px ime-consumed-by-app={ime_consumed}"
+    );
     Some(())
+}
+
+/// Resolved entry points of the `PENGUDROID_TRACE_INSETS` view-tree dump.
+struct InsetsTrace {
+    get_class: JMethodId,
+    visible_rect: JMethodId,
+    height: JMethodId,
+    pad_top: JMethodId,
+    pad_bottom: JMethodId,
+    fits: JMethodId,
+    count: JMethodId,
+    child_at: JMethodId,
+    group_class: JClass,
+    group_is_instance: Option<JMethodId>,
+    id: JMethodId,
+    layout_params: JMethodId,
+    get_name: JMethodId,
+    rect_ctor: JMethodId,
+    rect_class: JClass,
+    margin_top: Option<JFieldId>,
+    margin_bottom: Option<JFieldId>,
+    lp_height: Option<JFieldId>,
+    margin_class: Option<JClass>,
+    class_is_instance: Option<JMethodId>,
+}
+
+impl InsetsTrace {
+    fn resolve(env: &JniEnv) -> Option<Self> {
+        let view_class = env.find_class("android/view/View")?;
+        let method = |name: &str, sig: &str| env.method_id(view_class, name, sig);
+        let class_class = env.find_class("java/lang/Class")?;
+        let group_class = env.find_class("android/view/ViewGroup")?;
+        let margin_class = env.find_class("android/view/ViewGroup$MarginLayoutParams");
+        let lp_class = env.find_class("android/view/ViewGroup$LayoutParams");
+        Some(Self {
+            get_class: method("getClass", "()Ljava/lang/Class;")?,
+            visible_rect: method("getGlobalVisibleRect", "(Landroid/graphics/Rect;)Z")?,
+            height: method("getHeight", "()I")?,
+            pad_top: method("getPaddingTop", "()I")?,
+            pad_bottom: method("getPaddingBottom", "()I")?,
+            fits: method("getFitsSystemWindows", "()Z")?,
+            // Declared in ViewGroup, and GetMethodID does not look at subclasses.
+            count: env.method_id(group_class, "getChildCount", "()I")?,
+            child_at: env.method_id(group_class, "getChildAt", "(I)Landroid/view/View;")?,
+            group_class,
+            group_is_instance: env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z"),
+            id: method("getId", "()I")?,
+            layout_params: method("getLayoutParams", "()Landroid/view/ViewGroup$LayoutParams;")?,
+            get_name: env.method_id(class_class, "getName", "()Ljava/lang/String;")?,
+            rect_ctor: env.method_id(env.find_class("android/graphics/Rect")?, "<init>", "()V")?,
+            rect_class: env.find_class("android/graphics/Rect")?,
+            margin_top: margin_class.and_then(|c| env.field_id(c, "topMargin", "I")),
+            margin_bottom: margin_class.and_then(|c| env.field_id(c, "bottomMargin", "I")),
+            lp_height: lp_class.and_then(|c| env.field_id(c, "height", "I")),
+            class_is_instance: env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z"),
+            margin_class,
+        })
+    }
+
+    fn describe(&self, env: &JniEnv, view: JObject, depth: usize, index: usize, out: &mut String) {
+        if view.is_null() || depth > 9 || out.len() > 14_000 {
+            return;
+        }
+        // One frame per level: the references of a whole subtree would not fit.
+        let Some(_frame) = env.local_frame(32) else {
+            return;
+        };
+        let mut name = String::from("?");
+        if let Some(class) = env.call_object(view, self.get_class, &[]) {
+            if let Some(full) = env.call_object(class, self.get_name, &[]).and_then(|s| env.get_string(s)) {
+                name = full.rsplit('.').next().unwrap_or(&full).to_string();
+            }
+        }
+        let (mut top, mut bottom) = (-1, -1);
+        if let Some(rect) = env.new_object(self.rect_class, self.rect_ctor, &[]) {
+            if env.call_boolean(view, self.visible_rect, &[JValue { l: rect }]) == Some(true) {
+                let top_field = env.field_id(self.rect_class, "top", "I");
+                let bottom_field = env.field_id(self.rect_class, "bottom", "I");
+                if let (Some(t), Some(b)) = (top_field, bottom_field) {
+                    top = env.int_field(rect, t);
+                    bottom = env.int_field(rect, b);
+                }
+            }
+        }
+        let height = env.call_int(view, self.height, &[]).unwrap_or(-1);
+        let pad_top = env.call_int(view, self.pad_top, &[]).unwrap_or(-1);
+        let pad_bottom = env.call_int(view, self.pad_bottom, &[]).unwrap_or(-1);
+        let fits = env.call_boolean(view, self.fits, &[]).unwrap_or(false);
+        let id = env.call_int(view, self.id, &[]).unwrap_or(0);
+        let mut layout = String::new();
+        if let Some(params) = env.call_object(view, self.layout_params, &[]) {
+            let is_margin = match (self.margin_class, self.class_is_instance) {
+                (Some(class), Some(is_instance)) => {
+                    env.call_boolean(class, is_instance, &[JValue { l: params }]).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if is_margin {
+                let top = self.margin_top.map(|f| env.int_field(params, f)).unwrap_or(0);
+                let bottom = self.margin_bottom.map(|f| env.int_field(params, f)).unwrap_or(0);
+                layout.push_str(&format!(" margins={top}/{bottom}"));
+            }
+            if let Some(h) = self.lp_height.map(|f| env.int_field(params, f)) {
+                layout.push_str(&format!(" lpH={h}"));
+            }
+        }
+        out.push_str(&format!(
+            "{}{index}:{name}@{id:#x} y={top}..{bottom} h={height} pad={pad_top}/{pad_bottom} fits={fits}{layout}\n",
+            "  ".repeat(depth),
+        ));
+        let is_group = match (self.group_class, self.group_is_instance) {
+            (class, Some(is_instance)) => {
+                env.call_boolean(class, is_instance, &[JValue { l: view }]).unwrap_or(false)
+            }
+            _ => false,
+        };
+        let count = if is_group { env.call_int(view, self.count, &[]).unwrap_or(0).min(8) } else { 0 };
+        for i in 0..count {
+            if let Some(child) = env.call_object(view, self.child_at, &[JValue { i }]) {
+                self.describe(env, child, depth + 1, i as usize, out);
+            }
+        }
+    }
+}
+
+/// `PENGUDROID_TRACE_INSETS=1`: dump the vertical geometry of the window's
+/// view tree (class, frame, padding, fits-system-windows, margins) to find
+/// who applied which inset. Diagnostics only; no View is mutated.
+fn trace_insets_hierarchy(env: &JniEnv, root: JObject, label: &str) {
+    if std::env::var_os("PENGUDROID_TRACE_INSETS").is_none() {
+        return;
+    }
+    let Some(_frame) = env.local_frame(64) else {
+        return;
+    };
+    let Some(trace) = InsetsTrace::resolve(env) else {
+        return;
+    };
+    let Some(root_class) = env.find_class("android/view/ViewRootImpl") else {
+        return;
+    };
+    let Some(m_view) = env.field_id(root_class, "mView", "Landroid/view/View;") else {
+        return;
+    };
+    let view = env.object_field(root, m_view);
+    if view.is_null() {
+        return;
+    }
+    let mut out = String::new();
+    trace.describe(env, view, 0, 0, &mut out);
+    out.push_str(&window_fit_summary(env, root, view));
+    println!("apphost: view tree ({label})\n{out}");
+}
+
+/// `decorFitsSystemWindows` and the soft-input mode of the window behind
+/// `decor`: Android itself reserves space for system bars and the keyboard
+/// only while the decor fits system windows; an edge-to-edge window handles
+/// every inset itself.
+fn window_fit_summary(env: &JniEnv, root: JObject, decor: JObject) -> String {
+    let mut out = String::new();
+    let fits = window_decor_fits_system_windows(env, decor);
+    out.push_str(&format!(" decorFitsSystemWindows={fits:?}"));
+    if let (Some(decor_class), Some(window_class)) = (
+        env.find_class("com/android/internal/policy/DecorView"),
+        env.find_class("android/view/Window"),
+    ) {
+        if let Some(m_window) = env.field_id(decor_class, "mWindow", "Lcom/android/internal/policy/PhoneWindow;") {
+            let window = env.object_field(decor, m_window);
+            if !window.is_null() {
+                let soft_input = env
+                    .method_id(window_class, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;")
+                    .and_then(|f| env.call_object(window, f, &[]))
+                    .and_then(|attrs| {
+                        env.field_id(env.find_class("android/view/WindowManager$LayoutParams")?, "softInputMode", "I")
+                            .map(|field| env.int_field(attrs, field))
+                    });
+                out.push_str(&format!(" softInputMode={soft_input:#x?}"));
+            }
+        }
+    }
+    let _ = root;
+    out
+}
+
+/// Whether the view hierarchy consumed the IME inset while dispatching it:
+/// either it returned `WindowInsets.CONSUMED` or the IME inset that comes back
+/// is empty although a visible keyboard was dispatched.
+fn ime_inset_consumed(env: &JniEnv, remaining: JObject, ime_type: i32) -> Option<bool> {
+    if remaining.is_null() {
+        return Some(false);
+    }
+    let class = env.find_class("android/view/WindowInsets")?;
+    let is_consumed = env.method_id(class, "isConsumed", "()Z")?;
+    if env.call_boolean(remaining, is_consumed, &[])? {
+        return Some(true);
+    }
+    let get_insets = env.method_id(class, "getInsets", "(I)Landroid/graphics/Insets;")?;
+    let insets = env.call_object(remaining, get_insets, &[JValue { i: ime_type }])?;
+    if insets.is_null() {
+        return Some(false);
+    }
+    let insets_class = env.find_class("android/graphics/Insets")?;
+    let bottom = env.int_field(insets, env.field_id(insets_class, "bottom", "I")?);
+    Some(bottom == 0)
+}
+
+/// Who is responsible for keeping content out of the status bar and the
+/// keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SafeAreaPolicy {
+    /// `Window.getDecorFitsSystemWindows()` is true (or unknown, or forced
+    /// through `PENGUDROID_SAFE_AREA_FALLBACK=1`): as on Android, the window
+    /// expects the framework to fit its content, so the host reserves the
+    /// status bar and Maliit's panel itself.
+    HostFits,
+    /// An edge-to-edge window: the app consumes the dispatched
+    /// `WindowInsets` itself (Compose padding, its own listeners). Host
+    /// margins would double them, as they did on MAX's chat screen, where
+    /// the input field ended up a keyboard height above Maliit.
+    AppHandlesInsets,
+}
+
+fn safe_area_policy(decor_fits_system_windows: Option<bool>, forced: bool) -> SafeAreaPolicy {
+    if forced || decor_fits_system_windows != Some(false) {
+        SafeAreaPolicy::HostFits
+    } else {
+        SafeAreaPolicy::AppHandlesInsets
+    }
+}
+
+/// `Window.getDecorFitsSystemWindows()` of the window behind a DecorView.
+fn window_decor_fits_system_windows(env: &JniEnv, decor: JObject) -> Option<bool> {
+    let decor_class = env.find_class("com/android/internal/policy/DecorView")?;
+    let class_class = env.find_class("java/lang/Class")?;
+    let is_instance = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z")?;
+    // Dialog and Activity roots are DecorViews; a PopupWindow root is not, and
+    // reading a DecorView field from it would be undefined.
+    if !env.call_boolean(decor_class, is_instance, &[JValue { l: decor }])? {
+        return None;
+    }
+    let m_window = env.field_id(decor_class, "mWindow", "Lcom/android/internal/policy/PhoneWindow;")?;
+    let window = env.object_field(decor, m_window);
+    if window.is_null() {
+        return None;
+    }
+    // There is no getter: `setDecorFitsSystemWindows` stores the flag in this
+    // PhoneWindow field (API 30+).
+    let window_class = env.find_class("com/android/internal/policy/PhoneWindow")?;
+    let m_fits = env.field_id(window_class, "mDecorFitsSystemWindows", "Z")?;
+    Some(env.boolean_field(window, m_fits))
+}
+
+/// Keyboard space the host must reserve below `android.R.id.content`.
+///
+/// `base_bottom` is the frame's bottom without our previous addition. An app
+/// that left the frame extending into the keyboard and did not consume the IME
+/// `WindowInsets` relies on the legacy resize: the full panel height is
+/// reserved. An app that consumed the inset (Compose `imePadding`, a view with
+/// its own `OnApplyWindowInsetsListener`) already keeps its content above the
+/// keyboard inside a full-height frame; reserving anything would double the gap.
+fn missing_bottom_safe_area(
+    base_bottom: i32,
+    desired_bottom: i32,
+    ime_height: i32,
+    consumed_by_app: bool,
+) -> i32 {
+    if consumed_by_app || ime_height <= 0 || base_bottom <= desired_bottom {
+        0
+    } else {
+        ime_height
+    }
+}
+
+/// Return the top of the first visible app view below full-content wrappers.
+/// DecorView and the application can both honor the same status-bar inset. In
+/// that case android.R.id.content still has the host fallback margin while its
+/// first real child starts one more inset lower, producing a doubled top gap.
+fn nested_content_top(
+    env: &JniEnv,
+    view: JObject,
+    content_rect: [i32; 4],
+    depth: usize,
+) -> Option<i32> {
+    if view.is_null() || depth > 32 {
+        return None;
+    }
+    let view_class = env.find_class("android/view/View")?;
+    let visibility = env.method_id(view_class, "getVisibility", "()I")?;
+    if env.call_int(view, visibility, &[])? != 0 {
+        return None;
+    }
+    let (_, rect) = new_instance(env, "android/graphics/Rect")?;
+    let visible_rect = env.method_id(
+        view_class,
+        "getGlobalVisibleRect",
+        "(Landroid/graphics/Rect;)Z",
+    )?;
+    if !env.call_boolean(view, visible_rect, &[JValue { l: rect }])? {
+        return None;
+    }
+    let rect_class = env.find_class("android/graphics/Rect")?;
+    let bounds = [
+        env.int_field(rect, env.field_id(rect_class, "left", "I")?),
+        env.int_field(rect, env.field_id(rect_class, "top", "I")?),
+        env.int_field(rect, env.field_id(rect_class, "right", "I")?),
+        env.int_field(rect, env.field_id(rect_class, "bottom", "I")?),
+    ];
+    // ViewStubs and children that were never laid out have no area.
+    if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+        return None;
+    }
+    if bounds != content_rect {
+        return Some(bounds[1]);
+    }
+
+    let group_class = env.find_class("android/view/ViewGroup")?;
+    let class_class = env.find_class("java/lang/Class")?;
+    let is_instance = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z")?;
+    if !env.call_boolean(group_class, is_instance, &[JValue { l: view }])? {
+        // A plain view filling the frame is the app's first real child.
+        return Some(bounds[1]);
+    }
+    let count = env.method_id(group_class, "getChildCount", "()I")?;
+    let child_at = env.method_id(group_class, "getChildAt", "(I)Landroid/view/View;")?;
+    let mut topmost = None;
+    for index in 0..env.call_int(view, count, &[])? {
+        let child = env.call_object(view, child_at, &[JValue { i: index }])?;
+        if let Some(top) = nested_content_top(env, child, content_rect, depth + 1) {
+            topmost = Some(topmost.map_or(top, |old: i32| old.min(top)));
+        }
+    }
+    topmost
+}
+
+fn missing_top_safe_area(
+    height: i32,
+    content_top: i32,
+    old_added: i32,
+    nested_top: Option<i32>,
+) -> i32 {
+    if nested_top.is_some_and(|top| top >= content_top + height) {
+        0
+    } else {
+        let base_top = content_top - old_added;
+        (height - base_top.max(0)).max(0)
+    }
 }
 
 /// After the app-driven layout has completed, reserve only safe-area space the
@@ -7454,7 +8062,9 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
         return None;
     }
     let rect_class = env.find_class("android/graphics/Rect")?;
+    let content_left = env.int_field(rect, env.field_id(rect_class, "left", "I")?);
     let content_top = env.int_field(rect, env.field_id(rect_class, "top", "I")?);
+    let content_right = env.int_field(rect, env.field_id(rect_class, "right", "I")?);
     let content_bottom = env.int_field(rect, env.field_id(rect_class, "bottom", "I")?);
     let get_height = env.method_id(view_class, "getHeight", "()I")?;
     let root_height = env.call_int(view, get_height, &[])?;
@@ -7505,20 +8115,31 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
         .is_some_and(|since| since.elapsed() >= std::time::Duration::from_millis(250));
     // Hiding Maliit must not leave our old bottom padding behind when an app
     // keeps a layout request pending without performing another traversal.
-    if layout_pending
-        && !layout_wait_expired
-        && !(ime_height == 0 && old_bottom_added > 0)
-    {
+    if layout_pending && !layout_wait_expired && !(ime_height == 0 && old_bottom_added > 0) {
         return None;
     }
     if layout_pending && layout_wait_expired {
         println!("apphost: safe-area layout still pending after 250ms; applying fallback");
     }
-    // content_top already includes our previous fallback addition. Subtract it
-    // to recover the app's own position, then allow both increases and removal
-    // when dconf changes the inset at runtime.
-    let base_top = content_top - old_top_added;
-    let new_top_added = (height - base_top.max(0)).max(0);
+    // content_top already includes our previous fallback addition. Normally
+    // subtract it to recover the app's own position, then allow both increases
+    // and removal when dconf changes the inset at runtime. A nested app view
+    // that already starts below the safe area means the app consumed the same
+    // WindowInsets itself: remove our fallback instead of doubling the gap.
+    let nested_top = nested_content_top(
+        env,
+        content,
+        [content_left, content_top, content_right, content_bottom],
+        0,
+    );
+    let forced = std::env::var("PENGUDROID_SAFE_AREA_FALLBACK")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
+    let policy = safe_area_policy(window_decor_fits_system_windows(env, view), forced);
+    let new_top_added = if policy == SafeAreaPolicy::AppHandlesInsets {
+        0
+    } else {
+        missing_top_safe_area(height, content_top, old_top_added, nested_top)
+    };
     let top_delta = new_top_added - old_top_added;
     // Remove our previous bottom margin before deciding whether the app
     // consumed the IME inset itself. If the content still extends into the
@@ -7527,13 +8148,18 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     // app's own pre-keyboard position and new_bottom_added becomes zero.
     let desired_bottom = root_height - ime_height;
     let base_bottom = content_bottom + old_bottom_added;
-    let new_bottom_added = if base_bottom > desired_bottom {
-        ime_height
-    } else {
-        0
-    };
+    let consumed_by_app = ime_height > 0
+        && (policy == SafeAreaPolicy::AppHandlesInsets
+            || IME_INSET_CONSUMED_BY_APP.load(std::sync::atomic::Ordering::Acquire));
+    let new_bottom_added = missing_bottom_safe_area(base_bottom, desired_bottom, ime_height, consumed_by_app);
     let bottom_delta = new_bottom_added - old_bottom_added;
+    if policy == SafeAreaPolicy::AppHandlesInsets && (old_top_added != 0 || old_bottom_added != 0) {
+        println!(
+            "apphost: edge-to-edge window handles its insets; removing host safe-area space top {old_top_added}px bottom {old_bottom_added}px"
+        );
+    }
     if top_delta == 0 && bottom_delta == 0 {
+        trace_insets_hierarchy(env, root, "settled");
         return Some(());
     }
 
@@ -7564,10 +8190,8 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
                     env.field_id(margin_class, "topMargin", "I")?,
                     (top_margin + top_delta).max(0),
                 );
-                let bottom_margin = env.int_field(
-                    params,
-                    env.field_id(margin_class, "bottomMargin", "I")?,
-                );
+                let bottom_margin =
+                    env.int_field(params, env.field_id(margin_class, "bottomMargin", "I")?);
                 env.set_int_field(
                     params,
                     env.field_id(margin_class, "bottomMargin", "I")?,
@@ -7638,8 +8262,9 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     {
         state.added = new_top_added;
     }
+    trace_insets_hierarchy(env, root, "laid-out");
     println!(
-        "apphost: reserved missing safe-area space after layout: top {content_top}px -> {}px ({}), bottom {content_bottom}px -> {}px",
+        "apphost: reserved missing safe-area space after layout: top {content_top}px -> {}px ({}), nested={nested_top:?}, bottom {content_bottom}px -> {}px",
         content_top + top_delta,
         if insets_in_layout { "layout margin" } else { "padding" },
         content_bottom - bottom_delta,
@@ -8039,6 +8664,10 @@ static IME_TEXT_EVENTS: std::sync::Mutex<std::collections::VecDeque<(String, i32
 // Actual Maliit panel visibility is independent from Android editor focus.
 static IME_PANEL_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static IME_INSET_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set from the result of the last `dispatchApplyWindowInsets`: the app
+/// handles the keyboard area itself, so the layout fallback leaves it alone.
+static IME_INSET_CONSUMED_BY_APP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 struct SafeAreaBottomAddition {
     content: usize,
     added: i32,
@@ -8296,8 +8925,47 @@ fn current_keyboard_root(env: &JniEnv) -> Option<JObject> {
 }
 
 /// Apply opt-in View-mutating diagnostics only on the main Looper thread.
+/// When the first Activity started being resumed; the main-thread warm-up
+/// waits for its first frame.
+static ACTIVITY_STARTED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAIN_WARMUP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Text layout and `View` construction need the main thread (they crashed
+/// the process from another one); run them once, on the main Looper, after
+/// the first frame had time to appear. See [`spawn_framework_warmup`].
+fn warm_on_main_thread_once(env: &JniEnv) {
+    use std::sync::atomic::Ordering;
+    if MAIN_WARMUP_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    let started = ACTIVITY_STARTED_MS.load(Ordering::Acquire);
+    if started == 0 || monotonic_ms() < started as u128 + 1500 {
+        return;
+    }
+    MAIN_WARMUP_DONE.store(true, Ordering::Release);
+    let total = std::time::Instant::now();
+    let _frame = env.local_frame(64);
+    for (name, step) in [
+        ("text layout", warm_text as fn(&JniEnv) -> Option<()>),
+        ("views", warm_views),
+    ] {
+        let step_started = std::time::Instant::now();
+        let done = step(env).is_some();
+        println!(
+            "apphost: warm-up {name} (main thread): {} in {} ms",
+            if done { "done" } else { "unavailable" },
+            step_started.elapsed().as_millis()
+        );
+    }
+    println!(
+        "apphost: main-thread warm-up finished in {} ms",
+        total.elapsed().as_millis()
+    );
+}
+
 fn apply_deferred_window_updates(env: &JniEnv) {
     use std::sync::atomic::Ordering;
+    warm_on_main_thread_once(env);
     if !STATUSBAR_INSET_PENDING.load(Ordering::Acquire)
         && !IME_INSET_PENDING.load(Ordering::Acquire)
         && !STATUSBAR_LAYOUT_PENDING.load(Ordering::Acquire)
@@ -8363,18 +9031,6 @@ fn keyboard_root(
     let has_focus = env.method_id(view_class, "hasWindowFocus", "()Z")?;
     let change_focus = env.method_id(root_class, "windowFocusChanged", "(Z)V")?;
     let stopped = env.field_id(root_class, "mStopped", "Z")?;
-    // Like the window manager, focus only windows that have a surface: a
-    // dialog that was added but never drawn must not swallow every key.
-    let surface_field = env.field_id(root_class, "mSurface", "Landroid/view/Surface;");
-    let surface_class = env.find_class("android/view/Surface");
-    let is_valid = surface_class.and_then(|c| env.method_id(c, "isValid", "()Z"));
-    let has_surface = |root: JObject| -> bool {
-        let (Some(field), Some(valid)) = (surface_field, is_valid) else {
-            return true;
-        };
-        let surface = env.object_field(root, field);
-        !surface.is_null() && env.call_boolean(surface, valid, &[]) == Some(true)
-    };
     let count = env.call_int(roots, size, &[])?;
     let mut windows = Vec::new();
     let mut target = None;
@@ -8392,11 +9048,14 @@ fn keyboard_root(
         }
         windows.push((root, view));
         let flags = env.int_field(params, flags_field);
-        // FLAG_NOT_FOCUSABLE, and hidden roots, cannot take physical keys.
+        // FLAG_NOT_FOCUSABLE and hidden roots cannot take physical keys. Do
+        // not require a valid Surface here: popup replacement briefly makes
+        // the Java Surface invalid while the dialog is still modal and visible.
+        // Sending that interval's events to the parent instead leaves the UI
+        // apparently unresponsive and blocks every subsequent touch.
         if flags & 8 != 0
             || env.boolean_field(root, stopped)
             || env.call_int(view, visibility, &[]) != Some(0)
-            || !has_surface(root)
         {
             continue;
         }
@@ -8405,7 +9064,11 @@ fn keyboard_root(
             target = Some((rank, root));
         }
     }
-    let (_, target) = target?;
+    let (rank, target) = target?;
+    println!(
+        "input: keyboard_root selected {target:p} type={} index={} among {count}",
+        rank.0, rank.1
+    );
     for (root, view) in windows {
         let focused = env.is_same_object(root, target);
         if env.call_boolean(view, has_focus, &[]) != Some(focused) {
@@ -8413,6 +9076,50 @@ fn keyboard_root(
         }
     }
     Some(target)
+}
+
+/// Convert compositor coordinates into the selected Android window's local
+/// coordinates. `ViewRootImpl.dispatchInputEvent` is normally reached after
+/// InputEventReceiver has removed the window-frame origin; calling it directly
+/// must perform the same translation for dialogs and popup windows.
+fn window_origin(env: &JniEnv, root_class: JClass, root: JObject) -> (f32, f32) {
+    let Some(frame_field) = env.field_id(root_class, "mWinFrame", "Landroid/graphics/Rect;") else {
+        return (0.0, 0.0);
+    };
+    let frame = env.object_field(root, frame_field);
+    if frame.is_null() {
+        return (0.0, 0.0);
+    }
+    let Some(rect_class) = env.find_class("android/graphics/Rect") else {
+        return (0.0, 0.0);
+    };
+    let left = env
+        .field_id(rect_class, "left", "I")
+        .map(|field| env.int_field(frame, field))
+        .unwrap_or(0);
+    let top = env
+        .field_id(rect_class, "top", "I")
+        .map(|field| env.int_field(frame, field))
+        .unwrap_or(0);
+    let (translation_x, translation_y) = (|| {
+        let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
+        let view = env.object_field(root, view_field);
+        if view.is_null() {
+            return Some((0.0, 0.0));
+        }
+        let view_class = env.find_class("android/view/View")?;
+        let x = env
+            .method_id(view_class, "getTranslationX", "()F")
+            .and_then(|method| env.call_float(view, method, &[]))
+            .unwrap_or(0.0);
+        let y = env
+            .method_id(view_class, "getTranslationY", "()F")
+            .and_then(|method| env.call_float(view, method, &[]))
+            .unwrap_or(0.0);
+        Some((x, y))
+    })()
+    .unwrap_or((0.0, 0.0));
+    (left as f32 + translation_x, top as f32 + translation_y)
 }
 
 /// Poll the first `ViewRootImpl` from a host thread and print what the draw
@@ -8471,7 +9178,21 @@ fn dump_main_java_stack(env: &JniEnv) {
         return;
     };
     println!("apphost: Java stack for main");
-    for index in 0..env.array_length(frames).min(64) {
+    for line in stack_lines(&env, frames, element_class, to_string, 64) {
+        println!("apphost:   at {line}");
+    }
+}
+
+/// `StackTraceElement.toString()` of the first `limit` frames.
+fn stack_lines(
+    env: &JniEnv,
+    frames: JObject,
+    element_class: JClass,
+    to_string: JMethodId,
+    limit: i32,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for index in 0..env.array_length(frames).min(limit) {
         let frame = env.array_get(frames, index);
         if frame.is_null() {
             continue;
@@ -8480,9 +9201,742 @@ fn dump_main_java_stack(env: &JniEnv) {
             .call_object(frame, to_string, &[])
             .and_then(|line| env.get_string(line))
         {
-            println!("apphost:   at {line}");
+            lines.push(line);
         }
     }
+    lines
+}
+
+/// The main thread's stack, innermost frame first, without the looper plumbing
+/// at its root.
+fn main_java_stack(env: &JniEnv) -> Vec<String> {
+    let _frame = env.local_frame(256);
+    let Some(looper_class) = env.find_class("android/os/Looper") else {
+        return Vec::new();
+    };
+    let Some(get_main) =
+        env.static_method_id(looper_class, "getMainLooper", "()Landroid/os/Looper;")
+    else {
+        return Vec::new();
+    };
+    let Some(looper) = env.call_static_object(looper_class, get_main, &[]) else {
+        return Vec::new();
+    };
+    let Some(get_thread) = env.method_id(looper_class, "getThread", "()Ljava/lang/Thread;") else {
+        return Vec::new();
+    };
+    let Some(thread) = env.call_object(looper, get_thread, &[]) else {
+        return Vec::new();
+    };
+    if thread.is_null() {
+        return Vec::new();
+    }
+    let Some(thread_class) = env.find_class("java/lang/Thread") else {
+        return Vec::new();
+    };
+    let Some(get_stack) = env.method_id(
+        thread_class,
+        "getStackTrace",
+        "()[Ljava/lang/StackTraceElement;",
+    ) else {
+        return Vec::new();
+    };
+    let Some(frames) = env.call_object(thread, get_stack, &[]) else {
+        return Vec::new();
+    };
+    let Some(element_class) = env.find_class("java/lang/StackTraceElement") else {
+        return Vec::new();
+    };
+    let Some(to_string) = env.method_id(element_class, "toString", "()Ljava/lang/String;") else {
+        return Vec::new();
+    };
+    stack_lines(env, frames, element_class, to_string, 48)
+}
+
+/// Load what a list's rows touch for the first time, off the main thread.
+///
+/// The first swipe through MAX's Chats list stalled for 120-300 ms with the
+/// main thread inside `SimpleDateFormat.format`: ICU's number and date
+/// formatting loads its resource bundles, groupers and number systems for the
+/// locale the first time a row's timestamp is formatted, and on this device
+/// that is a third of a second. Text measurement, `Uri` decoding and colours
+/// cost the same the first time a row needs them. A thread attached after
+/// the first frame runs each of those once for nothing; the caches they fill
+/// are process-wide. Text layout and `TextView` construction follow on the
+/// main thread after its first frame ([`warm_on_main_thread_once`]).
+/// `PENGUDROID_WARMUP=0` disables it, `PENGUDROID_WARMUP_DELAY_MS` (1500)
+/// postpones it past startup.
+fn spawn_framework_warmup(env: &JniEnv) {
+    if std::env::var("PENGUDROID_WARMUP").is_ok_and(|value| value.trim() == "0") {
+        MAIN_WARMUP_DONE.store(true, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    let delay = std::env::var("PENGUDROID_WARMUP_DELAY_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1500);
+    let Some(vm) = env.get_java_vm() else {
+        return;
+    };
+    let vm_addr = vm as usize;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let Some(env) = attach_current_thread(vm_addr as *mut c_void) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        // Formatting and URI decoding proved safe from this thread;
+        // `Collator.getInstance()` from it tripped an ART class-state check
+        // ("klass->IsResolved() ... state=NotReady") on an imageless runtime.
+        let steps: [(&str, fn(&JniEnv) -> Option<()>); 4] = [
+            ("dates", warm_dates),
+            ("numbers", warm_numbers),
+            ("java.time", warm_java_time),
+            ("uri and colour", warm_uri_colour),
+        ];
+        for (name, step) in steps {
+            let _frame = env.local_frame(64);
+            let step_started = std::time::Instant::now();
+            let done = step(&env).is_some();
+            println!(
+                "apphost: warm-up {name}: {} in {} ms",
+                if done { "done" } else { "unavailable" },
+                step_started.elapsed().as_millis()
+            );
+        }
+        println!("apphost: warm-up finished in {} ms", started.elapsed().as_millis());
+    });
+}
+
+/// Call the no-argument or integer-argument static factory `name` of
+/// `class_name` and `format` its result with `value`.
+fn warm_format(
+    env: &JniEnv,
+    class_name: &str,
+    factory: &str,
+    factory_args: &[JValue],
+    format: &str,
+    value: JValue,
+) -> Option<()> {
+    let class = env.find_class_quiet(class_name)?;
+    let arg_types: String = factory_args
+        .iter()
+        .map(|_| "I".to_string())
+        .collect::<Vec<_>>()
+        .join("");
+    let factory_sig = if arg_types.is_empty() {
+        format!("()L{class_name};")
+    } else {
+        format!("({arg_types})L{class_name};")
+    };
+    let factory = env.static_method_id_quiet(class, factory, &factory_sig)?;
+    let formatter = env.call_static_object(class, factory, factory_args)?;
+    let format = env.method_id(class, "format", format)?;
+    env.call_object(formatter, format, &[value]);
+    Some(())
+}
+
+fn warm_dates(env: &JniEnv) -> Option<()> {
+    let date_class = env.find_class_quiet("java/util/Date")?;
+    let date = env.new_object(
+        date_class,
+        env.method_id(date_class, "<init>", "()V")?,
+        &[],
+    )?;
+    for (factory, args) in [
+        ("getTimeInstance", vec![JValue { i: 3 }]),
+        ("getTimeInstance", vec![JValue { i: 2 }]),
+        ("getDateInstance", vec![JValue { i: 3 }]),
+        ("getDateInstance", vec![JValue { i: 2 }]),
+        ("getDateTimeInstance", vec![JValue { i: 2 }, JValue { i: 2 }]),
+        ("getInstance", vec![]),
+    ] {
+        let _ = warm_format(
+            env,
+            "java/text/DateFormat",
+            factory,
+            &args,
+            "(Ljava/util/Date;)Ljava/lang/String;",
+            JValue { l: date },
+        );
+    }
+    let simple = env.find_class_quiet("java/text/SimpleDateFormat")?;
+    let ctor = env.method_id(simple, "<init>", "(Ljava/lang/String;)V")?;
+    let format = env.method_id(simple, "format", "(Ljava/util/Date;)Ljava/lang/String;")?;
+    for pattern in ["d MMM", "HH:mm", "EEE, d MMM yyyy HH:mm:ss Z", "yyyyMMddHHmmss", "h:mm a"] {
+        let pattern = env.new_string(pattern);
+        let Some(formatter) = env.new_object(simple, ctor, &[JValue { l: pattern }]) else {
+            continue;
+        };
+        env.call_object(formatter, format, &[JValue { l: date }]);
+    }
+    Some(())
+}
+
+fn warm_numbers(env: &JniEnv) -> Option<()> {
+    for factory in [
+        "getInstance",
+        "getNumberInstance",
+        "getIntegerInstance",
+        "getCurrencyInstance",
+        "getPercentInstance",
+    ] {
+        let _ = warm_format(
+            env,
+            "java/text/NumberFormat",
+            factory,
+            &[],
+            "(D)Ljava/lang/String;",
+            JValue { d: 1234567.891 },
+        );
+    }
+    let locale_class = env.find_class_quiet("java/util/Locale")?;
+    let default = env.static_method_id_quiet(locale_class, "getDefault", "()Ljava/util/Locale;")?;
+    let locale = env.call_static_object(locale_class, default, &[])?;
+    let _ = warm_format(
+        env,
+        "java/text/NumberFormat",
+        "getCurrencyInstance",
+        &[],
+        "(D)Ljava/lang/String;",
+        JValue { d: 12.5 },
+    );
+    let class = env.find_class_quiet("android/icu/text/NumberFormat")?;
+    let factory = env.static_method_id_quiet(
+        class,
+        "getCurrencyInstance",
+        "(Ljava/util/Locale;)Landroid/icu/text/NumberFormat;",
+    )?;
+    let formatter = env.call_static_object(class, factory, &[JValue { l: locale }])?;
+    let format = env.method_id(class, "format", "(D)Ljava/lang/String;")?;
+    env.call_object(formatter, format, &[JValue { d: 9999.5 }]);
+    Some(())
+}
+
+fn warm_java_time(env: &JniEnv) -> Option<()> {
+    let formatter_class = env.find_class_quiet("java/time/format/DateTimeFormatter")?;
+    let pattern = env.new_string("d MMM uuuu HH:mm");
+    let of_pattern = env.static_method_id_quiet(
+        formatter_class,
+        "ofPattern",
+        "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;",
+    )?;
+    let formatter = env.call_static_object(formatter_class, of_pattern, &[JValue { l: pattern }])?;
+    let now_class = env.find_class_quiet("java/time/ZonedDateTime")?;
+    let now = env.static_method_id_quiet(
+        now_class,
+        "now",
+        "()Ljava/time/ZonedDateTime;",
+    )?;
+    let now = env.call_static_object(now_class, now, &[])?;
+    let format = env.method_id(
+        formatter_class,
+        "format",
+        "(Ljava/time/temporal/TemporalAccessor;)Ljava/lang/String;",
+    )?;
+    env.call_object(formatter, format, &[JValue { l: now }]);
+    // The localized styles load java.time's own locale data.
+    let style_class = env.find_class_quiet("java/time/format/FormatStyle")?;
+    let medium = env.static_field_id(style_class, "MEDIUM", "Ljava/time/format/FormatStyle;")?;
+    for factory in ["ofLocalizedTime", "ofLocalizedDate"] {
+        let Some(id) = env.static_method_id_quiet(
+            formatter_class,
+            factory,
+            "(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;",
+        ) else {
+            continue;
+        };
+        let style = env.static_object_field(style_class, medium);
+        if style.is_null() {
+            continue;
+        }
+        if let Some(localized) = env.call_static_object(formatter_class, id, &[JValue { l: style }]) {
+            env.call_object(localized, format, &[JValue { l: now }]);
+        }
+    }
+    Some(())
+}
+
+
+fn warm_text(env: &JniEnv) -> Option<()> {
+    let paint_class = env.find_class_quiet("android/text/TextPaint")?;
+    let paint = env.new_object(
+        paint_class,
+        env.method_id(paint_class, "<init>", "()V")?,
+        &[],
+    )?;
+    let text = env.new_string("Hello, список чатов 12:30");
+    let boring = env.find_class_quiet("android/text/BoringLayout");
+    if let Some(boring) = boring {
+        if let Some(is_boring) = env.static_method_id_quiet(
+            boring,
+            "isBoring",
+            "(Ljava/lang/CharSequence;Landroid/text/TextPaint;)Landroid/text/BoringLayout;",
+        ) {
+            let layout =
+                env.call_static_object(boring, is_boring, &[JValue { l: text }, JValue { l: paint }]);
+            println!(
+                "apphost: warm-up text: BoringLayout.isBoring -> {}",
+                if layout.is_some() { "ok" } else { "none" }
+            );
+        }
+    }
+    let builder_class = env.find_class_quiet("android/text/StaticLayout$Builder")?;
+    let obtain = env.static_method_id_quiet(
+        builder_class,
+        "obtain",
+        "(Ljava/lang/CharSequence;IILandroid/text/TextPaint;I)Landroid/text/StaticLayout$Builder;",
+    )?;
+    let builder = env.call_static_object(
+        builder_class,
+        obtain,
+        &[
+            JValue { l: text },
+            JValue { i: 0 },
+            JValue { i: 26 },
+            JValue { l: paint },
+            JValue { i: 540 },
+        ],
+    )?;
+    println!("apphost: warm-up text: StaticLayout.Builder.obtain ok");
+    let build = env.method_id(builder_class, "build", "()Landroid/text/Layout;")?;
+    let layout = env.call_object(builder, build, &[]);
+    println!(
+        "apphost: warm-up text: StaticLayout.build -> {}",
+        if layout.is_some() { "ok" } else { "none" }
+    );
+    let paint_class = env.find_class_quiet("android/graphics/Paint")?;
+    let measure = env.method_id(paint_class, "measureText", "(Ljava/lang/String;)F")?;
+    let width = env.call_float(paint, measure, &[JValue { l: text }]);
+    println!("apphost: warm-up text: measureText -> {width:?}");
+    let bounds = env.find_class_quiet("android/graphics/Rect")?;
+    let bounds = env.new_object(bounds, env.method_id(bounds, "<init>", "()V")?, &[])?;
+    let get_bounds = env.method_id(
+        paint_class,
+        "getTextBounds",
+        "(Ljava/lang/String;IILandroid/graphics/Rect;)V",
+    )?;
+    env.call_void(
+        paint,
+        get_bounds,
+        &[
+            JValue { l: text },
+            JValue { i: 0 },
+            JValue { i: 9 },
+            JValue { l: bounds },
+        ],
+    );
+    println!("apphost: warm-up text: getTextBounds ok");
+    Some(())
+}
+
+/// A `TextView` built and measured: class loading and text measurement for
+/// the row views a list creates.
+fn warm_views(env: &JniEnv) -> Option<()> {
+    let activity_thread = env.find_class_quiet("android/app/ActivityThread")?;
+    let current = env.static_method_id_quiet(
+        activity_thread,
+        "currentActivityThread",
+        "()Landroid/app/ActivityThread;",
+    )?;
+    let thread = env.call_static_object(activity_thread, current, &[])?;
+    let application = env.call_object(
+        thread,
+        env.method_id(activity_thread, "getApplication", "()Landroid/app/Application;")?,
+        &[],
+    )?;
+    println!("apphost: warm-up views: application context ok");
+    let text_view = env.find_class_quiet("android/widget/TextView")?;
+    let ctor = env.method_id(text_view, "<init>", "(Landroid/content/Context;)V")?;
+    let view = env.new_object(text_view, ctor, &[JValue { l: application }])?;
+    println!("apphost: warm-up views: TextView created");
+    let text = env.new_string("Раздел чатов");
+    env.call_void(
+        view,
+        env.method_id(text_view, "setText", "(Ljava/lang/CharSequence;)V")?,
+        &[JValue { l: text }],
+    );
+    println!("apphost: warm-up views: setText ok");
+    env.call_void(
+        view,
+        env.method_id(text_view, "measure", "(II)V")?,
+        &[JValue { i: 0 }, JValue { i: 0 }],
+    );
+    let width = env.call_int(view, env.method_id(text_view, "getMeasuredWidth", "()I")?, &[]);
+    println!("apphost: warm-up views: measured width {width:?}");
+    Some(())
+}
+
+fn warm_uri_colour(env: &JniEnv) -> Option<()> {
+    let uri = env.find_class_quiet("android/net/Uri")?;
+    let encoded = env.new_string("a%20b%c3%a9%2f");
+    if let Some(decode) = env.static_method_id_quiet(uri, "decode", "(Ljava/lang/String;)Ljava/lang/String;") {
+        env.call_static_object(uri, decode, &[JValue { l: encoded }]);
+    }
+    let url = env.new_string("https://example.com/path?q=1&r=2#frag");
+    if let Some(parse) = env.static_method_id_quiet(uri, "parse", "(Ljava/lang/String;)Landroid/net/Uri;") {
+        if let Some(parsed) = env.call_static_object(uri, parse, &[JValue { l: url }]) {
+            let _ = env.call_object(parsed, env.method_id(uri, "toString", "()Ljava/lang/String;")?, &[]);
+            let _ = env.call_object(parsed, env.method_id(uri, "getQueryParameter", "(Ljava/lang/String;)Ljava/lang/String;")?, &[JValue { l: env.new_string("q") }]);
+        }
+    }
+    let color = env.find_class_quiet("android/graphics/Color")?;
+    if let Some(parse) = env.static_method_id_quiet(color, "parseColor", "(Ljava/lang/String;)I") {
+        env.call_static_int(color, parse, &[JValue { l: env.new_string("#80ff6030") }]);
+    }
+    Some(())
+}
+
+
+
+/// `PENGUDROID_LATE_FRAME_MS=N` (default 60): while frames are flowing, a
+/// thread polls the time of the last `eglSwapBuffers` (gleshim's
+/// `__pengudroid_last_swap_ms`) and, whenever no frame came for N ms, prints
+/// the main thread's Java stack *during* the stall — what it is busy with
+/// when a frame is late, rather than after it. A list that draws nothing
+/// at all is not a late frame: the watchdog only acts when the frame before
+/// the last came within 100 ms of it.
+fn spawn_late_frame_watchdog(env: &JniEnv) {
+    let Ok(threshold) = std::env::var("PENGUDROID_LATE_FRAME_MS") else {
+        return;
+    };
+    let Ok(threshold) = threshold.trim().parse::<u128>() else {
+        eprintln!("apphost: late-frame watchdog: PENGUDROID_LATE_FRAME_MS={threshold:?} is not a number");
+        return;
+    };
+    let last_swap: unsafe extern "C" fn() -> u64 = match shim_symbol("__pengudroid_last_swap_ms") {
+        Some(symbol) => unsafe { std::mem::transmute(symbol) },
+        None => return,
+    };
+    let Some(vm) = env.get_java_vm() else {
+        eprintln!("apphost: late-frame watchdog: no JavaVM");
+        return;
+    };
+    let vm_addr = vm as usize;
+    eprintln!("apphost: late-frame watchdog: stacks when no frame comes for {threshold} ms");
+    std::thread::spawn(move || {
+        let vm = vm_addr as *mut c_void;
+        let Some(env) = attach_current_thread(vm) else {
+            eprintln!("apphost: late-frame watchdog: attach failed");
+            return;
+        };
+        let mut previous_last = 0u128;
+        let mut mut_last = 0u128;
+        let mut reported_last = 0u128;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            // SAFETY: plain function pointer into gleshim.
+            let last = unsafe { last_swap() } as u128;
+            if last != mut_last {
+                previous_last = mut_last;
+                mut_last = last;
+            }
+            let now = monotonic_ms();
+            if last == 0 || now - last < threshold || last == reported_last {
+                continue;
+            }
+            // Only inside an animation: the frame before came quickly too.
+            if last - previous_last >= 100 {
+                continue;
+            }
+            reported_last = last;
+            println!(
+                "[late-frame] no frame for {} ms after the swap at {last} ms (previous gap {} ms); main thread:",
+                now - last,
+                last - previous_last
+            );
+            dump_main_java_stack(&env);
+            // `PENGUDROID_LATE_FRAME_SAMPLES=N`: keep sampling the main thread
+            // every few milliseconds until the next frame (at most N stacks),
+            // one line per sample, for a profile of what the stall is made of.
+            let samples = std::env::var("PENGUDROID_LATE_FRAME_SAMPLES")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            // `PENGUDROID_LATE_FRAME_RENDER=1`: every sample also interrupts
+            // RenderThread and the presenter with a signal and records their
+            // native program counters and frame-pointer chains (the shim's
+            // `__pengudroid_sample_thread`), since the main thread usually
+            // just waits for one of them inside `syncAndDrawFrame`.
+            let mut native = NativeSampler::new();
+            let stall_last = last;
+            for _ in 0..samples {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                // SAFETY: plain function pointer into gleshim.
+                if unsafe { last_swap() } as u128 != stall_last {
+                    break;
+                }
+                let stack = main_java_stack(&env);
+                println!(
+                    "[late-frame-sample] +{} ms: {}",
+                    monotonic_ms() - stall_last,
+                    stack.join(" | ")
+                );
+                native.sample_all(monotonic_ms() - stall_last);
+            }
+        }
+    });
+}
+
+/// Matches `ThreadSample` of the shim.
+#[repr(C)]
+struct ThreadSample {
+    tid: libc::pid_t,
+    pc: u64,
+    sp: u64,
+    frames: [u64; 24],
+}
+
+/// The threads whose native stacks the late-frame watchdog samples: the main
+/// thread (named after the process), RenderThread and the presenter.
+fn native_sample_threads() -> Vec<String> {
+    let main = std::fs::read_to_string("/proc/self/comm")
+        .map(|comm| comm.trim().to_string())
+        .unwrap_or_default();
+    let mut names: Vec<String> = ["RenderThread", "pengudroid-present"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    if !main.is_empty() {
+        names.insert(0, main);
+    }
+    names
+}
+
+/// Native samples of RenderThread and the presenter during a stall.
+struct NativeSampler {
+    sample: Option<unsafe extern "C" fn(libc::pid_t, *mut ThreadSample, u32) -> libc::c_int>,
+    /// `(start, end, file offset, name, path)`.
+    maps: Vec<(u64, u64, u64, String, String)>,
+    listed: bool,
+}
+
+impl NativeSampler {
+    fn new() -> Self {
+        let sample: unsafe extern "C" fn(libc::pid_t, *mut ThreadSample, u32) -> libc::c_int =
+            match std::env::var_os("PENGUDROID_LATE_FRAME_RENDER") {
+                Some(_) => match shim_symbol("__pengudroid_sample_thread") {
+                    Some(symbol) => unsafe { std::mem::transmute(symbol) },
+                    None => return Self::disabled(),
+                },
+                None => return Self::disabled(),
+            };
+        Self {
+            sample: Some(sample),
+            maps: load_maps(),
+            listed: false,
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            sample: None,
+            maps: Vec::new(),
+            listed: true,
+        }
+    }
+
+    /// Once: the executable files behind the sample addresses, for the host
+    /// to find the same binaries and resolve names.
+    fn list_mappings(&mut self) {
+        if self.listed {
+            return;
+        }
+        self.listed = true;
+        let mut paths: Vec<&str> = Vec::new();
+        for (_, _, _, _, path) in &self.maps {
+            if !paths.contains(&path.as_str()) {
+                paths.push(path);
+            }
+        }
+        println!("[late-frame-maps] {}", paths.join(" "));
+    }
+
+    fn enabled(&self) -> bool {
+        !self.maps.is_empty()
+    }
+
+    /// `name+0xoffset` for an address, from the process's memory map.
+    fn symbol(&self, address: u64) -> String {
+        let index = self
+            .maps
+            .partition_point(|(start, ..)| *start <= address)
+            .saturating_sub(1);
+        match self.maps.get(index) {
+            Some((start, end, offset, name, _)) if address < *end => {
+                format!("{name}+{:#x}", address - start + offset)
+            }
+            _ => format!("{address:#x}"),
+        }
+    }
+
+    fn thread_tid(name: &str) -> Option<libc::pid_t> {
+        let tasks = std::fs::read_dir("/proc/self/task").ok()?;
+        for task in tasks.flatten() {
+            let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) else {
+                continue;
+            };
+            if comm.trim_end() == name {
+                return task.file_name().to_str()?.parse().ok();
+            }
+        }
+        None
+    }
+
+    fn thread_state(tid: libc::pid_t) -> (char, String) {
+        let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+            .unwrap_or_default();
+        let state = stat.rsplit_once(')').and_then(|rest| {
+            rest.1
+                .split_whitespace()
+                .next()
+                .and_then(|state| state.chars().next())
+        });
+        let wchan = std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        (state.unwrap_or('?'), wchan)
+    }
+
+    fn sample_all(&mut self, since: u128) {
+        let Some(sample_thread) = self.sample else {
+            return;
+        };
+        self.list_mappings();
+        for name in native_sample_threads() {
+            let Some(tid) = Self::thread_tid(&name) else {
+                continue;
+            };
+            let (state, wchan) = Self::thread_state(tid);
+            // Only a running thread or one in a futex wait is interrupted: a
+            // signal that hits a thread inside epoll_wait/poll/select makes
+            // the syscall fail on this kernel, and HWUI treats a failed
+            // RenderThread Looper poll as fatal.
+            let interruptible = state == 'R' || wchan.starts_with("futex");
+            if !interruptible {
+                println!(
+                    "[late-frame-native] +{since} ms {name} {state} {wchan}: not sampled (syscall wait)"
+                );
+                continue;
+            }
+            let mut sample = ThreadSample {
+                tid: 0,
+                pc: 0,
+                sp: 0,
+                frames: [0; 24],
+            };
+            // SAFETY: plain function pointer into the shim; `sample` is valid
+            // for one `ThreadSample`.
+            let rc = unsafe { sample_thread(tid, &mut sample, 2_000) };
+            if rc != 0 {
+                println!("[late-frame-native] +{since} ms {name}: no sample ({rc})");
+                continue;
+            }
+            let epoll = if name == "RenderThread" && wchan.contains("epoll") {
+                Self::epoll_sets(tid)
+            } else {
+                String::new()
+            };
+            let mut chain = vec![self.symbol(sample.pc)];
+            chain.extend(
+                sample
+                    .frames
+                    .iter()
+                    .take_while(|pc| **pc != 0)
+                    .map(|pc| self.symbol(*pc)),
+            );
+            println!(
+                "[late-frame-native] +{since} ms {name} {state} {wchan}: {}",
+                chain.join(" | ")
+            );
+            if !epoll.is_empty() {
+                println!("[late-frame-epoll] +{since} ms {name}: {epoll}");
+            }
+        }
+    }
+
+    /// What the thread's epoll descriptors wait for: `epfd: tfd=target ...`,
+    /// the target being the fd's link (or `closed` when the fd is gone).
+    fn epoll_sets(tid: libc::pid_t) -> String {
+        let mut out = String::new();
+        let Ok(fds) = std::fs::read_dir(format!("/proc/self/task/{tid}/fd")) else {
+            return out;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            if !target.to_string_lossy().contains("eventpoll") {
+                continue;
+            }
+            let name = fd.file_name();
+            let Some(epfd) = name.to_str() else {
+                continue;
+            };
+            out.push_str(&format!(" {epfd}:"));
+            let Ok(info) = std::fs::read_to_string(format!(
+                "/proc/self/task/{tid}/fdinfo/{epfd}"
+            )) else {
+                continue;
+            };
+            let mut tokens = info.split_whitespace().peekable();
+            while let Some(token) = tokens.next() {
+                if token != "tfd:" {
+                    continue;
+                }
+                let Some(tfd) = tokens.next() else {
+                    break;
+                };
+                let link = std::fs::read_link(format!("/proc/self/fd/{tfd}"))
+                    .map(|t| t.to_string_lossy().to_string())
+                    .unwrap_or_else(|e| format!("closed/{e}"));
+                out.push_str(&format!(" {tfd}={link}"));
+            }
+        }
+        out.trim().to_string()
+    }
+}
+
+/// The executable mappings of this process:
+/// `(start, end, file offset, name, path)`.
+fn load_maps() -> Vec<(u64, u64, u64, String, String)> {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else {
+            continue;
+        };
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16)) else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        if !perms.contains('x') {
+            continue;
+        }
+        let offset = fields
+            .next()
+            .and_then(|offset| u64::from_str_radix(offset, 16).ok())
+            .unwrap_or(0);
+        let path = fields
+            .nth(2)
+            .map(str::to_string)
+            .unwrap_or_else(|| "[jit]".to_string());
+        let name = path
+            .rsplit_once('/')
+            .map_or(path.as_str(), |(_, name)| name)
+            .to_string();
+        rows.push((start, end, offset, name, path));
+    }
+    rows
 }
 
 fn spawn_draw_monitor(env: &JniEnv) {
@@ -9490,6 +10944,7 @@ fn launch_hosted_activity(
             let _ = webview::software_views(env, activity);
             if initial_launch {
                 crate::launcher::report_launch_stage("25/25 STARTING AND RESUMING ACTIVITY...");
+                ACTIVITY_STARTED_MS.store(monotonic_ms() as u64, std::sync::atomic::Ordering::Release);
             }
             // The device's TransactionExecutor steps ON_CREATE -> ON_START ->
             // ON_RESUME; deliver the missing START step so activities that gate
@@ -10282,6 +11737,88 @@ fn attach_new_windows(env: &JniEnv) {
     })();
 }
 
+/// Apply dialog gravity as a real ViewRoot frame. The compositor positions
+/// the popup at mWinFrame, and input subtracts the same origin. No root-view
+/// translation is used: translation alone moves pixels without providing a
+/// matching window/input geometry.
+fn apply_full_frame_gravity(
+    env: &JniEnv,
+    root_class: JClass,
+    view_class: JClass,
+    params_class: JClass,
+    root: JObject,
+    view: JObject,
+    params: JObject,
+) {
+    if root.is_null() || view.is_null() || params.is_null() {
+        return;
+    }
+    let Some(gravity_field) = env.field_id(params_class, "gravity", "I") else {
+        return;
+    };
+    let gravity = env.int_field(params, gravity_field);
+    let center_x = gravity & 0x7 == 0x1; // Gravity.CENTER_HORIZONTAL
+    let center_y = gravity & 0x70 == 0x10; // Gravity.CENTER_VERTICAL
+    if !center_x && !center_y {
+        return;
+    }
+    let width = env
+        .method_id(view_class, "getWidth", "()I")
+        .and_then(|method| env.call_int(view, method, &[]))
+        .unwrap_or(0);
+    let height = env
+        .method_id(view_class, "getHeight", "()I")
+        .and_then(|method| env.call_int(view, method, &[]))
+        .unwrap_or(0);
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let left = env
+        .method_id(view_class, "getLeft", "()I")
+        .and_then(|method| env.call_int(view, method, &[]))
+        .unwrap_or(0);
+    let top = env
+        .method_id(view_class, "getTop", "()I")
+        .and_then(|method| env.call_int(view, method, &[]))
+        .unwrap_or(0);
+    let target_x = if center_x {
+        ((surface_w() - width) / 2 - left) as f32
+    } else {
+        0.0
+    };
+    let target_y = if center_y {
+        ((surface_h() - height) / 2 - top) as f32
+    } else {
+        0.0
+    };
+    let current_x = env
+        .method_id(view_class, "getTranslationX", "()F")
+        .and_then(|method| env.call_float(view, method, &[]))
+        .unwrap_or(0.0);
+    let current_y = env
+        .method_id(view_class, "getTranslationY", "()F")
+        .and_then(|method| env.call_float(view, method, &[]))
+        .unwrap_or(0.0);
+    if (!center_x || (current_x - target_x).abs() < 0.5)
+        && (!center_y || (current_y - target_y).abs() < 0.5)
+    {
+        return;
+    }
+    if center_x {
+        if let Some(method) = env.method_id(view_class, "setTranslationX", "(F)V") {
+            env.call_void(view, method, &[JValue { f: target_x }]);
+        }
+    }
+    if center_y {
+        if let Some(method) = env.method_id(view_class, "setTranslationY", "(F)V") {
+            env.call_void(view, method, &[JValue { f: target_y }]);
+        }
+    }
+    println!(
+        "apphost: centered dialog decor {width}x{height} at {left},{top}; translation={target_x},{target_y}"
+    );
+}
+
 /// Publish real ViewRoot/Surface identities for gleshim. This observer runs on
 /// the main Looper, so type/visibility and Surface.mNativeObject are read at
 /// Android's ownership boundary rather than guessed from EGL creation order.
@@ -10372,6 +11909,20 @@ fn register_window_layers(env: &JniEnv) {
         let invalidate = env.method_id(view_class, "invalidate", "()V")?;
         let system = env.find_class("java/lang/System")?;
         let identity = env.static_method_id(system, "identityHashCode", "(Ljava/lang/Object;)I")?;
+        let rect_class = env.find_class("android/graphics/Rect")?;
+        let frame_field = env.field_id(root_class, "mWinFrame", "Landroid/graphics/Rect;");
+        let insets_field = env.field_id(params_class, "surfaceInsets", "Landroid/graphics/Rect;");
+        let read_rect = |rect: JObject| -> Option<[i32; 4]> {
+            if rect.is_null() {
+                return None;
+            }
+            Some([
+                env.int_field(rect, env.field_id(rect_class, "left", "I")?),
+                env.int_field(rect, env.field_id(rect_class, "top", "I")?),
+                env.int_field(rect, env.field_id(rect_class, "right", "I")?),
+                env.int_field(rect, env.field_id(rect_class, "bottom", "I")?),
+            ])
+        };
         let mut current = Vec::new();
         for i in 0..env.call_int(roots, size, &[])? {
             let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
@@ -10398,6 +11949,17 @@ fn register_window_layers(env: &JniEnv) {
                 && !env.boolean_field(root, stopped)
                 && !view.is_null()
                 && env.call_int(view, visibility, &[]) == Some(0);
+            if visible && window_type > 1 {
+                apply_full_frame_gravity(
+                    env,
+                    root_class,
+                    view_class,
+                    params_class,
+                    root,
+                    view,
+                    params,
+                );
+            }
             let root_id = env
                 .call_static_int(system, identity, &[JValue { l: root }])
                 .unwrap_or(0) as u32 as u64;
@@ -10421,11 +11983,28 @@ fn register_window_layers(env: &JniEnv) {
                 renderer as usize,
                 renderer_proxy,
                 view as usize,
+                frame_field
+                    .and_then(|field| read_rect(env.object_field(root, field)))
+                    .filter(|frame| frame[2] > frame[0] && frame[3] > frame[1])
+                    .unwrap_or([0, 0, surface_w(), surface_h()]),
+                insets_field
+                    .and_then(|field| read_rect(env.object_field(params, field)))
+                    .unwrap_or([0; 4]),
             ));
         }
         let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-        for &(native, root_id, window_type, visible, surface, renderer, renderer_proxy, view) in
-            &current
+        for &(
+            native,
+            root_id,
+            window_type,
+            visible,
+            surface,
+            renderer,
+            renderer_proxy,
+            view,
+            frame,
+            surface_insets,
+        ) in &current
         {
             if registered.get(&native).is_some_and(|entry| {
                 entry.0 == root_id && entry.1 == window_type && entry.2 == visible
@@ -10451,8 +12030,10 @@ fn register_window_layers(env: &JniEnv) {
                 root_id,
                 window_type,
                 visible,
+                frame,
+                surface_insets,
             }) {
-                println!("apphost: layer native={native:#x} root={root_id} type={window_type} visible={visible}");
+                println!("apphost: layer native={native:#x} root={root_id} type={window_type} visible={visible} frame={frame:?} surface_insets={surface_insets:?}");
                 let surface_ref = registered
                     .get(&native)
                     .map(|entry| entry.3)
@@ -10505,6 +12086,8 @@ fn register_window_layers(env: &JniEnv) {
                     root_id,
                     window_type,
                     visible: false,
+                    frame: [0; 4],
+                    surface_insets: [0; 4],
                 }) {
                     println!("apphost: layer native={native:#x} root={root_id} retired");
                 }
@@ -11391,6 +12974,29 @@ fn install_application_transactions(env: &JniEnv) -> Option<()> {
         _ => {
             env.exception_check();
             eprintln!("binder: resolveContentProvider code unavailable");
+        }
+    }
+    // `ActivityThread` asks for the packages of its uid before it enables
+    // HWUI's shader disk cache; the answer is the hosted package.
+    let packages = env
+        .find_class("android/content/pm/IPackageManager$Stub")
+        .and_then(|class| {
+            let field = env.static_field_id(class, "TRANSACTION_getPackagesForUid", "I")?;
+            u32::try_from(env.static_int_field(class, field)).ok()
+        });
+    match (
+        packages,
+        shim_symbol("__pengudroid_binder_set_packages_for_uid_transaction"),
+    ) {
+        (Some(code), Some(setter)) => {
+            let setter: unsafe extern "C" fn(u32) -> bool = unsafe { std::mem::transmute(setter) };
+            if unsafe { setter(code) } {
+                println!("binder: getPackagesForUid = {code}");
+            }
+        }
+        _ => {
+            env.exception_check();
+            eprintln!("binder: getPackagesForUid code unavailable");
         }
     }
     Some(())
@@ -13380,11 +14986,7 @@ fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> 
             let count = env.call_int(
                 stream,
                 read,
-                &[
-                    JValue { l: buffer },
-                    JValue { i: 0 },
-                    JValue { i: 8192 },
-                ],
+                &[JValue { l: buffer }, JValue { i: 0 }, JValue { i: 8192 }],
             )?;
             if count < 0 {
                 break;
@@ -13393,11 +14995,7 @@ fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> 
                 continue;
             }
         }
-        env.call_void(
-            stream,
-            env.method_id(input_class, "close", "()V")?,
-            &[],
-        );
+        env.call_void(stream, env.method_id(input_class, "close", "()V")?, &[]);
         let chains = env.call_object(
             jar,
             env.method_id(
@@ -13411,8 +15009,11 @@ fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> 
             return None;
         }
         let signature_class = env.find_class("android/content/pm/Signature")?;
-        let signature_ctor =
-            env.method_id(signature_class, "<init>", "([Ljava/security/cert/Certificate;)V")?;
+        let signature_ctor = env.method_id(
+            signature_class,
+            "<init>",
+            "([Ljava/security/cert/Certificate;)V",
+        )?;
         let signatures = env.new_object_array(
             env.array_length(chains),
             signature_class,
@@ -13420,11 +15021,8 @@ fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> 
         )?;
         for index in 0..env.array_length(chains) {
             let chain = env.array_get(chains, index);
-            let signature = env.new_object(
-                signature_class,
-                signature_ctor,
-                &[JValue { l: chain }],
-            )?;
+            let signature =
+                env.new_object(signature_class, signature_ctor, &[JValue { l: chain }])?;
             env.set_object_array_element(signatures, index, signature);
             if !env.exception_check() {
                 return None;
@@ -13443,7 +15041,11 @@ fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> 
         let info_class = env.find_class("android/content/pm/SigningInfo")?;
         let info = env.new_object(
             info_class,
-            env.method_id(info_class, "<init>", "(Landroid/content/pm/SigningDetails;)V")?,
+            env.method_id(
+                info_class,
+                "<init>",
+                "(Landroid/content/pm/SigningDetails;)V",
+            )?,
             &[JValue { l: details }],
         )?;
         Some((info, signatures))
@@ -13969,11 +15571,8 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
             JValue { i: surface_h() },
         ],
     )?;
-    let set_display = env.method_id(
-        state_class,
-        "setDisplayFrame",
-        "(Landroid/graphics/Rect;)V",
-    )?;
+    let set_display =
+        env.method_id(state_class, "setDisplayFrame", "(Landroid/graphics/Rect;)V")?;
     if !env.call_void(state, set_display, &[JValue { l: display }]) {
         return None;
     }
@@ -13983,11 +15582,7 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
         "(II)Landroid/view/InsetsSource;",
     )?;
     let source_class = env.find_class("android/view/InsetsSource")?;
-    let create_id = env.static_method_id(
-        source_class,
-        "createId",
-        "(Ljava/lang/Object;II)I",
-    )?;
+    let create_id = env.static_method_id(source_class, "createId", "(Ljava/lang/Object;II)I")?;
     let set_source_visible =
         env.method_id(source_class, "setVisible", "(Z)Landroid/view/InsetsSource;")?;
     let types = env.find_class("android/view/WindowInsets$Type")?;
@@ -14007,16 +15602,14 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
             source_class,
             create_id,
             &[
-                JValue { l: std::ptr::null_mut() },
+                JValue {
+                    l: std::ptr::null_mut(),
+                },
                 JValue { i: 0 },
                 JValue { i: kind },
             ],
         )?;
-        let source = env.call_object(
-            state,
-            get_source,
-            &[JValue { i: id }, JValue { i: kind }],
-        )?;
+        let source = env.call_object(state, get_source, &[JValue { i: id }, JValue { i: kind }])?;
         let bottom = if kind == status_type {
             status_height
         } else {
@@ -14032,13 +15625,18 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
                 JValue { i: bottom },
             ],
         )?;
-        let set_frame_rect =
-            env.method_id(source_class, "setFrame", "(Landroid/graphics/Rect;)Landroid/view/InsetsSource;")?;
+        let set_frame_rect = env.method_id(
+            source_class,
+            "setFrame",
+            "(Landroid/graphics/Rect;)Landroid/view/InsetsSource;",
+        )?;
         env.call_object(source, set_frame_rect, &[JValue { l: frame }])?;
         env.call_object(
             source,
             set_source_visible,
-            &[JValue { z: u8::from(visible) }],
+            &[JValue {
+                z: u8::from(visible),
+            }],
         )?;
     }
     Some(state)
@@ -14868,6 +16466,103 @@ mod tests {
         assert_eq!((surface_w(), surface_h(), density_dpi()), (720, 1280, 320));
         assert_eq!((surface_w_dp(), surface_h_dp()), (360, 640));
         assert!(surface_w_dp() >= crate::geometry::MIN_USABLE_DP);
+    }
+
+    #[test]
+    fn top_safe_area_fallback_does_not_duplicate_app_insets() {
+        // The host moved android.R.id.content to y=132, then MAX's own
+        // WindowInsets listener moved its toolbar to y=264. Remove the host
+        // addition rather than preserving a second 132-pixel reservation.
+        assert_eq!(missing_top_safe_area(132, 132, 132, Some(264)), 0);
+        // The same detection also prevents adding the fallback on a fresh
+        // DecorView whose app content already starts below the status bar.
+        assert_eq!(missing_top_safe_area(132, 0, 0, Some(132)), 0);
+        // Apps whose first real child still starts at the content origin keep
+        // the fallback, including when a previous host addition is reversed.
+        assert_eq!(missing_top_safe_area(132, 0, 0, Some(0)), 132);
+        assert_eq!(missing_top_safe_area(132, 132, 132, Some(132)), 132);
+        assert_eq!(missing_top_safe_area(0, 132, 132, None), 0);
+    }
+
+    #[test]
+    fn big_cores_come_from_the_fastest_arm_part_or_the_last_quarter() {
+        let mt6877 = (0..8)
+            .map(|cpu| {
+                format!(
+                    "processor\t: {cpu}\nCPU implementer\t: 0x41\nCPU part\t: {}\n",
+                    if cpu >= 6 { "0xd41" } else { "0xd05" }
+                )
+            })
+            .collect::<String>();
+        assert_eq!(big_cores_from_cpuinfo(&mt6877), Some(vec![6, 7]));
+        // X2 (0xd48), A710 (0xd47) and A510 (0xd46): the newest part is a
+        // performance core, the A510 is not.
+        let sd888 = (0..8)
+            .map(|cpu| {
+                format!(
+                    "processor\t: {cpu}\nCPU implementer\t: 0x41\nCPU part\t: {}\n",
+                    match cpu {
+                        0 | 1 => "0xd46",
+                        2..=4 => "0xd47",
+                        _ => "0xd48",
+                    }
+                )
+            })
+            .collect::<String>();
+        assert_eq!(big_cores_from_cpuinfo(&sd888), Some(vec![5, 6, 7]));
+        // Only efficiency cores: the last quarter.
+        let a55_only = "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\nprocessor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\nprocessor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\nprocessor\t: 3\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n";
+        // Nothing but efficiency cores: the scheduler keeps the whole chip.
+        assert_eq!(big_cores_from_cpuinfo(&a55_only), None);
+        let mt6762: String = (0..8)
+            .map(|cpu| format!("processor\t: {cpu}\nCPU implementer\t: 0x41\nCPU part\t: 0xd03\n"))
+            .collect();
+        assert_eq!(big_cores_from_cpuinfo(&mt6762), None);
+        // Only efficiency parts known: the last quarter.
+        let a55_unknown = "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\nprocessor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\nprocessor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\nprocessor\t: 3\nCPU implementer\t: 0x41\nCPU part\t: 0xfff\n";
+        assert_eq!(big_cores_from_cpuinfo(&a55_unknown), Some(vec![3]));
+        // No ARM parts (an x86 host, or a kernel without them): no guess.
+        let unknown = "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n";
+        assert_eq!(big_cores_from_cpuinfo(&unknown), None);
+        assert_eq!(big_cores_from_cpuinfo(""), None);
+    }
+
+    #[test]
+    fn big_core_lists_parse_ranges_and_singletons() {
+        assert_eq!(parse_cpu_list("6,7"), vec![6, 7]);
+        assert_eq!(parse_cpu_list("4-7"), vec![4, 5, 6, 7]);
+        assert_eq!(parse_cpu_list("0, 6-7,x"), vec![0, 6, 7]);
+        assert!(parse_cpu_list("").is_empty());
+    }
+
+    #[test]
+    fn safe_area_policy_follows_the_window_inset_contract() {
+        use SafeAreaPolicy::*;
+        // Legacy and unknown windows keep the host reservation that stood in
+        // for the framework before the flag could be read.
+        assert_eq!(safe_area_policy(Some(true), false), HostFits);
+        assert_eq!(safe_area_policy(None, false), HostFits);
+        // An edge-to-edge window receives the real insets and pads itself.
+        assert_eq!(safe_area_policy(Some(false), false), AppHandlesInsets);
+        // Escape hatch for an app that opted into edge-to-edge but ignores
+        // the keyboard.
+        assert_eq!(safe_area_policy(Some(false), true), HostFits);
+    }
+
+    #[test]
+    fn bottom_safe_area_fallback_skips_apps_that_consumed_the_ime_inset() {
+        // Maliit's 923-pixel panel on a 2460-pixel surface.
+        // A legacy app leaves the content frame at the screen bottom: reserve
+        // the whole panel, and release it again once the frame was shrunk.
+        assert_eq!(missing_bottom_safe_area(2460, 1537, 923, false), 923);
+        assert_eq!(missing_bottom_safe_area(1537, 1537, 923, false), 0);
+        // MAX's Compose chat pads the keyboard itself and reports the IME
+        // inset as consumed while android.R.id.content stays full height;
+        // reserving the panel as well lifted its input field to y=614.
+        assert_eq!(missing_bottom_safe_area(2460, 1537, 923, true), 0);
+        // No keyboard: nothing to reserve, whatever the app consumed before.
+        assert_eq!(missing_bottom_safe_area(2460, 2460, 0, false), 0);
+        assert_eq!(missing_bottom_safe_area(2460, 2460, 0, true), 0);
     }
 
     /// The memory-pressure trigger consumes Linux's aggregate PSS in kB.

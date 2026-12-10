@@ -38,7 +38,9 @@ fn data_only_arch(root: &Path) -> Option<RuntimeArch> {
             (key_found.trim() == key).then(|| value.trim().trim_end_matches(',').trim())
         })
     };
-    if field("data_only") != Some("true") { return None; }
+    if field("data_only") != Some("true") {
+        return None;
+    }
     match field("architecture")?.trim_matches('"') {
         "x86_64" => Some(RuntimeArch::X86_64),
         "aarch64" | "arm64" => Some(RuntimeArch::Arm64),
@@ -50,19 +52,29 @@ fn data_only_arch(root: &Path) -> Option<RuntimeArch> {
 /// Validate the runtime itself, independently of APK minSdk/targetSdk metadata.
 fn validate_runtime(system: &Path) -> Result<RuntimeArch, String> {
     let props_path = system.join("build.prop");
-    let props = std::fs::read_to_string(&props_path).map_err(|e| format!(
-        "Android 17 / API 37 x86_64/ARM64/ARM32 requires {}: {e}", props_path.display()
-    ))?;
-    let sdk: Vec<&str> = props.lines().filter_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "ro.build.version.sdk").then_some(value.trim())
-    }).collect();
+    let props = std::fs::read_to_string(&props_path).map_err(|e| {
+        format!(
+            "Android 17 / API 37 x86_64/ARM64/ARM32 requires {}: {e}",
+            props_path.display()
+        )
+    })?;
+    let sdk: Vec<&str> = props
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "ro.build.version.sdk").then_some(value.trim())
+        })
+        .collect();
     if sdk.len() != 1 || sdk[0] != "37" {
         return Err(format!(
             "unsupported runtime in {}: expected Android 17 / API 37 x86_64, ARM64 or ARM32 \
              (ro.build.version.sdk=37), found {}",
             props_path.display(),
-            if sdk.is_empty() { "no SDK property".into() } else { sdk.join(", ") }
+            if sdk.is_empty() {
+                "no SDK property".into()
+            } else {
+                sdk.join(", ")
+            }
         ));
     }
 
@@ -72,7 +84,11 @@ fn validate_runtime(system: &Path) -> Result<RuntimeArch, String> {
     let art32 = system.join("apex/com.android.art/lib/libart.so");
     // A multilib ARM64 GSI contains both views. Prefer the view matching this
     // host build; the fallback still permits inspecting a foreign runtime.
-    let preferred = if HOST_ARCH.lib_dir() == "lib" { art32.clone() } else { art64.clone() };
+    let preferred = if HOST_ARCH.lib_dir() == "lib" {
+        art32.clone()
+    } else {
+        art64.clone()
+    };
     let art = if preferred.is_file() {
         preferred
     } else if art64.is_file() {
@@ -82,28 +98,38 @@ fn validate_runtime(system: &Path) -> Result<RuntimeArch, String> {
     };
     if !art.is_file() {
         if let Some(root) = system.parent() {
-            if let Some(arch) = data_only_arch(root) { return Ok(arch); }
+            if let Some(arch) = data_only_arch(root) {
+                return Ok(arch);
+            }
         }
     }
     let mut header = [0u8; 20];
-    std::fs::File::open(&art).and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|e| format!(
-            "Android 17 / API 37 requires an ART ELF header at {}: {e}",
-            art.display()
-        ))?;
+    std::fs::File::open(&art)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|e| {
+            format!(
+                "Android 17 / API 37 requires an ART ELF header at {}: {e}",
+                art.display()
+            )
+        })?;
     if &header[..4] != b"\x7fELF" {
-        return Err(format!("{} is not an ELF file; Android 17 / API 37 is required", art.display()));
+        return Err(format!(
+            "{} is not an ELF file; Android 17 / API 37 is required",
+            art.display()
+        ));
     }
     let machine = u16::from_le_bytes([header[18], header[19]]);
     let arch = RuntimeArch::from_elf_machine(machine);
-    if header[5] != 1 || arch.is_none()
-        || arch.is_some_and(|arch| header[4] != arch.elf_class())
-    {
+    if header[5] != 1 || arch.is_none() || arch.is_some_and(|arch| header[4] != arch.elf_class()) {
         return Err(format!(
             "unsupported ART runtime {}: Android 17 / API 37 requires a little-endian \
              x86_64, ARM64 or ARM32 ELF with its matching class (class=2/machine=62 or 183, \
              class=1/machine=40); found class={}, data={}, machine={} ({})",
-            art.display(), header[4], header[5], machine, pengudroid_elf::machine_name(machine)
+            art.display(),
+            header[4],
+            header[5],
+            machine,
+            pengudroid_elf::machine_name(machine)
         ));
     }
     Ok(arch.unwrap())
@@ -134,9 +160,10 @@ pub struct Layout {
 fn apex_bootclasspath_fragments(system: &Path) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let apex = system.join("apex");
-    let entries = std::fs::read_dir(&apex)
-        .map_err(|e| format!("cannot read {}: {e}", apex.display()))?;
-    let mut dirs = entries.map(|entry| entry.map(|e| e.path()))
+    let entries =
+        std::fs::read_dir(&apex).map_err(|e| format!("cannot read {}: {e}", apex.display()))?;
+    let mut dirs = entries
+        .map(|entry| entry.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("cannot enumerate {}: {e}", apex.display()))?;
     // Extracted trees may retain the packed .apex files alongside directories.
@@ -186,7 +213,10 @@ fn read_protobuf_field<'a>(data: &mut &'a [u8]) -> Result<(u64, Option<&'a [u8]>
     }
     let wire = tag & 7;
     let len = match wire {
-        0 => { read_varint(data)?; return Ok((field, None)); }
+        0 => {
+            read_varint(data)?;
+            return Ok((field, None));
+        }
         1 => 8,
         2 => usize::try_from(read_varint(data)?).map_err(|_| "protobuf length overflow")?,
         5 => 4,
@@ -237,16 +267,28 @@ fn jar_paths_in_bootclasspath_pb(mut data: &[u8]) -> Result<Vec<String>, String>
 }
 
 fn boot_jar_path(system: &Path, location: &str) -> Result<PathBuf, String> {
-    let relative = location.strip_prefix("/system/")
-        .or_else(|| location.strip_prefix('/').filter(|p| p.starts_with("apex/")))
+    let relative = location
+        .strip_prefix("/system/")
+        .or_else(|| {
+            location
+                .strip_prefix('/')
+                .filter(|p| p.starts_with("apex/"))
+        })
         .ok_or_else(|| format!("unsupported boot classpath location: {location:?}"))?;
-    if location.contains(':') || location.contains('\0') || Path::new(relative).components()
-        .any(|part| !matches!(part, std::path::Component::Normal(_))) {
+    if location.contains(':')
+        || location.contains('\0')
+        || Path::new(relative)
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
         return Err(format!("invalid boot classpath location: {location:?}"));
     }
     let path = system.join(relative);
     if !path.is_file() {
-        return Err(format!("required boot classpath jar {location} is missing: {}", path.display()));
+        return Err(format!(
+            "required boot classpath jar {location} is missing: {}",
+            path.display()
+        ));
     }
     Ok(path)
 }
@@ -303,14 +345,27 @@ impl Layout {
             "/apex/com.android.art/javalib/okhttp.jar",
             "/apex/com.android.art/javalib/bouncycastle.jar",
             "/apex/com.android.art/javalib/apache-xml.jar",
-        ].into_iter().map(String::from).collect();
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let fragment = system.join("etc/classpaths/bootclasspath.pb");
-        let data = std::fs::read(&fragment)
-            .map_err(|e| format!("cannot read required boot classpath fragment {}: {e}", fragment.display()))?;
-        let configured = jar_paths_in_bootclasspath_pb(&data)
-            .map_err(|e| format!("invalid boot classpath fragment {}: {e}", fragment.display()))?;
-        let framework_locations: Vec<String> = configured.into_iter()
-            .filter(|p| p.starts_with("/system/framework/")).collect();
+        let data = std::fs::read(&fragment).map_err(|e| {
+            format!(
+                "cannot read required boot classpath fragment {}: {e}",
+                fragment.display()
+            )
+        })?;
+        let configured = jar_paths_in_bootclasspath_pb(&data).map_err(|e| {
+            format!(
+                "invalid boot classpath fragment {}: {e}",
+                fragment.display()
+            )
+        })?;
+        let framework_locations: Vec<String> = configured
+            .into_iter()
+            .filter(|p| p.starts_with("/system/framework/"))
+            .collect();
         if framework_locations.is_empty() {
             return Err(format!(
                 "required boot classpath fragment {} contains no /system/framework/ jars",
@@ -335,13 +390,17 @@ impl Layout {
         // Module fragments extend the boot classpath beyond the image's jars.
         for location in apex_bootclasspath_fragments(&system)? {
             if !location.starts_with("/apex/") {
-                return Err(format!("unsupported APEX boot classpath location: {location:?}"));
+                return Err(format!(
+                    "unsupported APEX boot classpath location: {location:?}"
+                ));
             }
             if !boot_locations.contains(&location) {
                 boot_locations.push(location);
             }
         }
-        let boot_jars = boot_locations.iter().map(|location| boot_jar_path(&system, location))
+        let boot_jars = boot_locations
+            .iter()
+            .map(|location| boot_jar_path(&system, location))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Layout {
@@ -370,8 +429,13 @@ impl Layout {
         let data_only = self.data_only();
         let art_lib = self.arch.lib_dir();
         let prepared = std::env::var_os("PENGUDROID_ART_LIBS")
-            .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("<PENGUDROID_ART_LIBS>"));
-        let native = if data_only { prepared } else { self.art_root.join(art_lib) };
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("<PENGUDROID_ART_LIBS>"));
+        let native = if data_only {
+            prepared
+        } else {
+            self.art_root.join(art_lib)
+        };
         let bionic = if data_only {
             crate::deps::find_shim().unwrap_or_else(|| PathBuf::from("<libpengudroid_shim.so>"))
         } else {
@@ -382,23 +446,44 @@ impl Layout {
             ("ART base".into(), native.join("libartbase.so")),
             ("DEX support".into(), native.join("libdexfile.so")),
             ("JNI helpers".into(), native.join("libnativehelper.so")),
-            (if data_only { "Bionic shim".into() } else { "Bionic libc".into() }, bionic),
+            (
+                if data_only {
+                    "Bionic shim".into()
+                } else {
+                    "Bionic libc".into()
+                },
+                bionic,
+            ),
             ("boot image".into(), self.boot_images.join("boot.art")),
             ("boot image (oat)".into(), self.boot_images.join("boot.oat")),
-            ("framework classes".into(), self.framework.join("framework.jar")),
+            (
+                "framework classes".into(),
+                self.framework.join("framework.jar"),
+            ),
             ("ART APEX manifest".into(), self.apex_manifest.clone()),
-            ("boot classpath fragment".into(), self.android_root.join("etc/classpaths/bootclasspath.pb")),
+            (
+                "boot classpath fragment".into(),
+                self.android_root.join("etc/classpaths/bootclasspath.pb"),
+            ),
         ]
     }
 
     /// `LD_LIBRARY_PATH` value.
     pub fn ld_library_path(&self) -> String {
-        self.lib_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":")
+        self.lib_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":")
     }
 
     /// `-Xbootclasspath:` value.
     pub fn boot_classpath(&self) -> String {
-        self.boot_jars.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":")
+        self.boot_jars
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":")
     }
 
     /// `-Xbootclasspath-locations:` value.
@@ -441,7 +526,10 @@ pub fn sysroot(args: &[String]) -> i32 {
     };
 
     println!("sysroot:  {}", layout.root.display());
-    println!("layout:   android (Android 17 / API 37 {})", layout.arch.label());
+    println!(
+        "layout:   android (Android 17 / API 37 {})",
+        layout.arch.label()
+    );
     println!("art root: {}", layout.art_root.display());
     println!("boot:     {}", layout.boot_images.display());
     println!();
@@ -467,7 +555,10 @@ pub fn sysroot(args: &[String]) -> i32 {
     println!("  LD_LIBRARY_PATH={}", layout.ld_library_path());
 
     if missing == 0 {
-        println!("\nverdict: complete — try `pengudroid art-test --sysroot {}`", root.display());
+        println!(
+            "\nverdict: complete — try `pengudroid art-test --sysroot {}`",
+            root.display()
+        );
         0
     } else {
         println!("\nverdict: incomplete ({missing} required file(s) missing)");
@@ -496,7 +587,13 @@ fn android_data_dir(layout: &Layout) -> PathBuf {
 /// Sonames the shim provides itself; the Android copies must not shadow them.
 /// Bionic sonames the shim stands in for, so the real library is never copied
 /// into the scratch tree.
-const SHIM_SONAMES: &[&str] = &["libc.so", "libm.so", "libdl.so", "liblog.so", "libdl_android.so"];
+const SHIM_SONAMES: &[&str] = &[
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "liblog.so",
+    "libdl_android.so",
+];
 
 /// Stage a sysroot's library closure into a scratch directory and return it.
 ///
@@ -506,11 +603,18 @@ pub(crate) fn stage_libraries(root: &Path) -> Result<PathBuf, String> {
     let layout = Layout::detect(root)?;
     if layout.data_only() {
         let provisioned = std::env::var_os("PENGUDROID_ART_LIBS")
-            .map(PathBuf::from).ok_or_else(|| {
-                "data-only runtime requires PENGUDROID_ART_LIBS with prepared executable libraries".to_string()
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                "data-only runtime requires PENGUDROID_ART_LIBS with prepared executable libraries"
+                    .to_string()
             })?;
-        if provisioned.join("libart.so").is_file() { return Ok(provisioned); }
-        return Err(format!("PENGUDROID_ART_LIBS={} has no libart.so", provisioned.display()));
+        if provisioned.join("libart.so").is_file() {
+            return Ok(provisioned);
+        }
+        return Err(format!(
+            "PENGUDROID_ART_LIBS={} has no libart.so",
+            provisioned.display()
+        ));
     }
     let work = std::env::temp_dir().join(format!("pengudroid-stage-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
@@ -528,10 +632,14 @@ fn prepare_art_libs(layout: &Layout, work: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let mut written = 0usize;
     for dir in &layout.lib_dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             if !name.contains(".so") || SHIM_SONAMES.contains(&name) {
                 continue;
             }
@@ -539,7 +647,9 @@ fn prepare_art_libs(layout: &Layout, work: &Path) -> Result<PathBuf, String> {
             if dest.exists() {
                 continue;
             }
-            let Ok(data) = std::fs::read(&path) else { continue };
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
             match pengudroid_elf::strip_android_versions(&data) {
                 Ok(stripped) => {
                     if std::fs::write(&dest, stripped).is_ok() {
@@ -569,7 +679,12 @@ fn prepare_art_libs(layout: &Layout, work: &Path) -> Result<PathBuf, String> {
     }
     if let Some(source) = std::env::var_os("PENGUDROID_GL_FORWARDERS") {
         let source = PathBuf::from(source);
-        for name in ["libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so"] {
+        for name in [
+            "libEGL.so",
+            "libGLESv1_CM.so",
+            "libGLESv2.so",
+            "libGLESv3.so",
+        ] {
             let bytes = std::fs::read(source.join(name))
                 .map_err(|e| format!("cannot read host GL forwarder {name}: {e}"))?;
             let bytes = pengudroid_elf::strip_android_versions(&bytes)
@@ -614,7 +729,9 @@ fn prune_stale_work_dirs() {
         let Some(pid) = name.strip_prefix("pengudroid-art-") else {
             continue;
         };
-        let Ok(pid) = pid.parse::<u32>() else { continue };
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
         if pid == me {
             continue;
         }
@@ -631,8 +748,8 @@ fn prune_stale_work_dirs() {
 /// those are ARM ELF files that only the translator's own loader reads.
 fn de_bionic_dir(src: &Path, dst: &Path) -> Result<usize, String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
     let mut written = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -645,7 +762,9 @@ fn de_bionic_dir(src: &Path, dst: &Path) -> Result<usize, String> {
         if !name.contains(".so") {
             continue;
         }
-        let Ok(data) = std::fs::read(&path) else { continue };
+        let Ok(data) = std::fs::read(&path) else {
+            continue;
+        };
         let out = pengudroid_elf::strip_android_versions(&data).unwrap_or(data);
         if std::fs::write(dst.join(name), out).is_ok() {
             written += 1;
@@ -657,10 +776,13 @@ fn de_bionic_dir(src: &Path, dst: &Path) -> Result<usize, String> {
 const DEFAULT_NATIVE_BRIDGE: &str = "libberberis_arm64.so";
 const GUEST_STAGING_MANIFEST: &str = "pengudroid-arm64-guest.json";
 const GUEST_LINKER_HOOKS: &[&str] = &[
-    "__native_bridge_config_static_tls", "__native_bridge_get_host_pthread",
+    "__native_bridge_config_static_tls",
+    "__native_bridge_get_host_pthread",
 ];
 const GUEST_VDSO_HOOKS: &[&str] = &[
-    "native_bridge_trace", "native_bridge_intercept_symbol", "native_bridge_post_init",
+    "native_bridge_trace",
+    "native_bridge_intercept_symbol",
+    "native_bridge_post_init",
     "native_bridge_call_guest",
 ];
 
@@ -668,14 +790,25 @@ const GUEST_VDSO_HOOKS: &[&str] = &[
 /// The shim uses this same root for only `/system/{bin,lib64}/arm64` and the
 /// guest linker configuration. No missing-file fallback to a stock GSI exists.
 fn bridge_guest_root(host: &Path, configured: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
-    let Some(configured) = configured else { return Ok(host.to_path_buf()); };
+    let Some(configured) = configured else {
+        return Ok(host.to_path_buf());
+    };
     let path = Path::new(configured);
     if !path.is_absolute() || path == Path::new("/") {
         return Err("PENGUDROID_ARM64_GUEST_ROOT must name an absolute native-bridge bundle directory, not /".into());
     }
-    let path = std::fs::canonicalize(path)
-        .map_err(|error| format!("cannot resolve ARM64 guest root {}: {error}", path.display()))?;
-    if !path.is_dir() { return Err(format!("ARM64 guest root {} is not a directory", path.display())); }
+    let path = std::fs::canonicalize(path).map_err(|error| {
+        format!(
+            "cannot resolve ARM64 guest root {}: {error}",
+            path.display()
+        )
+    })?;
+    if !path.is_dir() {
+        return Err(format!(
+            "ARM64 guest root {} is not a directory",
+            path.display()
+        ));
+    }
     Ok(path)
 }
 
@@ -685,48 +818,83 @@ fn bridge_guest_root(host: &Path, configured: Option<&std::ffi::OsStr>) -> Resul
 fn validate_bridge_guest(root: &Path) -> Result<(), String> {
     let manifest = root.join(GUEST_STAGING_MANIFEST);
     match std::fs::symlink_metadata(&manifest) {
-        Ok(_) => return Err(format!(
-            "ARM64 guest {} is staged-only (including legacy schema-1 stock staging): \
+        Ok(_) => {
+            return Err(format!(
+                "ARM64 guest {} is staged-only (including legacy schema-1 stock staging): \
              stock GSI linker64/libc are not native-bridge variants. \
              Staging manifests do not authorize bridge execution; supply a separate \
-             native-bridge guest bundle, not an edited staging manifest", manifest.display()
-        )),
+             native-bridge guest bundle, not an edited staging manifest",
+                manifest.display()
+            ))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot inspect ARM64 guest manifest {}: {error}", manifest.display())),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect ARM64 guest manifest {}: {error}",
+                manifest.display()
+            ))
+        }
     }
     // These are necessary source-defined contracts, not proof that a bundle can
     // boot. Manifest-free, manually supplied native-bridge bundles remain usable.
-    guest_elf_contract(&root.join("system/bin/arm64/linker64"), GUEST_LINKER_HOOKS, &[])?;
-    guest_elf_contract(&root.join("system/lib64/arm64/libc.so"), &["__libc_init", "pthread_self"],
-                       &["native_bridge_intercept_symbol"])?;
-    guest_elf_contract(&root.join("system/lib64/arm64/libnative_bridge_vdso.so"), GUEST_VDSO_HOOKS, &[])?;
+    guest_elf_contract(
+        &root.join("system/bin/arm64/linker64"),
+        GUEST_LINKER_HOOKS,
+        &[],
+    )?;
+    guest_elf_contract(
+        &root.join("system/lib64/arm64/libc.so"),
+        &["__libc_init", "pthread_self"],
+        &["native_bridge_intercept_symbol"],
+    )?;
+    guest_elf_contract(
+        &root.join("system/lib64/arm64/libnative_bridge_vdso.so"),
+        GUEST_VDSO_HOOKS,
+        &[],
+    )?;
     guest_elf_contract(&root.join("system/bin/arm64/app_process64"), &[], &[])?;
     Ok(())
 }
 
 fn guest_elf_contract(path: &Path, exports: &[&str], imports: &[&str]) -> Result<(), String> {
     const MAX_GUEST_ELF: u64 = 64 * 1024 * 1024;
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("ARM64 native-bridge guest requires {}: {error}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|error| {
+        format!(
+            "ARM64 native-bridge guest requires {}: {error}",
+            path.display()
+        )
+    })?;
     let mut data = Vec::new();
-    file.take(MAX_GUEST_ELF + 1).read_to_end(&mut data)
+    file.take(MAX_GUEST_ELF + 1)
+        .read_to_end(&mut data)
         .map_err(|error| format!("cannot read ARM64 guest {}: {error}", path.display()))?;
     if data.len() as u64 > MAX_GUEST_ELF {
-        return Err(format!("ARM64 guest ELF {} exceeds the 64 MiB inspection limit", path.display()));
+        return Err(format!(
+            "ARM64 guest ELF {} exceeds the 64 MiB inspection limit",
+            path.display()
+        ));
     }
     let elf = pengudroid_elf::parse(&data)
         .map_err(|error| format!("invalid ARM64 guest ELF {}: {error}", path.display()))?;
-    if elf.class != pengudroid_elf::Class::Elf64 || elf.machine != 183
+    if elf.class != pengudroid_elf::Class::Elf64
+        || elf.machine != 183
         || !matches!(data.get(16..18), Some([2, 0] | [3, 0]))
     {
-        return Err(format!("ARM64 native-bridge guest {} must be an ELF64 AArch64 executable/library", path.display()));
+        return Err(format!(
+            "ARM64 native-bridge guest {} must be an ELF64 AArch64 executable/library",
+            path.display()
+        ));
     }
-    for (kind, required, symbols) in [("export", exports, &elf.exports), ("import", imports, &elf.imports)] {
+    for (kind, required, symbols) in [
+        ("export", exports, &elf.exports),
+        ("import", imports, &elf.imports),
+    ] {
         for symbol in required {
             if !symbols.iter().any(|name| name == symbol) {
                 return Err(format!(
                     "ARM64 native-bridge guest {} is missing required dynamic {kind} {symbol}; \
-                     stock GSI linker/libc are not native-bridge variants", path.display()
+                     stock GSI linker/libc are not native-bridge variants",
+                    path.display()
                 ));
             }
         }
@@ -745,22 +913,31 @@ struct BridgeLibrary {
 fn select_bridge_library(name: &str, source: Option<&Path>) -> Result<BridgeLibrary, String> {
     let (dir, name) = match source {
         Some(source) if source.is_file() => {
-            let name = source.file_name().and_then(|name| name.to_str())
+            let name = source
+                .file_name()
+                .and_then(|name| name.to_str())
                 .ok_or_else(|| format!("invalid native bridge filename: {}", source.display()))?;
-            let dir = source.parent().filter(|dir| !dir.as_os_str().is_empty())
+            let dir = source
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             (Some(dir), name)
         }
         Some(source) if source.is_dir() => (Some(source), name),
-        Some(source) => return Err(format!(
-            "native bridge source {} is not a file or directory", source.display()
-        )),
+        Some(source) => {
+            return Err(format!(
+                "native bridge source {} is not a file or directory",
+                source.display()
+            ))
+        }
         None => (None, name),
     };
     // The cached API-37 LoadNativeBridge checks an ASCII letter first, then
     // letters/digits/._-. In particular it rejects slash-containing paths.
     if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         || Path::new(name).file_name().and_then(|name| name.to_str()) != Some(name)
         || Path::new(name).components().count() != 1
     {
@@ -769,11 +946,19 @@ fn select_bridge_library(name: &str, source: Option<&Path>) -> Result<BridgeLibr
              or use --bridge-lib for an explicit file"
         ));
     }
-    let path = dir.map(|dir| dir.join(name)).unwrap_or_else(|| PathBuf::from(name));
+    let path = dir
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|| PathBuf::from(name));
     if source.is_some() && !path.is_file() {
-        return Err(format!("requested native bridge translator {} is not a file", path.display()));
+        return Err(format!(
+            "requested native bridge translator {} is not a file",
+            path.display()
+        ));
     }
-    Ok(BridgeLibrary { path, name: name.to_string() })
+    Ok(BridgeLibrary {
+        path,
+        name: name.to_string(),
+    })
 }
 
 struct PreloadedBridge {
@@ -786,43 +971,78 @@ struct PreloadedBridge {
 
 fn verify_bridge_handles(selected: *mut c_void, by_name: *mut c_void) -> Result<(), String> {
     if selected.is_null() || by_name.is_null() || selected != by_name {
-        return Err("native bridge basename does not resolve to the explicitly preloaded translator; \
-                    refusing LoadNativeBridge and a mismatched direct self-test".into());
+        return Err(
+            "native bridge basename does not resolve to the explicitly preloaded translator; \
+                    refusing LoadNativeBridge and a mismatched direct self-test"
+                .into(),
+        );
     }
     Ok(())
 }
 
-fn preload_bridge_library(library: &BridgeLibrary, explicit: bool) -> Result<PreloadedBridge, String> {
+fn preload_bridge_library(
+    library: &BridgeLibrary,
+    explicit: bool,
+) -> Result<PreloadedBridge, String> {
     use std::os::unix::fs::MetadataExt;
     let path = if explicit {
-        std::fs::canonicalize(&library.path)
-            .map_err(|error| format!("cannot resolve native bridge {}: {error}", library.path.display()))?
+        std::fs::canonicalize(&library.path).map_err(|error| {
+            format!(
+                "cannot resolve native bridge {}: {error}",
+                library.path.display()
+            )
+        })?
     } else {
         library.path.clone()
     };
     let selected = if explicit {
-        Some(std::fs::metadata(&path).map_err(|error| format!("cannot inspect {}: {error}", path.display()))?)
-    } else { None };
+        Some(
+            std::fs::metadata(&path)
+                .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?,
+        )
+    } else {
+        None
+    };
     let cpath = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| "native bridge path contains a NUL byte".to_string())?;
     let cname = CString::new(library.name.as_str())
         .map_err(|_| "native bridge name contains a NUL byte".to_string())?;
     let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
-        return Err(format!("dlopen selected translator {} failed: {}", path.display(), dlerror()));
+        return Err(format!(
+            "dlopen selected translator {} failed: {}",
+            path.display(),
+            dlerror()
+        ));
     }
     let symbol = unsafe { libc::dlsym(handle, c"NativeBridgeItf".as_ptr()) };
     let mut origin: libc::Dl_info = unsafe { std::mem::zeroed() };
-    if symbol.is_null() || unsafe { libc::dladdr(symbol, &mut origin) } == 0 || origin.dli_fname.is_null() {
-        return Err(format!("selected translator {} has no attributable NativeBridgeItf", path.display()));
+    if symbol.is_null()
+        || unsafe { libc::dladdr(symbol, &mut origin) } == 0
+        || origin.dli_fname.is_null()
+    {
+        return Err(format!(
+            "selected translator {} has no attributable NativeBridgeItf",
+            path.display()
+        ));
     }
     if let Some(selected) = selected {
         use std::os::unix::ffi::OsStrExt;
-        let loaded_path = Path::new(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(origin.dli_fname) }.to_bytes()));
-        let loaded = std::fs::metadata(loaded_path)
-            .map_err(|error| format!("cannot identify loaded translator {}: {error}", loaded_path.display()))?;
+        let loaded_path = Path::new(std::ffi::OsStr::from_bytes(
+            unsafe { CStr::from_ptr(origin.dli_fname) }.to_bytes(),
+        ));
+        let loaded = std::fs::metadata(loaded_path).map_err(|error| {
+            format!(
+                "cannot identify loaded translator {}: {error}",
+                loaded_path.display()
+            )
+        })?;
         if (selected.dev(), selected.ino()) != (loaded.dev(), loaded.ino()) {
-            return Err(format!("NativeBridgeItf came from {}, not selected translator {}", loaded_path.display(), path.display()));
+            return Err(format!(
+                "NativeBridgeItf came from {}, not selected translator {}",
+                loaded_path.display(),
+                path.display()
+            ));
         }
     }
     // NOLOAD must find this already-loaded object under the slash-free name
@@ -833,11 +1053,19 @@ fn preload_bridge_library(library: &BridgeLibrary, explicit: bool) -> Result<Pre
         return Err("native bridge basename resolves a different NativeBridgeItf".into());
     }
     // Retain the validated table now. Self-tests must not reopen a later path.
-    let translator = Translator::open(Path::new(&library.name)).map_err(|error| error.to_string())?;
-    Ok(PreloadedBridge { handle, name_handle, translator: std::cell::RefCell::new(translator) })
+    let translator =
+        Translator::open(Path::new(&library.name)).map_err(|error| error.to_string())?;
+    Ok(PreloadedBridge {
+        handle,
+        name_handle,
+        translator: std::cell::RefCell::new(translator),
+    })
 }
 
-fn requested_bridge_isa(init: Option<&str>, selftest: Option<&str>) -> Result<Option<&'static str>, String> {
+fn requested_bridge_isa(
+    init: Option<&str>,
+    selftest: Option<&str>,
+) -> Result<Option<&'static str>, String> {
     if let Some(isa) = init {
         if isa != pengudroid_nativebridge::ARM64_ISA {
             return Err(format!(
@@ -846,7 +1074,8 @@ fn requested_bridge_isa(init: Option<&str>, selftest: Option<&str>) -> Result<Op
         }
     }
     if let Some(spec) = selftest {
-        if !matches!(spec.split_once('#'), Some((lib, symbol)) if !lib.is_empty() && !symbol.is_empty()) {
+        if !matches!(spec.split_once('#'), Some((lib, symbol)) if !lib.is_empty() && !symbol.is_empty())
+        {
             return Err("--bridge-selftest expects <lib>#<symbol> with both parts nonempty".into());
         }
     }
@@ -854,7 +1083,11 @@ fn requested_bridge_isa(init: Option<&str>, selftest: Option<&str>) -> Result<Op
 }
 
 fn require_bridge_success(operation: &str, success: bool) -> Result<(), String> {
-    if success { Ok(()) } else { Err(format!("native bridge {operation} failed")) }
+    if success {
+        Ok(())
+    } else {
+        Err(format!("native bridge {operation} failed"))
+    }
 }
 
 /// Resolve the guest geometry for a launch.
@@ -868,7 +1101,12 @@ fn geometry_for_launch(
     height: Option<u32>,
     density: Option<i32>,
 ) -> crate::geometry::Geometry {
-    resolve_launch_geometry(crate::geometry::Geometry::from_env(), width, height, density)
+    resolve_launch_geometry(
+        crate::geometry::Geometry::from_env(),
+        width,
+        height,
+        density,
+    )
 }
 
 fn resolve_launch_geometry(
@@ -887,7 +1125,11 @@ fn resolve_launch_geometry(
             Some(density.unwrap_or(inherited.density_dpi)),
         )
     } else if density.is_some() {
-        crate::geometry::Geometry::for_window(inherited.width as u32, inherited.height as u32, density)
+        crate::geometry::Geometry::for_window(
+            inherited.width as u32,
+            inherited.height as u32,
+            density,
+        )
     } else {
         inherited
     }
@@ -933,9 +1175,18 @@ pub fn art_test(args: &[String]) -> i32 {
                 // Options that take a value: keep the next token with them.
                 if matches!(
                     other,
-                    "--main" | "--find-class" | "--classpath" | "--jni-lib" | "--register-natives"
-                        | "--init-bridge" | "--native-bridge" | "--bridge-lib" | "--xmx"
-                        | "--bridge-selftest" | "--vm-option" | "--dump-class"
+                    "--main"
+                        | "--find-class"
+                        | "--classpath"
+                        | "--jni-lib"
+                        | "--register-natives"
+                        | "--init-bridge"
+                        | "--native-bridge"
+                        | "--bridge-lib"
+                        | "--xmx"
+                        | "--bridge-selftest"
+                        | "--vm-option"
+                        | "--dump-class"
                 ) {
                     if let Some(v) = it.next() {
                         passthrough.push(v.clone());
@@ -958,22 +1209,33 @@ pub fn art_test(args: &[String]) -> i32 {
         }
     };
     if layout.arch != HOST_ARCH {
-        eprintln!("pengudroid: {} runtime cannot execute on a {} host", layout.arch.label(), HOST_ARCH.label());
+        eprintln!(
+            "pengudroid: {} runtime cannot execute on a {} host",
+            layout.arch.label(),
+            HOST_ARCH.label()
+        );
         return 1;
     }
     let configured_guest = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT");
-    let guest_requested = passthrough.iter().any(|arg| matches!(arg.as_str(), "--init-bridge" | "--bridge-selftest"));
+    let guest_requested = passthrough
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--init-bridge" | "--bridge-selftest"));
     let guest_root = if guest_requested {
         let selected = match bridge_guest_root(&layout.root, configured_guest.as_deref()) {
             Ok(root) => root,
-            Err(error) => { eprintln!("pengudroid: {error}"); return 1; }
+            Err(error) => {
+                eprintln!("pengudroid: {error}");
+                return 1;
+            }
         };
         if let Err(error) = validate_bridge_guest(&selected) {
             eprintln!("pengudroid: {error}");
             return 1;
         }
         Some(selected)
-    } else { None };
+    } else {
+        None
+    };
     let Some(shim) = find_shim() else {
         eprintln!("pengudroid: libpengudroid_shim.so not found (set PENGUDROID_SHIM)");
         return 1;
@@ -1006,11 +1268,17 @@ pub fn art_test(args: &[String]) -> i32 {
                 path
             }
             Ok(path) => {
-                eprintln!("pengudroid: PENGUDROID_ART_LIBS={} has no libart.so", path.display());
+                eprintln!(
+                    "pengudroid: PENGUDROID_ART_LIBS={} has no libart.so",
+                    path.display()
+                );
                 return 1;
             }
             Err(error) => {
-                eprintln!("pengudroid: cannot use PENGUDROID_ART_LIBS={}: {error}", path.display());
+                eprintln!(
+                    "pengudroid: cannot use PENGUDROID_ART_LIBS={}: {error}",
+                    path.display()
+                );
                 return 1;
             }
         }
@@ -1078,7 +1346,9 @@ pub fn art_test(args: &[String]) -> i32 {
     // feature), so the app's own `lib/<abi>/*.so` have to be on
     // `LD_LIBRARY_PATH` -- which glibc reads once, before the process starts.
     for apk in classpath_apks(&passthrough) {
-        let Ok(info) = crate::apk::read_apk(&apk) else { continue };
+        let Ok(info) = crate::apk::read_apk(&apk) else {
+            continue;
+        };
         let package = if info.package.is_empty() {
             "org.pengudroid.app".to_string()
         } else {
@@ -1092,9 +1362,7 @@ pub fn art_test(args: &[String]) -> i32 {
         let dir = std::env::var_os("PENGUDROID_NATIVE_LIB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "pengudroid-libs/{package}/lib/{native_abi}"
-                ))
+                std::env::temp_dir().join(format!("pengudroid-libs/{package}/lib/{native_abi}"))
             });
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(libs) = crate::apk::native_libs(&apk) {
@@ -1122,7 +1390,8 @@ pub fn art_test(args: &[String]) -> i32 {
         // Stripping the versions makes those references resolve by name
         // against the shim or glibc itself.
         let prepared = work.join("bridge-libs");
-        let name = native_bridge.clone()
+        let name = native_bridge
+            .clone()
             .or_else(|| std::env::var("PENGUDROID_PROP_ro.dalvik.vm.native.bridge").ok())
             .unwrap_or_else(|| DEFAULT_NATIVE_BRIDGE.to_string());
         let source = match select_bridge_library(&name, Some(Path::new(dir))) {
@@ -1136,7 +1405,10 @@ pub fn art_test(args: &[String]) -> i32 {
         // available too, but never substitute another translator on failure.
         let bridge_dir = source.path.parent().unwrap_or_else(|| Path::new("."));
         match de_bionic_dir(bridge_dir, &prepared) {
-            Ok(n) => println!("art: prepared {n} bridge libraries in {}", prepared.display()),
+            Ok(n) => println!(
+                "art: prepared {n} bridge libraries in {}",
+                prepared.display()
+            ),
             Err(e) => {
                 eprintln!("pengudroid: {e}");
                 return 1;
@@ -1224,14 +1496,29 @@ pub fn art_test(args: &[String]) -> i32 {
         cmd.env("PENGUDROID_PSB_ROOT_COMPAT", "1");
     }
     cmd.env("LD_PRELOAD", &preload)
-        .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
+        .env(
+            "LD_LIBRARY_PATH",
+            crate::runtime::host_library_path(&ld_path),
+        )
         .env("ANDROID_ROOT", &layout.android_root)
         .env("ANDROID_ART_ROOT", &layout.art_root)
         .env("ANDROID_DATA", android_data_dir(&layout))
-        .env("ANDROID_TZDATA_ROOT", layout.root.join("system/apex/com.android.tzdata"))
-        .env("ANDROID_RUNTIME_ROOT", layout.root.join("system/apex/com.android.runtime"))
-        .env("ANDROID_I18N_ROOT", layout.root.join("system/apex/com.android.i18n"))
-        .env("ANDROID_CONSCRYPT_ROOT", layout.root.join("system/apex/com.android.conscrypt"))
+        .env(
+            "ANDROID_TZDATA_ROOT",
+            layout.root.join("system/apex/com.android.tzdata"),
+        )
+        .env(
+            "ANDROID_RUNTIME_ROOT",
+            layout.root.join("system/apex/com.android.runtime"),
+        )
+        .env(
+            "ANDROID_I18N_ROOT",
+            layout.root.join("system/apex/com.android.i18n"),
+        )
+        .env(
+            "ANDROID_CONSCRYPT_ROOT",
+            layout.root.join("system/apex/com.android.conscrypt"),
+        )
         .env("BOOTCLASSPATH", layout.boot_classpath())
         // The boot class path *locations* ART recorded (`/apex/...`,
         // `/system/...`) do not exist on the host. The shim rewrites lookups
@@ -1271,7 +1558,10 @@ pub fn art_test(args: &[String]) -> i32 {
             .env("PENGUDROID_PROP_ro.dalvik.vm.isa.arm.variant", "generic");
         println!("art: native bridge = {bridge}");
     }
-    println!("art: launching helper with libraries from {}", art_libs.display());
+    println!(
+        "art: launching helper with libraries from {}",
+        art_libs.display()
+    );
     crate::launcher::inherit_launch_timings(&mut cmd);
     let helper_status = cmd.status();
     eprintln!("art: helper status result = {helper_status:?}");
@@ -1320,8 +1610,7 @@ struct JavaVMInitArgs {
     ignore_unrecognized: u8,
 }
 
-type CreateJavaVM =
-    unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_void, *mut c_void) -> c_int;
+type CreateJavaVM = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_void, *mut c_void) -> c_int;
 
 const JNI_VERSION_1_6: c_int = 0x0001_0006;
 const JNI_OK: c_int = 0;
@@ -1431,7 +1720,8 @@ pub fn art_main(args: &[String]) -> i32 {
             _ => {}
         }
     }
-    let bridge_isa = match requested_bridge_isa(init_bridge.as_deref(), bridge_selftest.as_deref()) {
+    let bridge_isa = match requested_bridge_isa(init_bridge.as_deref(), bridge_selftest.as_deref())
+    {
         Ok(isa) => isa,
         Err(error) => {
             eprintln!("art: {error}");
@@ -1450,25 +1740,38 @@ pub fn art_main(args: &[String]) -> i32 {
         }
     };
     if layout.arch != HOST_ARCH {
-        diag(&format!("art: {} runtime cannot execute on a {} host", layout.arch.label(), HOST_ARCH.label()));
+        diag(&format!(
+            "art: {} runtime cannot execute on a {} host",
+            layout.arch.label(),
+            HOST_ARCH.label()
+        ));
         return 1;
     }
     if bridge_isa.is_some() {
         let configured = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT");
         let guest_root = match bridge_guest_root(&layout.root, configured.as_deref()) {
             Ok(root) => root,
-            Err(error) => { diag(&format!("art: {error}")); return 1; }
+            Err(error) => {
+                diag(&format!("art: {error}"));
+                return 1;
+            }
         };
         if let Err(error) = validate_bridge_guest(&guest_root) {
             diag(&format!("art: {error}"));
             return 1;
         }
-        diag(&format!("art: native-bridge guest root = {}", guest_root.display()));
+        diag(&format!(
+            "art: native-bridge guest root = {}",
+            guest_root.display()
+        ));
         // glibc consumed its loader environment at exec time. Keep that cached
         // host search path, but do not hand its x86_64 directories/preloads to
         // the guest linker, which parses environ afresh in linker_main.cpp.
         // Do this before loading ART/starting VM threads, not during bootstrap.
-        std::env::set_var("LD_LIBRARY_PATH", "/system/lib64/arm64/bootstrap:/system/lib64/arm64");
+        std::env::set_var(
+            "LD_LIBRARY_PATH",
+            "/system/lib64/arm64/bootstrap:/system/lib64/arm64",
+        );
         std::env::remove_var("LD_PRELOAD");
         std::env::remove_var("LD_AUDIT");
         diag("art: guest loader environment uses ARM64 paths (host glibc search cache unchanged)");
@@ -1477,7 +1780,12 @@ pub fn art_main(args: &[String]) -> i32 {
         .as_ref()
         .map(|d| d.join("libart.so"))
         .filter(|p| p.exists())
-        .unwrap_or_else(|| layout.art_root.join(layout.arch.lib_dir()).join("libart.so"));
+        .unwrap_or_else(|| {
+            layout
+                .art_root
+                .join(layout.arch.lib_dir())
+                .join("libart.so")
+        });
     let cpath = match CString::new(lib.to_string_lossy().as_bytes()) {
         Ok(c) => c,
         Err(_) => return 2,
@@ -1523,9 +1831,16 @@ pub fn art_main(args: &[String]) -> i32 {
         // `framework/x86_64/boot.art` (the file this image really has). Passing
         // `framework/x86_64/boot.art` instead makes ART look for
         // `framework/x86_64/x86_64/boot.art` and miss.
-        CString::new(format!("-Ximage:{}", layout.framework.join("boot.art").display()))
-            .unwrap_or_default(),
-        CString::new(format!("-Djava.library.path={}", java_library_path(&layout))).unwrap_or_default(),
+        CString::new(format!(
+            "-Ximage:{}",
+            layout.framework.join("boot.art").display()
+        ))
+        .unwrap_or_default(),
+        CString::new(format!(
+            "-Djava.library.path={}",
+            java_library_path(&layout)
+        ))
+        .unwrap_or_default(),
         CString::new(format!("-Xmx{xmx}")).unwrap_or_default(),
     ];
     for opt in &vm_extra {
@@ -1533,8 +1848,7 @@ pub fn art_main(args: &[String]) -> i32 {
     }
     if !classpath.is_empty() {
         options.push(
-            CString::new(format!("-Djava.class.path={runtime_classpath}"))
-                .unwrap_or_default(),
+            CString::new(format!("-Djava.class.path={runtime_classpath}")).unwrap_or_default(),
         );
     }
     let mut vm_options: Vec<JavaVMOption> = options
@@ -1556,7 +1870,10 @@ pub fn art_main(args: &[String]) -> i32 {
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("pengudroid-bridge"));
         if let Err(error) = std::fs::create_dir_all(&data_dir) {
-            diag(&format!("art: cannot create bridge data directory {}: {error}", data_dir.display()));
+            diag(&format!(
+                "art: cannot create bridge data directory {}: {error}",
+                data_dir.display()
+            ));
             return 1;
         }
         match setup_native_bridge(libs.as_deref(), &data_dir, isa) {
@@ -1578,7 +1895,13 @@ pub fn art_main(args: &[String]) -> i32 {
         vm_options.len()
     );
     // SAFETY: the argument block matches the JNI ABI.
-    let rc = unsafe { create(&mut vm, &mut env, &mut init as *mut JavaVMInitArgs as *mut c_void) };
+    let rc = unsafe {
+        create(
+            &mut vm,
+            &mut env,
+            &mut init as *mut JavaVMInitArgs as *mut c_void,
+        )
+    };
     match rc {
         JNI_OK => {
             println!("art: JNI_CreateJavaVM returned JNI_OK (vm={vm:p}, env={env:p})");
@@ -1596,8 +1919,11 @@ pub fn art_main(args: &[String]) -> i32 {
             // A requested bridge must be ready before JNI_OnLoad or any app
             // work can run. Direct self-tests still perform the guest bootstrap.
             if let Some(setup) = &bridge_setup {
-                diag(&format!("art: guest bootstrap LD_LIBRARY_PATH = {:?}; LD_PRELOAD = {:?}",
-                    std::env::var_os("LD_LIBRARY_PATH"), std::env::var_os("LD_PRELOAD")));
+                diag(&format!(
+                    "art: guest bootstrap LD_LIBRARY_PATH = {:?}; LD_PRELOAD = {:?}",
+                    std::env::var_os("LD_LIBRARY_PATH"),
+                    std::env::var_os("LD_PRELOAD")
+                ));
                 let result = if let Some(spec) = bridge_selftest.as_deref() {
                     require_bridge_success("selftest", run_bridge_selftest(setup, &env, spec))
                 } else {
@@ -1631,7 +1957,10 @@ pub fn art_main(args: &[String]) -> i32 {
             // descriptor-checked API-37 adapter only after the real groups ran: it
             // must replace exactly those natives, and a missing contract has to
             // fail here instead of leaving a C++ pointer path reachable.
-            if register_libs.iter().any(|lib| lib.contains("libandroid_runtime")) {
+            if register_libs
+                .iter()
+                .any(|lib| lib.contains("libandroid_runtime"))
+            {
                 crate::launcher::report_launch_stage("11/25 INSTALLING AUDIO JNI ADAPTER...");
                 let symbol = unsafe {
                     libc::dlsym(
@@ -1667,7 +1996,8 @@ pub fn art_main(args: &[String]) -> i32 {
                         continue;
                     }
                     if let Ok(c) = CString::new(path) {
-                        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+                        let h =
+                            unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
                         if h.is_null() {
                             diag(&format!("art: dlopen({path}) failed: {}", dlerror()));
                         } else {
@@ -1692,7 +2022,13 @@ pub fn art_main(args: &[String]) -> i32 {
                     }
                 }
             }
-            if std::env::var_os("PENGUDROID_CRASH_BT").is_some() {
+            let nterp_recovery = std::env::var("PENGUDROID_ART_JIT").is_ok_and(|value| {
+                let value = value.trim();
+                value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+            });
+            if std::env::var_os("PENGUDROID_CRASH_BT").is_some() || nterp_recovery {
+                // JIT also needs this handler for nterp implicit-null recovery;
+                // it must not depend on the unrelated backtrace debug switch.
                 // Install a last-resort native backtrace dump. It chains to
                 // ART's own handler, which owns `SIGBUS` while a userfaultfd
                 // compaction runs, instead of displacing it.
@@ -1751,22 +2087,26 @@ pub fn art_main(args: &[String]) -> i32 {
                 return run_main(&env, &class, &app_args);
             }
             if std::env::var_os("PENGUDROID_PROBE_MAIN_THREAD").is_some()
-                && !crate::apphost::prepare_main_thread(&env) {
+                && !crate::apphost::prepare_main_thread(&env)
+            {
                 eprintln!("apphost: main-thread probe failed");
                 return 1;
             }
             if std::env::var_os("PENGUDROID_PROBE_PROCESS_IDENTITY").is_some()
-                && !crate::process_identity::probe(&env) {
+                && !crate::process_identity::probe(&env)
+            {
                 eprintln!("apphost: process-identity probe failed");
                 return 1;
             }
             if std::env::var_os("PENGUDROID_PROBE_ACTIVITY_REQUESTS").is_some()
-                && !crate::apphost::probe_activity_requests(&env) {
+                && !crate::apphost::probe_activity_requests(&env)
+            {
                 eprintln!("apphost: activity-request probe failed");
                 return 1;
             }
             if std::env::var_os("PENGUDROID_PROBE_MAIN_DISPATCH").is_some()
-                && !crate::main_thread_probe::run(&env) {
+                && !crate::main_thread_probe::run(&env)
+            {
                 eprintln!("apphost: main-thread dispatch probe failed");
                 return 1;
             }
@@ -1777,13 +2117,19 @@ pub fn art_main(args: &[String]) -> i32 {
                 }
             }
             if std::env::var_os("PENGUDROID_PROBE_NATIVE_DISPLAY").is_some() {
-                if !crate::apphost::probe_native_display(&env) { return 1; }
+                if !crate::apphost::probe_native_display(&env) {
+                    return 1;
+                }
             }
             if std::env::var_os("PENGUDROID_PROBE_BLAST_LIFECYCLE").is_some() {
-                if !crate::apphost::probe_blast_lifecycle(&env) { return 1; }
+                if !crate::apphost::probe_blast_lifecycle(&env) {
+                    return 1;
+                }
             }
             if std::env::var_os("PENGUDROID_PROBE_PLATFORM_STATE").is_some() {
-                if !crate::apphost::probe_platform_state(&env) { return 1; }
+                if !crate::apphost::probe_platform_state(&env) {
+                    return 1;
+                }
             }
             if std::env::var_os("PENGUDROID_PROBE_SETTINGS").is_some() {
                 if !crate::apphost::probe_settings(&env) {
@@ -1936,11 +2282,15 @@ fn reflected_shorty(env: crate::jni::JniEnv, method: *mut c_void) -> Option<Stri
 /// berberis asks for the shorty of every method whose varargs it converts.
 /// The result is cached and intentionally leaked: berberis reads the string
 /// after the callback returns, so the bytes must outlive every call.
-unsafe extern "C" fn bridge_get_method_shorty(env: *mut c_void, method: *mut c_void) -> *const c_char {
+unsafe extern "C" fn bridge_get_method_shorty(
+    env: *mut c_void,
+    method: *mut c_void,
+) -> *const c_char {
     static SHORTY_CACHE: std::sync::OnceLock<
         std::sync::RwLock<std::collections::HashMap<usize, CString>>,
     > = std::sync::OnceLock::new();
-    let cache = SHORTY_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let cache =
+        SHORTY_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Some(shorty) = cache
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1948,7 +2298,8 @@ unsafe extern "C" fn bridge_get_method_shorty(env: *mut c_void, method: *mut c_v
     {
         return shorty.as_ptr();
     }
-    let Some(shorty) = reflected_shorty(crate::jni::JniEnv(env), method).and_then(|s| CString::new(s).ok())
+    let Some(shorty) =
+        reflected_shorty(crate::jni::JniEnv(env), method).and_then(|s| CString::new(s).ok())
     else {
         // Keep berberis's own failure loud ("Failed to convert Dalvik char")
         // instead of inventing a shorty, but say which method failed here.
@@ -1986,7 +2337,11 @@ struct BridgeSetup {
 /// `app_process` does `LoadNativeBridge` and `PreInitializeNativeBridge` before
 /// `JNI_CreateJavaVM`, and `InitializeNativeBridge` afterwards; the order is
 /// load-bearing because each step asserts the previous one happened.
-fn setup_native_bridge(libs: Option<&Path>, data_dir: &Path, isa: &str) -> Result<BridgeSetup, String> {
+fn setup_native_bridge(
+    libs: Option<&Path>,
+    data_dir: &Path,
+    isa: &str,
+) -> Result<BridgeSetup, String> {
     requested_bridge_isa(Some(isa), None)?;
     let name = std::env::var("PENGUDROID_PROP_ro.dalvik.vm.native.bridge")
         .unwrap_or_else(|_| DEFAULT_NATIVE_BRIDGE.to_string());
@@ -1995,13 +2350,23 @@ fn setup_native_bridge(libs: Option<&Path>, data_dir: &Path, isa: &str) -> Resul
     let cname = CString::new(translator.name.as_str())
         .map_err(|_| "native bridge library name contains a NUL byte".to_string())?;
 
-    let cdata = CString::new(data_dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| format!("bridge data directory {} contains a NUL byte", data_dir.display()))?;
-    let cisa = CString::new(isa).map_err(|_| "native bridge ISA contains a NUL byte".to_string())?;
-    let path = libs.map(|dir| dir.join("libnativebridge.so"))
+    let cdata = CString::new(data_dir.as_os_str().as_encoded_bytes()).map_err(|_| {
+        format!(
+            "bridge data directory {} contains a NUL byte",
+            data_dir.display()
+        )
+    })?;
+    let cisa =
+        CString::new(isa).map_err(|_| "native bridge ISA contains a NUL byte".to_string())?;
+    let path = libs
+        .map(|dir| dir.join("libnativebridge.so"))
         .unwrap_or_else(|| PathBuf::from("libnativebridge.so"));
-    let cpath = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| format!("native bridge loader path {} contains a NUL byte", path.display()))?;
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+        format!(
+            "native bridge loader path {} contains a NUL byte",
+            path.display()
+        )
+    })?;
     let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
         return Err(format!("dlopen {} failed: {}", path.display(), dlerror()));
@@ -2009,7 +2374,11 @@ fn setup_native_bridge(libs: Option<&Path>, data_dir: &Path, isa: &str) -> Resul
     let load = unsafe { libc::dlsym(handle, c"LoadNativeBridge".as_ptr()) };
     let pre = unsafe { libc::dlsym(handle, c"PreInitializeNativeBridge".as_ptr()) };
     let init = unsafe { libc::dlsym(handle, c"InitializeNativeBridge".as_ptr()) };
-    for (name, symbol) in [("LoadNativeBridge", load), ("PreInitializeNativeBridge", pre), ("InitializeNativeBridge", init)] {
+    for (name, symbol) in [
+        ("LoadNativeBridge", load),
+        ("PreInitializeNativeBridge", pre),
+        ("InitializeNativeBridge", init),
+    ] {
         if symbol.is_null() {
             return Err(format!("{} does not export {name}", path.display()));
         }
@@ -2019,7 +2388,10 @@ fn setup_native_bridge(libs: Option<&Path>, data_dir: &Path, isa: &str) -> Resul
     type Load = unsafe extern "C" fn(*const c_char, *const RuntimeCallbacks) -> bool;
     let f: Load = unsafe { std::mem::transmute(load) };
     let loaded = unsafe { f(cname.as_ptr(), &BRIDGE_CALLBACKS) };
-    diag(&format!("art: LoadNativeBridge({}) = {loaded}", translator.name));
+    diag(&format!(
+        "art: LoadNativeBridge({}) = {loaded}",
+        translator.name
+    ));
     require_bridge_success(&format!("LoadNativeBridge({})", translator.name), loaded)?;
 
     type PreInit = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
@@ -2103,7 +2475,10 @@ fn run_bridge_selftest(setup: &BridgeSetup, env: &crate::jni::JniEnv, spec: &str
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("pengudroid-bridge"));
     if let Err(error) = std::fs::create_dir_all(&data_dir) {
-        diag(&format!("art: cannot create bridge data directory {}: {error}", data_dir.display()));
+        diag(&format!(
+            "art: cannot create bridge data directory {}: {error}",
+            data_dir.display()
+        ));
         return false;
     }
     if let Err(error) = translator.initialize(&BRIDGE_CALLBACKS, &data_dir, &setup.isa) {
@@ -2123,7 +2498,10 @@ fn run_bridge_selftest(setup: &BridgeSetup, env: &crate::jni::JniEnv, spec: &str
             return false;
         }
     };
-    diag(&format!("art: Itf.loadLibrary({lib}) = {:p}", library.handle()));
+    diag(&format!(
+        "art: Itf.loadLibrary({lib}) = {:p}",
+        library.handle()
+    ));
 
     // The shorty is the JNI shorty (`I` for a static `()I`), not the method
     // descriptor `()I`; the type rejects the descriptor before the bridge sees
@@ -2158,13 +2536,18 @@ type InstallBridgeSignalHandler = unsafe extern "C" fn(c_int, Option<BridgeSigna
 
 /// NativeBridgeGetSignalHandler returns a bool callback, never a sigaction.
 /// Null means the bridge does not request chaining for that signal.
-fn chain_bridge_handlers(get: GetBridgeSignalHandler, install: Option<InstallBridgeSignalHandler>) -> Result<(), String> {
+fn chain_bridge_handlers(
+    get: GetBridgeSignalHandler,
+    install: Option<InstallBridgeSignalHandler>,
+) -> Result<(), String> {
     for sig in [libc::SIGILL, libc::SIGBUS, libc::SIGFPE, libc::SIGSEGV] {
         let callback = unsafe { get(sig) };
         if callback.is_none() {
             continue;
         }
-        let install = install.ok_or("native bridge requires signal chaining, but the shim has no safe chaining adapter")?;
+        let install = install.ok_or(
+            "native bridge requires signal chaining, but the shim has no safe chaining adapter",
+        )?;
         let rc = unsafe { install(sig, callback) };
         if rc != 0 {
             return Err(format!("native bridge cannot safely chain signal {sig} (adapter rc={rc}); ART handlers were not replaced"));
@@ -2176,13 +2559,26 @@ fn chain_bridge_handlers(get: GetBridgeSignalHandler, install: Option<InstallBri
 fn install_bridge_handlers(handle: *mut c_void) -> Result<(), String> {
     let get = unsafe { libc::dlsym(handle, c"NativeBridgeGetSignalHandler".as_ptr()) };
     if get.is_null() {
-        return Err("libnativebridge has no NativeBridgeGetSignalHandler; cannot validate signal chaining".into());
+        return Err(
+            "libnativebridge has no NativeBridgeGetSignalHandler; cannot validate signal chaining"
+                .into(),
+        );
     }
-    let install = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__pengudroid_install_bridge_handler".as_ptr()) };
-    let install = if install.is_null() { None } else {
+    let install = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"__pengudroid_install_bridge_handler".as_ptr(),
+        )
+    };
+    let install = if install.is_null() {
+        None
+    } else {
         Some(unsafe { std::mem::transmute::<*mut c_void, InstallBridgeSignalHandler>(install) })
     };
-    chain_bridge_handlers(unsafe { std::mem::transmute::<*mut c_void, GetBridgeSignalHandler>(get) }, install)
+    chain_bridge_handlers(
+        unsafe { std::mem::transmute::<*mut c_void, GetBridgeSignalHandler>(get) },
+        install,
+    )
 }
 
 /// Step 3: hand the live VM to the bridge.
@@ -2190,7 +2586,10 @@ fn finish_native_bridge(setup: &BridgeSetup, env: &crate::jni::JniEnv) -> Result
     let cisa = CString::new(setup.isa.as_str())
         .map_err(|_| "native bridge ISA contains a NUL byte".to_string())?;
     let ok = unsafe { (setup.initialize)(env.0, cisa.as_ptr()) };
-    diag(&format!("art: InitializeNativeBridge({}) = {ok}", setup.isa));
+    diag(&format!(
+        "art: InitializeNativeBridge({}) = {ok}",
+        setup.isa
+    ));
     require_bridge_success("InitializeNativeBridge", ok)?;
 
     // Preserve ART's chain; non-null native-bridge callbacks need a real chain
@@ -2206,7 +2605,9 @@ fn finish_native_bridge(setup: &BridgeSetup, env: &crate::jni::JniEnv) -> Result
     let version = unsafe { libc::dlsym(setup.handle, c"NativeBridgeGetVersion".as_ptr()) };
     if !version.is_null() {
         let g: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(version) };
-        diag(&format!("art: NativeBridgeGetVersion() = {}", unsafe { g() }));
+        diag(&format!("art: NativeBridgeGetVersion() = {}", unsafe {
+            g()
+        }));
     }
     Ok(())
 }
@@ -2220,7 +2621,11 @@ fn diag(msg: &str) {
     eprintln!("{msg}");
     if let Some(path) = std::env::var_os("PENGUDROID_ART_DIAG") {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(f, "{msg}");
         }
     }
@@ -2275,7 +2680,8 @@ fn register_framework_natives(env: &crate::jni::JniEnv, path: &str, libs: Option
     // natives must already exist). Symbol-table order is arbitrary, so impose
     // the same shape here: a small head, then everything else, then Binder.
     let head = [
-        "register_android_util_Log", "register_android_util_EventLog",
+        "register_android_util_Log",
+        "register_android_util_EventLog",
         // API 37 DisplayManagerGlobal initializes a sysprop-backed static
         // field while its native group is registered. Properties must precede
         // every group that can initialize a framework class.
@@ -2369,7 +2775,10 @@ fn register_framework_natives(env: &crate::jni::JniEnv, path: &str, libs: Option
         names.len()
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    diag(&format!("art: registered {ok}/{} ({missing} missing)", names.len()));
+    diag(&format!(
+        "art: registered {ok}/{} ({missing} missing)",
+        names.len()
+    ));
     for (name, rc) in failed.iter().take(20) {
         diag(&format!("art:   {name} returned {rc}"));
     }
@@ -2501,7 +2910,12 @@ unsafe fn install_findclass_tracer(env: *mut c_void) {
     let slot = table.add(JNI_FINDCLASS_INDEX);
     REAL_FIND_CLASS.store(*slot as usize, Ordering::Relaxed);
     let page = (slot as usize) & !0xfff;
-    if libc::mprotect(page as *mut c_void, 0x1000, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+    if libc::mprotect(
+        page as *mut c_void,
+        0x1000,
+        libc::PROT_READ | libc::PROT_WRITE,
+    ) != 0
+    {
         eprintln!("art: cannot make the JNI table writable");
         return;
     }
@@ -2565,9 +2979,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
     let lib_dir = std::env::var_os("PENGUDROID_NATIVE_LIB_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!(
-                "pengudroid-libs/{package}/lib/{native_abi}"
-            ))
+            std::env::temp_dir().join(format!("pengudroid-libs/{package}/lib/{native_abi}"))
         });
     crate::launcher::report_launch_stage("16/25 PREPARING APPLICATION DATA...");
     // `handleBindApplication` creates `code_cache` under the data directory and
@@ -2654,10 +3066,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
     let mut provider_classes = crate::apk::DexClassIndex::default();
     let cached_index = if let Some(paths) = crate::apk::runtime_dex_class_path() {
         (|| -> Result<(), String> {
-            for path in paths
-                .split(':')
-                .filter(|path| path.ends_with(".dex"))
-            {
+            for path in paths.split(':').filter(|path| path.ends_with(".dex")) {
                 provider_classes.extend_from_dex_file(std::path::Path::new(path))?;
             }
             Ok(())
@@ -2737,8 +3146,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
             .activities
             .iter()
             .find(|a| {
-                Some(a.name.as_str())
-                    == std::env::var("PENGUDROID_LAUNCH_ACTIVITY").ok().as_deref()
+                Some(a.name.as_str()) == std::env::var("PENGUDROID_LAUNCH_ACTIVITY").ok().as_deref()
             })
             .and_then(|a| a.theme)
             .or(info.application_theme),
@@ -2780,7 +3188,8 @@ fn start_binder_pool(libs: Option<&Path>) {
     // and initialising it re-enters `ProcessState::init` on a half-built object
     // (observed as a SIGSEGV inside init).
     let _ = libs;
-    let handle = unsafe { libc::dlopen(c"libbinder.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    let handle =
+        unsafe { libc::dlopen(c"libbinder.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
         diag(&format!("art: dlopen(libbinder.so) failed: {}", dlerror()));
         return;
@@ -2788,7 +3197,10 @@ fn start_binder_pool(libs: Option<&Path>) {
     diag(&format!("art: libbinder.so handle {handle:p}"));
     let self_fn = unsafe { libc::dlsym(handle, c"_ZN7android12ProcessState4selfEv".as_ptr()) };
     let start_fn = unsafe {
-        libc::dlsym(handle, c"_ZN7android12ProcessState15startThreadPoolEv".as_ptr())
+        libc::dlsym(
+            handle,
+            c"_ZN7android12ProcessState15startThreadPoolEv".as_ptr(),
+        )
     };
     if self_fn.is_null() || start_fn.is_null() {
         diag("art: libbinder has no ProcessState::self/startThreadPool");
@@ -2804,7 +3216,9 @@ fn start_binder_pool(libs: Option<&Path>) {
         return;
     }
     unsafe { start(state) };
-    diag(&format!("art: binder thread pool started (ProcessState {state:p})"));
+    diag(&format!(
+        "art: binder thread pool started (ProcessState {state:p})"
+    ));
 }
 
 /// Run `<class>.main(String[])` on a live VM.
@@ -2900,7 +3314,10 @@ mod tests {
 
         let explicit = resolve_launch_geometry(inherited, Some(1080), Some(2460), Some(480));
         assert_eq!(explicit.density_dpi, 480);
-        assert_eq!(resolve_launch_geometry(inherited, None, None, None), inherited);
+        assert_eq!(
+            resolve_launch_geometry(inherited, None, None, None),
+            inherited
+        );
     }
 
     #[test]
@@ -2940,8 +3357,11 @@ mod tests {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let dir = std::env::temp_dir().join(format!("pd-layout-{}-{stamp}-{id}", std::process::id()));
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("pd-layout-{}-{stamp}-{id}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             Self(dir)
         }
@@ -2952,18 +3372,40 @@ mod tests {
 
         fn android17_arch(arch: RuntimeArch) -> Self {
             let fixture = Self::empty();
-            fixture.write("system/build.prop", b"ro.build.version.sdk=37\nro.build.version.release=17\n");
-            let machine = match arch { RuntimeArch::X86_64 => 0x3e, RuntimeArch::Arm64 => 0xb7, RuntimeArch::Arm => 0x28 };
+            fixture.write(
+                "system/build.prop",
+                b"ro.build.version.sdk=37\nro.build.version.release=17\n",
+            );
+            let machine = match arch {
+                RuntimeArch::X86_64 => 0x3e,
+                RuntimeArch::Arm64 => 0xb7,
+                RuntimeArch::Arm => 0x28,
+            };
             fixture.write(
                 &format!("system/apex/com.android.art/{}/libart.so", arch.lib_dir()),
                 &elf_header(arch.elf_class(), 1, machine),
             );
-            for name in ["core-oj", "core-libart", "okhttp", "bouncycastle", "apache-xml"] {
-                fixture.write(&format!("system/apex/com.android.art/javalib/{name}.jar"), b"jar");
+            for name in [
+                "core-oj",
+                "core-libart",
+                "okhttp",
+                "bouncycastle",
+                "apache-xml",
+            ] {
+                fixture.write(
+                    &format!("system/apex/com.android.art/javalib/{name}.jar"),
+                    b"jar",
+                );
             }
-            fixture.write("system/apex/com.android.i18n/javalib/core-icu4j.jar", b"jar");
+            fixture.write(
+                "system/apex/com.android.i18n/javalib/core-icu4j.jar",
+                b"jar",
+            );
             fixture.write("system/framework/framework.jar", b"jar");
-            fixture.fragment("system/etc/classpaths/bootclasspath.pb", &["/system/framework/framework.jar"]);
+            fixture.fragment(
+                "system/etc/classpaths/bootclasspath.pb",
+                &["/system/framework/framework.jar"],
+            );
             fixture
         }
 
@@ -3025,12 +3467,18 @@ mod tests {
         let fixture = Fixture::empty();
         fixture.write("bridge-libs/libcustom_arm64.so", b"translator");
         fixture.write("bridge-libs/libberberis_arm64.so", b"not requested");
-        let source = select_bridge_library("libcustom_arm64.so", Some(&fixture.0.join("bridge-libs"))).unwrap();
-        assert_eq!(source.path, fixture.0.join("bridge-libs/libcustom_arm64.so"));
+        let source =
+            select_bridge_library("libcustom_arm64.so", Some(&fixture.0.join("bridge-libs")))
+                .unwrap();
+        assert_eq!(
+            source.path,
+            fixture.0.join("bridge-libs/libcustom_arm64.so")
+        );
         assert_eq!(source.name, "libcustom_arm64.so");
 
         fixture.write("prepared/libcustom_arm64.so", b"prepared translator");
-        let prepared = select_bridge_library(&source.name, Some(&fixture.0.join("prepared"))).unwrap();
+        let prepared =
+            select_bridge_library(&source.name, Some(&fixture.0.join("prepared"))).unwrap();
         assert_eq!(prepared.path, fixture.0.join("prepared/libcustom_arm64.so"));
         assert_eq!(prepared.name, source.name);
     }
@@ -3040,11 +3488,14 @@ mod tests {
         let fixture = Fixture::empty();
         fixture.write("source/libexplicit.so", b"translator");
         for name in [DEFAULT_NATIVE_BRIDGE, "libcustom_arm64.so"] {
-            let source = select_bridge_library(name, Some(&fixture.0.join("source/libexplicit.so"))).unwrap();
+            let source =
+                select_bridge_library(name, Some(&fixture.0.join("source/libexplicit.so")))
+                    .unwrap();
             assert_eq!(source.path, fixture.0.join("source/libexplicit.so"));
             assert_eq!(source.name, "libexplicit.so");
             fixture.write("prepared/libexplicit.so", b"prepared translator");
-            let prepared = select_bridge_library(&source.name, Some(&fixture.0.join("prepared"))).unwrap();
+            let prepared =
+                select_bridge_library(&source.name, Some(&fixture.0.join("prepared"))).unwrap();
             assert_eq!(prepared.path, fixture.0.join("prepared/libexplicit.so"));
             assert_eq!(prepared.name, source.name);
         }
@@ -3062,27 +3513,53 @@ mod tests {
         let fixture = Fixture::empty();
         fixture.write("source/libberberis_arm64.so", b"not requested");
         fixture.write("source/libnb.so", b"legacy translator");
-        let error = select_bridge_library("libmissing.so", Some(&fixture.0.join("source"))).unwrap_err();
-        assert!(error.contains("source/libmissing.so") && error.contains("not a file"), "{error}");
+        let error =
+            select_bridge_library("libmissing.so", Some(&fixture.0.join("source"))).unwrap_err();
+        assert!(
+            error.contains("source/libmissing.so") && error.contains("not a file"),
+            "{error}"
+        );
 
         fixture.write("prepared/libnb.so", b"legacy translator");
-        let error = select_bridge_library(DEFAULT_NATIVE_BRIDGE, Some(&fixture.0.join("prepared"))).unwrap_err();
+        let error = select_bridge_library(DEFAULT_NATIVE_BRIDGE, Some(&fixture.0.join("prepared")))
+            .unwrap_err();
         assert!(error.contains("prepared/libberberis_arm64.so"), "{error}");
-        let error = select_bridge_library(DEFAULT_NATIVE_BRIDGE, Some(&fixture.0.join("missing.so"))).unwrap_err();
-        assert!(error.contains("missing.so") && error.contains("not a file or directory"), "{error}");
+        let error =
+            select_bridge_library(DEFAULT_NATIVE_BRIDGE, Some(&fixture.0.join("missing.so")))
+                .unwrap_err();
+        assert!(
+            error.contains("missing.so") && error.contains("not a file or directory"),
+            "{error}"
+        );
 
         std::fs::create_dir(fixture.0.join("source/libdirectory.so")).unwrap();
-        let error = select_bridge_library("libdirectory.so", Some(&fixture.0.join("source"))).unwrap_err();
-        assert!(error.contains("libdirectory.so") && error.contains("not a file"), "{error}");
+        let error =
+            select_bridge_library("libdirectory.so", Some(&fixture.0.join("source"))).unwrap_err();
+        assert!(
+            error.contains("libdirectory.so") && error.contains("not a file"),
+            "{error}"
+        );
     }
 
     #[test]
     fn bridge_names_cannot_escape_the_prepared_directory_or_be_empty() {
         let fixture = Fixture::empty();
-        for name in ["", ".", "..", "../libbridge.so", "/libbridge.so", "nested/libbridge.so", "libbridge.so/", "lib\0bridge.so"] {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../libbridge.so",
+            "/libbridge.so",
+            "nested/libbridge.so",
+            "libbridge.so/",
+            "lib\0bridge.so",
+        ] {
             for source in [None, Some(fixture.0.as_path())] {
                 let error = select_bridge_library(name, source).unwrap_err();
-                assert!(error.contains("invalid native bridge library name"), "{name:?}: {error}");
+                assert!(
+                    error.contains("invalid native bridge library name"),
+                    "{name:?}: {error}"
+                );
             }
         }
     }
@@ -3094,13 +3571,34 @@ mod tests {
 
     #[test]
     fn bridge_requests_accept_only_arm64_and_selftest_implies_arm64() {
-        assert_eq!(requested_bridge_isa(Some("arm64"), None).unwrap(), Some("arm64"));
-        assert_eq!(requested_bridge_isa(None, Some("/lib/arm64/fixture.so#answer")).unwrap(), Some("arm64"));
-        assert_eq!(requested_bridge_isa(Some("arm64"), Some("fixture.so#answer")).unwrap(), Some("arm64"));
-        for isa in ["", "arm", "arm64-v8a", "ARM64", "x86", "x86_64", "riscv64", "arm64\0"] {
+        assert_eq!(
+            requested_bridge_isa(Some("arm64"), None).unwrap(),
+            Some("arm64")
+        );
+        assert_eq!(
+            requested_bridge_isa(None, Some("/lib/arm64/fixture.so#answer")).unwrap(),
+            Some("arm64")
+        );
+        assert_eq!(
+            requested_bridge_isa(Some("arm64"), Some("fixture.so#answer")).unwrap(),
+            Some("arm64")
+        );
+        for isa in [
+            "",
+            "arm",
+            "arm64-v8a",
+            "ARM64",
+            "x86",
+            "x86_64",
+            "riscv64",
+            "arm64\0",
+        ] {
             for selftest in [None, Some("fixture.so#answer")] {
                 let error = requested_bridge_isa(Some(isa), selftest).unwrap_err();
-                assert!(error.contains("expected arm64") && error.contains("API 37"), "{isa:?}: {error}");
+                assert!(
+                    error.contains("expected arm64") && error.contains("API 37"),
+                    "{isa:?}: {error}"
+                );
             }
         }
     }
@@ -3109,13 +3607,22 @@ mod tests {
     fn malformed_bridge_selftest_is_rejected_before_runtime_setup() {
         for spec in ["", "fixture.so", "#answer", "fixture.so#", "#"] {
             let error = requested_bridge_isa(None, Some(spec)).unwrap_err();
-            assert!(error.contains("--bridge-selftest expects <lib>#<symbol>"), "{spec:?}: {error}");
+            assert!(
+                error.contains("--bridge-selftest expects <lib>#<symbol>"),
+                "{spec:?}: {error}"
+            );
         }
     }
 
     #[test]
     fn every_requested_bridge_stage_fails_closed_on_false() {
-        for stage in ["LoadNativeBridge", "PreInitializeNativeBridge", "InitializeNativeBridge", "NativeBridgeAvailable", "selftest"] {
+        for stage in [
+            "LoadNativeBridge",
+            "PreInitializeNativeBridge",
+            "InitializeNativeBridge",
+            "NativeBridgeAvailable",
+            "selftest",
+        ] {
             assert!(require_bridge_success(stage, true).is_ok());
             let error = require_bridge_success(stage, false).unwrap_err();
             assert_eq!(error, format!("native bridge {stage} failed"));
@@ -3130,18 +3637,30 @@ mod tests {
         let android = Layout::detect(&fixture.0).unwrap();
         assert_eq!(android.root, std::fs::canonicalize(&fixture.0).unwrap());
         assert_eq!(android.lib_dirs.len(), 2);
-        assert_eq!(android.boot_images, android.android_root.join("framework/x86_64"));
-        assert!(android.required().iter().any(|(_, path)|
-            path == &android.android_root.join("etc/classpaths/bootclasspath.pb")));
+        assert_eq!(
+            android.boot_images,
+            android.android_root.join("framework/x86_64")
+        );
+        assert!(
+            android
+                .required()
+                .iter()
+                .any(|(_, path)| path
+                    == &android.android_root.join("etc/classpaths/bootclasspath.pb"))
+        );
         for apex in ["com.android.runtime", "com.android.i18n"] {
-            std::fs::create_dir_all(fixture.0.join("system/apex").join(apex).join("lib64")).unwrap();
+            std::fs::create_dir_all(fixture.0.join("system/apex").join(apex).join("lib64"))
+                .unwrap();
         }
         let android = Layout::detect(&fixture.0).unwrap();
         assert_eq!(android.lib_dirs.len(), 4);
         assert!(android.android_root.ends_with("system"));
         assert_eq!(android.boot_jars.len(), android.boot_locations.len());
         for (jar, location) in android.boot_jars.iter().zip(&android.boot_locations) {
-            assert_eq!(jar, &boot_jar_path(&android.android_root, location).unwrap());
+            assert_eq!(
+                jar,
+                &boot_jar_path(&android.android_root, location).unwrap()
+            );
         }
     }
 
@@ -3152,33 +3671,48 @@ mod tests {
         assert!(error.contains("Android 17 / API 37 x86_64"), "{error}");
         fixture.write("lib64/libart.so", &elf_header(2, 1, 0x3e));
         let error = fixture.error();
-        assert!(error.contains("legacy flat sysroots are not supported"), "{error}");
+        assert!(
+            error.contains("legacy flat sysroots are not supported"),
+            "{error}"
+        );
     }
 
     #[test]
     fn rejects_non37_missing_and_ambiguous_sdk_metadata() {
         let fixture = Fixture::android17();
         for props in [
-            "ro.build.version.sdk=33\n", "ro.build.version.sdk=36\n",
-            "ro.build.version.sdk=38\n", "ro.build.version.sdk=invalid\n",
-            "ro.build.version.sdk=\n", "ro.build.version.release=17\n",
+            "ro.build.version.sdk=33\n",
+            "ro.build.version.sdk=36\n",
+            "ro.build.version.sdk=38\n",
+            "ro.build.version.sdk=invalid\n",
+            "ro.build.version.sdk=\n",
+            "ro.build.version.release=17\n",
             "ro.build.version.sdk=37\nro.build.version.sdk=33\n",
         ] {
             fixture.write("system/build.prop", props.as_bytes());
             let error = fixture.error();
-            assert!(error.contains("ro.build.version.sdk=37"), "{props:?}: {error}");
+            assert!(
+                error.contains("ro.build.version.sdk=37"),
+                "{props:?}: {error}"
+            );
             assert!(error.contains("system/build.prop"), "{error}");
         }
         std::fs::remove_file(fixture.0.join("system/build.prop")).unwrap();
         let error = fixture.error();
-        assert!(error.contains("requires") && error.contains("system/build.prop"), "{error}");
+        assert!(
+            error.contains("requires") && error.contains("system/build.prop"),
+            "{error}"
+        );
     }
 
     #[test]
     fn rejects_unknown_or_invalid_art_without_layout_retry() {
         let fixture = Fixture::android17();
         for (class, data, machine) in [(2, 1, 3), (1, 1, 3), (2, 2, 0x3e), (1, 1, 0x3e)] {
-            fixture.write("system/apex/com.android.art/lib64/libart.so", &elf_header(class, data, machine));
+            fixture.write(
+                "system/apex/com.android.art/lib64/libart.so",
+                &elf_header(class, data, machine),
+            );
             let error = fixture.error();
             assert!(error.contains("x86_64"), "{error}");
             assert!(error.contains(&format!("machine={machine}")), "{error}");
@@ -3189,7 +3723,12 @@ mod tests {
             assert!(error.contains("Android 17 / API 37"), "{error}");
         }
         fixture.write("lib64/libart.so", &elf_header(2, 1, 0x3e));
-        std::fs::remove_file(fixture.0.join("system/apex/com.android.art/lib64/libart.so")).unwrap();
+        std::fs::remove_file(
+            fixture
+                .0
+                .join("system/apex/com.android.art/lib64/libart.so"),
+        )
+        .unwrap();
         let error = fixture.error();
         assert!(error.contains("requires an ART ELF header"), "{error}");
     }
@@ -3199,26 +3738,43 @@ mod tests {
         let fixture = Fixture::android17_arch(RuntimeArch::Arm64);
         let android = Layout::detect(&fixture.0).unwrap();
         assert_eq!(android.arch, RuntimeArch::Arm64);
-        assert_eq!(android.boot_images, android.android_root.join("framework/arm64"));
+        assert_eq!(
+            android.boot_images,
+            android.android_root.join("framework/arm64")
+        );
     }
 
     #[test]
     fn data_only_manifest_replaces_only_the_missing_art_identity() {
         let fixture = Fixture::android17_arch(RuntimeArch::Arm64);
-        std::fs::remove_file(fixture.0.join("system/apex/com.android.art/lib64/libart.so")).unwrap();
-        fixture.write("pengudroid-runtime.json", br#"{
+        std::fs::remove_file(
+            fixture
+                .0
+                .join("system/apex/com.android.art/lib64/libart.so"),
+        )
+        .unwrap();
+        fixture.write(
+            "pengudroid-runtime.json",
+            br#"{
             "architecture": "aarch64",
             "data_only": true
-        }"#);
+        }"#,
+        );
         let android = Layout::detect(&fixture.0).unwrap();
         assert_eq!(android.arch, RuntimeArch::Arm64);
         assert!(android.data_only());
-        assert!(android.required().iter().any(|(_, path)| path.starts_with("<PENGUDROID_ART_LIBS>")));
+        assert!(android
+            .required()
+            .iter()
+            .any(|(_, path)| path.starts_with("<PENGUDROID_ART_LIBS>")));
 
-        fixture.write("pengudroid-runtime.json", br#"{
+        fixture.write(
+            "pengudroid-runtime.json",
+            br#"{
             "architecture": "aarch64",
             "data_only": false
-        }"#);
+        }"#,
+        );
         let error = fixture.error();
         assert!(error.contains("requires an ART ELF header"), "{error}");
     }
@@ -3228,22 +3784,38 @@ mod tests {
         let fixture = Fixture::android17_arch(RuntimeArch::Arm);
         let android = Layout::detect(&fixture.0).unwrap();
         assert_eq!(android.arch, RuntimeArch::Arm);
-        assert_eq!(android.boot_images, android.android_root.join("framework/arm"));
-        assert_eq!(android.required()[0].1, android.art_root.join("lib/libart.so"));
+        assert_eq!(
+            android.boot_images,
+            android.android_root.join("framework/arm")
+        );
+        assert_eq!(
+            android.required()[0].1,
+            android.art_root.join("lib/libart.so")
+        );
     }
 
     #[test]
     fn requires_framework_fragment_without_hardcoded_fallback() {
         let fixture = Fixture::android17();
-        for bytes in [Vec::new(), pb_entry("/apex/com.android.art/javalib/core-oj.jar"), vec![0x0a, 0x80]] {
+        for bytes in [
+            Vec::new(),
+            pb_entry("/apex/com.android.art/javalib/core-oj.jar"),
+            vec![0x0a, 0x80],
+        ] {
             fixture.write("system/etc/classpaths/bootclasspath.pb", &bytes);
             let error = fixture.error();
             assert!(error.contains("bootclasspath.pb"), "{error}");
         }
         std::fs::remove_file(fixture.0.join("system/etc/classpaths/bootclasspath.pb")).unwrap();
         let error = fixture.error();
-        assert!(error.contains("cannot read required boot classpath fragment"), "{error}");
-        assert!(error.contains("system/etc/classpaths/bootclasspath.pb"), "{error}");
+        assert!(
+            error.contains("cannot read required boot classpath fragment"),
+            "{error}"
+        );
+        assert!(
+            error.contains("system/etc/classpaths/bootclasspath.pb"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3251,66 +3823,107 @@ mod tests {
         let fixture = Fixture::android17();
         fixture.write("system/framework/framework-location.jar", b"jar");
         fixture.write("system/framework/ext.jar", b"unlisted jar");
-        fixture.fragment("system/etc/classpaths/bootclasspath.pb", &[
-            "/system/framework/framework-location.jar",
-            "/system/framework/framework.jar",
-            "/system/framework/framework-location.jar",
-        ]);
+        fixture.fragment(
+            "system/etc/classpaths/bootclasspath.pb",
+            &[
+                "/system/framework/framework-location.jar",
+                "/system/framework/framework.jar",
+                "/system/framework/framework-location.jar",
+            ],
+        );
         let layout = Layout::detect(&fixture.0).unwrap();
         // The framework fragment's jars follow the ART APEX jars directly, and
         // ICU4J trails them, exactly as the shipped boot image records it.
-        assert_eq!(&layout.boot_locations[5..], &[
-            "/system/framework/framework-location.jar", "/system/framework/framework.jar",
-            "/apex/com.android.i18n/javalib/core-icu4j.jar",
-        ]);
-        assert_eq!(layout.boot_jars[5], layout.framework.join("framework-location.jar"));
+        assert_eq!(
+            &layout.boot_locations[5..],
+            &[
+                "/system/framework/framework-location.jar",
+                "/system/framework/framework.jar",
+                "/apex/com.android.i18n/javalib/core-icu4j.jar",
+            ]
+        );
+        assert_eq!(
+            layout.boot_jars[5],
+            layout.framework.join("framework-location.jar")
+        );
     }
 
     #[test]
     fn rejects_missing_declared_framework_art_and_apex_jars() {
         let fixture = Fixture::android17();
-        fixture.fragment("system/etc/classpaths/bootclasspath.pb", &["/system/framework/missing.jar"]);
+        fixture.fragment(
+            "system/etc/classpaths/bootclasspath.pb",
+            &["/system/framework/missing.jar"],
+        );
         let error = fixture.error();
-        assert!(error.contains("required boot classpath jar /system/framework/missing.jar"), "{error}");
-        fixture.fragment("system/etc/classpaths/bootclasspath.pb", &["/system/framework/framework.jar"]);
-        let core = fixture.0.join("system/apex/com.android.art/javalib/core-oj.jar");
+        assert!(
+            error.contains("required boot classpath jar /system/framework/missing.jar"),
+            "{error}"
+        );
+        fixture.fragment(
+            "system/etc/classpaths/bootclasspath.pb",
+            &["/system/framework/framework.jar"],
+        );
+        let core = fixture
+            .0
+            .join("system/apex/com.android.art/javalib/core-oj.jar");
         std::fs::remove_file(&core).unwrap();
         let error = fixture.error();
         assert!(error.contains("core-oj.jar is missing"), "{error}");
         std::fs::write(core, b"jar").unwrap();
-        fixture.fragment("system/apex/com.android.test/etc/classpaths/bootclasspath.pb", &[
-            "/apex/com.android.test/javalib/missing.jar",
-        ]);
+        fixture.fragment(
+            "system/apex/com.android.test/etc/classpaths/bootclasspath.pb",
+            &["/apex/com.android.test/javalib/missing.jar"],
+        );
         let error = fixture.error();
-        assert!(error.contains("/apex/com.android.test/javalib/missing.jar is missing"), "{error}");
+        assert!(
+            error.contains("/apex/com.android.test/javalib/missing.jar is missing"),
+            "{error}"
+        );
     }
 
     #[test]
     fn rejects_malformed_published_apex_fragment() {
         let fixture = Fixture::android17();
-        fixture.write("system/apex/com.android.test/etc/classpaths/bootclasspath.pb", &[0x0a, 0x80]);
+        fixture.write(
+            "system/apex/com.android.test/etc/classpaths/bootclasspath.pb",
+            &[0x0a, 0x80],
+        );
         let error = fixture.error();
         assert!(error.contains("invalid boot classpath fragment"), "{error}");
-        assert!(error.contains("com.android.test/etc/classpaths/bootclasspath.pb"), "{error}");
+        assert!(
+            error.contains("com.android.test/etc/classpaths/bootclasspath.pb"),
+            "{error}"
+        );
     }
 
     #[test]
     fn rejects_unsupported_or_escaping_boot_jar_locations() {
         let fixture = Fixture::android17();
         for location in [
-            "system/framework/framework.jar", "/vendor/framework/framework.jar",
-            "/system/framework/../framework/framework.jar", "/apex/../../outside.jar",
-            "/system/framework/a:b.jar", "/system/framework/a\0b.jar",
+            "system/framework/framework.jar",
+            "/vendor/framework/framework.jar",
+            "/system/framework/../framework/framework.jar",
+            "/apex/../../outside.jar",
+            "/system/framework/a:b.jar",
+            "/system/framework/a\0b.jar",
         ] {
-            assert!(boot_jar_path(&fixture.0.join("system"), location).is_err(), "{location:?}");
+            assert!(
+                boot_jar_path(&fixture.0.join("system"), location).is_err(),
+                "{location:?}"
+            );
         }
     }
 
     #[test]
     fn parses_a_bootclasspath_fragment() {
         let mut data = Vec::new();
-        data.extend_from_slice(&pb_entry("/apex/com.android.tethering/javalib/framework-connectivity.jar"));
-        data.extend_from_slice(&pb_entry("/apex/com.android.tethering/javalib/framework-tethering.jar"));
+        data.extend_from_slice(&pb_entry(
+            "/apex/com.android.tethering/javalib/framework-connectivity.jar",
+        ));
+        data.extend_from_slice(&pb_entry(
+            "/apex/com.android.tethering/javalib/framework-tethering.jar",
+        ));
         assert_eq!(
             jar_paths_in_bootclasspath_pb(&data).unwrap(),
             vec![
@@ -3341,17 +3954,27 @@ mod tests {
         let mut overflowing = vec![0x0a];
         overflowing.extend([0xff; 10]);
         for bad in [
-            vec![0x0a, 0x80], vec![0x0a, 0x05, 0x0a, 0x01, b'x'],
+            vec![0x0a, 0x80],
+            vec![0x0a, 0x05, 0x0a, 0x01, b'x'],
             // The path must not consume bytes outside its enclosing Jar.
             vec![0x0a, 0x02, 0x0a, 0x04, b'a', b'b', b'c', b'd'],
-            vec![0x00], vec![0x0f], vec![0x15, 0x01], vec![0x08, 0x01],
-            pb_bytes(1, &[0x08, 0x01]), pb_bytes(1, &[0x0a, 0x01, 0xff]),
-            pb_bytes(1, &pb_bytes(2, b"no path")), pb_bytes(1, &pb_bytes(1, b"")),
-            pb_bytes(1, &duplicate), overflowing,
+            vec![0x00],
+            vec![0x0f],
+            vec![0x15, 0x01],
+            vec![0x08, 0x01],
+            pb_bytes(1, &[0x08, 0x01]),
+            pb_bytes(1, &[0x0a, 0x01, 0xff]),
+            pb_bytes(1, &pb_bytes(2, b"no path")),
+            pb_bytes(1, &pb_bytes(1, b"")),
+            pb_bytes(1, &duplicate),
+            overflowing,
         ] {
             let mut data = pb_entry("/system/framework/framework.jar");
             data.extend(&bad);
-            assert!(jar_paths_in_bootclasspath_pb(&data).is_err(), "accepted {bad:?}");
+            assert!(
+                jar_paths_in_bootclasspath_pb(&data).is_err(),
+                "accepted {bad:?}"
+            );
         }
     }
 
@@ -3365,13 +3988,19 @@ mod tests {
         ] {
             let path = format!("/apex/{apex}/javalib/{jar}");
             fixture.write(&format!("system/apex/{apex}/javalib/{jar}"), b"jar");
-            fixture.fragment(&format!("system/apex/{apex}/etc/classpaths/bootclasspath.pb"), &[&path, &path]);
+            fixture.fragment(
+                &format!("system/apex/{apex}/etc/classpaths/bootclasspath.pb"),
+                &[&path, &path],
+            );
         }
         let found = apex_bootclasspath_fragments(&fixture.0.join("system")).unwrap();
-        assert_eq!(found, vec![
-            "/apex/com.android.conscrypt/javalib/conscrypt.jar",
-            "/apex/com.android.tethering/javalib/framework-connectivity.jar",
-        ]);
+        assert_eq!(
+            found,
+            vec![
+                "/apex/com.android.conscrypt/javalib/conscrypt.jar",
+                "/apex/com.android.tethering/javalib/framework-connectivity.jar",
+            ]
+        );
         let layout = Layout::detect(&fixture.0).unwrap();
         assert_eq!(&layout.boot_locations[7..], found);
     }
@@ -3389,20 +4018,39 @@ mod tests {
         let host = Fixture::android17();
         let guest = Fixture::empty();
         assert_eq!(bridge_guest_root(&host.0, None).unwrap(), host.0);
-        assert_eq!(bridge_guest_root(&host.0, Some(guest.0.as_os_str())).unwrap(), std::fs::canonicalize(&guest.0).unwrap());
-        for path in ["", "/", "relative/guest", "/pengudroid-nonexistent-guest-root"] {
-            assert!(bridge_guest_root(&host.0, Some(std::ffi::OsStr::new(path))).is_err(), "{path}");
+        assert_eq!(
+            bridge_guest_root(&host.0, Some(guest.0.as_os_str())).unwrap(),
+            std::fs::canonicalize(&guest.0).unwrap()
+        );
+        for path in [
+            "",
+            "/",
+            "relative/guest",
+            "/pengudroid-nonexistent-guest-root",
+        ] {
+            assert!(
+                bridge_guest_root(&host.0, Some(std::ffi::OsStr::new(path))).is_err(),
+                "{path}"
+            );
         }
         guest.write("not-a-directory", b"file");
-        assert!(bridge_guest_root(&host.0, Some(guest.0.join("not-a-directory").as_os_str())).is_err());
+        assert!(
+            bridge_guest_root(&host.0, Some(guest.0.join("not-a-directory").as_os_str())).is_err()
+        );
     }
 
     #[test]
     fn legacy_and_staged_only_guest_roots_remain_refused() {
         let guest = Fixture::empty();
-        for body in [b"{\"schema\":1}".as_slice(), b"{\"schema\":2,\"bridge_compatibility\":{\"state\":\"staged-only\"}}", b"not valid JSON"] {
+        for body in [
+            b"{\"schema\":1}".as_slice(),
+            b"{\"schema\":2,\"bridge_compatibility\":{\"state\":\"staged-only\"}}",
+            b"not valid JSON",
+        ] {
             guest.write(GUEST_STAGING_MANIFEST, body);
-            assert!(validate_bridge_guest(&guest.0).unwrap_err().contains("staged-only"));
+            assert!(validate_bridge_guest(&guest.0)
+                .unwrap_err()
+                .contains("staged-only"));
         }
     }
 
@@ -3437,7 +4085,11 @@ mod tests {
             assert_eq!(sig, libc::SIGBUS);
             assert!(cb.is_some());
             INSTALLED.fetch_add(1, Ordering::SeqCst);
-            if FAIL.load(Ordering::SeqCst) { -1 } else { 0 }
+            if FAIL.load(Ordering::SeqCst) {
+                -1
+            } else {
+                0
+            }
         }
         unsafe extern "C" fn no_handlers(_: c_int) -> Option<BridgeSignalHandler> {
             None

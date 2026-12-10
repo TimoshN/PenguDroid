@@ -1,0 +1,10 @@
+[package]
+name = "pengudroid-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Host PCM output through PulseAudio, PipeWire, or ALSA."
+
+[dependencies]
+libc.workspace = true

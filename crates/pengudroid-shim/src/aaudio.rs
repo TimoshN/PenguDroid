@@ -1,16 +1,16 @@
-//! AAudio output on the host's PipeWire/ALSA sink.
+//! AAudio output on the host's PulseAudio/PipeWire/ALSA sink.
 //!
 //! There is no AudioFlinger here, so neither the platform's x86_64 libaaudio
 //! nor a translated ARM64 one can open a stream: the ARM64 copy goes further
 //! and aborts the process opening /dev/binder from translated code (measured on
 //! Genshin Impact). This implements the NDK `AAudio*` API (r29 surface, every
-//! symbol the native-bridge proxy binds) on the same `pw-cat` sink the OpenSL ES
-//! player uses:
+//! symbol the native-bridge proxy binds) on the same PulseAudio-first sink the
+//! OpenSL ES player uses:
 //!
 //! * output streams work in both models: a data callback driven from a
 //!   dedicated thread, or blocking `AAudioStream_write`;
-//! * PCM I16 and FLOAT (converted to S16), any rate/channel count `pw-cat`
-//!   accepts; unspecified values become 48 kHz, stereo, FLOAT;
+//! * PCM I16 and FLOAT (converted to S16), any rate/channel count the selected
+//!   host backend accepts; unspecified values become 48 kHz, stereo, FLOAT;
 //! * writing is paced to real time with at most ~60 ms queued ahead, so the
 //!   callback cadence and `getTimestamp` track what is actually audible;
 //! * input (capture) streams are refused with `AAUDIO_ERROR_UNAVAILABLE`, which
@@ -20,7 +20,6 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{c_char, c_void};
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -169,9 +168,9 @@ impl Stream {
         if sink.is_none() {
             *sink = crate::spawn_sink(self.rate as u32, self.channels as u32);
         }
-        if let Some(stdin) = sink.as_mut().and_then(|s| s.stdin.as_mut()) {
-            // A player that exited is not fatal to the app; the frames are lost.
-            let _ = stdin.write_all(&pcm);
+        if let Some(sink) = sink.as_mut() {
+            // A disconnected host stream is not fatal; the frames are lost.
+            let _ = sink.write_all(&pcm);
         }
         self.written.fetch_add(frames as i64, Ordering::AcqRel);
         frames

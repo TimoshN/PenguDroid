@@ -31,16 +31,26 @@ impl Keyboard {
         // Android meta flags include both the side-specific and aggregate bits.
         let mut meta = if self.caps_lock { 0x100000 } else { 0 };
         for (scan, bits) in [
-            (42, 0x41), (54, 0x81), // shift
-            (56, 0x12), (100, 0x22), // alt
-            (29, 0x3000), (97, 0x5000), // ctrl
-            (125, 0x30000), (126, 0x50000), // meta
+            (42, 0x41),
+            (54, 0x81), // shift
+            (56, 0x12),
+            (100, 0x22), // alt
+            (29, 0x3000),
+            (97, 0x5000), // ctrl
+            (125, 0x30000),
+            (126, 0x50000), // meta
         ] {
             if self.held.contains_key(&scan) {
                 meta |= bits;
             }
         }
-        Some(Key { code, action: if pressed { 0 } else { 1 }, down_time, repeat, meta })
+        Some(Key {
+            code,
+            action: if pressed { 0 } else { 1 },
+            down_time,
+            repeat,
+            meta,
+        })
     }
 }
 
@@ -108,32 +118,31 @@ pub fn android_keycode(linux: u32) -> Option<i32> {
         48 => 30,
         49 => 42,
         50 => 41,
-        51 => 55,  // KEY_COMMA
-        52 => 56,  // KEY_DOT
-        53 => 76,  // KEY_SLASH
-        54 => 60, // KEY_RIGHTSHIFT
-        56 => 57, // KEY_LEFTALT
-        58 => 115, // KEY_CAPSLOCK
-        97 => 114, // KEY_RIGHTCTRL
-        100 => 58, // KEY_RIGHTALT
+        51 => 55,   // KEY_COMMA
+        52 => 56,   // KEY_DOT
+        53 => 76,   // KEY_SLASH
+        54 => 60,   // KEY_RIGHTSHIFT
+        56 => 57,   // KEY_LEFTALT
+        58 => 115,  // KEY_CAPSLOCK
+        97 => 114,  // KEY_RIGHTCTRL
+        100 => 58,  // KEY_RIGHTALT
         102 => 122, // KEY_HOME
-        104 => 92, // KEY_PAGEUP
+        104 => 92,  // KEY_PAGEUP
         107 => 123, // KEY_END
-        109 => 93, // KEY_PAGEDOWN
+        109 => 93,  // KEY_PAGEDOWN
         110 => 124, // KEY_INSERT
         111 => 112, // KEY_DELETE
         125 => 117, // KEY_LEFTMETA
         126 => 118, // KEY_RIGHTMETA
-        158 => 4, // KEY_BACK -> KEYCODE_BACK (laptop/media keyboards)
-        57 => 62,  // KEY_SPACE
-        103 => 19, // KEY_UP
-        105 => 21, // KEY_LEFT
-        106 => 22, // KEY_RIGHT
-        108 => 20, // KEY_DOWN
+        158 => 4,   // KEY_BACK -> KEYCODE_BACK (laptop/media keyboards)
+        57 => 62,   // KEY_SPACE
+        103 => 19,  // KEY_UP
+        105 => 21,  // KEY_LEFT
+        106 => 22,  // KEY_RIGHT
+        108 => 20,  // KEY_DOWN
         _ => return None,
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -183,7 +192,6 @@ mod tests {
         assert_eq!(keyboard.event(30, false, 6).unwrap().meta, 0);
     }
 
-
     #[test]
     fn shortcuts_and_editing_keys_reach_android() {
         let mut keyboard = Keyboard::default();
@@ -213,18 +221,44 @@ pub fn us_keys() -> Vec<KeyChars> {
     let mut keys: Vec<KeyChars> = (0..26)
         .map(|i| {
             let (lower, upper) = ((b'a' + i as u8) as char, (b'A' + i as u8) as char);
-            KeyChars { code: 29 + i, base: lower, shift: upper, caps: Some(upper), caps_shift: Some(lower), altgr: None, altgr_shift: None }
+            KeyChars {
+                code: 29 + i,
+                base: lower,
+                shift: upper,
+                caps: Some(upper),
+                caps_shift: Some(lower),
+                altgr: None,
+                altgr_shift: None,
+            }
         })
         .collect();
-    let plain = |code: i32, base: char, shift: char| KeyChars { code, base, shift, caps: None, caps_shift: None, altgr: None, altgr_shift: None };
+    let plain = |code: i32, base: char, shift: char| KeyChars {
+        code,
+        base,
+        shift,
+        caps: None,
+        caps_shift: None,
+        altgr: None,
+        altgr_shift: None,
+    };
     for (i, (base, shift)) in "0123456789".chars().zip(")!@#$%^&*(".chars()).enumerate() {
         keys.push(plain(7 + i as i32, base, shift));
     }
     for (code, base, shift) in [
-        (55, ',', '<'), (56, '.', '>'), (62, ' ', ' '), (61, '\t', '\t'),
-        (66, '\n', '\n'), (68, '`', '~'), (69, '-', '_'), (70, '=', '+'),
-        (71, '[', '{'), (72, ']', '}'), (73, '\\', '|'), (74, ';', ':'),
-        (75, '\'', '"'), (76, '/', '?'),
+        (55, ',', '<'),
+        (56, '.', '>'),
+        (62, ' ', ' '),
+        (61, '\t', '\t'),
+        (66, '\n', '\n'),
+        (68, '`', '~'),
+        (69, '-', '_'),
+        (70, '=', '+'),
+        (71, '[', '{'),
+        (72, ']', '}'),
+        (73, '\\', '|'),
+        (74, ';', ':'),
+        (75, '\'', '"'),
+        (76, '/', '?'),
     ] {
         keys.push(plain(code, base, shift));
     }
@@ -239,20 +273,48 @@ pub fn us_keys() -> Vec<KeyChars> {
 pub fn layout_keys(layout: &mut pengudroid_input::xkb::Layout) -> Vec<KeyChars> {
     let mut keys = Vec::new();
     for linux in 1..=127u32 {
-        let Some(code) = android_keycode(linux) else { continue };
+        let Some(code) = android_keycode(linux) else {
+            continue;
+        };
         // Tab and Enter are control characters, which XKB does not report as text.
         if code == 61 || code == 66 {
             let c = if code == 61 { '\t' } else { '\n' };
-            keys.push(KeyChars { code, base: c, shift: c, caps: None, caps_shift: None, altgr: None, altgr_shift: None });
+            keys.push(KeyChars {
+                code,
+                base: c,
+                shift: c,
+                caps: None,
+                caps_shift: None,
+                altgr: None,
+                altgr_shift: None,
+            });
             continue;
         }
-        let Some(base) = layout.character_with(linux, 0, false, false, false) else { continue };
-        let shift = layout.character_with(linux, 0, true, false, false).unwrap_or(base);
-        let caps = layout.character_with(linux, 0, false, false, true).filter(|c| *c != base);
+        let Some(base) = layout.character_with(linux, 0, false, false, false) else {
+            continue;
+        };
+        let shift = layout
+            .character_with(linux, 0, true, false, false)
+            .unwrap_or(base);
+        let caps = layout
+            .character_with(linux, 0, false, false, true)
+            .filter(|c| *c != base);
         let caps_shift = caps.and_then(|_| layout.character_with(linux, 0, true, false, true));
-        let altgr = layout.character_with(linux, 0, false, true, false).filter(|c| *c != base);
-        let altgr_shift = layout.character_with(linux, 0, true, true, false).filter(|c| Some(*c) != altgr && *c != shift);
-        keys.push(KeyChars { code, base, shift, caps, caps_shift, altgr, altgr_shift });
+        let altgr = layout
+            .character_with(linux, 0, false, true, false)
+            .filter(|c| *c != base);
+        let altgr_shift = layout
+            .character_with(linux, 0, true, true, false)
+            .filter(|c| Some(*c) != altgr && *c != shift);
+        keys.push(KeyChars {
+            code,
+            base,
+            shift,
+            caps,
+            caps_shift,
+            altgr,
+            altgr_shift,
+        });
     }
     keys.sort_by_key(|k| k.code);
     keys.dedup_by_key(|k| k.code);
@@ -261,7 +323,9 @@ pub fn layout_keys(layout: &mut pengudroid_input::xkb::Layout) -> Vec<KeyChars> 
 
 /// The desktop's layout from the keymap the daemon published, or US.
 pub fn desktop_keys() -> (Vec<KeyChars>, &'static str) {
-    let text = std::fs::read(pengudroid_proto::keymap_path()).ok().and_then(|bytes| std::ffi::CString::new(bytes).ok());
+    let text = std::fs::read(pengudroid_proto::keymap_path())
+        .ok()
+        .and_then(|bytes| std::ffi::CString::new(bytes).ok());
     match text.and_then(|t| pengudroid_input::xkb::Layout::from_keymap_text(&t)) {
         Some(mut layout) => (layout_keys(&mut layout), "desktop keymap"),
         None => (us_keys(), "US default"),
@@ -279,15 +343,27 @@ pub fn character_map_parcel(keys: &[KeyChars]) -> Vec<u8> {
     // keyboard type (FULL = 4), overlay flag and key count.
     let mut words = vec![-1i32, 1, 0, 0, 4, 0, keys.len() as i32];
     for key in keys {
-        let number = if key.base.is_ascii_digit() { key.base as i32 } else { 0 };
+        let number = if key.base.is_ascii_digit() {
+            key.base as i32
+        } else {
+            0
+        };
         let label = key.shift.to_uppercase().next().unwrap_or(key.shift);
         words.extend([key.code, label as i32, number]);
         // Most specific first: native getKeyBehavior takes the first match.
         let mut behaviors = Vec::new();
-        if let Some(c) = key.altgr_shift { behaviors.push((ALT_RIGHT | SHIFT, c)); }
-        if let Some(c) = key.altgr { behaviors.push((ALT_RIGHT, c)); }
-        if let Some(c) = key.caps_shift { behaviors.push((CAPS | SHIFT, c)); }
-        if let Some(c) = key.caps { behaviors.push((CAPS, c)); }
+        if let Some(c) = key.altgr_shift {
+            behaviors.push((ALT_RIGHT | SHIFT, c));
+        }
+        if let Some(c) = key.altgr {
+            behaviors.push((ALT_RIGHT, c));
+        }
+        if let Some(c) = key.caps_shift {
+            behaviors.push((CAPS | SHIFT, c));
+        }
+        if let Some(c) = key.caps {
+            behaviors.push((CAPS, c));
+        }
         behaviors.push((SHIFT, key.shift));
         behaviors.push((0, key.base));
         for (meta, c) in behaviors {
@@ -335,16 +411,26 @@ mod parcel_tests {
     #[test]
     fn us_fallback_matches_the_previous_table() {
         let keys = us_keys();
-        assert_eq!(keys.iter().find(|k| k.code == 29).map(|k| (k.base, k.shift)), Some(('a', 'A')));
-        assert_eq!(keys.iter().find(|k| k.code == 8).map(|k| (k.base, k.shift)), Some(('1', '!')));
+        assert_eq!(
+            keys.iter()
+                .find(|k| k.code == 29)
+                .map(|k| (k.base, k.shift)),
+            Some(('a', 'A'))
+        );
+        assert_eq!(
+            keys.iter().find(|k| k.code == 8).map(|k| (k.base, k.shift)),
+            Some(('1', '!'))
+        );
     }
 
     #[test]
     fn api37_character_map_uses_string8_and_all_three_overlay_lists() {
         let bytes = virtual_character_map_parcel();
         assert_eq!(bytes.len() % 4, 0);
-        let words: Vec<_> = bytes.chunks_exact(4)
-            .map(|word| i32::from_le_bytes(word.try_into().unwrap())).collect();
+        let words: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|word| i32::from_le_bytes(word.try_into().unwrap()))
+            .collect();
         assert_eq!(&words[..6], &[-1, 1, 0, 0, 4, 0]);
         assert!(words[6] > 0);
         let mut cursor = 7;

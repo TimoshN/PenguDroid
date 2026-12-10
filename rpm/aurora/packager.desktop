@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+X-Nemo-Application-Type=silica-qt5
+Name=PenguDroid Packager
+Name[ru]=PenguDroid Packager
+GenericName=APK to RPM packager
+GenericName[ru]=Упаковщик APK в RPM
+Comment=Build Aurora OS packages with the PenguDroid runtime from Android APKs
+Comment[ru]=Сборка пакетов для ОС Аврора со средой PenguDroid из APK
+Exec=io.github.denizomer10.PenguDroidPackager
+Icon=io.github.denizomer10.PenguDroidPackager
+Terminal=false
+Categories=Utility;Development;
+X-Nemo-Single-Instance=yes
+
+[X-Application]
+Permissions=Documents;Downloads;Pictures;RemovableMedia;Internet
+OrganizationName=io.github.denizomer10
+ApplicationName=PenguDroidPackager
+
+[X-Aurora-Application]
+Orientation=All
+IconMode=Scale

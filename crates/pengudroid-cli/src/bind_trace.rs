@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::jni::{JniEnv, JObject};
+use crate::jni::{JObject, JniEnv};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -116,12 +116,7 @@ impl BindTrace {
     }
 }
 
-fn observe(
-    env: &JniEnv,
-    providers: &[String],
-    shared: &Shared,
-    stop: &AtomicBool,
-) {
+fn observe(env: &JniEnv, providers: &[String], shared: &Shared, stop: &AtomicBool) {
     let Some(thread) = main_thread(env) else {
         return;
     };
@@ -242,12 +237,7 @@ fn classify(stack: &[String], providers: &[String]) -> (Phase, Option<String>) {
     (Phase::Framework, None)
 }
 
-fn print_report(
-    started: Instant,
-    ended: Instant,
-    observations: &[Observation],
-    samples: usize,
-) {
+fn print_report(started: Instant, ended: Instant, observations: &[Observation], samples: usize) {
     let order = [
         Phase::Framework,
         Phase::CreateApplication,
@@ -316,7 +306,8 @@ mod tests {
                     "example.StartupProvider.onCreate(StartupProvider.java:2)".into(),
                     "android.content.ContentProvider.attachInfo(ContentProvider.java:3)".into(),
                     "android.app.ActivityThread.installProvider(ActivityThread.java:4)".into(),
-                    "android.app.ActivityThread.installContentProviders(ActivityThread.java:5)".into(),
+                    "android.app.ActivityThread.installContentProviders(ActivityThread.java:5)"
+                        .into(),
                 ],
                 &providers
             ),
@@ -326,8 +317,10 @@ mod tests {
             classify(
                 &[
                     "example.App.onCreate(App.java:6)".into(),
-                    "android.app.Instrumentation.callApplicationOnCreate(Instrumentation.java:7)".into(),
-                    "android.app.ActivityThread.installContentProviders(ActivityThread.java:8)".into(),
+                    "android.app.Instrumentation.callApplicationOnCreate(Instrumentation.java:7)"
+                        .into(),
+                    "android.app.ActivityThread.installContentProviders(ActivityThread.java:8)"
+                        .into(),
                 ],
                 &providers
             ),

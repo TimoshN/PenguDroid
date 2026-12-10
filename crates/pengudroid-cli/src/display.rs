@@ -36,8 +36,14 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub const PORTRAIT: Geometry = Geometry { width: SHORT_SIDE, height: LONG_SIDE };
-    pub const LANDSCAPE: Geometry = Geometry { width: LONG_SIDE, height: SHORT_SIDE };
+    pub const PORTRAIT: Geometry = Geometry {
+        width: SHORT_SIDE,
+        height: LONG_SIDE,
+    };
+    pub const LANDSCAPE: Geometry = Geometry {
+        width: LONG_SIDE,
+        height: SHORT_SIDE,
+    };
 
     pub fn is_landscape(self) -> bool {
         self.width > self.height
@@ -76,7 +82,10 @@ pub fn parse_size(text: &str) -> Result<Geometry, String> {
         }
         Ok(value)
     };
-    Ok(Geometry { width: side(w)?, height: side(h)? })
+    Ok(Geometry {
+        width: side(w)?,
+        height: side(h)?,
+    })
 }
 
 /// Choose the display for an activity.
@@ -84,7 +93,10 @@ pub fn parse_size(text: &str) -> Result<Geometry, String> {
 /// An explicit size wins; it is the user's statement about their window. A
 /// malformed one is an error rather than a silent fallback, because the result
 /// would be a game at the wrong size with nothing saying why.
-pub fn choose(requested: Option<&str>, screen_orientation: Option<i32>) -> Result<Geometry, String> {
+pub fn choose(
+    requested: Option<&str>,
+    screen_orientation: Option<i32>,
+) -> Result<Geometry, String> {
     if let Some(text) = requested.filter(|t| !t.trim().is_empty()) {
         return parse_size(text).map_err(|e| format!("{DISPLAY_ENV}: {e}"));
     }
@@ -136,10 +148,21 @@ mod tests {
     fn an_explicit_size_wins_and_is_validated() {
         assert_eq!(
             choose(Some("1920x1080"), Some(1)),
-            Ok(Geometry { width: 1920, height: 1080 })
+            Ok(Geometry {
+                width: 1920,
+                height: 1080
+            })
         );
         assert_eq!(parse_size(" 720X1280 "), Ok(Geometry::PORTRAIT));
-        for bad in ["1920", "1920x", "x1080", "axb", "100x100", "99999x1080", "-1280x720"] {
+        for bad in [
+            "1920",
+            "1920x",
+            "x1080",
+            "axb",
+            "100x100",
+            "99999x1080",
+            "-1280x720",
+        ] {
             assert!(choose(Some(bad), None).is_err(), "{bad}");
         }
     }

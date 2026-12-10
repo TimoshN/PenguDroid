@@ -89,6 +89,12 @@ pub fn find_gleshim() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
+    if let Some(dir) = crate::deps::package_libdir() {
+        let candidate = dir.join("libpengudroid_gleshim.so");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let candidate = dir.join("libpengudroid_gleshim.so");
     if candidate.exists() {
@@ -109,6 +115,12 @@ pub fn find_vkshim() -> Option<PathBuf> {
     }
     if let Some(dir) = option_env!("PENGUDROID_AURORA_LIBDIR") {
         let candidate = PathBuf::from(dir).join("libpengudroid_vkshim.so");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    if let Some(dir) = crate::deps::package_libdir() {
+        let candidate = dir.join("libpengudroid_vkshim.so");
         if candidate.exists() {
             return Some(candidate);
         }
@@ -200,7 +212,10 @@ pub fn libpath(_args: &[String]) -> i32 {
     match ensure_compat_dir() {
         Ok(dir) => {
             println!("{}", dir.display());
-            eprintln!("use: LD_PRELOAD=<shim> LD_LIBRARY_PATH={} ...", dir.display());
+            eprintln!(
+                "use: LD_PRELOAD=<shim> LD_LIBRARY_PATH={} ...",
+                dir.display()
+            );
             0
         }
         Err(e) => {
@@ -227,7 +242,12 @@ pub fn de_bionic(args: &[String]) -> i32 {
     match strip_android_versions(&data) {
         Ok(out) => match std::fs::write(files[1], &out) {
             Ok(()) => {
-                println!("de-bionic: {} -> {} ({} bytes)", files[0], files[1], out.len());
+                println!(
+                    "de-bionic: {} -> {} ({} bytes)",
+                    files[0],
+                    files[1],
+                    out.len()
+                );
                 0
             }
             Err(e) => {
@@ -319,7 +339,16 @@ fn parse_args(args: &[String]) -> Result<NativeArgs, String> {
                 .into(),
         );
     }
-    Ok(NativeArgs { lib, apk, abi, call, lib_dir, sysroot, dlclose, suppress_destructors })
+    Ok(NativeArgs {
+        lib,
+        apk,
+        abi,
+        call,
+        lib_dir,
+        sysroot,
+        dlclose,
+        suppress_destructors,
+    })
 }
 
 /// The Android ABI directory that matches this host's architecture.
@@ -365,7 +394,15 @@ pub fn nativelib(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("library: {} ({}, {})", path, match info.class { Class::Elf32 => "ELF32", Class::Elf64 => "ELF64" }, machine_name(info.machine));
+    println!(
+        "library: {} ({}, {})",
+        path,
+        match info.class {
+            Class::Elf32 => "ELF32",
+            Class::Elf64 => "ELF64",
+        },
+        machine_name(info.machine)
+    );
     if let Err(e) = host_can_load(&info) {
         eprintln!("pengudroid: {e}");
         return 1;
@@ -406,7 +443,10 @@ pub fn nativelib(args: &[String]) -> i32 {
         return 1;
     }
     let patched = work.join(
-        Path::new(path).file_name().map(|s| s.to_os_string()).unwrap_or_else(|| "library.so".into()),
+        Path::new(path)
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| "library.so".into()),
     );
     if let Err(e) = std::fs::write(&patched, &patched_bytes) {
         eprintln!("pengudroid: cannot write {}: {e}", patched.display());
@@ -447,8 +487,14 @@ pub fn nativelib(args: &[String]) -> i32 {
         }
     }
     cmd.env("LD_PRELOAD", &shim)
-        .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
-        .env("PENGUDROID_SUPPRESS_DESTRUCTORS", if na.suppress_destructors { "1" } else { "0" });
+        .env(
+            "LD_LIBRARY_PATH",
+            crate::runtime::host_library_path(&ld_path),
+        )
+        .env(
+            "PENGUDROID_SUPPRESS_DESTRUCTORS",
+            if na.suppress_destructors { "1" } else { "0" },
+        );
     if na.dlclose {
         cmd.env("PENGUDROID_DLCLOSE", "1");
     }
@@ -590,7 +636,9 @@ fn run_apk(na: &NativeArgs) -> i32 {
         }
     };
 
-    let libdir = std::env::temp_dir().join("pengudroid-nativelib").join(format!("apk-{abi}"));
+    let libdir = std::env::temp_dir()
+        .join("pengudroid-nativelib")
+        .join(format!("apk-{abi}"));
     if let Err(e) = std::fs::create_dir_all(&libdir) {
         eprintln!("pengudroid: cannot create {}: {e}", libdir.display());
         return 1;
@@ -647,7 +695,10 @@ fn run_apk(na: &NativeArgs) -> i32 {
             .arg("__dlopen")
             .arg(target)
             .env("LD_PRELOAD", &shim)
-            .env("LD_LIBRARY_PATH", crate::runtime::host_library_path(&ld_path))
+            .env(
+                "LD_LIBRARY_PATH",
+                crate::runtime::host_library_path(&ld_path),
+            )
             .env("PENGUDROID_SUPPRESS_DESTRUCTORS", "1")
             .output();
         match output {
@@ -736,8 +787,12 @@ mod tests {
 
     #[test]
     fn parses_apk_and_abi() {
-        let args =
-            vec!["--apk".to_string(), "app.apk".to_string(), "--abi".to_string(), "x86_64".to_string()];
+        let args = vec![
+            "--apk".to_string(),
+            "app.apk".to_string(),
+            "--abi".to_string(),
+            "x86_64".to_string(),
+        ];
         let a = parse_args(&args).unwrap();
         assert_eq!(a.apk.as_deref(), Some("app.apk"));
         assert_eq!(a.abi.as_deref(), Some("x86_64"));

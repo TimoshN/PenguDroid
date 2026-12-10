@@ -232,6 +232,7 @@ libpcre2.so
 libpdfium.so
 libpengudroid_gleshim.so
 libpengudroid_hybris_pthread.so
+libpengudroid_hybris_pthread_bionic.so
 libpengudroid_shim.so
 libpengudroid_vkshim.so
 libperfetto_c.so

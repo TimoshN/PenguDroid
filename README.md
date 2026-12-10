@@ -10,7 +10,7 @@
 
 </div>
 
-PenguDroid runs Android applications as Linux processes. Java and Kotlin code use real Android ART; ARM64 native libraries run through the **Digitalis / Berberis ARM64-to-x86_64 bridge**. Graphics go to the host GPU and Wayland desktop, and audio goes to PipeWire. No Android virtual machine, container, root access or Android kernel is required at runtime.
+PenguDroid runs Android applications as Linux processes. Java and Kotlin code use real Android ART; ARM64 native libraries run through the **Digitalis / Berberis ARM64-to-x86_64 bridge**. Graphics go to the host GPU and Wayland desktop, and audio goes to PulseAudio, PipeWire, or ALSA. No Android virtual machine, container, root access or Android kernel is required at runtime.
 
 The runtime target is **Android 17 / API 37 on x86_64 Linux**. This is a working compatibility layer under active development, not a promise that every Android application is supported.
 
@@ -103,7 +103,7 @@ flowchart LR
     SHIM --> GL[Host EGL / GLES]
     GL --> GPU[Host GPU and Wayland]
     BROKER --> GPU
-    BROKER --> AUDIO[PipeWire]
+    BROKER --> AUDIO[PulseAudio / PipeWire / ALSA]
 ```
 
 The host implements the framework contracts that normally come from Android services: package metadata, activity lifecycle, surfaces, input, networking and audio. The daemon brokers shared resources while applications remain ordinary host processes. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the boundaries and [NATIVE_BRIDGE.md](docs/NATIVE_BRIDGE.md) for ARM64 translation.

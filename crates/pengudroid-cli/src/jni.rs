@@ -113,7 +113,7 @@ impl Drop for LocalFrame {
     fn drop(&mut self) {
         let pop: unsafe extern "C" fn(*mut c_void, JObject) -> JObject =
             unsafe { self.0.func(slot::POP_LOCAL_FRAME) };
-        unsafe { pop(self.0.0, std::ptr::null_mut()) };
+        unsafe { pop(self.0 .0, std::ptr::null_mut()) };
     }
 }
 
@@ -129,7 +129,10 @@ impl JniEnv {
 
     unsafe fn func<F: Copy>(&self, index: usize) -> F {
         let p = *self.table().add(index);
-        debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*const c_void>());
+        debug_assert_eq!(
+            std::mem::size_of::<F>(),
+            std::mem::size_of::<*const c_void>()
+        );
         std::mem::transmute_copy(&p)
     }
 
@@ -249,8 +252,12 @@ impl JniEnv {
     pub fn static_method_id(&self, class: JClass, name: &str, sig: &str) -> Option<JMethodId> {
         let cname = std::ffi::CString::new(name).ok()?;
         let csig = std::ffi::CString::new(sig).ok()?;
-        let f: unsafe extern "C" fn(*mut c_void, JClass, *const c_char, *const c_char) -> JMethodId =
-            unsafe { self.func(slot::GET_STATIC_METHOD_ID) };
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            JClass,
+            *const c_char,
+            *const c_char,
+        ) -> JMethodId = unsafe { self.func(slot::GET_STATIC_METHOD_ID) };
         let m = unsafe { f(self.0, class, cname.as_ptr(), csig.as_ptr()) };
         if m.is_null() {
             self.describe_exception();
@@ -260,11 +267,20 @@ impl JniEnv {
     }
 
     /// `GetStaticMethodID(clazz, name, sig)`, clearing any exception quietly without printing a stack trace.
-    pub fn static_method_id_quiet(&self, class: JClass, name: &str, sig: &str) -> Option<JMethodId> {
+    pub fn static_method_id_quiet(
+        &self,
+        class: JClass,
+        name: &str,
+        sig: &str,
+    ) -> Option<JMethodId> {
         let cname = std::ffi::CString::new(name).ok()?;
         let csig = std::ffi::CString::new(sig).ok()?;
-        let f: unsafe extern "C" fn(*mut c_void, JClass, *const c_char, *const c_char) -> JMethodId =
-            unsafe { self.func(slot::GET_STATIC_METHOD_ID) };
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            JClass,
+            *const c_char,
+            *const c_char,
+        ) -> JMethodId = unsafe { self.func(slot::GET_STATIC_METHOD_ID) };
         let m = unsafe { f(self.0, class, cname.as_ptr(), csig.as_ptr()) };
         if m.is_null() {
             self.exception_clear();
@@ -325,8 +341,12 @@ impl JniEnv {
     pub fn method_id(&self, class: JClass, name: &str, sig: &str) -> Option<JMethodId> {
         let cname = std::ffi::CString::new(name).ok()?;
         let csig = std::ffi::CString::new(sig).ok()?;
-        let f: unsafe extern "C" fn(*mut c_void, JClass, *const c_char, *const c_char) -> JMethodId =
-            unsafe { self.func(slot::GET_METHOD_ID) };
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            JClass,
+            *const c_char,
+            *const c_char,
+        ) -> JMethodId = unsafe { self.func(slot::GET_METHOD_ID) };
         let m = unsafe { f(self.0, class, cname.as_ptr(), csig.as_ptr()) };
         if m.is_null() {
             self.describe_exception();
@@ -339,8 +359,12 @@ impl JniEnv {
     pub fn method_id_quiet(&self, class: JClass, name: &str, sig: &str) -> Option<JMethodId> {
         let cname = std::ffi::CString::new(name).ok()?;
         let csig = std::ffi::CString::new(sig).ok()?;
-        let f: unsafe extern "C" fn(*mut c_void, JClass, *const c_char, *const c_char) -> JMethodId =
-            unsafe { self.func(slot::GET_METHOD_ID) };
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            JClass,
+            *const c_char,
+            *const c_char,
+        ) -> JMethodId = unsafe { self.func(slot::GET_METHOD_ID) };
         let m = unsafe { f(self.0, class, cname.as_ptr(), csig.as_ptr()) };
         if m.is_null() {
             self.exception_clear();
@@ -531,9 +555,8 @@ impl JniEnv {
         };
         #[cfg(not(target_arch = "arm"))]
         let value = unsafe {
-            let f: unsafe extern "C" fn(
-                *mut c_void, JObject, JMethodId, *const JValue,
-            ) -> f32 = self.func(57);
+            let f: unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> f32 =
+                self.func(57);
             f(self.0, obj, method, args.as_ptr())
         };
         self.exception_check().then_some(value)
@@ -698,10 +721,16 @@ impl JniEnv {
     /// the way Java code would load them. This mirrors what `dalvikvm` and
     /// `app_process` do.
     pub fn load_class(&self, name: &str) -> Option<JClass> {
-        let dotted = name.trim_start_matches('L').trim_end_matches(';').replace('/', ".");
+        let dotted = name
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .replace('/', ".");
         let loader_class = self.find_class("java/lang/ClassLoader")?;
-        let get_loader =
-            self.static_method_id(loader_class, "getSystemClassLoader", "()Ljava/lang/ClassLoader;")?;
+        let get_loader = self.static_method_id(
+            loader_class,
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+        )?;
         let loader = self.call_static_object(loader_class, get_loader, &[])?;
         if loader.is_null() {
             return None;
@@ -747,7 +776,12 @@ impl JniEnv {
         let set: unsafe extern "C" fn(*mut c_void, JObject, i32, JObject) =
             unsafe { self.func(slot::SET_OBJECT_ARRAY_ELEMENT) };
         unsafe {
-            let arr = new_arr(self.0, args.len() as i32, string_class, std::ptr::null_mut());
+            let arr = new_arr(
+                self.0,
+                args.len() as i32,
+                string_class,
+                std::ptr::null_mut(),
+            );
             if arr.is_null() {
                 self.describe_exception();
                 return None;
@@ -769,7 +803,12 @@ impl JniEnv {
     }
 
     /// `CallStaticBooleanMethodA(clazz, method, args)`.
-    pub fn call_static_boolean(&self, class: JClass, method: JMethodId, args: &[JValue]) -> Option<bool> {
+    pub fn call_static_boolean(
+        &self,
+        class: JClass,
+        method: JMethodId,
+        args: &[JValue],
+    ) -> Option<bool> {
         let f: unsafe extern "C" fn(*mut c_void, JClass, JMethodId, *const JValue) -> u8 =
             unsafe { self.func(slot::CALL_STATIC_BOOLEAN_METHOD_A) };
         let value = unsafe { f(self.0, class, method, args.as_ptr()) };
@@ -777,7 +816,12 @@ impl JniEnv {
     }
 
     /// `CallStaticIntMethodA(clazz, method, args)`.
-    pub fn call_static_int(&self, class: JClass, method: JMethodId, args: &[JValue]) -> Option<i32> {
+    pub fn call_static_int(
+        &self,
+        class: JClass,
+        method: JMethodId,
+        args: &[JValue],
+    ) -> Option<i32> {
         let f: unsafe extern "C" fn(*mut c_void, JClass, JMethodId, *const JValue) -> i32 =
             unsafe { self.func(slot::CALL_STATIC_INT_METHOD_A) };
         let v = unsafe { f(self.0, class, method, args.as_ptr()) };
@@ -785,7 +829,12 @@ impl JniEnv {
     }
 
     /// `CallStaticLongMethodA(clazz, method, args)`.
-    pub fn call_static_long(&self, class: JClass, method: JMethodId, args: &[JValue]) -> Option<i64> {
+    pub fn call_static_long(
+        &self,
+        class: JClass,
+        method: JMethodId,
+        args: &[JValue],
+    ) -> Option<i64> {
         let f: unsafe extern "C" fn(*mut c_void, JClass, JMethodId, *const JValue) -> i64 =
             unsafe { self.func(slot::CALL_STATIC_LONG_METHOD_A) };
         let v = unsafe { f(self.0, class, method, args.as_ptr()) };

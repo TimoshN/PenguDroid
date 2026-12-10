@@ -479,7 +479,7 @@ the default.
 
 ### MS + stock image experiment on AArch64 Aurora (2026-11-28)
 
-The prebuilt library was also tested on the Dialog-S at `192.168.1.110`
+The prebuilt library was also tested on Dialog-S
 (Aurora 5.2.1.200, kernel 4.19.191). Its kernel explicitly has
 `CONFIG_USERFAULTFD` **unset**, so `KernelSupportsUffd()` cannot enable the
 image-compatible mode even when the property is true.
@@ -1718,7 +1718,7 @@ shipped in this pass.
 
 ### Validation of this checkpoint
 
-- `PENGUDROID_TEST_ANDROID17_SYSROOT=/home/pc/PenguDroid/.toolchain/sysroot-android17
+- `PENGUDROID_TEST_ANDROID17_SYSROOT=$HOME/PenguDroid/.toolchain/sysroot-android17
   cargo test --workspace --offline -j 2`: **336 passed, 0 failed**, including all
   **six** serialized real API-37 CheckJNI gates (core, BLAST, media discovery,
   AudioTrack, main dispatch, process identity). Runtime gates were not skipped.

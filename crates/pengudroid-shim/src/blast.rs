@@ -753,6 +753,76 @@ unsafe extern "C" fn native_create(
     bbq as i64
 }
 
+/// Compute the dialog's real window frame from LayoutParams and the measured
+/// DecorView. The hosted window session keeps the display container, while the
+/// compositor positions the resulting popup surface at this frame.
+unsafe fn dialog_frame(
+    env: *mut c_void,
+    view: *mut c_void,
+    params: *mut c_void,
+    view_class: *mut c_void,
+    params_class: *mut c_void,
+) -> [i32; 4] {
+    let dimension = |name: &CStr| {
+        std::env::var(name.to_str().unwrap_or_default())
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(720)
+    };
+    let display_w = dimension(c"PENGUDROID_SURFACE_W");
+    let display_h = dimension(c"PENGUDROID_SURFACE_H");
+    let get_width = jni_get_method_id(env, view_class, c"getWidth", c"()I");
+    let get_height = jni_get_method_id(env, view_class, c"getHeight", c"()I");
+    let measured_w = if get_width.is_null() {
+        display_w
+    } else {
+        jni_call_int(env, view, get_width)
+    };
+    let measured_h = if get_height.is_null() {
+        display_h
+    } else {
+        jni_call_int(env, view, get_height)
+    };
+    let width_field = jni_field_id(env, params_class, c"width", c"I");
+    let height_field = jni_field_id(env, params_class, c"height", c"I");
+    let gravity_field = jni_field_id(env, params_class, c"gravity", c"I");
+    let x_field = jni_field_id(env, params_class, c"x", c"I");
+    let y_field = jni_field_id(env, params_class, c"y", c"I");
+    let param_w = jni_int_field(env, params, width_field);
+    let param_h = jni_int_field(env, params, height_field);
+    let width = if param_w >= 0 {
+        param_w
+    } else if param_w == -1 {
+        display_w
+    } else {
+        measured_w
+    }
+    .max(1);
+    let height = if param_h >= 0 {
+        param_h
+    } else if param_h == -1 {
+        display_h
+    } else {
+        measured_h
+    }
+    .max(1);
+    let gravity = jni_int_field(env, params, gravity_field);
+    let mut left = jni_int_field(env, params, x_field);
+    let mut top = jni_int_field(env, params, y_field);
+    if gravity & 0x7 == 0x1 {
+        left += (display_w - width) / 2;
+    } else if gravity & 0x7 == 0x5 {
+        left += display_w - width;
+    }
+    if gravity & 0x70 == 0x10 {
+        top += (display_h - height) / 2;
+    } else if gravity & 0x70 == 0x50 {
+        top += display_h - height;
+    }
+    [left, top, left + width, top + height]
+}
+
 /// Publish ViewRoot metadata at the exact point where Android has assigned
 /// mBlastBufferQueue but has not created HWUI's EGLSurface yet. Waiting for the
 /// next main-Looper pass lets the first transparent popup frame go to main.
@@ -808,6 +878,34 @@ unsafe fn publish_window_layer(env: *mut c_void, queue_ptr: i64, native_surface:
         let view_class = jni_find_class(env, c"android/view/View");
         let visibility = jni_get_method_id(env, view_class, c"getVisibility", c"()I");
         let system = jni_find_class(env, c"java/lang/System");
+        let frame_field = jni_field_id(env, root_class, c"mWinFrame", c"Landroid/graphics/Rect;");
+        let insets_field = jni_field_id(
+            env,
+            params_class,
+            c"surfaceInsets",
+            c"Landroid/graphics/Rect;",
+        );
+        let rect_class = jni_find_class(env, c"android/graphics/Rect");
+        let rect_left = jni_field_id(env, rect_class, c"left", c"I");
+        let rect_top = jni_field_id(env, rect_class, c"top", c"I");
+        let rect_right = jni_field_id(env, rect_class, c"right", c"I");
+        let rect_bottom = jni_field_id(env, rect_class, c"bottom", c"I");
+        let read_rect = |rect: *mut c_void| -> [i32; 4] {
+            if rect.is_null()
+                || rect_left.is_null()
+                || rect_top.is_null()
+                || rect_right.is_null()
+                || rect_bottom.is_null()
+            {
+                return [0; 4];
+            }
+            [
+                jni_int_field(env, rect, rect_left),
+                jni_int_field(env, rect, rect_top),
+                jni_int_field(env, rect, rect_right),
+                jni_int_field(env, rect, rect_bottom),
+            ]
+        };
         let count = jni_call_int(env, roots, size);
         for index in 0..count {
             let root = jni_call_object(env, roots, get, &[JValue { i: index }]);
@@ -835,11 +933,27 @@ unsafe fn publish_window_layer(env: *mut c_void, queue_ptr: i64, native_surface:
                 c"(Ljava/lang/Object;)I",
                 root,
             ) as u32 as u64;
+            let frame = if frame_field.is_null() {
+                [0; 4]
+            } else {
+                read_rect(jni_object_field(env, root, frame_field))
+            };
+            let surface_insets = if insets_field.is_null() {
+                [0; 4]
+            } else {
+                read_rect(jni_object_field(env, params, insets_field))
+            };
             let message = Message::RegisterWindowLayer {
                 native_window: native_surface as u64,
                 root_id,
                 window_type,
                 visible,
+                // This runs on the Android main thread immediately after the
+                // BLAST queue is assigned, before RenderThread can ask for the
+                // geometry. Publishing real values here avoids a circular wait
+                // between RenderThread and the later apphost Looper observer.
+                frame,
+                surface_insets,
             };
             static CLIENT: Mutex<Option<Connection>> = Mutex::new(None);
             let mut slot = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1526,13 +1640,24 @@ fn scan_for_pointer(ptr: usize, skip: usize, label: &str) {
 ///
 /// `ANativeWindow*` handles from `android_view_Surface_getNativeWindow` point
 /// at the `ANativeWindow` base subobject, which libgui's `Surface` layout
-/// places 0x10 bytes into the object (verified against libandroid.so's
-/// `ANativeWindow_toSurface`: `sub x0, x1, #0x10`). The `RefBase` — vtable at
-/// +0, `mRefs` at +8 — therefore sits at `window - 0x10`. The mRefs guard
-/// matches [`keep_alive`]: a zero slot means this is not a Surface window.
+/// places one `RefBase` (vtable pointer plus `mRefs`) into the object: 0x10
+/// bytes on LP64 and 8 bytes on ARM32, verified against the pinned GSI's
+/// libandroid.so `ANativeWindow_toSurface` (`sub x0, x1, #0x10` resp.
+/// `sub.w r0, r1, #8`). The `RefBase` — vtable at +0, `mRefs` at
+/// `size_of::<usize>()` — therefore sits at `window + ANW_SURFACE_OFFSET`.
+/// With the LP64 value on a 32-bit build the "RefBase" landed on the malloc
+/// chunk header and `incStrong` faulted (SIGBUS at the chunk size word). The
+/// mRefs guard matches [`keep_alive`]: a zero slot means this is not a
+/// Surface window.
+const ANW_SURFACE_OFFSET: isize = if cfg!(target_pointer_width = "64") {
+    -0x10
+} else {
+    -0x8
+};
+
 pub(crate) unsafe fn anw_acquire(window: *mut c_void) {
     let Some(gui) = gui() else { return };
-    let surface = (window as *mut u8).offset(-0x10) as *mut c_void;
+    let surface = (window as *mut u8).offset(ANW_SURFACE_OFFSET) as *mut c_void;
     let refs = *(surface.add(std::mem::size_of::<usize>()) as *const usize);
     if refs == 0 {
         eprintln!("[anw] acquire: no mRefs behind {window:p}; skipping");
@@ -1547,7 +1672,7 @@ pub(crate) unsafe fn anw_acquire(window: *mut c_void) {
 /// teardown already uses for the item consumer.
 pub(crate) unsafe fn anw_release(window: *mut c_void) {
     let Some(gui) = gui() else { return };
-    let surface = (window as *mut u8).offset(-0x10) as *mut c_void;
+    let surface = (window as *mut u8).offset(ANW_SURFACE_OFFSET) as *mut c_void;
     let refs = *(surface.add(std::mem::size_of::<usize>()) as *const usize);
     if refs == 0 {
         eprintln!("[anw] release: no mRefs behind {window:p}; skipping");

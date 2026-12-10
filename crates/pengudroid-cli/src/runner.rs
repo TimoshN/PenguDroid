@@ -80,14 +80,20 @@ pub fn ensure_daemon(socket: &Path) -> Result<(), String> {
         }
         if let Ok(Some(status)) = child.try_wait() {
             if !status.success() {
-                return Err(format!("{} exited during startup ({status})", bin.display()));
+                return Err(format!(
+                    "{} exited during startup ({status})",
+                    bin.display()
+                ));
             }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!("daemon did not start within 5s (tried {})", bin.display()))
+    Err(format!(
+        "daemon did not start within 5s (tried {})",
+        bin.display()
+    ))
 }
 
 fn is_daemon_up(socket: &Path) -> bool {
@@ -103,7 +109,8 @@ pub fn find_daemon_binary() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(p));
     }
     if option_env!("PENGUDROID_AURORA_UNIFIED").is_some() {
-        return std::env::current_exe().map_err(|e| format!("cannot find unified daemon executable: {e}"));
+        return std::env::current_exe()
+            .map_err(|e| format!("cannot find unified daemon executable: {e}"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -189,7 +196,11 @@ pub fn run_demo(extra: &[String]) -> Result<(), String> {
 
 /// `pengudroid start <app.apk>`: ask the daemon itself to fork the guest, so it
 /// survives the CLI exiting and `pengudroid ps` tracks it.
-pub fn start_detached(apk_path: &str, component: Option<&str>, extra: &[String]) -> Result<i32, String> {
+pub fn start_detached(
+    apk_path: &str,
+    component: Option<&str>,
+    extra: &[String],
+) -> Result<i32, String> {
     run_detached(apk_path, component, extra)
 }
 
@@ -198,17 +209,17 @@ pub fn start_detached(apk_path: &str, component: Option<&str>, extra: &[String])
 /// The demo has no APK, so it is addressed by a marker path the daemon
 /// recognises; `__guest` then takes the package/component from `--component`.
 pub fn start_demo_detached(extra: &[String]) -> Result<i32, String> {
-    run_detached(DEMO_APK, Some(&format!("{DEMO_PACKAGE}/.DemoActivity")), extra)
+    run_detached(
+        DEMO_APK,
+        Some(&format!("{DEMO_PACKAGE}/.DemoActivity")),
+        extra,
+    )
 }
 
 /// Marker path used to launch the built-in demo through the daemon.
 pub const DEMO_APK: &str = "-";
 
-fn run_detached(
-    apk_path: &str,
-    component: Option<&str>,
-    extra: &[String],
-) -> Result<i32, String> {
+fn run_detached(apk_path: &str, component: Option<&str>, extra: &[String]) -> Result<i32, String> {
     let socket = default_socket_path();
     ensure_daemon(&socket)?;
     let client = Client::connect_to(&socket)?;
@@ -257,7 +268,12 @@ fn wait_for_run(client: &Client, pid: i32) -> Result<String, String> {
                 // RST and the daemon could lose a queued reply.
                 std::thread::sleep(SOCKET_POLL_MS + Duration::from_millis(20));
             }
-            (Message::RunStatus { exit_code, signal, .. }, _) => {
+            (
+                Message::RunStatus {
+                    exit_code, signal, ..
+                },
+                _,
+            ) => {
                 return Ok(if signal != 0 {
                     format!("signal {signal}")
                 } else {
@@ -272,7 +288,9 @@ fn wait_for_run(client: &Client, pid: i32) -> Result<String, String> {
 
 /// Launch a fully prepared `__guest` command and supervise it.
 fn launch_guest(mut cmd: Command, package: &str, component: &str) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(|e| format!("failed to start guest: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start guest: {e}"))?;
     println!(
         "started guest: pid {} ({}{})",
         child.id(),
@@ -320,7 +338,14 @@ fn launch_guest(mut cmd: Command, package: &str, component: &str) -> Result<(), 
 }
 
 fn print_apk_summary(info: &ApkInfo) {
-    println!("package:      {}", if info.package.is_empty() { "<unknown>" } else { &info.package });
+    println!(
+        "package:      {}",
+        if info.package.is_empty() {
+            "<unknown>"
+        } else {
+            &info.package
+        }
+    );
     if let Some(v) = &info.version_name {
         println!("version:      {v}");
     }

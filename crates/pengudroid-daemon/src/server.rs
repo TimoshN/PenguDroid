@@ -61,6 +61,24 @@ struct WindowLayerState {
     pid: i32,
     surface_id: u32,
     generation: u64,
+    frame: [i32; 4],
+    surface_insets: [i32; 4],
+}
+
+/// A native buffer which arrived before its ViewRoot metadata became visible.
+/// Keeping the latest one is essential for a static first activity frame: an
+/// ACK without either presenting or queueing it makes the guest reuse the
+/// allocation, while the daemon has no later event which would show it.
+struct PendingWleglFrame {
+    surface_id: u32,
+    fds: Vec<OwnedFd>,
+    ints: Vec<i32>,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    alloc_id: u32,
+    presenter_serial: u64,
 }
 
 /// A per-connection compositor-clock queue plus its writer thread's wakeup.
@@ -101,6 +119,9 @@ pub struct Daemon {
     /// Latest EGLSurface serial bound to each native_window by ResolveWindowLayer.
     /// Unlike root metadata this survives popup hiding and native pointer reuse.
     window_presenters: Mutex<std::collections::HashMap<(i32, u64), u64>>,
+    /// Latest unresolved native frame per guest/window, released by the first
+    /// visible RegisterWindowLayer publication.
+    pending_wlegl_frames: Mutex<std::collections::HashMap<(i32, u64), PendingWleglFrame>>,
     next_window_generation: AtomicU64,
     /// Guest connections that receive compositor-frame pulses, keyed by pid.
     vsync_sinks: Mutex<std::collections::HashMap<i32, (Sender<Message>, VsyncQueue)>>,
@@ -168,6 +189,7 @@ impl Daemon {
             guest_pids: Mutex::new(std::collections::HashSet::new()),
             window_layers: Mutex::new(std::collections::HashMap::new()),
             window_presenters: Mutex::new(std::collections::HashMap::new()),
+            pending_wlegl_frames: Mutex::new(std::collections::HashMap::new()),
             next_window_generation: AtomicU64::new(1),
             vsync_sinks: Mutex::new(std::collections::HashMap::new()),
         }
@@ -277,22 +299,29 @@ impl Daemon {
     /// Reject only frames from a retired/invisible ViewRoot, never merely an
     /// older frame of the current root. A newer visible application root owns
     /// the shared base surface; an old async fence must not bring it back.
+    fn native_window_alias_delta() -> u64 {
+        // Surface::mNativeObject can point two host pointers past the BLAST
+        // surface: +16 on LP64, +8 on ARM32/ILP32.
+        (2 * std::mem::size_of::<usize>()) as u64
+    }
+
     fn stale_window_frame(&self, native_window: u64, pid: i32) -> bool {
         if native_window == 0 {
             return false;
         }
+        let alias_delta = Self::native_window_alias_delta();
         let layers = self.window_layers.lock().unwrap();
         let mut layer = layers.get(&native_window).copied();
-        if layer.is_some_and(|layer| {
-            layer.root_id == 0 && layer.window_type == 0 && !layer.visible
-        }) && native_window >= 16
+        if layer.is_some_and(|layer| layer.root_id == 0 && layer.window_type == 0 && !layer.visible)
+            && native_window >= alias_delta
         {
-            // HWUI passes the ANativeWindow base 16 bytes into Surface's
+            // HWUI passes the ANativeWindow base two pointers into Surface's
             // mNativeObject. Resolve probes both addresses, while the BLAST
             // publication normally registers the lower one. Do not leave the
             // upper placeholder invisible after its lower alias becomes real.
-            if let Some(alias) = layers.get(&(native_window - 16)).copied() {
-                if alias.pid == pid && !(alias.root_id == 0 && alias.window_type == 0 && !alias.visible)
+            if let Some(alias) = layers.get(&(native_window - alias_delta)).copied() {
+                if alias.pid == pid
+                    && !(alias.root_id == 0 && alias.window_type == 0 && !alias.visible)
                 {
                     layer = Some(alias);
                 }
@@ -311,6 +340,68 @@ impl Daemon {
                     && other.visible
                     && other.generation > layer.generation
             })
+    }
+
+    fn unresolved_frame_is_only_candidate(&self, native_window: u64, pid: i32) -> bool {
+        let layers = self.window_layers.lock().unwrap();
+        let unresolved = layers.get(&native_window).is_some_and(|layer| {
+            layer.pid == pid
+                && layer.root_id == 0
+                && layer.window_type == 0
+                && !layer.visible
+        });
+        unresolved
+            && !layers.values().any(|layer| {
+                layer.pid == pid && layer.window_type <= 1 && layer.visible
+            })
+    }
+
+    fn present_wlegl_frame(&self, frame: PendingWleglFrame) -> Result<(), String> {
+        match self.graphics.lock().unwrap().as_mut() {
+            Some(gfx) => gfx.present_wlegl(
+                frame.surface_id,
+                frame.fds,
+                frame.ints,
+                frame.width,
+                frame.height,
+                frame.stride,
+                (frame.format
+                    & !(pengudroid_proto::abi::NATIVE_FD_FLAG
+                        | pengudroid_proto::abi::WLEGL_FD_FLAG)) as i32,
+                pengudroid_proto::abi::GRALLOC_USAGE_LINEAR_TEXTURE,
+                frame.alloc_id,
+            ),
+            None => Err("graphics unavailable".into()),
+        }
+    }
+
+    fn replay_pending_wlegl_frame(&self, native_window: u64, pid: i32) {
+        let frame = self
+            .pending_wlegl_frames
+            .lock()
+            .unwrap()
+            .remove(&(pid, native_window));
+        let Some(frame) = frame else {
+            return;
+        };
+        if self
+            .retired_presenter_serial(native_window, pid, frame.presenter_serial)
+            .is_some()
+            || self.stale_window_frame(native_window, pid)
+        {
+            crate::info!(
+                "pending Android WLEGL frame is still stale: native={native_window:#x} surface={} alloc={}",
+                frame.surface_id, frame.alloc_id
+            );
+            return;
+        }
+        crate::info!(
+            "replaying pending Android WLEGL frame: native={native_window:#x} surface={} alloc={}",
+            frame.surface_id, frame.alloc_id
+        );
+        if let Err(error) = self.present_wlegl_frame(frame) {
+            crate::warn!("pending Android WLEGL frame failed: {error}");
+        }
     }
 
     fn retired_presenter_serial(&self, native_window: u64, pid: i32, serial: u64) -> Option<u64> {
@@ -365,6 +456,10 @@ impl Daemon {
             .unwrap()
             .retain(|_, layer| layer.pid != pid);
         self.window_presenters
+            .lock()
+            .unwrap()
+            .retain(|(owner, _), _| *owner != pid);
+        self.pending_wlegl_frames
             .lock()
             .unwrap()
             .retain(|(owner, _), _| *owner != pid);
@@ -781,7 +876,7 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                 // the int words in a following frame, rather than a single
                 // mmap-able fd. `WLEGL_FD_FLAG` marks that wire format.
                 if format & pengudroid_proto::abi::WLEGL_FD_FLAG != 0 {
-                    let mut fds = owned.into_iter();
+                    let fds = owned.into_iter();
                     let ints = match conn.recv_frame() {
                         Ok((body, extra)) => {
                             for fd in extra {
@@ -854,7 +949,18 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                             if stale { "drop" } else { "accept" },
                         );
                     }
-                    let result = if stale {
+                    // The very first activity can otherwise deadlock: its
+                    // frame starts the compositor clock which wakes the main
+                    // loop that publishes visible=true. With no visible main
+                    // root there is no previous content to protect, so the
+                    // unresolved first frame is safe to present immediately.
+                    let present_first = stale
+                        && !retired_serial
+                        && daemon.unresolved_frame_is_only_candidate(native_window, peer.pid);
+                    if present_first {
+                        crate::info!("presenting first unresolved Android root frame: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
+                    }
+                    let result = if stale && !present_first {
                         if retired_serial {
                             crate::info!("retired Android WLEGL surface frame dropped: native={native_window:#x} surface={surface_id} alloc={alloc_id} serial={presenter_serial} expected={}", expected_serial.unwrap());
                         } else {
@@ -867,30 +973,42 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                                     layer.root_id == 0 && layer.window_type == 0 && !layer.visible
                                 });
                             if unresolved {
-                                crate::info!("unresolved Android root frame held: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
+                                // Do not ACK-and-drop the only frame of a
+                                // static activity. Retain its native handle
+                                // until real ViewRoot metadata makes it
+                                // visible, replacing any older pending frame.
+                                daemon.pending_wlegl_frames.lock().unwrap().insert(
+                                    (peer.pid, native_window),
+                                    PendingWleglFrame {
+                                        surface_id,
+                                        fds,
+                                        ints,
+                                        width,
+                                        height,
+                                        stride,
+                                        format,
+                                        alloc_id,
+                                        presenter_serial,
+                                    },
+                                );
+                                crate::info!("unresolved Android root frame queued: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
                             } else {
                                 crate::info!("retired Android WLEGL root frame dropped: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
                             }
                         }
                         Ok(())
                     } else {
-                        match daemon.graphics.lock().unwrap().as_mut() {
-                            Some(gfx) => gfx.present_wlegl(
-                                surface_id,
-                                fds,
-                                ints,
-                                width,
-                                height,
-                                stride,
-                                (format
-                                    & !(pengudroid_proto::abi::NATIVE_FD_FLAG
-                                        | pengudroid_proto::abi::WLEGL_FD_FLAG))
-                                    as i32,
-                                pengudroid_proto::abi::GRALLOC_USAGE_LINEAR_TEXTURE,
-                                alloc_id,
-                            ),
-                            None => Err("graphics unavailable".into()),
-                        }
+                        daemon.present_wlegl_frame(PendingWleglFrame {
+                            surface_id,
+                            fds,
+                            ints,
+                            width,
+                            height,
+                            stride,
+                            format,
+                            alloc_id,
+                            presenter_serial,
+                        })
                     };
                     let reply = match result {
                         Ok(()) => Message::Ack,
@@ -1400,6 +1518,8 @@ fn handle(
             root_id,
             window_type,
             visible,
+            frame,
+            surface_insets,
         } => {
             if native_window == 0 {
                 return (
@@ -1427,6 +1547,8 @@ fn handle(
                         pid: peer.pid,
                         surface_id: 0,
                         generation,
+                        frame,
+                        surface_insets,
                     },
                 )
                 .unwrap_or_default();
@@ -1456,6 +1578,14 @@ fn handle(
                     "Android popup surface {} retired with its ViewRoot",
                     previous.surface_id
                 );
+            }
+            if visible {
+                daemon.replay_pending_wlegl_frame(native_window, peer.pid);
+                if let Some(upper_alias) =
+                    native_window.checked_add(Daemon::native_window_alias_delta())
+                {
+                    daemon.replay_pending_wlegl_frame(upper_alias, peer.pid);
+                }
             }
             (Some(Message::Ack), vec![], false)
         }
@@ -1498,6 +1628,8 @@ fn handle(
                     root_id: layer.map(|l| l.root_id).unwrap_or(0),
                     window_type: layer.map(|l| l.window_type).unwrap_or(0),
                     visible: layer.map(|l| l.visible).unwrap_or(false),
+                    frame: layer.map(|l| l.frame).unwrap_or([0; 4]),
+                    surface_insets: layer.map(|l| l.surface_insets).unwrap_or([0; 4]),
                 }),
                 vec![],
                 false,
@@ -2384,6 +2516,8 @@ mod tests {
                 root_id: 99,
                 window_type: 1000,
                 visible: true,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [60, 60, 60, 60],
             },
         );
         assert_eq!(reply, Some(Message::Ack));
@@ -2402,6 +2536,8 @@ mod tests {
                 root_id: 99,
                 window_type: 1000,
                 visible: true,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [60, 60, 60, 60],
             })
         );
         assert!(!d.stale_window_frame(0x1234, p.pid));
@@ -2421,6 +2557,8 @@ mod tests {
                 root_id: 99,
                 window_type: 1000,
                 visible: true,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [60, 60, 60, 60],
             })
         );
         assert_eq!(d.retired_presenter_serial(0x1234, p.pid, 2), None);
@@ -2435,6 +2573,8 @@ mod tests {
                     root_id: native_window,
                     window_type: 1,
                     visible: true,
+                    frame: [0, 0, 720, 1600],
+                    surface_insets: [0; 4],
                 },
             );
             assert_eq!(reply, Some(Message::Ack));
@@ -2449,6 +2589,8 @@ mod tests {
                 root_id: 0x3000,
                 window_type: 1,
                 visible: false,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [0; 4],
             },
         );
         assert_eq!(reply, Some(Message::Ack));
@@ -2468,11 +2610,27 @@ mod tests {
                 root_id: 0,
                 window_type: 0,
                 visible: false,
+                frame: [0; 4],
+                surface_insets: [0; 4],
             })
         );
         assert!(
             d.stale_window_frame(0x9999, p.pid),
             "an unresolved root must not replace the visible main frame"
+        );
+        d.pending_wlegl_frames.lock().unwrap().insert(
+            (p.pid, 0x9999),
+            PendingWleglFrame {
+                surface_id: 1,
+                fds: Vec::new(),
+                ints: Vec::new(),
+                width: 720,
+                height: 1600,
+                stride: 720 * 4,
+                format: pengudroid_proto::abi::WLEGL_FD_FLAG,
+                alloc_id: 7,
+                presenter_serial: 1,
+            },
         );
         let (reply, _, _) = call(
             &d,
@@ -2482,12 +2640,21 @@ mod tests {
                 root_id: 100,
                 window_type: 1,
                 visible: true,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [0; 4],
             },
         );
         assert_eq!(reply, Some(Message::Ack));
         assert!(
             !d.stale_window_frame(0x9999, p.pid),
             "real ViewRoot metadata releases the pending presentation hold"
+        );
+        assert!(
+            !d.pending_wlegl_frames
+                .lock()
+                .unwrap()
+                .contains_key(&(p.pid, 0x9999)),
+            "visible metadata consumes the queued native frame"
         );
 
         let (reply, _, _) = call(
@@ -2500,6 +2667,20 @@ mod tests {
         );
         assert!(reply.is_some());
         assert!(d.stale_window_frame(0xa0a0, p.pid));
+        d.pending_wlegl_frames.lock().unwrap().insert(
+            (p.pid, 0xa0a0),
+            PendingWleglFrame {
+                surface_id: 1,
+                fds: Vec::new(),
+                ints: Vec::new(),
+                width: 720,
+                height: 1600,
+                stride: 720 * 4,
+                format: pengudroid_proto::abi::WLEGL_FD_FLAG,
+                alloc_id: 8,
+                presenter_serial: 1,
+            },
+        );
         let (reply, _, _) = call(
             &d,
             &p,
@@ -2508,6 +2689,8 @@ mod tests {
                 root_id: 101,
                 window_type: 1,
                 visible: true,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [0; 4],
             },
         );
         assert_eq!(reply, Some(Message::Ack));
@@ -2515,6 +2698,41 @@ mod tests {
             !d.stale_window_frame(0xa0a0, p.pid),
             "the lower BLAST alias releases the upper ANativeWindow placeholder"
         );
+        assert!(
+            !d.pending_wlegl_frames
+                .lock()
+                .unwrap()
+                .contains_key(&(p.pid, 0xa0a0)),
+            "visible lower metadata also replays the upper alias frame"
+        );
+    }
+
+    #[test]
+    fn unresolved_frame_is_allowed_only_before_the_first_visible_root() {
+        let d = test_daemon();
+        let (p, _tx) = peer(pengudroid_proto::Role::Guest);
+        let _ = call(
+            &d,
+            &p,
+            Message::ResolveWindowLayer {
+                native_window: 0x5000,
+                presenter_serial: 1,
+            },
+        );
+        assert!(d.unresolved_frame_is_only_candidate(0x5000, p.pid));
+        let _ = call(
+            &d,
+            &p,
+            Message::RegisterWindowLayer {
+                native_window: 0x6000,
+                root_id: 1,
+                window_type: 1,
+                visible: true,
+                frame: [0, 0, 720, 1600],
+                surface_insets: [0; 4],
+            },
+        );
+        assert!(!d.unresolved_frame_is_only_candidate(0x5000, p.pid));
     }
 
     #[test]

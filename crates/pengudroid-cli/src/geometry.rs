@@ -189,9 +189,9 @@ pub fn run(args: &[String]) -> i32 {
             "--density" => density = value.and_then(|v| v.parse().ok()),
             "--resize" => {
                 let spec = value.map(String::as_str).unwrap_or_default();
-                resize = spec.split_once(['x', 'X']).and_then(|(w, h)| {
-                    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-                });
+                resize = spec
+                    .split_once(['x', 'X'])
+                    .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)));
                 if resize.is_none() {
                     eprintln!("pengudroid geometry: --resize wants WxH, got {spec:?}");
                     return 2;
@@ -224,7 +224,11 @@ pub fn run(args: &[String]) -> i32 {
         geometry.width_dp(),
         geometry.height_dp(),
         geometry.smallest_width_dp(),
-        if geometry.is_tablet() { "tablet" } else { "phone" }
+        if geometry.is_tablet() {
+            "tablet"
+        } else {
+            "phone"
+        }
     );
     if let Some(side) = geometry.tablet_side_px() {
         println!("tablet layouts start at a {side} px window side at this density");
@@ -343,16 +347,28 @@ mod tests {
     fn a_requested_density_wins_and_is_clamped() {
         assert_eq!(Geometry::for_window(1024, 768, Some(320)).density_dpi, 320);
         assert!(!Geometry::for_window(1024, 768, Some(320)).is_tablet());
-        assert_eq!(Geometry::for_window(720, 1280, Some(10)).density_dpi, MIN_DENSITY);
-        assert_eq!(Geometry::for_window(720, 1280, Some(4000)).density_dpi, MAX_DENSITY);
+        assert_eq!(
+            Geometry::for_window(720, 1280, Some(10)).density_dpi,
+            MIN_DENSITY
+        );
+        assert_eq!(
+            Geometry::for_window(720, 1280, Some(4000)).density_dpi,
+            MAX_DENSITY
+        );
     }
 
     #[test]
     fn sizes_are_clamped_to_something_renderable() {
         let tiny = Geometry::for_window(0, 0, None);
-        assert_eq!((tiny.width, tiny.height), (MIN_SIDE as i32, MIN_SIDE as i32));
+        assert_eq!(
+            (tiny.width, tiny.height),
+            (MIN_SIDE as i32, MIN_SIDE as i32)
+        );
         let huge = Geometry::for_window(u32::MAX, u32::MAX, None);
-        assert_eq!((huge.width, huge.height), (MAX_SIDE as i32, MAX_SIDE as i32));
+        assert_eq!(
+            (huge.width, huge.height),
+            (MAX_SIDE as i32, MAX_SIDE as i32)
+        );
     }
 
     #[test]
@@ -361,7 +377,11 @@ mod tests {
         assert_eq!(launch.density_dpi, PHONE_DENSITY);
         // A resized window never changes the UI scale.
         for (w, h) in [(320, 320), (1600, 1000), (2560, 1600), (8192, 8192)] {
-            assert_eq!(launch.for_resize(w, h).density_dpi, launch.density_dpi, "{w}x{h}");
+            assert_eq!(
+                launch.for_resize(w, h).density_dpi,
+                launch.density_dpi,
+                "{w}x{h}"
+            );
         }
         // Shrinking keeps the phone classification; growing past the density's
         // tablet side makes it tablet-class.
@@ -381,12 +401,22 @@ mod tests {
         let launch = Geometry::for_window(720, 1280, None);
         assert_eq!(launch.tablet_side_px(), Some(1200));
         let near = launch.for_resize(1199, 1920);
-        assert_eq!((near.width_dp(), near.is_tablet()), (599, false), "{near:?}");
+        assert_eq!(
+            (near.width_dp(), near.is_tablet()),
+            (599, false),
+            "{near:?}"
+        );
         let past = launch.for_resize(1200, 1920);
         assert_eq!((past.width_dp(), past.is_tablet()), (600, true), "{past:?}");
         // The tablet side tracks the density rather than being a constant.
-        assert_eq!(Geometry::for_window(720, 1280, Some(MAX_DENSITY)).tablet_side_px(), Some(2400));
-        assert_eq!(Geometry::for_window(720, 1280, Some(160)).tablet_side_px(), Some(600));
+        assert_eq!(
+            Geometry::for_window(720, 1280, Some(MAX_DENSITY)).tablet_side_px(),
+            Some(2400)
+        );
+        assert_eq!(
+            Geometry::for_window(720, 1280, Some(160)).tablet_side_px(),
+            Some(600)
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@
 //! and reports the bionic coverage gap.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pengudroid_elf::{machine_name, read_file, Class};
 
@@ -40,7 +40,39 @@ pub fn is_bionic(sym: &str) -> bool {
     BIONIC_EXACT.contains(&sym) || BIONIC_PREFIXES.iter().any(|p| sym.starts_with(p))
 }
 
-/// Locate the built shim: explicit override, then next to this executable.
+/// Library directory of the installed Aurora package this executable belongs
+/// to, derived from its own name: `/usr/bin/<package>` keeps its shims in
+/// `/usr/share/<package>/lib` (seen as `/opt/app/<package>/current/data/lib`
+/// inside the application sandbox). Unlike the compile-time
+/// `PENGUDROID_AURORA_LIBDIR`, this works for a binary that the PenguDroid
+/// Packager installs under a package name chosen at runtime.
+pub(crate) fn package_libdir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_owned();
+    let mut candidates = Vec::new();
+    if exe.parent()? == Path::new("/usr/bin") {
+        candidates.push(Path::new("/usr/share").join(&name).join("lib"));
+        candidates.push(Path::new("/opt/app").join(&name).join("current/data/lib"));
+    }
+    // APM resolves /usr/bin/<package> to /opt/app/<package>/<version>/bin/<exe>
+    // in /proc/self/exe; the data tree sits next to that version directory.
+    let real = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    if let Some(bin) = real.parent() {
+        if bin.file_name()? == "bin" {
+            if let Some(version_dir) = bin.parent() {
+                candidates.push(version_dir.join("data/lib"));
+                if let Some(package_dir) = version_dir.parent() {
+                    candidates.push(package_dir.join("current/data/lib"));
+                }
+            }
+        }
+    }
+    candidates.into_iter().find(|lib| lib.is_dir())
+}
+
+/// Locate the built shim: explicit override, then the package's own library
+/// directory (compile-time or derived from the executable name), then next to
+/// this executable.
 ///
 /// The returned path is **absolute**: it is used both as an `LD_PRELOAD` value
 /// and as the target of the compat-directory symlinks, and a relative target
@@ -54,6 +86,12 @@ pub(crate) fn find_shim() -> Option<PathBuf> {
     }
     if let Some(dir) = option_env!("PENGUDROID_AURORA_LIBDIR") {
         let candidate = PathBuf::from(dir).join("libpengudroid_shim.so");
+        if candidate.exists() {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+    }
+    if let Some(dir) = package_libdir() {
+        let candidate = dir.join("libpengudroid_shim.so");
         if candidate.exists() {
             return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
         }
@@ -101,15 +139,32 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    let provided: Vec<&str> = bionic.iter().copied().filter(|s| shim_exports.contains(*s)).collect();
-    let missing: Vec<&str> = bionic.iter().copied().filter(|s| !shim_exports.contains(*s)).collect();
+    let provided: Vec<&str> = bionic
+        .iter()
+        .copied()
+        .filter(|s| shim_exports.contains(*s))
+        .collect();
+    let missing: Vec<&str> = bionic
+        .iter()
+        .copied()
+        .filter(|s| !shim_exports.contains(*s))
+        .collect();
 
     let class = match info.class {
         Class::Elf32 => "ELF32",
         Class::Elf64 => "ELF64",
     };
-    println!("file:    {} ({}, {})", path, class, machine_name(info.machine));
-    println!("imports: {} ({} bionic-specific)", imports.len(), bionic.len());
+    println!(
+        "file:    {} ({}, {})",
+        path,
+        class,
+        machine_name(info.machine)
+    );
+    println!(
+        "imports: {} ({} bionic-specific)",
+        imports.len(),
+        bionic.len()
+    );
     println!("exports: {}", info.exports.len());
     match &shim_path {
         Some(p) => println!("shim:    {} ({} symbols)", p.display(), shim_exports.len()),
@@ -120,7 +175,12 @@ pub fn run(args: &[String]) -> i32 {
         println!("bionic coverage: n/a (no Android-specific imports)");
     } else {
         let pct = provided.len() * 100 / bionic.len();
-        println!("bionic coverage: {}/{} ({}%)", provided.len(), bionic.len(), pct);
+        println!(
+            "bionic coverage: {}/{} ({}%)",
+            provided.len(),
+            bionic.len(),
+            pct
+        );
         if !missing.is_empty() {
             println!("missing (would fail to load):");
             for m in &missing {

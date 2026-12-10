@@ -23,6 +23,9 @@ mod imp;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub fn rekey_linux_binder() {
+    if std::env::var_os("PENGUDROID_HYBRIS_DISABLE_REKEY").is_some() {
+        return;
+    }
     if let Err(error) = symbolic::rekey() {
         eprintln!("[gleshim] symbolic guest Binder TLS separation failed: {error}");
     }
@@ -30,11 +33,17 @@ pub fn rekey_linux_binder() {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub fn rekey_egl() {
+    if std::env::var_os("PENGUDROID_HYBRIS_DISABLE_REKEY").is_some() {
+        return;
+    }
     imp::rekey_egl();
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub fn rekey_gralloc() {
+    if std::env::var_os("PENGUDROID_HYBRIS_DISABLE_REKEY").is_some() {
+        return;
+    }
     if super::hybris_host() {
         imp::rekey_hybris_hidl();
     }

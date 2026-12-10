@@ -115,7 +115,9 @@ pub(super) fn probe_tick(env: &JniEnv) {
                 env.method_id(class, "isAttachedToWindow", "()Z")?,
                 &[],
             )?;
-            println!("webview: probe view hardwareAccelerated={accelerated} layerType={layer} attached={attached}");
+            println!(
+                "webview: probe view hardwareAccelerated={accelerated} layerType={layer} attached={attached}"
+            );
             // What Unity's internetReachability and most SDKs ask before
             // touching the network.
             let context = env.call_object(
@@ -207,7 +209,9 @@ pub(super) fn probe_tick(env: &JniEnv) {
                 )?,
                 &[JValue { l: callback }],
             );
-            println!("webview: probe connectivity activeNetworkInfo.connected={connected:?} validated={internet:?} callback unregisters={unregistered}");
+            println!(
+                "webview: probe connectivity activeNetworkInfo.connected={connected:?} validated={internet:?} callback unregisters={unregistered}"
+            );
             Some(())
         })();
     }

@@ -1,0 +1,321 @@
+#!/bin/sh
+# Build PenguDroid Packager for Aurora OS: a Silica (Qt/C++/QML) application
+# that turns an APK into a signed RPM carrying the PenguDroid runtime.
+#
+# One RPM bundles:
+#   - the cross-compiled Silica application (`/usr/bin/<package>`),
+#   - `template/pengudroid`, the generic PenguDroid multi-call binary that is
+#     installed as `/usr/bin/<app>` in every generated package and doubles as
+#     the `de-bionic` tool on the device,
+#   - `template/lib`, the shims plus the prepared (de-bionic'd) Android library
+#     set, exactly what `build-aurora-psb.sh` puts into a standalone package,
+#   - `template/runtime/android17-*`, the minimized data-only Android runtime,
+#   - `bin/rpmsign-external` from the Platform SDK target and the public
+#     regular developer test key for signing on the device.
+#
+# Usage:
+#   tools/build-aurora-packager.sh [--arch aarch64|armv7hl] [--release N]
+#                                  [--target NAME] [--skip-cargo] [--skip-qt]
+#                                  [--skip-runtime] [--no-embed-key] [--no-sign]
+#
+# PENGUDROID_AURORA_SDK=/path/to/AuroraPlatformSDK-X picks the SDK generation
+# (defaults to the newest); the bundled rpmsign-external and the signing of the
+# application RPM are taken from it.
+#
+# Requirements on the build host: Rust 1.93 with the target standard library,
+# the cross gcc/ar, the Aurora Platform SDK (qmake runs inside its sb2 target),
+# rpmbuild, and the prepared Android 17 GSI trees (see docs/AURORA.md).
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+
+PKG=io.github.denizomer10.PenguDroidPackager
+APP=PenguDroidPackager
+TOOLCHAIN=${PENGUDROID_RUST_TOOLCHAIN:-1.93}
+SPEC="$ROOT/rpm/aurora/packager.spec"
+WORK_ROOT="$ROOT/target/aurora-packager"
+CARGO_TARGET="$WORK_ROOT/cargo"
+QT_BUILD=""    # decided once the Platform SDK is known
+ARCH=aarch64
+TARGET=""
+RELEASE=1
+SKIP_CARGO=0
+SKIP_QT=0
+SKIP_RUNTIME=0
+EMBED_KEY=1
+SIGN=1
+KEY=""
+CERT=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --arch) shift; ARCH=${1:?--arch needs aarch64 or armv7hl} ;;
+        --target) shift; TARGET=${1:?--target needs an sb2 target name} ;;
+        --release) shift; RELEASE=${1:?--release needs a number} ;;
+        --key) shift; KEY=${1:?--key needs a pem file} ;;
+        --cert) shift; CERT=${1:?--cert needs a pem file} ;;
+        --skip-cargo) SKIP_CARGO=1 ;;
+        --skip-qt) SKIP_QT=1 ;;
+        --skip-runtime) SKIP_RUNTIME=1 ;;
+        --no-embed-key) EMBED_KEY=0 ;;
+        --no-sign) SIGN=0 ;;
+        *) echo "error: unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+case "$ARCH" in
+    aarch64)
+        TRIPLE=aarch64-unknown-linux-gnu
+        RPM_TARGET=aarch64-linux
+        RPM_ARCH=aarch64
+        DEFAULT_CC=aarch64-linux-gnu-gcc
+        DEFAULT_AR=aarch64-linux-gnu-ar
+        RUNTIME_PREP=arm64
+        RUNTIME_NAME=android17-arm64
+        MIN_RUNTIME="$ROOT/target/aurora/android17-arm64-minimal/android17-arm64"
+        GSI_ROOT="$ROOT/target/aurora/android17-arm64-full/android17-arm64"
+        GSI_LIBDIR=lib64
+        ABI=arm64-v8a
+        STAGE="$WORK_ROOT/package/pengudroid-packager"
+        WORK="$WORK_ROOT/rpm"
+        ;;
+    armv7hl)
+        TRIPLE=armv7-unknown-linux-gnueabihf
+        RPM_TARGET=armv7hl-linux
+        RPM_ARCH=armv7hl
+        DEFAULT_CC=arm-linux-gnueabihf-gcc
+        DEFAULT_AR=arm-linux-gnueabihf-ar
+        RUNTIME_PREP=arm
+        RUNTIME_NAME=android17-arm
+        MIN_RUNTIME="$ROOT/target/aurora/android17-armv7-minimal/android17-armv7"
+        # The pinned GSI is multilib; its 32-bit view is what ARMv7 uses.
+        GSI_ROOT="$ROOT/target/aurora/android17-arm64-full/android17-arm64"
+        GSI_LIBDIR=lib
+        ABI=armeabi-v7a
+        STAGE="$WORK_ROOT/$ARCH/package/pengudroid-packager"
+        WORK="$WORK_ROOT/$ARCH/rpm"
+        ;;
+    *) echo "error: unsupported arch: $ARCH" >&2; exit 2 ;;
+esac
+CC=${PENGUDROID_AURORA_CC:-$DEFAULT_CC}
+AR=${PENGUDROID_AURORA_AR:-$DEFAULT_AR}
+command -v "$CC" >/dev/null || { echo "error: missing $CC" >&2; exit 1; }
+command -v "$AR" >/dev/null || { echo "error: missing $AR" >&2; exit 1; }
+
+# --- Platform SDK ----------------------------------------------------------
+# PENGUDROID_AURORA_SDK selects one Platform SDK installation (the device's
+# OS generation matters: the signing tool of a newer SDK produces signatures
+# that older devices cannot read). Without it the newest SDK wins.
+SYSROOT=${PENGUDROID_AURORA_SYSROOT:-}
+if [ -z "$SYSROOT" ]; then
+    SDK_GLOB=${PENGUDROID_AURORA_SDK:-$HOME/AuroraPlatformSDK-*}
+    for candidate in $SDK_GLOB/targets/*-"$ARCH"; do
+        if [ -f "$candidate/usr/lib/pkgconfig/fontconfig.pc" ]; then
+            SYSROOT=$candidate
+        fi
+    done
+fi
+# Several SDK versions may be installed; the loop keeps the last (highest) one.
+[ -n "$SYSROOT" ] || { echo "error: no Aurora $ARCH target found below ~/AuroraPlatformSDK-*" >&2; exit 1; }
+if [ -z "$TARGET" ]; then
+    TARGET=$(basename "$SYSROOT")
+fi
+PSDK_ROOT=$(CDPATH= cd -- "$(dirname -- "$(dirname -- "$SYSROOT")")" && pwd)
+SDK_CHROOT="$PSDK_ROOT/sdks/aurora_psdk/sdk-chroot"
+[ -x "$SDK_CHROOT" ] || { echo "error: missing $SDK_CHROOT" >&2; exit 1; }
+# One qmake build directory per SDK generation; the aarch64/5.2.0.180 one
+# keeps its historical location.
+if [ -z "$QT_BUILD" ]; then
+    QT_BUILD="$WORK_ROOT/$ARCH/qt-$(basename "$PSDK_ROOT")"
+    if [ "$ARCH" = aarch64 ] && [ "$(basename "$PSDK_ROOT")" = AuroraPlatformSDK-5.2.0.180 ]; then
+        QT_BUILD="$WORK_ROOT/qt"
+    fi
+fi
+echo "=== $ARCH: Platform SDK $PSDK_ROOT, target $TARGET ==="
+
+# Host binary used for the architecture-independent de-bionic transform.
+HOST_BIN=${PENGUDROID_HOST_BIN:-}
+if [ -z "$HOST_BIN" ]; then
+    for candidate in "$ROOT/target/debug/pengudroid" "$ROOT/target/release/pengudroid"; do
+        [ -x "$candidate" ] && HOST_BIN=$candidate && break
+    done
+fi
+[ -n "$HOST_BIN" ] && [ -x "$HOST_BIN" ] || {
+    echo "error: need a host pengudroid binary (cargo build, or set PENGUDROID_HOST_BIN)" >&2
+    exit 1
+}
+
+export CC AR
+export PENGUDROID_AURORA_UNIFIED=1
+# The template binary is installed under package names chosen on the device,
+# so neither the package nor its library directory may be baked in; the runtime
+# derives /usr/share/<package>/lib from the executable name instead.
+unset PENGUDROID_AURORA_PACKAGE PENGUDROID_AURORA_LIBDIR PENGUDROID_AURORA_CLI
+case "$ARCH" in
+    aarch64) export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$CC" ;;
+    armv7hl) export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER="$CC" ;;
+esac
+export PKG_CONFIG_ALLOW_CROSS=1
+
+# rustc's anonymous export map and the shim's Android symbol-version map must
+# be combined by LLD; older GNU ld rejects that combination.
+RUST_SYSROOT=$(rustc "+$TOOLCHAIN" --print sysroot)
+RUST_HOST=$(rustc "+$TOOLCHAIN" -vV | awk '/^host:/ {print $2}')
+LLD_DIR="$RUST_SYSROOT/lib/rustlib/$RUST_HOST/bin/gcc-ld"
+TARGET_RUSTFLAGS=""
+if [ -f "$LLD_DIR/ld.lld" ]; then
+    TARGET_RUSTFLAGS="-C link-arg=-B$LLD_DIR -C link-arg=-fuse-ld=lld"
+fi
+if [ -n "$SYSROOT" ]; then
+    TARGET_RUSTFLAGS="$TARGET_RUSTFLAGS -C link-arg=--sysroot=$SYSROOT"
+    export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
+    export PKG_CONFIG_PATH="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig"
+fi
+case "$ARCH" in
+    aarch64) export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-} $TARGET_RUSTFLAGS" ;;
+    armv7hl) export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="${CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS:-} $TARGET_RUSTFLAGS" ;;
+esac
+
+ARTIFACTS="$CARGO_TARGET/$TRIPLE/release"
+
+echo "=== $ARCH: PenguDroid template (cargo $TOOLCHAIN, sysroot $SYSROOT) ==="
+if [ "$SKIP_CARGO" -eq 0 ]; then
+    CARGO_TARGET_DIR="$CARGO_TARGET" cargo "+$TOOLCHAIN" build --release --offline \
+        --target "$TRIPLE" \
+        -p pengudroid-cli -p pengudroid-gui -p pengudroid-shim -p pengudroid-gleshim \
+        -p pengudroid-hybris-pthread -p pengudroid-vkshim
+fi
+missing=""
+for file in pengudroid-gui libpengudroid_shim.so libpengudroid_gleshim.so \
+            libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
+    [ -f "$ARTIFACTS/$file" ] || missing="$missing $file"
+done
+[ -z "$missing" ] || { echo "error: missing release artifacts:$missing" >&2; exit 1; }
+
+echo "=== $ARCH: minimized Android runtime ==="
+if [ "$SKIP_RUNTIME" -eq 0 ]; then
+    tools/prepare-aurora-minimal-runtime.sh "$RUNTIME_PREP"
+fi
+test -f "$MIN_RUNTIME/system/framework/framework.jar" || {
+    echo "error: missing minimized runtime $MIN_RUNTIME" >&2; exit 1; }
+
+echo "=== $ARCH: Silica application (qmake in $TARGET) ==="
+if [ "$SKIP_QT" -eq 0 ]; then
+    mkdir -p "$QT_BUILD"
+    REL_BUILD=$(realpath --relative-to="$HOME" "$QT_BUILD")
+    REL_PRO=$(realpath --relative-to="$HOME" "$ROOT/packager/$PKG.pro")
+    QT_LOG="$WORK_ROOT/qt-build-$ARCH.log"
+    if ! "$SDK_CHROOT" bash -c "cd \"\$HOME/$REL_BUILD\" && sb2 -t $TARGET -m sdk-build bash -c 'qmake \"\$HOME/$REL_PRO\" && make -j\$(nproc)'" \
+            >"$QT_LOG" 2>&1; then
+        echo "error: qmake/make failed; see $QT_LOG" >&2
+        grep -E 'error|Error' -A 3 "$QT_LOG" | head -40
+        exit 1
+    fi
+fi
+APP_BIN="$QT_BUILD/bin/$PKG"
+[ -x "$APP_BIN" ] || { echo "error: missing $APP_BIN" >&2; exit 1; }
+
+echo "=== $ARCH: stage $STAGE ==="
+PAYLOAD="$STAGE/usr/share/$PKG"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/applications" \
+    "$PAYLOAD/template/lib" "$PAYLOAD/template/runtime" "$PAYLOAD/bin" "$PAYLOAD/keys"
+
+install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PKG"
+install -m 0644 "$ROOT/rpm/aurora/packager.desktop" \
+    "$STAGE/usr/share/applications/$PKG.desktop"
+for dir in "$ROOT"/rpm/aurora/icons/*/apps; do
+    size=${dir%/apps}
+    size=${size##*/}
+    mkdir -p "$STAGE/usr/share/icons/hicolor/$size/apps"
+    install -m 0644 "$dir/$PKG.png" "$STAGE/usr/share/icons/hicolor/$size/apps/$PKG.png"
+done
+install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/LICENSE"
+install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/template/LICENSE"
+# The multi-call binary is what generated packages install as /usr/bin/<app>.
+# It ships as a plain file: the regular security profile rejects executables
+# outside /usr/bin/<package>, so the packager runs it through the dynamic loader.
+install -m 0644 "$ARTIFACTS/pengudroid-gui" "$PAYLOAD/template/pengudroid"
+
+# Prepared library set: the freshly built shims plus their stand-ins, then the
+# de-bionic'd Android libraries of the pinned GSI (first name wins), skipping
+# the Bionic sonames the shim provides itself.
+for library in libpengudroid_shim.so libpengudroid_gleshim.so \
+               libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
+    install -m 0644 "$ARTIFACTS/$library" "$PAYLOAD/template/lib/$library"
+done
+install -m 0644 "$PAYLOAD/template/lib/libpengudroid_gleshim.so" "$PAYLOAD/template/lib/libEGL.so"
+install -m 0644 "$PAYLOAD/template/lib/libpengudroid_shim.so" "$PAYLOAD/template/lib/libaaudio.so"
+install -m 0644 "$PAYLOAD/template/lib/libpengudroid_shim.so" "$PAYLOAD/template/lib/libOpenSLES.so"
+SHIM_SONAMES="libc.so libm.so libdl.so liblog.so libdl_android.so"
+dirs="$GSI_ROOT/system/$GSI_LIBDIR $GSI_ROOT/system/apex/com.android.art/$GSI_LIBDIR"
+for extra in "$GSI_ROOT"/system/apex/*/"$GSI_LIBDIR"; do
+    [ -d "$extra" ] && dirs="$dirs $extra"
+done
+for dir in $dirs; do
+    for src in "$dir"/*; do
+        [ -f "$src" ] || continue
+        name=${src##*/}
+        case "$name" in *.so) ;; *) continue ;; esac
+        skip=0
+        for soname in $SHIM_SONAMES; do
+            [ "$name" = "$soname" ] && skip=1
+        done
+        [ "$skip" -eq 1 ] && continue
+        [ -e "$PAYLOAD/template/lib/$name" ] && continue
+        "$HOST_BIN" de-bionic "$src" "$PAYLOAD/template/lib/$name" >/dev/null
+        chmod 0644 "$PAYLOAD/template/lib/$name"
+    done
+done
+echo "prepared libraries: $(find "$PAYLOAD/template/lib" -maxdepth 1 -type f | wc -l)"
+
+rm -rf "$PAYLOAD/template/runtime/$RUNTIME_NAME"
+cp -a "$MIN_RUNTIME" "$PAYLOAD/template/runtime/$RUNTIME_NAME"
+chmod -R u+rwX,go+rX "$PAYLOAD/template/runtime"
+
+# Signing tool from the Platform SDK target and the public regular test key.
+install -m 0644 "$SYSROOT/usr/bin/rpmsign-external" "$PAYLOAD/bin/rpmsign-external"
+[ -n "$KEY" ] || KEY="$HOME/.aurora-cli/keys/regular_key.pem"
+[ -n "$CERT" ] || CERT="$HOME/.aurora-cli/keys/regular_cert.pem"
+if [ "$EMBED_KEY" -eq 1 ]; then
+    if [ -f "$KEY" ] && [ -f "$CERT" ]; then
+        install -m 0644 "$KEY" "$PAYLOAD/keys/regular_key.pem"
+        install -m 0644 "$CERT" "$PAYLOAD/keys/regular_cert.pem"
+    else
+        echo "warning: regular key/cert not found ($KEY); packages will stay unsigned" >&2
+    fi
+fi
+
+echo "=== $ARCH: verify payload ==="
+test -f "$PAYLOAD/template/pengudroid"
+test -f "$PAYLOAD/template/lib/libart.so"
+test -f "$PAYLOAD/template/lib/libpengudroid_shim.so"
+test -f "$PAYLOAD/template/runtime/$RUNTIME_NAME/system/framework/framework.jar"
+test -f "$PAYLOAD/bin/rpmsign-external"
+readelf -d "$STAGE/usr/bin/$PKG" | grep -q 'libauroraapp.so.2'
+du -sh "$PAYLOAD/template" "$STAGE/usr/bin/$PKG"
+
+echo "=== $ARCH: pack RPM ==="
+rm -rf "$WORK/rpm/RPMS"
+mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/BUILD"
+tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+    -C "$(dirname "$STAGE")" -czf "$WORK/rpm/SOURCES/pengudroid-packager.tar.gz" \
+    pengudroid-packager
+rpmbuild -bb "$SPEC" --target "$RPM_TARGET" \
+    --define "_topdir $WORK/rpm" \
+    --define "_builddir $WORK/rpm/BUILD" \
+    --define "packager_release $RELEASE" >/dev/null
+RPM="$WORK/rpm/RPMS/$RPM_ARCH/$PKG-0.3.0-$RELEASE.$RPM_ARCH.rpm"
+[ -f "$RPM" ] || { echo "error: rpmbuild did not produce $RPM" >&2; exit 1; }
+
+if [ "$SIGN" -eq 1 ]; then
+    "$SDK_CHROOT" rpmsign-external sign --force \
+        --key="$HOME/.aurora-cli/keys/regular_key.pem" \
+        --cert="$HOME/.aurora-cli/keys/regular_cert.pem" "$RPM" 2>&1 \
+        | grep -v -E '^(Mounting|Last login)' || true
+fi
+ls -lh "$RPM"
+sha256sum "$RPM"
+echo "$RPM" > "$WORK_ROOT/last-rpm-$ARCH"

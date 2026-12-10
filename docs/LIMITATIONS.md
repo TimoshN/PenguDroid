@@ -415,7 +415,8 @@ resized to 1920x1200 px -> 960x600 dp, smallestScreenWidthDp 600, tablet (densit
 
 **OpenSL ES is implemented for the common case.** `slCreateEngine`, the object
 model, engine/output-mix/player interfaces and the Android simple buffer queue
-are real: `Enqueue` forwards each buffer to a per-player `pw-cat`. The fixture
+are real: `Enqueue` forwards each buffer to a per-player PulseAudio/PipeWire/ALSA
+sink. The fixture
 uses the canonical headers so the vtable ABI is genuinely verified. Recorders,
 prefetch, effects and the other interfaces return `SL_RESULT_FEATURE_UNSUPPORTED`.
 
@@ -572,11 +573,12 @@ means anything that enumerates ports or patches to *choose* a route sees none.
 **`AudioTrack` no longer goes through it**: the Java class is hosted at the JNI
 boundary (`crates/pengudroid-shim/src/audiotrack.rs` interposes
 `AndroidRuntime::registerNativeMethods` and replaces the native table
-`libmedia_jni` installs), so playback is a bounded queue drained into `pw-cat`.
+`libmedia_jni` installs), so playback is a bounded queue drained into the
+PulseAudio-first host sink (`pw-cat` and `aplay` remain fallbacks).
 What that does *not* provide is mixing, effects, volume scaling or routing —
 those were `AudioFlinger`'s job and there is no replacement. `AudioRecord`, the
 `AudioEffect`s and audio routing are therefore still unimplemented. The OpenSL ES
-**buffer-queue player** is implemented (`Enqueue` → `pw-cat`), but recorders,
+**buffer-queue player** is implemented (`Enqueue` → host PCM sink), but recorders,
 prefetch and effects are still `SL_RESULT_FEATURE_UNSUPPORTED`;
 `PackageManager` and `ActivityManager` answer minimally. These are honest
 placeholders, not partial implementations.
@@ -639,12 +641,15 @@ hanging forever, so a wedged guest cannot freeze its peers.
    `handleLaunchActivity` so a real Activity draws and presents (§2).
    **Still open**: swapping `-Xint` for the JIT/AOT image (the image loads, but
    ART's uffd GC needs `SIGBUS` resumed inside translated guest code — see
-   [STATUS.md](STATUS.md))
+   [STATUS.md](STATUS.md)). On Aurora, where ART runs natively, MAX ships with
+   ahead-of-time compiled DEX made on the build host and runs it without
+   `-Xint` ([AURORA.md](AURORA.md), "Ahead-of-time compiled DEX")
    and the platform services (`ActivityManager` lifecycle, input, `MediaCodec`).
-6. ~~Wire the PipeWire audio pump.~~ **Done**: the daemon owns a shared ring and
-   drains it into `pw-cat` (`audio-test --via-daemon`); silence by default,
-   `--tone` audible. ~~OpenSL ES buffer-queue player~~ **Done**: `Enqueue` →
-   `pw-cat`, verified against the canonical headers (`fixtures/opensl-app`).
+6. ~~Wire the host audio pump.~~ **Done**: the daemon owns a shared ring and
+   drains it through PulseAudio, `pw-cat`, or `aplay` (`audio-test --via-daemon`);
+   silence by default, `--tone` audible. ~~OpenSL ES buffer-queue player~~
+   **Done**: `Enqueue` → host PCM sink, verified against the canonical headers
+   (`fixtures/opensl-app`).
 7. ~~Replace telephony/camera stubs with real AIDL marshalers.~~ **Telephony done**:
    real `ITelephony` transaction codes and `Parcel` replies for the
    `TelephonyManager` subset, exercised by `pengudroid telephony`. Camera
@@ -660,7 +665,7 @@ hanging forever, so a wedged guest cannot freeze its peers.
     the in-process codec2 service decodes H.264 and the frame reaches Java with
     the right pixels. Surface (`SurfaceView`) output works for an `ImageReader`
     consumer. ~~`AudioTrack`~~ **Done**: the class is hosted at the JNI boundary
-    and streams into `pw-cat`, so ExoPlayer plays. `SurfaceView` output **done** as well: decoded frames
+    and streams into the PulseAudio-first host sink, so ExoPlayer plays. `SurfaceView` output **done** as well: decoded frames
     go through the real `BLASTBufferQueue` to a Wayland subsurface. **Next**: a
     Codec2 component backed by the host hardware decoder.
 13. Input dispatch (touch/key) from the Wayland seat into the app's window.

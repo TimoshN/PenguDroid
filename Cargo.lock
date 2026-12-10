@@ -2984,11 +2984,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pengudroid-audio"
+version = "0.2.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "pengudroid-cli"
 version = "0.2.1"
 dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
+ "pengudroid-audio",
  "pengudroid-daemon",
  "pengudroid-elf",
  "pengudroid-hostgpu",
@@ -3008,6 +3016,7 @@ name = "pengudroid-daemon"
 version = "0.2.1"
 dependencies = [
  "libc",
+ "pengudroid-audio",
  "pengudroid-device",
  "pengudroid-hostgpu",
  "pengudroid-input",
@@ -3090,6 +3099,7 @@ version = "0.2.1"
 dependencies = [
  "libc",
  "miniz_oxide 0.8.9",
+ "pengudroid-audio",
  "pengudroid-device",
  "pengudroid-proto",
  "pengudroid-socket",
