@@ -128,6 +128,8 @@ pub struct Daemon {
     /// The Qt/Silica host link, when `PENGUDROID_QT_HOST=1` asked for the
     /// alternative presentation path.
     qt_host: Option<Arc<crate::qthost::QtHostLink>>,
+    /// Guests waiting for a file selection, keyed by surface id.
+    file_pick_sinks: Mutex<std::collections::HashMap<u32, (i32, u64, Sender<Message>)>>,
 }
 
 pub(crate) struct SpawnedRun {
@@ -204,6 +206,7 @@ impl Daemon {
             next_window_generation: AtomicU64::new(1),
             vsync_sinks: Mutex::new(std::collections::HashMap::new()),
             qt_host,
+            file_pick_sinks: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -305,6 +308,37 @@ impl Daemon {
             return;
         };
         for event in link.drain() {
+            // A completed file selection goes straight back to the guest that
+            // asked; it is not a graphics/input event.
+            if let crate::qthost::HostEvent::FilePicked {
+                surface_id,
+                cancelled,
+                path,
+            } = &event
+            {
+                let sinks = self.file_pick_sinks.lock().unwrap();
+                let target = if *surface_id != 0 {
+                    Some(*surface_id).filter(|id| sinks.contains_key(id))
+                } else {
+                    sinks.keys().max().copied()
+                };
+                let path = if *cancelled { String::new() } else { path.clone() };
+                match target.and_then(|id| sinks.get(&id)) {
+                    Some((_, _, tx)) => {
+                        crate::info!(
+                            "file pick result for surface {}: {}",
+                            target.unwrap_or_default(),
+                            if path.is_empty() { "cancelled" } else { &path }
+                        );
+                        let _ = tx.send(Message::FilePickResult {
+                            surface_id: target.unwrap_or_default(),
+                            path,
+                        });
+                    }
+                    None => crate::warn!("file pick result arrived but no guest is waiting"),
+                }
+                continue;
+            }
             let mut guard = self.graphics.lock().unwrap();
             if let Some(gfx) = guard.as_mut() {
                 gfx.apply_qt_host_event(event);
@@ -1719,6 +1753,70 @@ fn handle(
                     vec![],
                     false,
                 )
+            }
+        }
+
+        // A guest's implicit file-selection intent. The Qt host owns the
+        // window, so it opens the system picker; remember which connection
+        // asked so `FilePickResult` can be routed back to it.
+        Message::FilePickRequest { surface_id, action, mime } => {
+            let owned = daemon
+                .surface_owner
+                .lock()
+                .unwrap()
+                .get(&surface_id)
+                .copied()
+                .is_some_and(|owner| same_process_or_descendant(peer.pid, owner));
+            let sent = owned
+                && daemon
+                    .qt_host
+                    .as_ref()
+                    .is_some_and(|link| link.send_file_pick(surface_id, &action, &mime).is_ok());
+            if sent {
+                daemon.file_pick_sinks.lock().unwrap().insert(
+                    surface_id,
+                    (peer.pid, peer.connection_id, inbox.clone()),
+                );
+                crate::info!(
+                    "file pick request for surface {surface_id}: action={action} mime={mime}"
+                );
+                (Some(Message::Ack), vec![], false)
+            } else {
+                (
+                    Some(Message::Error {
+                        code: -22,
+                        message: "the Qt host cannot show a file picker for this surface".into(),
+                    }),
+                    vec![],
+                    false,
+                )
+            }
+        }
+        // A `FilePickResult` arriving from a client is an injection request for
+        // tests; forward it to whichever guest is waiting on the surface.
+        Message::FilePickResult { surface_id, path } => {
+            let sinks = daemon.file_pick_sinks.lock().unwrap();
+            let target = if surface_id != 0 {
+                Some(surface_id).filter(|id| sinks.contains_key(id))
+            } else {
+                sinks.keys().max().copied()
+            };
+            match target.and_then(|id| sinks.get(&id)) {
+                Some((_, _, tx)) => {
+                    let _ = tx.send(Message::FilePickResult {
+                        surface_id,
+                        path,
+                    });
+                    (Some(Message::Ack), vec![], false)
+                }
+                None => (
+                    Some(Message::Error {
+                        code: -22,
+                        message: "no guest is waiting for a file selection".into(),
+                    }),
+                    vec![],
+                    false,
+                ),
             }
         }
 

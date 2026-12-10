@@ -175,6 +175,47 @@ Belarus and returned to the phone screen with `+375`. Evidence:
 `target/aurora/qthost-110/trace9-country.png` and
 `trace9-country-selected.png`.
 
+## File selection for the Android guest (SAF-style picker)
+
+Release `0.1.0-16.qt` lets the guest open the **system** file picker. An
+implicit `Intent` (`ACTION_OPEN_DOCUMENT`, `ACTION_GET_CONTENT`,
+`ACTION_PICK`) carries no `ComponentName`, so the ordinary activity path
+rejected it; the binder shim now recognises it, queues the action/MIME type,
+and answers `START_SUCCESS`. The chain is:
+
+```text
+Activity.startActivityForResult(OPEN_DOCUMENT)
+  -> shim: __pengudroid_binder_take_file_pick_request
+  -> apphost: FilePickRequest (proto 116) -> daemon -> Qt FILE_PICK
+  -> Qt: Sailfish.Pickers.FilePickerPage above the Android page
+  -> Qt FILE_PICKED (path or cancelled) -> daemon -> apphost FilePickResult
+  -> apphost copies the file into <data>/external_storage/picked/
+  -> Activity.onActivityResult(0, RESULT_OK, Intent(data=file://<copy>))
+```
+
+The request code is not carried by the API-37 `startActivity` binder
+transaction, so the result is delivered to the **resumed** activity with
+code `0`; apps that need their own `requestCode` still have to be verified.
+The copy is required because the guest can only read its own storage, never
+the host `Documents`/`Downloads` tree.
+
+Verified on `.110` with `PENGUDROID_PROBE_FILE_PICK=1` (calls the real
+`startActivityForResult` on the resumed activity once) and
+`PENGUDROID_QT_HOST_PICK=<path>` (test hook that answers without the picker).
+The logs show the request, the result, a 42 MB copy under
+`external_storage/picked/` and `file pick result delivered to the resumed
+activity (code 0, result 0)`. Cancelling the picker delivers
+`RESULT_CANCELED` and the guest keeps running. The interactive picker was
+also opened by the guest and navigated on the device
+(`fp15-1.png`, `fp15-home.png`, `fp15-docs2.png` under
+`target/aurora/qthost-110/`).
+
+Two protocol fixes came out of this: `TEXT`/`FILE_PICKED` offsets in
+`qthost.rs` were one byte too far (the parser works on the body after the
+tag), now pinned by unit tests; and a freshly pushed Silica page is
+`Inactive` before it is `Active`, so the picker must only report a
+cancellation after it has actually been shown.
+
 Release `0.1.0-10.qt` adds a Silica `pageStack` navigation probe. A button
 above the live Android page pushes `Sailfish.Pickers.FilePickerPage` with an
 `*.apk` filter. The picker stores the selected path on the persistent

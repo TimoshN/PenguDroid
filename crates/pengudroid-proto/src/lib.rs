@@ -134,6 +134,10 @@ pub enum MsgKind {
     /// destroying the (early, shared) Wayland surface itself.
     ReleaseSurfaceBuffers = 114,
     SetSurfaceStatus = 115,
+    /// Ask the host to open the system file picker for the guest.
+    FilePickRequest = 116,
+    /// The picker finished; `path` is empty when cancelled.
+    FilePickResult = 117,
 
     Ack = 80,
 
@@ -212,6 +216,8 @@ impl MsgKind {
             113 => WindowLayer,
             114 => ReleaseSurfaceBuffers,
             115 => SetSurfaceStatus,
+            116 => FilePickRequest,
+            117 => FilePickResult,
             80 => Ack,
             90 => Shutdown,
             91 => Goodbye,
@@ -578,6 +584,20 @@ pub enum Message {
         surface_id: u32,
         status: String,
     },
+    /// Open the system file picker. `action` is the Android intent action
+    /// (`android.intent.action.OPEN_DOCUMENT`, ...) and `mime` the MIME type.
+    /// Replied to with `Ack`; the selection arrives as `FilePickResult` on the
+    /// same connection.
+    FilePickRequest {
+        surface_id: u32,
+        action: String,
+        mime: String,
+    },
+    /// The system file picker closed. An empty `path` means cancellation.
+    FilePickResult {
+        surface_id: u32,
+        path: String,
+    },
     SetSurfaceOptions {
         surface_id: u32,
         fps_meter: bool,
@@ -853,6 +873,8 @@ impl Message {
             DestroySurface { .. } => MsgKind::DestroySurface,
             ReleaseSurfaceBuffers { .. } => MsgKind::ReleaseSurfaceBuffers,
             SetSurfaceStatus { .. } => MsgKind::SetSurfaceStatus,
+            FilePickRequest { .. } => MsgKind::FilePickRequest,
+            FilePickResult { .. } => MsgKind::FilePickResult,
             SetSurfaceOptions { .. } => MsgKind::SetSurfaceOptions,
             SurfaceGeometry { .. } => MsgKind::SurfaceGeometry,
             SetWindowState { .. } => MsgKind::SetWindowState,
@@ -1074,6 +1096,15 @@ impl Message {
             SetSurfaceStatus { surface_id, status } => {
                 e.u32(*surface_id);
                 e.str(status);
+            }
+            FilePickRequest { surface_id, action, mime } => {
+                e.u32(*surface_id);
+                e.str(action);
+                e.str(mime);
+            }
+            FilePickResult { surface_id, path } => {
+                e.u32(*surface_id);
+                e.str(path);
             }
             SetSurfaceOptions {
                 surface_id,
@@ -1496,6 +1527,15 @@ impl Message {
             },
             K::ReleaseSurfaceBuffers => ReleaseSurfaceBuffers {
                 surface_id: d.u32()?,
+            },
+            K::FilePickRequest => FilePickRequest {
+                surface_id: d.u32()?,
+                action: d.str()?,
+                mime: d.str()?,
+            },
+            K::FilePickResult => FilePickResult {
+                surface_id: d.u32()?,
+                path: d.str()?,
             },
             K::SetSurfaceStatus => SetSurfaceStatus {
                 surface_id: d.u32()?,

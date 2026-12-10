@@ -65,6 +65,23 @@ impl Client {
             .map_err(|e| e.to_string())
     }
 
+    /// Read one unsolicited message without blocking.
+    ///
+    /// `Err` carries the OS error text; a pending-but-not-yet-arrived message
+    /// surfaces as `WouldBlock` / "temporarily unavailable", which callers
+    /// treat as "nothing yet".
+    pub fn poll_message(&self) -> Result<Message, String> {
+        self.conn
+            .set_read_timeout(Some(Duration::from_millis(0)))
+            .map_err(|e| e.to_string())?;
+        let (message, fds) = self.conn.recv_message().map_err(|e| e.to_string())?;
+        for fd in fds {
+            // SAFETY: the fds arrived via SCM_RIGHTS and are now ours to close.
+            unsafe { OwnedFd::from_raw_fd(fd) };
+        }
+        Ok(message)
+    }
+
     /// Send a request and read the next reply. Returns any fds the daemon
     /// attached (e.g. an ashmem region).
     pub fn request(&self, msg: &Message) -> Result<(Message, Vec<OwnedFd>), String> {

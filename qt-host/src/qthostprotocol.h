@@ -20,6 +20,7 @@ enum HostTags {
     TagFrame = 0x03,
     TagSurfaceClosed = 0x04,
     TagShutdown = 0x05,
+    TagFilePick = 0x06,
 
     TagReady = 0x81,
     TagTouch = 0x82,
@@ -28,7 +29,8 @@ enum HostTags {
     TagGeometry = 0x85,
     TagVsync = 0x86,
     TagCloseRequest = 0x87,
-    TagVisibility = 0x88
+    TagVisibility = 0x88,
+    TagFilePicked = 0x89
 };
 
 enum TouchPhase {

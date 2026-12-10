@@ -46,17 +46,24 @@ public:
     /** Run an internal gralloc pattern producer instead of the daemon link. */
     void startSelfTest();
 
+    /** The guest asked for a file with this MIME type (empty = any). */
+    void requestFilePick(const QString &mime);
+
 public slots:
     /** Ask the daemon to close the guest window (Lipstick's swipe). */
     void requestClose();
     /** Report task-switcher visibility so the guest pauses and resumes. */
     void sendWindowVisibility(bool visible);
+    /** Report the outcome of a file picker opened by `filePickRequested`. */
+    void sendFilePicked(const QString &path);
 
 signals:
     void statusChanged();
     void hasFrameChanged();
     void flipYChanged();
     void selfTestMessage(const QString &message);
+    /** Forwarded from the daemon link: the guest wants a file picked. */
+    void filePickRequested(const QString &mime);
 
 protected:
     void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry);

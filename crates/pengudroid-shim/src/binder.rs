@@ -3591,6 +3591,41 @@ fn activity_intent(data: &[u8]) -> Option<(usize, String, String)> {
     Some((at, package, class))
 }
 
+/// Offset of the typed `Intent` argument of a `startActivity` transaction,
+/// regardless of whether it carries a component.
+///
+/// Mirrors [`activity_intent`] up to the `writeTypedObject` presence word.
+fn implicit_intent_at(data: &[u8]) -> Option<usize> {
+    if data.get(8..12)? != b"TSYS" {
+        return None;
+    }
+    let (descriptor, mut at) = read_string16(data, 12)?;
+    let task_manager = match descriptor?.as_str() {
+        "android.app.IActivityTaskManager" => true,
+        "android.app.IActivityManager" => false,
+        _ => return None,
+    };
+    let ty = u32_at(data, at)?;
+    if ty != BINDER_TYPE_BINDER && ty != BINDER_TYPE_HANDLE {
+        return None;
+    }
+    at = at.checked_add(24)?;
+    if !matches!(u32_at(data, at)?, 3 | 0xc | 0x3f) {
+        return None;
+    }
+    at += 4;
+    let (_, next) = read_string16(data, at)?;
+    at = next;
+    if task_manager {
+        let (_, next) = read_string16(data, at)?;
+        at = next;
+    }
+    if u32_at(data, at)? != 1 {
+        return None;
+    }
+    Some(at + 4)
+}
+
 /// Decode only finishes for a registered local token, without result Intent or
 /// task-wide removal. Unsupported finishes return false instead of closing an
 /// unrelated top activity.
@@ -4526,6 +4561,14 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                         "[binder]   -> startActivity admitted {pkg}/{cls} intent_offset={intent_offset}\n"
                     ));
                 }
+            }
+            _ if implicit_intent_at(data).is_some_and(|at| {
+                file_pick_intent(data, at).is_some_and(note_file_pick)
+            }) => {
+                // An implicit file-selection intent (no component). The Qt
+                // host opens the system picker; the result is delivered to
+                // the resumed activity through `onActivityResult`.
+                parcel.extend_from_slice(&results[0].to_ne_bytes());
             }
             other => {
                 let reason = match other {
@@ -6548,6 +6591,104 @@ pub const ACTIVITY_REQUEST_CAP: usize = 512 * 1024;
 const ACTIVITY_REQUEST_QUEUE_CAP: usize = 8;
 
 static ACTIVITY_REQUESTS: Mutex<Vec<ActivityRequest>> = Mutex::new(Vec::new());
+
+/// One file-selection request issued by the guest through an implicit
+/// `Intent` (`ACTION_OPEN_DOCUMENT`, `ACTION_GET_CONTENT`, `ACTION_PICK`).
+///
+/// Such intents carry no `ComponentName`, so the ordinary activity path
+/// cannot host them. The broker records the action and MIME type and lets the
+/// Qt host open the system file picker; the selected file is later copied
+/// into the guest's storage and delivered as the activity result.
+#[derive(Clone, Debug)]
+pub struct FilePickRequest {
+    pub action: String,
+    pub mime: String,
+}
+
+static FILE_PICK_REQUESTS: Mutex<Vec<FilePickRequest>> = Mutex::new(Vec::new());
+
+/// The file-picker actions the host answers with the system picker.
+const FILE_PICK_ACTIONS: [&str; 3] = [
+    "android.intent.action.OPEN_DOCUMENT",
+    "android.intent.action.GET_CONTENT",
+    "android.intent.action.PICK",
+];
+
+/// Parse the `Intent` at `at` when it has an action but no component.
+/// Returns `(action, mime)` for a recognised file-selection request.
+fn file_pick_intent(data: &[u8], at: usize) -> Option<FilePickRequest> {
+    let (action, after_action) = read_string8(data, at)?;
+    let action = action?;
+    if !FILE_PICK_ACTIONS.contains(&action.as_str()) {
+        return None;
+    }
+    let after_uri = intent_uri_end(data, after_action)?;
+    let (mime, _) = read_string8(data, after_uri)?;
+    Some(FilePickRequest {
+        action,
+        mime: mime.unwrap_or_default(),
+    })
+}
+
+/// Queue a file-selection request. Returns `false` when the queue is full.
+fn note_file_pick(request: FilePickRequest) -> bool {
+    let mut queue = FILE_PICK_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= 4 {
+        unsafe {
+            diag("[binder] file pick rejected: request queue is full\n");
+        }
+        return false;
+    }
+    queue.push(request);
+    ACTIVITY_WAKEUP.store(true, Ordering::Release);
+    unsafe {
+        diag(&format!(
+            "[binder] file pick request queued: action={} mime={}\n",
+            queue.last().map(|r| r.action.as_str()).unwrap_or_default(),
+            queue.last().map(|r| r.mime.as_str()).unwrap_or_default()
+        ));
+    }
+    true
+}
+
+/// Pop the oldest file-selection request.
+///
+/// Writes `u32 action_len`, `u32 mime_len`, the action bytes and the mime
+/// bytes. Returns `0` on success and `-1` when the queue is empty or the
+/// record does not fit `cap`.
+///
+/// # Safety
+/// `out` must point at `cap` writable bytes and `out_len` at a writable
+/// `usize`.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_binder_take_file_pick_request(
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out.is_null() || out_len.is_null() {
+        return -1;
+    }
+    let request = {
+        let mut queue = FILE_PICK_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.is_empty() {
+            return -1;
+        }
+        queue.remove(0)
+    };
+    let total = 8 + request.action.len() + request.mime.len();
+    if total > cap {
+        return -1;
+    }
+    let mut record = Vec::with_capacity(total);
+    record.extend_from_slice(&(request.action.len() as u32).to_ne_bytes());
+    record.extend_from_slice(&(request.mime.len() as u32).to_ne_bytes());
+    record.extend_from_slice(request.action.as_bytes());
+    record.extend_from_slice(request.mime.as_bytes());
+    std::ptr::copy_nonoverlapping(record.as_ptr(), out, record.len());
+    *out_len = record.len();
+    0
+}
 
 /// Record an activity start. Returns `false` when the request cannot be hosted
 /// (unknown package, oversized buffer, or a full queue); the caller must not

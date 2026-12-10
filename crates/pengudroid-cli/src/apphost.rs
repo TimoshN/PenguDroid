@@ -4793,6 +4793,361 @@ fn drain_activity_requests(env: &JniEnv, scratch: &mut [u8]) {
             other => eprintln!("apphost: unknown activity operation {other}"),
         }
     }
+    drain_file_picks(env, scratch);
+}
+
+/// A file selection in progress: the request has been forwarded to the Qt host
+/// and the guest is waiting for the picker to close.
+struct FilePickState {
+    client: crate::client::Client,
+    surface_id: u32,
+    mime: String,
+    /// The guest's data directory; picked files are copied below its
+    /// `external_storage`, the only tree the guest can read.
+    data_dir: std::path::PathBuf,
+}
+
+static FILE_PICK: std::sync::Mutex<Option<FilePickState>> = std::sync::Mutex::new(None);
+
+/// Deliver `onActivityResult(requestCode, resultCode, Intent(data))` to the
+/// resumed activity. `RESULT_OK` with a `file://` Uri on success, or
+/// `RESULT_CANCELED` with no data when the picker was dismissed.
+fn deliver_file_pick_result(env: &JniEnv, request_code: i32, path: Option<&str>) -> bool {
+    let _frame = env.local_frame(32);
+    let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord");
+    let Some(record_class) = record_class else {
+        return false;
+    };
+    let Some(activity_field) = env.field_id(record_class, "activity", "Landroid/app/Activity;")
+    else {
+        return false;
+    };
+    let activity = {
+        let guard = HOSTED_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+        let Some(record) = state.stack.last() else {
+            return false;
+        };
+        env.object_field(record.record as JObject, activity_field)
+    };
+    if activity.is_null() {
+        eprintln!("apphost: file pick result has no resumed activity");
+        return false;
+    }
+    let Some((_, intent)) = new_instance(env, "android/content/Intent") else {
+        env.describe_exception();
+        eprintln!("apphost: file pick result cannot build the Intent");
+        return false;
+    };
+    let intent_class = env.find_class("android/content/Intent");
+    let activity_class = env.find_class("android/app/Activity");
+    let (Some(intent_class), Some(activity_class)) = (intent_class, activity_class) else {
+        return false;
+    };
+    // Activity.RESULT_CANCELED / RESULT_OK.
+    let mut result_code = -1i32;
+    if let Some(path) = path {
+        let Some(uri_class) = env.find_class("android/net/Uri") else {
+            return false;
+        };
+        let Some(parse) = env.static_method_id(uri_class, "parse", "(Ljava/lang/String;)Landroid/net/Uri;")
+        else {
+            return false;
+        };
+        let uri_text = env.new_string(&format!("file://{path}"));
+        let Some(uri) = env.call_static_object(uri_class, parse, &[JValue { l: uri_text }])
+        else {
+            env.describe_exception();
+            return false;
+        };
+        let Some(set_data) = env.method_id(
+            intent_class,
+            "setData",
+            "(Landroid/net/Uri;)Landroid/content/Intent;",
+        ) else {
+            return false;
+        };
+        if env.call_object(intent, set_data, &[JValue { l: uri }]).is_none() {
+            env.describe_exception();
+            return false;
+        }
+        result_code = 0;
+    }
+    let Some(on_result) = env.method_id(
+        activity_class,
+        "onActivityResult",
+        "(IILandroid/content/Intent;)V",
+    ) else {
+        return false;
+    };
+    let delivered = env.call_void(
+        activity,
+        on_result,
+        &[
+            JValue { i: request_code },
+            JValue { i: result_code },
+            JValue { l: intent },
+        ],
+    );
+    if delivered {
+        println!(
+            "apphost: file pick result delivered to the resumed activity (code {request_code}, result {result_code})"
+        );
+    } else {
+        env.describe_exception();
+        eprintln!("apphost: onActivityResult threw");
+    }
+    delivered
+}
+
+/// Take a recorded file-selection request from the binder shim, if any.
+/// Layout: `[u32 action_len][u32 mime_len][action][mime]`.
+fn take_file_pick_request() -> Option<(String, String)> {
+    let take = shim_symbol("__pengudroid_binder_take_file_pick_request")?;
+    // SAFETY: the shim exports this exact signature.
+    let take: unsafe extern "C" fn(*mut u8, usize, *mut usize) -> i32 =
+        unsafe { std::mem::transmute(take) };
+    let mut buffer = [0u8; 2048];
+    let mut len = 0usize;
+    // SAFETY: `buffer` is `buffer.len()` writable bytes and `len` is valid.
+    if unsafe { take(buffer.as_mut_ptr(), buffer.len(), &mut len) } != 0 || len < 8 || len > buffer.len()
+    {
+        return None;
+    }
+    let bytes = &buffer[..len];
+    let action_len = u32::from_ne_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let mime_len = u32::from_ne_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let action_end = 8 + action_len;
+    let mime_end = action_end + mime_len;
+    if mime_end > bytes.len() {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&bytes[8..action_end]).into_owned(),
+        String::from_utf8_lossy(&bytes[action_end..mime_end]).into_owned(),
+    ))
+}
+
+/// The guest's primary external-storage directory, i.e. what
+/// `getExternalFilesDir()` resolves to. This is the only location the guest
+/// can read, so the picked file is copied here before `onActivityResult`.
+fn file_pick_destination_dir() -> Option<std::path::PathBuf> {
+    let data = GUEST_DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    Some(data.join("external_storage").join("picked"))
+}
+
+/// The data directory of the bound guest, published once by `bind_application`.
+static GUEST_DATA_DIR: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// Serve file selections recorded by the binder shim.
+///
+/// Runs on the main thread between `Looper.loopOnce` calls, like the activity
+/// transitions. A request is forwarded to the Qt host through the daemon and
+/// then polled for its answer, so the main Looper is never blocked.
+fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
+    let _ = scratch;
+    probe_file_pick_once(env);
+    // 1. A finished selection: copy the file into the guest's storage and
+    //    deliver the result to the resumed activity. The wait is bounded so
+    //    the main Looper keeps running between ticks.
+    if let Some(outcome) = poll_file_pick_result() {
+        let path = match (&outcome, file_pick_destination_dir()) {
+            (Ok(source), Some(dir)) => match copy_into_guest_storage(source, &dir) {
+                Ok(destination) => Some(destination),
+                Err(error) => {
+                    eprintln!("apphost: file pick copy failed: {error}");
+                    None
+                }
+            },
+            (Ok(source), None) => {
+                eprintln!("apphost: file pick: no guest storage for {source}");
+                None
+            }
+            (Err(()), _) => None,
+        };
+        deliver_file_pick_result(env, 0, path.as_deref());
+        return;
+    }
+
+    // 2. A new request from the guest.
+    if FILE_PICK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return;
+    }
+    let Some((action, mime)) = take_file_pick_request() else {
+        return;
+    };
+    let Some(surface_id) = ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().and_then(|v| v.parse::<u32>().ok()))
+    else {
+        eprintln!("apphost: file pick request has no surface to show the picker on");
+        return;
+    };
+    // The daemon routes the result to the connection that asked, so the
+    // request and the result share one connection. Its request/reply phase is
+    // over by the time the unsolicited result arrives, so nothing interleaves.
+    let client = match crate::client::Client::connect()
+        .and_then(|c| c.handshake(pengudroid_proto::Role::Cli).map(|_| c))
+    {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("apphost: file pick request cannot reach the daemon: {error}");
+            return;
+        }
+    };
+    println!("apphost: file pick request action={action} mime={mime} surface={surface_id}");
+    match client.request(&pengudroid_proto::Message::FilePickRequest {
+        surface_id,
+        action: action.clone(),
+        mime: mime.clone(),
+    }) {
+        Ok((pengudroid_proto::Message::Ack, _)) => {
+            // `startActivity` carries no request code on API 37; the result
+            // goes to the resumed activity with the conventional code 0.
+            let data_dir = GUEST_DATA_DIR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("pengudroid-external"));
+            *FILE_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(FilePickState {
+                client,
+                surface_id,
+                mime,
+                data_dir,
+            });
+        }
+        Ok((other, _)) => eprintln!("apphost: file pick request rejected: {:?}", other.kind()),
+        Err(error) => eprintln!("apphost: file pick request failed: {error}"),
+    }
+}
+
+/// `PENGUDROID_PROBE_FILE_PICK=1`: once the first activity is resumed, call
+/// the real `Activity.startActivityForResult(ACTION_OPEN_DOCUMENT)` so the
+/// whole picker chain is exercised without a purpose-built APK. The result
+/// arrives through the ordinary `onActivityResult` path.
+fn probe_file_pick_once(env: &JniEnv) {
+    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static STARTED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if std::env::var_os("PENGUDROID_PROBE_FILE_PICK").is_none()
+        || !ARMED.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    let started = STARTED_AT.get_or_init(std::time::Instant::now);
+    if started.elapsed() < std::time::Duration::from_secs(3) {
+        return;
+    }
+    let _frame = env.local_frame(32);
+    let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord");
+    let Some(record_class) = record_class else { return };
+    let Some(activity_field) = env.field_id(record_class, "activity", "Landroid/app/Activity;")
+    else {
+        return;
+    };
+    let activity = {
+        let guard = HOSTED_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_ref() else { return };
+        let Some(record) = state.stack.last() else { return };
+        env.object_field(record.record as JObject, activity_field)
+    };
+    if activity.is_null() {
+        return;
+    }
+    let Some((intent_class, intent)) = new_instance(env, "android/content/Intent") else {
+        return;
+    };
+    let Some(set_action) = env.method_id(
+        intent_class,
+        "setAction",
+        "(Ljava/lang/String;)Landroid/content/Intent;",
+    ) else {
+        return;
+    };
+    let Some(set_type) = env.method_id(
+        intent_class,
+        "setType",
+        "(Ljava/lang/String;)Landroid/content/Intent;",
+    ) else {
+        return;
+    };
+    let action = env.new_string("android.intent.action.OPEN_DOCUMENT");
+    let mime = env.new_string("*/*");
+    if env.call_object(intent, set_action, &[JValue { l: action }]).is_none()
+        || env.call_object(intent, set_type, &[JValue { l: mime }]).is_none()
+    {
+        env.describe_exception();
+        eprintln!("apphost: file pick probe cannot build the Intent");
+        ARMED.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    let Some(activity_class) = env.find_class("android/app/Activity") else {
+        return;
+    };
+    let Some(start) = env.method_id(
+        activity_class,
+        "startActivityForResult",
+        "(Landroid/content/Intent;I)V",
+    ) else {
+        return;
+    };
+    ARMED.store(false, std::sync::atomic::Ordering::Release);
+    println!("apphost: file pick probe calling startActivityForResult(OPEN_DOCUMENT, */*)");
+    if !env.call_void(activity, start, &[JValue { l: intent }, JValue { i: 4242 }]) {
+        env.describe_exception();
+        eprintln!("apphost: file pick probe threw");
+    }
+}
+
+/// Read the pending `FilePickResult` without blocking.
+/// `Some(Ok(path))` on a selection, `Some(Err(()))` on cancellation, `None`
+/// while the picker is still open.
+fn poll_file_pick_result() -> Option<Result<String, ()>> {
+    let mut guard = FILE_PICK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.as_mut()?;
+    let message: pengudroid_proto::Message = match state.client.poll_message() {
+        Ok(message) => message,
+        Err(error) => {
+            if error.contains("temporarily unavailable") || error.contains("WouldBlock") {
+                return None;
+            }
+            eprintln!("apphost: file pick result connection failed: {error}");
+            *guard = None;
+            return Some(Err(()));
+        }
+    };
+    *guard = None;
+    match message {
+        pengudroid_proto::Message::FilePickResult { path, .. } if !path.is_empty() => {
+            Some(Ok(path))
+        }
+        pengudroid_proto::Message::FilePickResult { .. } => Some(Err(())),
+        other => {
+            eprintln!("apphost: unexpected file pick reply: {:?}", other.kind());
+            Some(Err(()))
+        }
+    }
+}
+
+/// Copy `source` under `dir`, keeping its file name, and return the guest
+/// path. The copy is private to the guest.
+fn copy_into_guest_storage(source: &str, dir: &std::path::Path) -> Result<String, String> {
+    let source_path = std::path::Path::new(source);
+    let name = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("{source} has no file name"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let destination = dir.join(name);
+    std::fs::copy(source_path, &destination)
+        .map_err(|e| format!("{} -> {}: {e}", source, destination.display()))?;
+    Ok(destination.display().to_string())
 }
 
 /// Take the fault-handler slot right before the first frame is produced.
@@ -14302,6 +14657,7 @@ fn install_storage_volumes(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
     let _frame = env.local_frame(32)?;
     let root = spec.data_dir.join("external_storage");
     std::fs::create_dir_all(&root).ok()?;
+    *GUEST_DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec.data_dir.to_path_buf());
     let root = root.display().to_string();
     let stub = env.find_class("android/os/storage/IStorageManager$Stub")?;
     let code = u32::try_from(env.static_int_field(

@@ -124,6 +124,7 @@ bool sendAllWithFds(int fd, const char *data, int length, const QList<int> &fds)
 
 HostLink::HostLink(QObject *parent)
     : QObject(parent)
+    , m_autoPickPath(QString::fromLocal8Bit(qgetenv("PENGUDROID_QT_HOST_PICK")))
 {
 }
 
@@ -280,6 +281,21 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         if (size >= 5)
             emit surfaceClosed(take<quint32>(data + 1));
         break;
+    case Protocol::TagFilePick: {
+        // 1 + 4 + 2 + 2 = 9 bytes before the action bytes.
+        if (size < 9)
+            break;
+        const quint32 surface = take<quint32>(data + 1);
+        const int actionLength = take<quint16>(data + 5);
+        const int mimeLength = take<quint16>(data + 7);
+        if (size < 9 + actionLength + mimeLength)
+            break;
+        emit filePickRequested(
+            surface,
+            QString::fromUtf8(data + 9, actionLength),
+            QString::fromUtf8(data + 9 + actionLength, mimeLength));
+        break;
+    }
     default:
         break;
     }
@@ -382,5 +398,17 @@ void HostLink::sendVisibility(quint32 surface, bool visible)
     body.append(char(Protocol::TagVisibility));
     append<quint32>(&body, surface);
     body.append(char(visible ? 1 : 0));
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendFilePicked(quint32 surface, const QString &path)
+{
+    const QByteArray utf8 = path.toUtf8();
+    QByteArray body;
+    body.append(char(Protocol::TagFilePicked));
+    append<quint32>(&body, surface);
+    body.append(char(utf8.isEmpty() ? 1 : 0));
+    append<quint16>(&body, quint16(utf8.size()));
+    body.append(utf8);
     sendFrame(body, QList<int>());
 }

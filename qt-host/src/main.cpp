@@ -223,6 +223,10 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                          // matches what Lipstick does for native apps.
                          QTimer::singleShot(250, []() { qApp->quit(); });
                      });
+    QObject::connect(link, &HostLink::filePickRequested, surface,
+                     [surface](quint32, const QString &, const QString &mime) {
+                         surface->requestFilePick(mime);
+                     });
     QObject::connect(link, &HostLink::linkBroken, surface, [surface]() {
         surface->applyStatus(0, true, QStringLiteral("DAEMON LINK LOST"));
     });

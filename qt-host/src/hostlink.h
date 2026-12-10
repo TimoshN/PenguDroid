@@ -17,8 +17,13 @@ class QSocketNotifier;
 class HostLink : public QObject
 {
     Q_OBJECT
+    /** Test hook: when non-empty, a guest file request is answered with this
+     *  path directly instead of opening the system picker. */
+    Q_PROPERTY(QString autoPickPath READ autoPickPath CONSTANT)
 public:
     explicit HostLink(QObject *parent = nullptr);
+
+    QString autoPickPath() const { return m_autoPickPath; }
 
     /** Blocking (with timeout) connect used during startup. */
     bool connectToDaemon(const QString &socketPath, int timeoutMs);
@@ -32,12 +37,16 @@ public:
     void sendVsync();
     void sendCloseRequest(quint32 surface);
     void sendVisibility(quint32 surface, bool visible);
+    /** Report the picker's outcome; an empty path means it was cancelled. */
+    void sendFilePicked(quint32 surface, const QString &path);
 
 signals:
     void daemonHello(int protocolVersion);
     void statusReceived(quint32 surface, bool isError, const QString &text);
     void frameReceived();
     void surfaceClosed(quint32 surface);
+    /** The guest asked for a file: `mime` may be empty (any file). */
+    void filePickRequested(quint32 surface, const QString &action, const QString &mime);
     void linkBroken();
 
 private:
@@ -52,6 +61,7 @@ private:
     int m_fd = -1;
     QByteArray m_readBuffer;
     QSocketNotifier *m_notifier = nullptr;
+    QString m_autoPickPath;
 
 public:
     /** Take the most recent undelivered frame (transfer of fd ownership). */

@@ -2378,6 +2378,9 @@ mod imp {
                     }
                     true
                 }
+                // Handled in `Daemon::drain_qt_host_events` (routing to the
+                // waiting guest); reaching the graphics layer is a bug.
+                HostEvent::FilePicked { .. } => false,
             }
         }
 

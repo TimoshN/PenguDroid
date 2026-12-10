@@ -11,11 +11,37 @@ Page {
     id: hostPage
 
     property string selectedFile: ""
+    // The MIME type of the guest's pending file-selection intent.
+    property string pickMime: ""
+
+    // The Android guest asked for a file (ACTION_OPEN_DOCUMENT & co). Open the
+    // system picker above the live page; the result goes back to the guest.
+    function pickFileForGuest(mime) {
+        if (pageStack.depth > 1)
+            return
+        // Automated test hook: answer the guest with a fixed file instead of
+        // showing the picker, so the copy/RESULT_OK path is reproducible.
+        var auto = hostLink.autoPickPath
+        if (auto !== "") {
+            console.log("Guest file pick (auto):", auto)
+            hostPage.guestFilePicked(auto)
+            return
+        }
+        hostPage.pickMime = mime
+        pageStack.push(Qt.resolvedUrl("GuestFilePickerPage.qml"),
+                      { "selectionTarget": hostPage })
+    }
+
+    // Called by GuestFilePickerPage exactly once, also on cancellation.
+    function guestFilePicked(path) {
+        androidSurface.sendFilePicked(path)
+    }
 
     AndroidSurface {
         id: androidSurface
         objectName: "androidSurface"
         anchors.fill: parent
+        onFilePickRequested: hostPage.pickFileForGuest(mime)
     }
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)

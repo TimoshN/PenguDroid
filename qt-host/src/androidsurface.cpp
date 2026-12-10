@@ -138,6 +138,20 @@ void AndroidSurfaceItem::sendWindowVisibility(bool visible)
         m_link->sendVisibility(m_surface, visible);
 }
 
+void AndroidSurfaceItem::requestFilePick(const QString &mime)
+{
+    qWarning("guest requested a file pick (mime=%s)", qPrintable(mime));
+    emit filePickRequested(mime);
+}
+
+void AndroidSurfaceItem::sendFilePicked(const QString &path)
+{
+    qWarning("file pick result: %s",
+             path.isEmpty() ? "cancelled" : qPrintable(path));
+    if (m_link && m_surface != 0)
+        m_link->sendFilePicked(m_surface, path);
+}
+
 void AndroidSurfaceItem::geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     QQuickItem::geometryChanged(newGeometry, oldGeometry);

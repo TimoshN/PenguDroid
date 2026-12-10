@@ -62,6 +62,9 @@ const TAG_STATUS: u8 = 0x02;
 const TAG_FRAME: u8 = 0x03;
 const TAG_SURFACE_CLOSED: u8 = 0x04;
 const TAG_SHUTDOWN: u8 = 0x05;
+/// Ask the host to open the system file picker.
+/// `0x06 { u32 surface, u16 action_len, u16 mime_len, action, mime }`
+const TAG_FILE_PICK: u8 = 0x06;
 
 const TAG_READY: u8 = 0x81;
 const TAG_TOUCH: u8 = 0x82;
@@ -71,6 +74,8 @@ const TAG_GEOMETRY: u8 = 0x85;
 const TAG_VSYNC: u8 = 0x86;
 const TAG_CLOSE_REQUEST: u8 = 0x87;
 const TAG_VISIBILITY: u8 = 0x88;
+/// The picker finished. `0x89 { u32 surface, u8 cancelled, u16 len, path }`.
+const TAG_FILE_PICKED: u8 = 0x89;
 
 /// Touch phases, mirrored on the C++ side.
 pub const TOUCH_DOWN: u8 = 0;
@@ -118,6 +123,12 @@ pub enum HostEvent {
     Visibility {
         surface_id: u32,
         visible: bool,
+    },
+    /// The system file picker closed. `path` is empty when cancelled.
+    FilePicked {
+        surface_id: u32,
+        cancelled: bool,
+        path: String,
     },
 }
 
@@ -280,6 +291,23 @@ impl QtHostLink {
         }
     }
 
+    /// Ask the host to open the system file picker for a guest.
+    pub fn send_file_pick(&self, surface_id: u32, action: &str, mime: &str) -> Result<(), String> {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return Err("Qt host is not connected".into());
+        };
+        let mut body = Vec::with_capacity(9 + action.len() + mime.len());
+        body.push(TAG_FILE_PICK);
+        body.extend_from_slice(&surface_id.to_le_bytes());
+        body.extend_from_slice(&(action.len() as u16).to_le_bytes());
+        body.extend_from_slice(&(mime.len() as u16).to_le_bytes());
+        body.extend_from_slice(action.as_bytes());
+        body.extend_from_slice(mime.as_bytes());
+        conn.send_frame(&body, &[])
+            .map_err(|e| format!("Qt host file-pick send failed: {e}"))
+    }
+
     /// Drain received events for the daemon main loop.
     pub fn drain(&self) -> Vec<HostEvent> {
         let mut guard = self.events.lock().unwrap();
@@ -423,12 +451,14 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             keycode: take_u32(4)?,
             pressed: take_u8(8)? != 0,
         }),
+        // Offsets are relative to `rest`, which starts after the tag byte:
+        // surface(4) kind(1) len(2) = 7 bytes before the payload.
         TAG_TEXT => {
-            let len = take_u16(6)? as usize;
+            let len = take_u16(5)? as usize;
             Ok(HostEvent::Text {
                 surface_id: take_u32(0)?,
                 kind: take_u8(4)?,
-                text: take_str(8, len)?,
+                text: take_str(7, len)?,
             })
         }
         TAG_GEOMETRY => Ok(HostEvent::Geometry {
@@ -444,6 +474,14 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             surface_id: take_u32(0)?,
             visible: take_u8(4)? != 0,
         }),
+        TAG_FILE_PICKED => {
+            let len = take_u16(5)? as usize;
+            Ok(HostEvent::FilePicked {
+                surface_id: take_u32(0)?,
+                cancelled: take_u8(4)? != 0,
+                path: take_str(7, len)?,
+            })
+        }
         other => Err(format!("unknown tag {other:#04x}")),
     }
 }
@@ -556,5 +594,40 @@ mod tests {
         ));
 
         assert!(matches!(parse_event(&[TAG_VSYNC]), Ok(HostEvent::Vsync)));
+
+        // Header layout after the tag byte: surface(4) cancelled(1) len(2).
+        let picked: &[u8] = &{
+            let mut v = vec![TAG_FILE_PICKED];
+            v.extend_from_slice(&9u32.to_le_bytes());
+            v.push(0);
+            v.extend_from_slice(&4u16.to_le_bytes());
+            v.extend_from_slice(b"/a/b");
+            v
+        };
+        assert!(matches!(
+            parse_event(picked),
+            Ok(HostEvent::FilePicked {
+                surface_id: 9,
+                cancelled: false,
+                path
+            }) if path == "/a/b"
+        ));
+
+        let text: &[u8] = &{
+            let mut v = vec![TAG_TEXT];
+            v.extend_from_slice(&2u32.to_le_bytes());
+            v.push(TEXT_COMMIT);
+            v.extend_from_slice(&3u16.to_le_bytes());
+            v.extend_from_slice(b"abc");
+            v
+        };
+        assert!(matches!(
+            parse_event(text),
+            Ok(HostEvent::Text {
+                surface_id: 2,
+                kind: TEXT_COMMIT,
+                text
+            }) if text == "abc"
+        ));
     }
 }
