@@ -10,6 +10,8 @@ import PenguDroid.QtHost 1.0
 Page {
     id: hostPage
 
+    property string selectedFile: ""
+
     AndroidSurface {
         id: androidSurface
         objectName: "androidSurface"
@@ -17,6 +19,50 @@ Page {
     }
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)
+
+    // Navigation probe: push the system file picker above the live Android
+    // page. The picker pops back on selection or cancellation; HostPage's
+    // visibility handler pauses/resumes the guest across that transition.
+    Rectangle {
+        id: navigationBar
+        anchors {
+            top: parent.top
+            left: parent.left
+            right: parent.right
+        }
+        z: 15
+        visible: androidSurface.hasFrame
+        height: navigationContent.height + 2 * Theme.paddingSmall
+        color: Theme.rgba(Theme.highlightDimmerColor, 0.88)
+
+        Column {
+            id: navigationContent
+            x: Theme.horizontalPageMargin
+            y: Theme.paddingSmall
+            width: parent.width - 2 * x
+            spacing: Theme.paddingSmall
+
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.min(parent.width, Theme.buttonWidthLarge)
+                text: qsTr("Выбрать APK")
+                icon.source: "image://theme/icon-m-file-apk"
+                onClicked: pageStack.push(
+                               Qt.resolvedUrl("ApkPickerPage.qml"),
+                               { "selectionTarget": hostPage })
+            }
+
+            Label {
+                width: parent.width
+                visible: hostPage.selectedFile !== ""
+                text: hostPage.selectedFile
+                horizontalAlignment: Text.AlignHCenter
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.secondaryColor
+                elide: Text.ElideMiddle
+            }
+        }
+    }
 
     // Silica loading placeholder. It is above the scene-graph surface from
     // the moment QML is constructed, while the daemon/ART are still starting,

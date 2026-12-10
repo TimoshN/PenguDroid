@@ -175,6 +175,20 @@ Belarus and returned to the phone screen with `+375`. Evidence:
 `target/aurora/qthost-110/trace9-country.png` and
 `trace9-country-selected.png`.
 
+Release `0.1.0-10.qt` adds a Silica `pageStack` navigation probe. A button
+above the live Android page pushes `Sailfish.Pickers.FilePickerPage` with an
+`*.apk` filter. The picker stores the selected path on the persistent
+`HostPage` and automatically pops back after selection; the standard back
+gesture also returns without changing the selection. `HostPage.visible`
+continues to drive guest window visibility across both transitions.
+
+On the device, selecting `Documents/QtHostTest.apk` returned to the Android
+page and displayed the path above it. A second picker was dismissed with
+the back gesture, and a subsequent tap still opened MAX's country selector.
+Evidence: `navigation10-picker.png`, `navigation10-returned.png`,
+`navigation10-cancel-return.png` and `navigation10-touch-after.png` under
+`target/aurora/qthost-110/`.
+
 Release `0.1.0-7.qt` adds the QML loading placeholder: a dark Silica page
 with the PenguDroid logo, a `BusyIndicator` and the daemon's live launch
 stage. It is visible from QML construction and fades out over 250 ms when

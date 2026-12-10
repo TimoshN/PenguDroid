@@ -2,6 +2,7 @@
     <qresource prefix="/qml">
         <file alias="qthost.qml">qthost.qml</file>
         <file alias="pages/HostPage.qml">pages/HostPage.qml</file>
+        <file alias="pages/ApkPickerPage.qml">pages/ApkPickerPage.qml</file>
         <file alias="cover/CoverPage.qml">cover/CoverPage.qml</file>
         <file alias="images/pengudroid.png">../../logo.png</file>
     </qresource>
