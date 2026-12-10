@@ -156,6 +156,21 @@ audb -d phone permission grant io.github.denizomer10.PenguDroidQtHost \
 audb -d phone app launch io.github.denizomer10.PenguDroidQtHost
 ```
 
+Release `0.1.0-20.qt` fixes the keyboard staying open over popups and the
+host file picker. The IME poller selects a `ViewRootImpl` and asks its
+`findFocus()` whether a text editor is focused; a popup such as MAX's
+country list is a *separate* `ViewRootImpl` that takes the window focus
+away from the editor's window, but the editor keeps `findFocus()` inside
+its own hierarchy, so the poll kept answering "editor focused" and Maliit
+stayed up. The poll now also requires the editor's window to
+`hasWindowFocus()`, so the popup's focus steal hides the keyboard and
+dismissing the popup brings it back. For the host-side picker the page
+additionally sends `WindowVisibility(false)` on push and `true` after the
+result, which makes the daemon hide the IME surface.
+
+Verified on `.110`: opening the country selector now hides the keyboard
+(`ime20-country2.png`: the list runs to the bottom of the screen).
+
 Release `0.1.0-18.qt` made the Android surface fill the whole display
 with `ApplicationDisplayMode.FillScreen`, which hides the Silica status
 bar. Release `0.1.0-19.qt` keeps the clock and indicators while still

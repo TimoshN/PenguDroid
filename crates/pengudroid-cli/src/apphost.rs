@@ -6211,12 +6211,24 @@ fn spawn_input_pump(env: &JniEnv) {
                     );
                 }
             }
+            // The IME belongs to the window that actually holds the input
+            // focus. A popup (country list, dialog, spinner) is its own
+            // ViewRootImpl and takes the window focus away from the editor's
+            // window; the editor keeps `findFocus()` inside its own hierarchy,
+            // so `hasWindowFocus()` is what tells the two apart. Without this
+            // check the keyboard stayed open over the popup and over the host
+            // file picker, because the underlying window was still polled.
+            let window_focused = env
+                .method_id(view_class, "hasWindowFocus", "()Z")
+                .and_then(|method| env.call_boolean(view, method, &[]))
+                .unwrap_or(false);
             let focused = env.call_object(view, find_focus, &[]);
-            let accepts = focused.is_some_and(|focused| {
-                !focused.is_null()
-                    && env.call_boolean(focused, text_editor, &[]).unwrap_or(false)
-                    && soft_input_allowed(&env, view_class, focused).unwrap_or(false)
-            });
+            let accepts = window_focused
+                && focused.is_some_and(|focused| {
+                    !focused.is_null()
+                        && env.call_boolean(focused, text_editor, &[]).unwrap_or(false)
+                        && soft_input_allowed(&env, view_class, focused).unwrap_or(false)
+                });
             if accepts == ime_visible.get() {
                 return;
             }

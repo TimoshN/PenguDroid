@@ -27,6 +27,9 @@ Page {
             return
         }
         hostPage.pickMime = mime
+        // The picker opens above the Android page; the guest's text field is
+        // no longer the foreground editor, so its keyboard must go away.
+        androidSurface.sendWindowVisibility(false)
         pageStack.push(Qt.resolvedUrl("GuestFilePickerPage.qml"),
                       { "selectionTarget": hostPage })
     }
@@ -34,6 +37,9 @@ Page {
     // Called by GuestFilePickerPage exactly once, also on cancellation.
     function guestFilePicked(path) {
         androidSurface.sendFilePicked(path)
+        // Back on the Android page: let the guest's own focus decide whether
+        // the keyboard returns.
+        androidSurface.sendWindowVisibility(true)
     }
 
     AndroidSurface {
