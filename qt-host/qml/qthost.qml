@@ -13,4 +13,10 @@ ApplicationWindow {
     initialPage: Component { HostPage { } }
     cover: Qt.resolvedUrl("cover/CoverPage.qml")
     allowedOrientations: Orientation.All
+
+    // Fill the whole display, status bar included. Android lays its own
+    // content out from the guest's window insets, which the host publishes
+    // from the real statusbar/cutout heights, so the Silica status bar must
+    // not reserve space on top of that.
+    displayMode: ApplicationDisplayMode.FillScreen
 }
