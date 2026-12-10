@@ -110,31 +110,4 @@ Page {
         }
     }
 
-    // A small on-screen Back button: Android apps expect a Back key, and no
-    // hardware key maps to one on most Aurora devices.
-    MouseArea {
-        id: backButton
-        width: Theme.itemSizeSmall
-        height: Theme.itemSizeSmall
-        anchors {
-            bottom: parent.bottom
-            left: parent.left
-        }
-        visible: androidSurface.hasFrame
-        Rectangle {
-            anchors.fill: parent
-            radius: Theme.paddingSmall
-            color: backButton.pressed
-                   ? Theme.highlightBackgroundColor
-                   : Theme.rgba(Theme.highlightDimmerColor, 0.3)
-        }
-        Image {
-            anchors.centerIn: parent
-            source: "image://theme/icon-m-back"
-        }
-        // Android Back: closes the guest's popup/context menu first, then
-        // navigates back inside the app. It must NOT close the whole surface.
-        onClicked: androidSurface.sendBackKey()
-        z: 10
-    }
 }

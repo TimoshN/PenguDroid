@@ -156,6 +156,11 @@ and Back events. The on-screen Back key dismisses the menu without
 closing the chat. Captures: `target/aurora/qthost-110/maxnext15-menu.png`
 and `maxnext15-back.png`.
 
+MaxNext `0.3.0-16.aurora` reports a swipe-dismissed Qt input panel back to
+Android so it clears the IME inset without clearing editor focus. Explicit
+show requests are forwarded even if the previous panel state is stale. The
+bottom-left host Back overlay was removed; guest navigation remains intact.
+
 Release `0.1.0-5.qt` was installed beside the existing MaxNext package and
 launched through RuntimeManager (`audb app launch`). The complete chain
 started under Sailjail: the Silica app, its daemon child, the ART helper

@@ -194,7 +194,9 @@ impl QtImeBackend {
 
 impl crate::ime::ImeBackend for QtImeBackend {
     fn set_visible(&mut self, visible: bool) -> Result<(), String> {
-        if visible && !self.visible {
+        if visible {
+            // Explicit show requests must reach the platform input method,
+            // even if its previous visibility notification is still in flight.
             self.link.send_ime_show(self.surface)?;
         } else if !visible && self.visible {
             let _ = self.link.send_ime_hide(self.surface);
@@ -210,7 +212,14 @@ impl crate::ime::ImeBackend for QtImeBackend {
     fn take_events(&mut self) -> Vec<crate::ime::ImeEvent> {
         // Text events arrive through the link's queue; the daemon main loop
         // routes them with `take_ime_events` right before draining the rest.
-        std::mem::take(&mut IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+        let events = std::mem::take(&mut *IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+        if events
+            .iter()
+            .any(|e| matches!(e, crate::ime::ImeEvent::FinishComposing))
+        {
+            self.visible = false;
+        }
+        events
     }
 }
 
@@ -699,6 +708,25 @@ mod tests {
             body.extend_from_slice(&word.to_le_bytes());
         }
         body
+    }
+
+    #[test]
+    fn forwards_show_again_if_the_panel_is_still_marked_visible() {
+        use crate::ime::ImeBackend;
+        let (host, daemon) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = Connection::from_stream(host);
+        host.set_nonblocking(true).unwrap();
+        let mut ime = QtImeBackend::new(Arc::new(QtHostLink {
+            path: PathBuf::new(),
+            writer: Mutex::new(Some(Connection::from_stream(daemon))),
+            events: Mutex::new(VecDeque::new()),
+        }));
+        for _ in 0..2 {
+            ime.set_visible(true).unwrap();
+            assert_eq!(host.recv_frame().unwrap().0, [TAG_IME_SHOW, 0, 0, 0, 0]);
+        }
+        ime.set_visible(false).unwrap();
+        assert_eq!(host.recv_frame().unwrap().0, [TAG_IME_HIDE, 0, 0, 0, 0]);
     }
 
     #[test]

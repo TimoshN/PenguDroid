@@ -58,6 +58,13 @@ AndroidSurfaceItem::AndroidSurfaceItem(QQuickItem *parent)
     setAcceptedMouseButtons(Qt::AllButtons);
     // Required for QInputMethod to deliver QInputMethodEvent to this item.
     setFlag(ItemAcceptsInputMethod, true);
+    if (QInputMethod *method = QGuiApplication::inputMethod()) {
+        connect(method, &QInputMethod::visibleChanged, this, [this, method]() {
+            // Maliit can close itself (e.g. swipe down) without moving focus.
+            if (!method->isVisible())
+                inputPanelDismissed();
+        });
+    }
     setFocus(true);
 }
 
@@ -189,10 +196,10 @@ void AndroidSurfaceItem::requestFilePick(const QString &mime)
 
 void AndroidSurfaceItem::setKeyboardVisible(bool visible)
 {
-    if (m_keyboardVisible == visible)
-        return;
-    m_keyboardVisible = visible;
-    emit keyboardVisibleChanged();
+    if (m_keyboardVisible != visible) {
+        m_keyboardVisible = visible;
+        emit keyboardVisibleChanged();
+    }
 
     // The guest's editor is what the keyboard types into, so this item must
     // hold the Qt input focus for the platform input method to deliver to it.
@@ -201,11 +208,11 @@ void AndroidSurfaceItem::setKeyboardVisible(bool visible)
         forceActiveFocus();
     }
     if (QInputMethod *method = QGuiApplication::inputMethod()) {
+        method->update(Qt::ImEnabled | Qt::ImHints | Qt::ImCursorRectangle);
         if (visible)
             method->show();
         else
             method->hide();
-        method->update(Qt::ImEnabled | Qt::ImHints | Qt::ImCursorRectangle);
     }
 }
 
@@ -219,15 +226,20 @@ void AndroidSurfaceItem::focusInEvent(QFocusEvent *event)
 void AndroidSurfaceItem::focusOutEvent(QFocusEvent *event)
 {
     QQuickItem::focusOutEvent(event);
-    // Losing the Qt focus means the keyboard has nowhere to type; tell the
-    // daemon so the guest's composing state is reset too.
-    if (m_keyboardVisible && m_link && m_surface != 0) {
-        m_keyboardVisible = false;
-        emit keyboardVisibleChanged();
-        m_link->sendText(m_surface, Protocol::TextFinish, QString());
-    }
+    inputPanelDismissed();
     if (QInputMethod *method = QGuiApplication::inputMethod())
         method->hide();
+}
+
+void AndroidSurfaceItem::inputPanelDismissed()
+{
+    // setKeyboardVisible(false) clears this first for guest-requested hides.
+    if (!m_keyboardVisible)
+        return;
+    m_keyboardVisible = false;
+    emit keyboardVisibleChanged();
+    if (m_link && m_surface != 0)
+        m_link->sendText(m_surface, Protocol::TextFinish, QString());
 }
 
 void AndroidSurfaceItem::inputMethodEvent(QInputMethodEvent *event)
@@ -241,8 +253,8 @@ void AndroidSurfaceItem::inputMethodEvent(QInputMethodEvent *event)
         m_link->sendText(m_surface, Protocol::TextCommit, event->commitString());
     if (!event->preeditString().isEmpty())
         m_link->sendText(m_surface, Protocol::TextPreedit, event->preeditString());
-    else if (event->preeditString().isNull() && event->commitString().isEmpty())
-        m_link->sendText(m_surface, Protocol::TextFinish, QString());
+    // An empty event can simply reset Qt's preedit. Panel visibility is
+    // reported separately by visibleChanged, not inferred from text.
     event->accept();
 }
 

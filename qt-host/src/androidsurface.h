@@ -106,6 +106,7 @@ private:
         QList<qint32> key;
     };
 
+    void inputPanelDismissed();
     void sendGeometryNow();
     void pushTouch(int phase, int slot, const QPointF &position);
     void pushKey(QKeyEvent *event, bool pressed);
