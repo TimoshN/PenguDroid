@@ -307,7 +307,12 @@ impl Daemon {
         let Some(link) = self.qt_host.as_ref() else {
             return;
         };
-        for event in link.drain() {
+        let mut events = link.drain();
+        // Keyboard text from the host is fed to the ImeBackend (and from
+        // there, through `translate`, to the guest) instead of the generic
+        // graphics handler.
+        crate::qthost::take_ime_events(&mut events);
+        for event in events {
             // A completed file selection goes straight back to the guest that
             // asked; it is not a graphics/input event.
             if let crate::qthost::HostEvent::FilePicked {

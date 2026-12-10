@@ -238,7 +238,10 @@ mod imp {
         pub wm_base: Option<xdg_wm_base::XdgWmBase>,
         pub shell: Option<wl_shell::WlShell>,
         surface_extension: Option<qt_surface_extension::QtSurfaceExtension>,
-        maliit: Option<crate::ime::Maliit>,
+        /// The keyboard backend: Maliit over D-Bus by default, the Qt host
+        /// when it presents the guest, or anything else implementing
+        /// [`crate::ime::ImeBackend`]. The Android side only sees the contract.
+        ime: Option<Box<dyn crate::ime::ImeBackend>>,
         ime_surface: Option<u32>,
         viewporter: Option<wp_viewporter::WpViewporter>,
         cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
@@ -356,7 +359,7 @@ mod imp {
                 wm_base: None,
                 shell: None,
                 surface_extension: None,
-                maliit: None,
+                ime: None,
                 ime_surface: None,
                 viewporter: None,
                 cursor_manager: None,
@@ -568,8 +571,8 @@ mod imp {
             if self.ime_surface != Some(id) {
                 return;
             }
-            if let Some(maliit) = self.maliit.as_mut() {
-                let _ = maliit.set_visible(false);
+            if let Some(ime) = self.ime.as_mut() {
+                let _ = ime.set_visible(false);
             }
             self.ime_surface = None;
             // Also clear the guest's actual-panel state. Android editor focus
@@ -933,79 +936,28 @@ mod imp {
             true
         }
 
-        fn pump_maliit(&mut self) {
-            use pengudroid_proto::InputKind;
-            let Some(maliit) = self.maliit.as_mut() else {
-                return;
-            };
-            let events = maliit.drain_events();
+        /// Feed the keyboard's events into the guest's input queue. The
+        /// event→InputKind policy lives in [`crate::ime::translate`] so every
+        /// backend behaves identically.
+        fn pump_ime(&mut self) {
             let Some(surface) = self.ime_surface else {
                 return;
             };
-            let mut deactivated = false;
-            for event in events {
-                match event {
-                    crate::ime::ImeEvent::Commit(text) => {
-                        self.input.push((surface, InputKind::CommitText { text }));
-                    }
-                    crate::ime::ImeEvent::Preedit(text) => {
-                        self.input.push((surface, InputKind::PreeditText { text }));
-                    }
-                    crate::ime::ImeEvent::FinishComposing => {
-                        self.input.push((surface, InputKind::FinishComposing));
-                        // Self-initiated hide must also disarm the panel touch
-                        // filter. Keeping only Maliit's hidden flag preserves
-                        // explicit re-show for an already focused editor.
-                        deactivated = true;
-                    }
-                    crate::ime::ImeEvent::Key { key, text } => {
-                        let clipboard = match key as u32 {
-                            0x010000cf => Some(0), // Qt::Key_Copy
-                            0x010000d0 => Some(1), // Qt::Key_Cut
-                            0x010000e2 => Some(2), // Qt::Key_Paste
-                            _ => None,
-                        };
-                        if let Some(action) = clipboard {
-                            self.input
-                                .push((surface, InputKind::ClipboardAction { action }));
-                            continue;
-                        }
-                        // Special keys take precedence even when Qt also
-                        // supplies a control character as text (e.g. "\b").
-                        let linux = match key as u32 {
-                            0x01000000 => Some(1),               // Escape
-                            0x01000001 => Some(15),              // Tab
-                            0x01000003 => Some(14),              // Backspace
-                            0x01000004 | 0x01000005 => Some(28), // Return/Enter
-                            0x01000007 => Some(111),             // Delete
-                            0x01000012 => Some(105),             // Left
-                            0x01000013 => Some(103),             // Up
-                            0x01000014 => Some(106),             // Right
-                            0x01000015 => Some(108),             // Down
-                            _ => None,
-                        };
-                        if let Some(keycode) = linux {
-                            self.input.push((
-                                surface,
-                                InputKind::Key {
-                                    keycode,
-                                    pressed: true,
-                                },
-                            ));
-                            self.input.push((
-                                surface,
-                                InputKind::Key {
-                                    keycode,
-                                    pressed: false,
-                                },
-                            ));
-                        } else if !text.is_empty() {
-                            self.input.push((surface, InputKind::CommitText { text }));
-                        }
-                    }
+            let Some(ime) = self.ime.as_mut() else {
+                return;
+            };
+            let events = ime.take_events();
+            let (kinds, finished) = crate::ime::translate(events);
+            self.input
+                .extend(kinds.into_iter().map(|kind| (surface, kind)));
+            // The panel may also hide itself without telling us through an
+            // event; that must reset the composing state and disarm the
+            // panel's touch filter, exactly like FinishComposing does.
+            let self_hidden = ime.took_hide_initiative();
+            if finished || self_hidden {
+                if self_hidden && !finished {
+                    self.input.push((surface, pengudroid_proto::InputKind::FinishComposing));
                 }
-            }
-            if deactivated {
                 self.ime_surface = None;
             }
         }
@@ -1354,7 +1306,7 @@ mod imp {
         /// the connection that subscribed for the surface.
         pub fn poll_input(&mut self) -> Vec<(u32, pengudroid_proto::InputKind)> {
             self.drain_wayland();
-            self.state.pump_maliit();
+            self.state.pump_ime();
             std::mem::take(&mut self.state.input)
         }
 
@@ -1859,13 +1811,21 @@ mod imp {
             if !self.state.surfaces.contains_key(&id) {
                 return Err(format!("IME request for unknown surface {id}"));
             }
-            if !visible && self.state.maliit.is_none() {
+            if !visible && self.state.ime.is_none() {
                 return Ok(());
             }
-            if self.state.maliit.is_none() {
-                self.state.maliit = Some(crate::ime::Maliit::connect()?);
+            if self.state.ime.is_none() {
+                let backend: Box<dyn crate::ime::ImeBackend> =
+                    if let Some(link) = self.state.qt_host.clone() {
+                        // The presentation host owns the keyboard: it receives
+                        // show/hide and feeds the typed text back over the link.
+                        Box::new(crate::qthost::QtImeBackend::new(link))
+                    } else {
+                        Box::new(crate::ime::Maliit::connect()?)
+                    };
+                self.state.ime = Some(backend);
             }
-            let result = self.state.maliit.as_mut().unwrap().set_visible(visible);
+            let result = self.state.ime.as_mut().unwrap().set_visible(visible);
             if result.is_ok() {
                 self.state.ime_surface = visible.then_some(id);
             }
@@ -2316,23 +2276,9 @@ mod imp {
                     self.state.keyboard_key(keycode, pressed);
                     true
                 }
-                HostEvent::Text {
-                    surface_id,
-                    kind,
-                    text,
-                } => {
-                    if !self.state.surfaces.contains_key(&surface_id) {
-                        return false;
-                    }
-                    let event = match kind {
-                        crate::qthost::TEXT_COMMIT => InputKind::CommitText { text },
-                        crate::qthost::TEXT_PREEDIT => InputKind::PreeditText { text },
-                        crate::qthost::TEXT_FINISH => InputKind::FinishComposing,
-                        _ => return false,
-                    };
-                    self.state.input.push((surface_id, event));
-                    true
-                }
+                // Text events are keyboard input: `take_ime_events` routes them
+                // through the ImeBackend before this handler runs.
+                HostEvent::Text { .. } => false,
                 HostEvent::Geometry {
                     surface_id,
                     width,
@@ -2609,8 +2555,8 @@ mod imp {
             }
             // Extended surface belongs to this wl_surface; drop it first.
             self.state.extended_surfaces.remove(&id);
-            if let Some(maliit) = self.state.maliit.as_mut() {
-                let _ = maliit.set_visible(false);
+            if let Some(ime) = self.state.ime.as_mut() {
+                let _ = ime.set_visible(false);
             }
             if self.state.ime_surface == Some(id) {
                 self.state.ime_surface = None;

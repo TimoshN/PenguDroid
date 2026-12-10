@@ -223,6 +223,12 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                          // matches what Lipstick does for native apps.
                          QTimer::singleShot(250, []() { qApp->quit(); });
                      });
+    // The keyboard: show/hide comes from the daemon (which in turn follows
+    // the Android app's own InputMethodManager), the typed text goes back.
+    QObject::connect(link, &HostLink::imeVisibilityRequested, surface,
+                     [surface](quint32, bool visible) {
+                         surface->setKeyboardVisible(visible);
+                     });
     QObject::connect(link, &HostLink::filePickRequested, surface,
                      [surface](quint32, const QString &, const QString &mime) {
                          surface->requestFilePick(mime);

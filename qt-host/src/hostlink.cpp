@@ -281,6 +281,14 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         if (size >= 5)
             emit surfaceClosed(take<quint32>(data + 1));
         break;
+    case Protocol::TagImeShow:
+        if (size >= 5)
+            emit imeVisibilityRequested(take<quint32>(data + 1), true);
+        break;
+    case Protocol::TagImeHide:
+        if (size >= 5)
+            emit imeVisibilityRequested(take<quint32>(data + 1), false);
+        break;
     case Protocol::TagFilePick: {
         // 1 + 4 + 2 + 2 = 9 bytes before the action bytes.
         if (size < 9)
@@ -410,5 +418,18 @@ void HostLink::sendFilePicked(quint32 surface, const QString &path)
     body.append(char(utf8.isEmpty() ? 1 : 0));
     append<quint16>(&body, quint16(utf8.size()));
     body.append(utf8);
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendKey(quint32 surface, int qtKey, const QString &text)
+{
+    const QByteArray utf8 = text.toUtf8();
+    QByteArray body;
+    body.append(char(Protocol::TagText));
+    append<quint32>(&body, surface);
+    body.append(char(Protocol::TextKey));
+    append<quint16>(&body, quint16(utf8.size()));
+    body.append(utf8);
+    append<qint32>(&body, qint32(qtKey));
     sendFrame(body, QList<int>());
 }

@@ -26,6 +26,9 @@
 //!                     u16 int_count, i32 ints[..] } + fds
 //!     0x04 SURFACE_CLOSED { u32 surface }
 //!     0x05 SHUTDOWN { }
+//!     0x06 FILE_PICK   { u32 surface, u16 action_len, u16 mime_len, action, mime }
+//!     0x07 IME_SHOW    { u32 surface }
+//!     0x08 IME_HIDE    { u32 surface }
 //!   host -> daemon:
 //!     0x81 READY    { u16 proto }
 //!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
@@ -33,6 +36,8 @@
 //!                   from its display size to the guest buffer size)
 //!     0x83 KEY      { u32 surface, u32 linux_keycode, u8 pressed }
 //!     0x84 TEXT     { u32 surface, u8 kind, u16 len, text }
+//!                   kind 0=commit, 1=preedit, 2=finish composing, 3=key
+//!                   (`text` = the key's text; the Qt key code follows as i32)
 //!     0x85 GEOMETRY { u32 surface, u32 width, u32 height }
 //!     0x86 VSYNC    { }
 //!     0x87 CLOSE_REQUEST { u32 surface }
@@ -65,6 +70,9 @@ const TAG_SHUTDOWN: u8 = 0x05;
 /// Ask the host to open the system file picker.
 /// `0x06 { u32 surface, u16 action_len, u16 mime_len, action, mime }`
 const TAG_FILE_PICK: u8 = 0x06;
+/// Show / hide the on-screen keyboard for a guest surface.
+const TAG_IME_SHOW: u8 = 0x07;
+const TAG_IME_HIDE: u8 = 0x08;
 
 const TAG_READY: u8 = 0x81;
 const TAG_TOUCH: u8 = 0x82;
@@ -87,6 +95,9 @@ pub const TOUCH_CANCEL: u8 = 3;
 pub const TEXT_COMMIT: u8 = 0;
 pub const TEXT_PREEDIT: u8 = 1;
 pub const TEXT_FINISH: u8 = 2;
+/// A key press: `text` carries the typed text (may be empty), followed by
+/// the Qt key code as an `i32`.
+pub const TEXT_KEY: u8 = 3;
 
 /// One event received from the Qt host, applied by the daemon's main loop.
 #[derive(Debug, Clone)]
@@ -110,6 +121,8 @@ pub enum HostEvent {
         surface_id: u32,
         kind: u8,
         text: String,
+        /// Qt key code for `TEXT_KEY`, otherwise 0.
+        key: i32,
     },
     Geometry {
         surface_id: u32,
@@ -151,6 +164,76 @@ pub struct HostFrame<'a> {
     pub crop: (i16, i16, i16, i16),
     pub ints: &'a [i32],
     pub fds: &'a [RawFd],
+}
+
+/// The keyboard as implemented by the presentation host.
+///
+/// The daemon tells the host to show or hide its keyboard and receives the
+/// typed text over the same link as every other host event; nothing here
+/// knows how the host produces the keyboard. Events queued for this backend
+/// are claimed by [`QtImeBackend::take_events`] before the generic
+/// `apply_qt_host_event` path ever sees them.
+pub struct QtImeBackend {
+    link: Arc<QtHostLink>,
+    visible: bool,
+    surface: u32,
+}
+
+impl QtImeBackend {
+    pub fn new(link: Arc<QtHostLink>) -> Self {
+        Self {
+            link,
+            visible: false,
+            surface: 0,
+        }
+    }
+}
+
+impl crate::ime::ImeBackend for QtImeBackend {
+    fn set_visible(&mut self, visible: bool) -> Result<(), String> {
+        if visible && !self.visible {
+            self.link.send_ime_show(self.surface)?;
+        } else if !visible && self.visible {
+            let _ = self.link.send_ime_hide(self.surface);
+        }
+        self.visible = visible;
+        Ok(())
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn take_events(&mut self) -> Vec<crate::ime::ImeEvent> {
+        // Text events arrive through the link's queue; the daemon main loop
+        // routes them with `take_ime_events` right before draining the rest.
+        std::mem::take(&mut IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Text events pulled out of the host link by [`take_ime_events`].
+static IME_EVENTS: Mutex<Vec<crate::ime::ImeEvent>> = Mutex::new(Vec::new());
+
+/// Split the IME text events out of the host's event stream so they are fed
+/// to the guest as keyboard input rather than through the generic handler.
+pub fn take_ime_events(events: &mut Vec<HostEvent>) {
+    let mut sink = IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    events.retain(|event| match event {
+        HostEvent::Text { kind, text, key, .. } => {
+            match *kind {
+                TEXT_COMMIT => sink.push(crate::ime::ImeEvent::Commit(text.clone())),
+                TEXT_PREEDIT => sink.push(crate::ime::ImeEvent::Preedit(text.clone())),
+                TEXT_FINISH => sink.push(crate::ime::ImeEvent::FinishComposing),
+                TEXT_KEY => sink.push(crate::ime::ImeEvent::Key {
+                    key: *key,
+                    text: text.clone(),
+                }),
+                _ => return true,
+            }
+            false
+        }
+        _ => true,
+    });
 }
 
 /// The link between the daemon and the Qt host application.
@@ -291,6 +374,28 @@ impl QtHostLink {
         }
     }
 
+    /// Ask the host to show the on-screen keyboard for a guest surface.
+    pub fn send_ime_show(&self, surface_id: u32) -> Result<(), String> {
+        self.send_tagged_surface(TAG_IME_SHOW, surface_id)
+    }
+
+    /// Ask the host to hide the on-screen keyboard.
+    pub fn send_ime_hide(&self, surface_id: u32) -> Result<(), String> {
+        self.send_tagged_surface(TAG_IME_HIDE, surface_id)
+    }
+
+    fn send_tagged_surface(&self, tag: u8, surface_id: u32) -> Result<(), String> {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return Err("Qt host is not connected".into());
+        };
+        let mut body = Vec::with_capacity(5);
+        body.push(tag);
+        body.extend_from_slice(&surface_id.to_le_bytes());
+        conn.send_frame(&body, &[])
+            .map_err(|e| format!("Qt host ime send failed: {e}"))
+    }
+
     /// Ask the host to open the system file picker for a guest.
     pub fn send_file_pick(&self, surface_id: u32, action: &str, mime: &str) -> Result<(), String> {
         let guard = self.writer.lock().unwrap();
@@ -426,6 +531,12 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             .ok_or_else(|| "truncated frame".to_string())?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     };
+    let take_i32 = |off: usize| -> Result<i32, String> {
+        let bytes = rest
+            .get(off..off + 4)
+            .ok_or_else(|| "truncated frame".to_string())?;
+        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
     let take_f32 = |off: usize| -> Result<f32, String> {
         Ok(f32::from_bits(take_u32(off)?))
     };
@@ -452,13 +563,22 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             pressed: take_u8(8)? != 0,
         }),
         // Offsets are relative to `rest`, which starts after the tag byte:
-        // surface(4) kind(1) len(2) = 7 bytes before the payload.
+        // surface(4) kind(1) len(2) = 7 bytes before the payload. A key event
+        // appends its Qt key code after the text.
         TAG_TEXT => {
             let len = take_u16(5)? as usize;
+            let kind = take_u8(4)?;
+            let text = take_str(7, len)?;
+            let key = if kind == TEXT_KEY {
+                take_i32(7 + len)?
+            } else {
+                0
+            };
             Ok(HostEvent::Text {
                 surface_id: take_u32(0)?,
-                kind: take_u8(4)?,
-                text: take_str(7, len)?,
+                kind,
+                text,
+                key,
             })
         }
         TAG_GEOMETRY => Ok(HostEvent::Geometry {
@@ -626,8 +746,29 @@ mod tests {
             Ok(HostEvent::Text {
                 surface_id: 2,
                 kind: TEXT_COMMIT,
-                text
+                text,
+                key: 0
             }) if text == "abc"
+        ));
+
+        // A key event carries its text and then the Qt key code.
+        let key: &[u8] = &{
+            let mut v = vec![TAG_TEXT];
+            v.extend_from_slice(&3u32.to_le_bytes());
+            v.push(TEXT_KEY);
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(b"a");
+            v.extend_from_slice(&0x41i32.to_le_bytes());
+            v
+        };
+        assert!(matches!(
+            parse_event(key),
+            Ok(HostEvent::Text {
+                surface_id: 3,
+                kind: TEXT_KEY,
+                text,
+                key: 0x41
+            }) if text == "a"
         ));
     }
 }

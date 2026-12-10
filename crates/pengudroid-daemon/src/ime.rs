@@ -23,6 +23,83 @@ pub enum ImeEvent {
     FinishComposing,
 }
 
+/// What a text-input panel (an IME) must be able to do for the guest.
+///
+/// The daemon only ever speaks this contract: the Android side asks it to
+/// show or hide the keyboard and it hands back whatever the user typed. *How*
+/// the keyboard is produced is the backend's business — Maliit over D-Bus,
+/// a Qt input method in the presentation host, or something else entirely.
+/// Swapping the presentation layer must not touch the Android side.
+pub trait ImeBackend: Send {
+    /// Show (`true`) or hide (`false`) the on-screen keyboard.
+    fn set_visible(&mut self, visible: bool) -> Result<(), String>;
+    /// Whether the panel is currently shown, as far as the backend knows.
+    fn is_visible(&self) -> bool;
+    /// Take every input event produced since the last call.
+    fn take_events(&mut self) -> Vec<ImeEvent>;
+    /// The panel hid itself (the user dismissed it) and the guest's
+    /// composing state must be reset.
+    fn took_hide_initiative(&mut self) -> bool {
+        false
+    }
+}
+
+/// Translate the panel's events into the guest's input kinds.
+///
+/// Pure: no I/O, no backend state. Keeps the policy in one place so every
+/// backend feeds the guest identically. Returns the events plus whether the
+/// panel finished a composition on its own.
+pub fn translate(events: Vec<ImeEvent>) -> (Vec<pengudroid_proto::InputKind>, bool) {
+    use pengudroid_proto::InputKind;
+    let mut out = Vec::new();
+    let mut finish_composing = false;
+    for event in events {
+        match event {
+            ImeEvent::Commit(text) => out.push(InputKind::CommitText { text }),
+            ImeEvent::Preedit(text) => out.push(InputKind::PreeditText { text }),
+            ImeEvent::FinishComposing => {
+                out.push(InputKind::FinishComposing);
+                finish_composing = true;
+            }
+            ImeEvent::Key { key, text } => {
+                // Qt::Key codes arrive from a Qt-based panel; a different
+                // backend maps its own keys onto the same codes before this.
+                let clipboard = match key as u32 {
+                    0x010000cf => Some(0), // Qt::Key_Copy
+                    0x010000d0 => Some(1), // Qt::Key_Cut
+                    0x010000e2 => Some(2), // Qt::Key_Paste
+                    _ => None,
+                };
+                if let Some(action) = clipboard {
+                    out.push(InputKind::ClipboardAction { action });
+                    continue;
+                }
+                // Special keys take precedence even when Qt also supplies a
+                // control character as text (e.g. "\b").
+                let linux = match key as u32 {
+                    0x01000000 => Some(1),               // Escape
+                    0x01000001 => Some(15),              // Tab
+                    0x01000003 => Some(14),              // Backspace
+                    0x01000004 | 0x01000005 => Some(28), // Return/Enter
+                    0x01000007 => Some(111),             // Delete
+                    0x01000012 => Some(105),             // Left
+                    0x01000013 => Some(103),             // Up
+                    0x01000014 => Some(106),             // Right
+                    0x01000015 => Some(108),             // Down
+                    _ => None,
+                };
+                if let Some(keycode) = linux {
+                    out.push(InputKind::Key { keycode, pressed: true });
+                    out.push(InputKind::Key { keycode, pressed: false });
+                } else if !text.is_empty() {
+                    out.push(InputKind::CommitText { text });
+                }
+            }
+        }
+    }
+    (out, finish_composing)
+}
+
 struct InputContext {
     hidden: Arc<AtomicBool>,
     events: std::sync::mpsc::Sender<ImeEvent>,
@@ -94,6 +171,87 @@ pub struct Maliit {
     events: std::sync::mpsc::Receiver<ImeEvent>,
 }
 
+impl ImeBackend for Maliit {
+    fn set_visible(&mut self, visible: bool) -> Result<(), String> {
+        Maliit::set_visible(self, visible)
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn take_events(&mut self) -> Vec<ImeEvent> {
+        self.drain_events()
+    }
+
+    fn took_hide_initiative(&mut self) -> bool {
+        self.hidden.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pengudroid_proto::InputKind;
+
+    #[test]
+    fn commit_and_preedit_pass_through() {
+        let (out, finish) = translate(vec![
+            ImeEvent::Commit("a".into()),
+            ImeEvent::Preedit("b".into()),
+        ]);
+        assert!(!finish);
+        assert_eq!(
+            out,
+            vec![
+                InputKind::CommitText { text: "a".into() },
+                InputKind::PreeditText { text: "b".into() }
+            ]
+        );
+    }
+
+    #[test]
+    fn finish_composing_flags_deactivation() {
+        let (out, finish) = translate(vec![ImeEvent::FinishComposing]);
+        assert!(finish);
+        assert_eq!(out, vec![InputKind::FinishComposing]);
+    }
+
+    #[test]
+    fn special_keys_become_linux_key_pairs() {
+        // Qt::Key_Backspace with the "\b" text Qt also sends.
+        let (out, _) = translate(vec![ImeEvent::Key {
+            key: 0x01000003,
+            text: "\u{8}".into(),
+        }]);
+        assert_eq!(
+            out,
+            vec![
+                InputKind::Key { keycode: 14, pressed: true },
+                InputKind::Key { keycode: 14, pressed: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_keys_commit_as_text() {
+        let (out, _) = translate(vec![ImeEvent::Key {
+            key: 0x41,
+            text: "a".into(),
+        }]);
+        assert_eq!(out, vec![InputKind::CommitText { text: "a".into() }]);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_become_actions() {
+        let (out, _) = translate(vec![ImeEvent::Key {
+            key: 0x010000e2,
+            text: String::new(),
+        }]);
+        assert_eq!(out, vec![InputKind::ClipboardAction { action: 2 }]);
+    }
+}
+
 impl Maliit {
     pub fn connect() -> Result<Self, String> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
@@ -137,6 +295,11 @@ impl Maliit {
             events.push(event);
         }
         events
+    }
+
+    /// Whether the panel hid itself since the last `set_visible(true)`.
+    pub fn took_hide_initiative(&self) -> bool {
+        self.hidden.load(Ordering::Acquire)
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<(), String> {

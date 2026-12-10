@@ -33,6 +33,8 @@ public:
     void sendTouch(quint32 surface, int phase, quint32 slot, float x, float y);
     void sendKey(quint32 surface, quint32 keycode, bool pressed);
     void sendText(quint32 surface, int kind, const QString &text);
+    /** A key press from the host keyboard. */
+    void sendKey(quint32 surface, int qtKey, const QString &text);
     void sendGeometry(quint32 surface, quint32 width, quint32 height);
     void sendVsync();
     void sendCloseRequest(quint32 surface);
@@ -47,6 +49,8 @@ signals:
     void surfaceClosed(quint32 surface);
     /** The guest asked for a file: `mime` may be empty (any file). */
     void filePickRequested(quint32 surface, const QString &action, const QString &mime);
+    /** The daemon wants the on-screen keyboard shown or hidden. */
+    void imeVisibilityRequested(quint32 surface, bool visible);
     void linkBroken();
 
 private:

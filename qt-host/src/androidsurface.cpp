@@ -20,6 +20,10 @@
 #include <QTimer>
 #include <QTouchEvent>
 #include <QQuickWindow>
+#include <QGuiApplication>
+#include <QInputMethod>
+#include <QInputMethodEvent>
+#include <QFocusEvent>
 
 #include <QtGui/qopenglfunctions.h>
 
@@ -50,6 +54,8 @@ AndroidSurfaceItem::AndroidSurfaceItem(QQuickItem *parent)
     // Qt 5.6 delivers touch events to items that accept mouse buttons (the
     // MouseArea delivery path); there is no setAcceptTouchEvents yet.
     setAcceptedMouseButtons(Qt::AllButtons);
+    // Required for QInputMethod to deliver QInputMethodEvent to this item.
+    setFlag(ItemAcceptsInputMethod, true);
     setFocus(true);
 }
 
@@ -142,6 +148,99 @@ void AndroidSurfaceItem::requestFilePick(const QString &mime)
 {
     qWarning("guest requested a file pick (mime=%s)", qPrintable(mime));
     emit filePickRequested(mime);
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard: the daemon asks; this item is the input-method target.
+// ---------------------------------------------------------------------------
+
+void AndroidSurfaceItem::setKeyboardVisible(bool visible)
+{
+    if (m_keyboardVisible == visible)
+        return;
+    m_keyboardVisible = visible;
+    emit keyboardVisibleChanged();
+
+    // The guest's editor is what the keyboard types into, so this item must
+    // hold the Qt input focus for the platform input method to deliver to it.
+    if (visible) {
+        setFocus(true);
+        forceActiveFocus();
+    }
+    if (QInputMethod *method = QGuiApplication::inputMethod()) {
+        if (visible)
+            method->show();
+        else
+            method->hide();
+        method->update(Qt::ImEnabled | Qt::ImHints | Qt::ImCursorRectangle);
+    }
+}
+
+void AndroidSurfaceItem::focusInEvent(QFocusEvent *event)
+{
+    QQuickItem::focusInEvent(event);
+    if (QInputMethod *method = QGuiApplication::inputMethod())
+        method->update(Qt::ImEnabled | Qt::ImHints | Qt::ImCursorRectangle);
+}
+
+void AndroidSurfaceItem::focusOutEvent(QFocusEvent *event)
+{
+    QQuickItem::focusOutEvent(event);
+    // Losing the Qt focus means the keyboard has nowhere to type; tell the
+    // daemon so the guest's composing state is reset too.
+    if (m_keyboardVisible && m_link && m_surface != 0) {
+        m_keyboardVisible = false;
+        emit keyboardVisibleChanged();
+        m_link->sendText(m_surface, Protocol::TextFinish, QString());
+    }
+    if (QInputMethod *method = QGuiApplication::inputMethod())
+        method->hide();
+}
+
+void AndroidSurfaceItem::inputMethodEvent(QInputMethodEvent *event)
+{
+    if (!m_link || m_surface == 0) {
+        event->accept();
+        return;
+    }
+    // Commit first: the preedit that follows replaces the composition.
+    if (!event->commitString().isEmpty())
+        m_link->sendText(m_surface, Protocol::TextCommit, event->commitString());
+    if (!event->preeditString().isEmpty())
+        m_link->sendText(m_surface, Protocol::TextPreedit, event->preeditString());
+    else if (event->preeditString().isNull() && event->commitString().isEmpty())
+        m_link->sendText(m_surface, Protocol::TextFinish, QString());
+    event->accept();
+}
+
+QVariant AndroidSurfaceItem::inputMethodQuery(Qt::InputMethodQuery query) const
+{
+    switch (query) {
+    case Qt::ImEnabled:
+        return true;
+    case Qt::ImHints:
+        // No predictive text on behalf of the host: the guest's editor
+        // decides what is acceptable, and its inputType is not mirrored here.
+        return int(Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase);
+    case Qt::ImCursorRectangle:
+        // The caret lives in the guest; keep it at the item's bottom so the
+        // keyboard does not try to scroll a host-side editor into view.
+        return QRectF(0, height() - 1, 1, 1);
+    case Qt::ImCurrentSelection:
+        return QString();
+    case Qt::ImSurroundingText:
+        return QString();
+    case Qt::ImMaximumTextLength:
+        return 0;
+    default:
+        return QVariant();
+    }
+}
+
+void AndroidSurfaceItem::sendKey(int qtKey, const QString &text)
+{
+    if (m_link && m_surface != 0)
+        m_link->sendKey(m_surface, qtKey, text);
 }
 
 void AndroidSurfaceItem::sendFilePicked(const QString &path)

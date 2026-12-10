@@ -21,6 +21,8 @@ enum HostTags {
     TagSurfaceClosed = 0x04,
     TagShutdown = 0x05,
     TagFilePick = 0x06,
+    TagImeShow = 0x07,
+    TagImeHide = 0x08,
 
     TagReady = 0x81,
     TagTouch = 0x82,
@@ -43,7 +45,9 @@ enum TouchPhase {
 enum TextKind {
     TextCommit = 0,
     TextPreedit = 1,
-    TextFinish = 2
+    TextFinish = 2,
+    /// A key press: the text followed by the Qt key code as an i32.
+    TextKey = 3
 };
 
 inline const char *touchPhaseName(int phase)

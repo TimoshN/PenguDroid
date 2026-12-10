@@ -27,6 +27,8 @@ class AndroidSurfaceItem : public QQuickItem
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY hasFrameChanged)
     Q_PROPERTY(bool flipY READ flipY WRITE setFlipY NOTIFY flipYChanged)
+    Q_PROPERTY(bool keyboardVisible READ keyboardVisible WRITE setKeyboardVisible
+               NOTIFY keyboardVisibleChanged)
 public:
     explicit AndroidSurfaceItem(QQuickItem *parent = nullptr);
     ~AndroidSurfaceItem();
@@ -57,11 +59,18 @@ public slots:
     /** Report the outcome of a file picker opened by `filePickRequested`. */
     void sendFilePicked(const QString &path);
 
+    /// The on-screen keyboard: the daemon asks, the host decides how.
+    bool keyboardVisible() const { return m_keyboardVisible; }
+    void setKeyboardVisible(bool visible);
+    /// Forward a key that the host's own input method did not consume.
+    void sendKey(int qtKey, const QString &text);
+
 signals:
     void statusChanged();
     void hasFrameChanged();
     void flipYChanged();
     void selfTestMessage(const QString &message);
+    void keyboardVisibleChanged();
     /** Forwarded from the daemon link: the guest wants a file picked. */
     void filePickRequested(const QString &mime);
 
@@ -73,6 +82,10 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event);
     void keyPressEvent(QKeyEvent *event);
     void keyReleaseEvent(QKeyEvent *event);
+    void inputMethodEvent(QInputMethodEvent *event);
+    QVariant inputMethodQuery(Qt::InputMethodQuery query) const;
+    void focusInEvent(QFocusEvent *event);
+    void focusOutEvent(QFocusEvent *event);
     QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *data);
 
 private slots:
@@ -98,6 +111,7 @@ private:
     QString m_status;
     bool m_hasFrame = false;
     bool m_flipY = true;
+    bool m_keyboardVisible = false;
     quint32 m_surface = 0;
 
     HostLink *m_link = nullptr;

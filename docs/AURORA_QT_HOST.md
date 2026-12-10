@@ -156,6 +156,37 @@ audb -d phone permission grant io.github.denizomer10.PenguDroidQtHost \
 audb -d phone app launch io.github.denizomer10.PenguDroidQtHost
 ```
 
+Release `0.1.0-31.qt` separates the keyboard from the presentation layer,
+so the Qt host can be swapped for something else without touching the
+Android side:
+
+| Layer | Owns | Location |
+| --- | --- | --- |
+| `ImeBackend` trait | `set_visible`, `is_visible`, `take_events`, `took_hide_initiative` | `crates/pengudroid-daemon/src/ime.rs` |
+| `ime::translate` | the pure `ImeEvent` → `InputKind` policy (commit, preedit, key pairs, clipboard), unit-tested | `crates/pengudroid-daemon/src/ime.rs` |
+| `Maliit` | the D-Bus client; now just *one* `ImeBackend` | `crates/pengudroid-daemon/src/ime.rs` |
+| `QtImeBackend` | the other `ImeBackend`: sends `IME_SHOW`/`IME_HIDE` over the host link, receives `TEXT`/`TEXT_KEY` back | `crates/pengudroid-daemon/src/qthost.rs` |
+| Qt host | `QInputMethod.show()/hide()`, `QInputMethodEvent` on the surface item | `qt-host/src/androidsurface.cpp` |
+
+The daemon picks the backend when the guest first asks for the keyboard:
+`QtImeBackend` when a Qt host presents the surface, `Maliit` otherwise. The
+Android side only ever sees the `ImeBackend` contract. The protocol gained
+`IME_SHOW` (0x07), `IME_HIDE` (0x08) and `TEXT_KEY` (kind 3: text followed by
+the Qt key code). The item is the input-method target (`ItemAcceptsInputMethod`,
+`inputMethodQuery`/`inputMethodEvent`), so the keyboard's text flows
+Maliit → Qt → link → `translate` → guest.
+
+Opening the keyboard used to shrink the item (`1080x2460` → `1080x1542`)
+because Silica's `VirtualKeyboardObserver` resizes the content for its own
+pages; the guest lays itself out from its own IME insets, so that only
+scaled every touch and re-laid the app out twice. `_resizeContent: false`
+keeps the surface full size and lets the keyboard overlay it, as on Android.
+
+Verified on `.110`: with the keyboard open the item stays `1080x2460`,
+coordinates are 1:1, the country selector opens from a flag tap, `be`
+filters its search, selecting Uzbekistan returns focus to the number field
+and `99` is appended (`ime31-a.png`, `ime31-popup.png`, `ime31-final.png`).
+
 Release `0.1.0-29.qt` implements the `InputMethodManager` service so the
 Android app drives the keyboard itself. Before, `ServiceManager.getService(
 "input_method")` handed out a binder whose transactions were all

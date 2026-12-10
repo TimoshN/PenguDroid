@@ -21,4 +21,10 @@ ApplicationWindow {
     // statusbar/cutout heights, so nothing else may reserve space for it.
     displayMode: ApplicationDisplayMode.FullPortrait
     statusbarForceVisible: true
+
+    // The Android surface must keep the full display size when the keyboard
+    // opens: the guest lays its own content out from its IME insets, so a
+    // Silica-side resize would shrink the surface (2460 -> 1542 px), scale
+    // every touch and re-layout the app twice. The keyboard overlays instead.
+    _resizeContent: false
 }
