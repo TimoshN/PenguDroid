@@ -161,6 +161,14 @@ Touch events travel through the Qt item and reach Android's input dispatch
 has not yet been confirmed on this build, so full per-widget input
 validation remains open.
 
+Release `0.1.0-7.qt` adds the QML loading placeholder: a dark Silica page
+with the PenguDroid logo, a `BusyIndicator` and the daemon's live launch
+stage. It is visible from QML construction and fades out over 250 ms when
+`AndroidSurface.hasFrame` reports the first guest frame. The loading and
+loaded states were captured on the device as
+`target/aurora/qthost-110/loading-release7.png` and
+`loaded-release7.png`.
+
 ## Status and limitations
 
 - **Verified on device**: the whole Rust workspace cross-compiles for

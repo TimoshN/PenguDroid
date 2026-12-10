@@ -18,21 +18,51 @@ Page {
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)
 
-    // Loading / error overlay: the daemon's status text replaces the guest
-    // content until the first frame arrives.
+    // Silica loading placeholder. It is above the scene-graph surface from
+    // the moment QML is constructed, while the daemon/ART are still starting,
+    // and fades out only after the first guest frame reaches the item.
     Rectangle {
+        id: loadingPlaceholder
         anchors.fill: parent
-        color: "black"
-        visible: !androidSurface.hasFrame
+        z: 20
+        color: "#10161d"
+        opacity: androidSurface.hasFrame ? 0.0 : 1.0
+        visible: opacity > 0.0
+
+        Behavior on opacity {
+            NumberAnimation {
+                duration: 250
+                easing.type: Easing.InOutQuad
+            }
+        }
 
         Column {
             anchors.centerIn: parent
             spacing: Theme.paddingLarge
-            width: parent.width - 2 * Theme.paddingLarge
+            width: parent.width - 2 * Theme.horizontalPageMargin
+
+            Image {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 128 * Theme.pixelRatio
+                height: width
+                sourceSize.width: width
+                sourceSize.height: height
+                source: "qrc:/qml/images/pengudroid.png"
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                asynchronous: true
+            }
+
+            Label {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: "PenguDroid"
+                font.pixelSize: Theme.fontSizeLarge
+                color: "#f2f5f7"
+            }
 
             BusyIndicator {
                 anchors.horizontalCenter: parent.horizontalCenter
-                running: parent.visible
+                running: loadingPlaceholder.visible
                 size: BusyIndicatorSize.Large
             }
 
@@ -40,11 +70,11 @@ Page {
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
                 font.pixelSize: Theme.fontSizeSmall
-                color: Theme.secondaryColor
+                color: "#bac6cf"
                 wrapMode: Text.Wrap
                 text: androidSurface.status !== ""
                       ? androidSurface.status
-                      : "WAITING FOR THE ANDROID RUNTIME"
+                      : "Starting the Android runtime…"
             }
         }
     }
