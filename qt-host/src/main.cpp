@@ -29,9 +29,23 @@ namespace {
 void logMessage(QtMsgType type, const QMessageLogContext &, const QString &message)
 {
     static const char *const labels[] = { "debug", "warning", "critical", "fatal", "info" };
-    fprintf(stderr, "qthost: %s: %s\n",
-            labels[type >= 0 && type <= 4 ? type : 0], message.toLocal8Bit().constData());
+    const char *label = labels[type >= 0 && type <= 4 ? type : 0];
+    fprintf(stderr, "qthost: %s: %s\n", label, message.toLocal8Bit().constData());
     fflush(stderr);
+
+    // The journal is not readable on a regular development device. Keep the
+    // same diagnostics in the package's whitelisted cache, including Qt
+    // warnings that happen before the daemon link exists.
+    static QFile log(QDir::homePath()
+                     + QStringLiteral("/.cache/io.github.denizomer10/PenguDroidQtHost/cache/ui.log"));
+    if (!log.isOpen()) {
+        QDir().mkpath(QFileInfo(log).absolutePath());
+        log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
+    }
+    if (log.isOpen()) {
+        log.write(QByteArray(label) + ": " + message.toUtf8() + '\n');
+        log.flush();
+    }
 }
 
 struct Options

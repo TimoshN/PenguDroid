@@ -29,6 +29,8 @@
 //!   host -> daemon:
 //!     0x81 READY    { u16 proto }
 //!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
+//!                   (x/y are local to the Qt item; the daemon scales them
+//!                   from its display size to the guest buffer size)
 //!     0x83 KEY      { u32 surface, u32 linux_keycode, u8 pressed }
 //!     0x84 TEXT     { u32 surface, u8 kind, u16 len, text }
 //!     0x85 GEOMETRY { u32 surface, u32 width, u32 height }

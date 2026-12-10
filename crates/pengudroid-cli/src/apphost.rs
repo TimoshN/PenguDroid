@@ -5932,8 +5932,12 @@ fn spawn_input_pump(env: &JniEnv) {
             let (origin_x, origin_y) = window_origin(&env, root_class, root);
             let x = x - origin_x;
             let y = y - origin_y;
-            if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
-                println!("input: window origin {origin_x:.0},{origin_y:.0}; local {x:.0},{y:.0}");
+            if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some()
+                || matches!(action, ACTION_DOWN | ACTION_UP)
+            {
+                println!(
+                    "input: window origin {origin_x:.0},{origin_y:.0}; local {x:.0},{y:.0}"
+                );
             }
             let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
             let event = if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE) {

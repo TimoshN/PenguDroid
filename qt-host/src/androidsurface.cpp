@@ -65,6 +65,10 @@ AndroidSurfaceItem::~AndroidSurfaceItem()
 void AndroidSurfaceItem::setLink(HostLink *link)
 {
     m_link = link;
+    // A loading STATUS may have assigned the surface before the link was
+    // wired. Send the real item geometry now; applyFrame will not repeat it
+    // when that same surface's first frame arrives.
+    sendGeometryNow();
 }
 
 void AndroidSurfaceItem::setFlipY(bool flip)
@@ -102,8 +106,10 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
 void AndroidSurfaceItem::applyStatus(quint32 surface, bool isError, const QString &text)
 {
     Q_UNUSED(isError)
-    if (surface != 0 && m_surface == 0)
+    if (surface != 0 && m_surface == 0) {
         m_surface = surface;
+        sendGeometryNow();
+    }
     if (m_status == text)
         return;
     m_status = text;
@@ -142,8 +148,11 @@ void AndroidSurfaceItem::geometryChanged(const QRectF &newGeometry, const QRectF
 
 void AndroidSurfaceItem::sendGeometryNow()
 {
-    if (m_link && m_surface != 0)
+    if (m_link && m_surface != 0 && width() > 0 && height() > 0) {
+        qWarning("surface %u geometry item=%dx%d",
+                 m_surface, int(width()), int(height()));
         m_link->sendGeometry(m_surface, quint32(width()), quint32(height()));
+    }
 }
 
 void AndroidSurfaceItem::pushTouch(int phase, int slot, const QPointF &position)
@@ -151,8 +160,20 @@ void AndroidSurfaceItem::pushTouch(int phase, int slot, const QPointF &position)
     if (!m_link || m_surface == 0)
         return;
     const QPointF scene = mapToScene(position);
+    if (phase != Protocol::TouchMotion) {
+        qWarning("touch %s slot=%d local=(%.1f,%.1f) scene=(%.1f,%.1f) "
+                 "item=(%.1f,%.1f %.1fx%.1f) window=%dx%d",
+                 Protocol::touchPhaseName(phase), slot,
+                 position.x(), position.y(), scene.x(), scene.y(),
+                 x(), y(), width(), height(),
+                 window() ? int(window()->width()) : 0,
+                 window() ? int(window()->height()) : 0);
+    }
+    // The daemon scales from the item's displayed dimensions to the guest
+    // buffer. Scene coordinates also contain the 132 px status-bar offset
+    // and therefore cannot be used with that transform.
     m_link->sendTouch(m_surface, phase, quint32(slot),
-                      float(scene.x()), float(scene.y()));
+                      float(position.x()), float(position.y()));
 }
 
 void AndroidSurfaceItem::touchEvent(QTouchEvent *event)

@@ -2234,8 +2234,13 @@ mod imp {
                     let slot = slot as i32;
                     match phase {
                         crate::qthost::TOUCH_DOWN => {
+                            let (buffer_width, buffer_height, display_width, display_height) =
+                                self.state.surfaces.get(&surface_id).map(|surface| {
+                                    (surface.width, surface.height,
+                                     surface.display_width, surface.display_height)
+                                }).unwrap_or((0, 0, 0, 0));
                             crate::info!(
-                                "Qt host touch down slot={slot} surface={surface_id} at {x:.0},{y:.0}"
+                                "Qt host touch down slot={slot} surface={surface_id} host={x:.1},{y:.1} guest={gx:.1},{gy:.1} buffer={buffer_width}x{buffer_height} display={display_width}x{display_height}"
                             );
                             self.state.touch_points.insert(slot, surface_id);
                             self.state.pointer_focus = Some(surface_id);
@@ -2270,7 +2275,7 @@ mod imp {
                                 return false;
                             }
                             crate::info!(
-                                "Qt host touch up slot={slot} surface={surface_id}"
+                                "Qt host touch up slot={slot} surface={surface_id} host={x:.1},{y:.1} guest={gx:.1},{gy:.1}"
                             );
                             self.state.pointer_focus = Some(surface_id);
                             self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });

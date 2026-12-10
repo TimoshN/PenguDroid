@@ -156,10 +156,24 @@ audb -d phone permission grant io.github.denizomer10.PenguDroidQtHost \
 audb -d phone app launch io.github.denizomer10.PenguDroidQtHost
 ```
 
-Touch events travel through the Qt item and reach Android's input dispatch
-(`ACTION_DOWN/UP ok=true` in the launch log). A country-selector transition
-has not yet been confirmed on this build, so full per-widget input
-validation remains open.
+Release `0.1.0-9.qt` verifies the complete touch coordinate chain. The
+Silica content item is 1080x2328 inside a 1080x2460 window: its scene
+coordinates include the 132 px status-bar offset, while the guest texture
+is 1080x2460 scaled into the item. The host therefore sends **item-local**
+coordinates and always reports the item geometry (including when a loading
+STATUS assigned the surface before the first frame). The daemon applies
+
+```text
+guest_x = item_x * buffer_width  / item_width
+guest_y = item_y * buffer_height / item_height
+```
+
+For the visible flag tap this produced `local=(100,548)` →
+`guest=(100,579.1)` instead of the former incorrect scene coordinate
+`y=680`. The tap opened MAX's country selector; a second tap selected
+Belarus and returned to the phone screen with `+375`. Evidence:
+`target/aurora/qthost-110/trace9-country.png` and
+`trace9-country-selected.png`.
 
 Release `0.1.0-7.qt` adds the QML loading placeholder: a dark Silica page
 with the PenguDroid logo, a `BusyIndicator` and the daemon's live launch
@@ -179,6 +193,10 @@ loaded states were captured on the device as
   qt-host mode: swapping an EGLSurface on the deliberately unmapped
   `wl_surface` deadlocks while holding the graphics lock. The forward path
   has an explicit guard for this.
+- A startup race remains in the guest EGL attach path: one diagnostic run
+  failed `eglMakeCurrent` with "surface is unavailable or belongs to another
+  process", after which HWUI aborted. A subsequent launch of the same RPM
+  succeeded; this is separate from the verified Qt coordinate transform.
 - `SurfaceView` video child layers (`wl_subsurface`) are not forwarded to
   the host; the CPU snapshot path covers software video but has not been
   separately measured on this device.
