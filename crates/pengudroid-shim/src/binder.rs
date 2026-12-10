@@ -2105,6 +2105,194 @@ fn push_transaction(out: &mut Vec<u8>, tr: &TransactionData) {
     });
 }
 
+/// Input-method events the broker observed on `com.android.internal.view.
+/// IInputMethodManager`, for the host to act on (show/hide Maliit).
+///
+/// `startInputOrWindowGainedFocus` is the one call Android makes whenever an
+/// editor takes or loses focus; its `softInputMode` and `EditorInfo` decide
+/// whether the keyboard is wanted. The host polls this queue from the app's
+/// main thread, so the broker never calls into the framework itself.
+#[derive(Clone, Copy, Debug)]
+pub struct ImeEvent {
+    /// `EditorInfo.inputType`, or `-1` when unknown.
+    pub input_type: i32,
+    /// `WindowManager.LayoutParams.softInputMode`.
+    pub soft_input_mode: i32,
+}
+
+static IME_EVENTS: Mutex<Vec<ImeEvent>> = Mutex::new(Vec::new());
+
+fn note_ime_event(event: ImeEvent) {
+    let mut queue = IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the newest state matters.
+    queue.clear();
+    queue.push(event);
+}
+
+/// Pop the newest input-method event.
+///
+/// Writes `[i32 input_type][i32 soft_input_mode]`; returns `0` when an event
+/// was written, `-1` when there is none.
+///
+/// # Safety
+/// `out` must point at 8 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_binder_take_ime_event(out: *mut i32) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let event = IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    match event {
+        Some(event) => {
+            *out = event.input_type;
+            *out.add(1) = event.soft_input_mode;
+            0
+        }
+        None => -1,
+    }
+}
+
+/// Answer a `com.android.internal.view.IInputMethodManager` transaction.
+///
+/// Transaction codes are those of the Android 17 `Stub$Proxy`, read from the
+/// loaded framework. Android 17 routes show/hide through
+/// `InputMethodManagerGlobal`, which first has to `addClient` and then
+/// `startInputOrWindowGainedFocus` on every focus change; failing those
+/// makes the whole `InputMethodManager` inert, which is why applications
+/// could never drive the keyboard themselves.
+fn input_method_transaction(tr: &TransactionData, parcel: &mut Vec<u8>, objects: &mut Vec<u64>) -> bool {
+    if tr.target_handle != handle_for("input_method") && tr.target_handle != handle_for("ime_tracker") {
+        return false;
+    }
+    let data: &[u8] = if tr.data_ptr != 0 && tr.data_size > 0 {
+        unsafe { std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize) }
+    } else {
+        &[]
+    };
+    if tr.target_handle == handle_for("ime_tracker") {
+        // IImeTracker is bookkeeping only: every method is `void` except
+        // `waitUntilNoPendingRequests(future, ...)`, whose `AndroidFuture`
+        // completes when the caller is told nothing is pending. An empty
+        // success reply leaves that future for the framework's own timeout,
+        // which is harmless; the rest answer with a plain status word.
+        parcel.clear();
+        parcel.extend_from_slice(&0u32.to_ne_bytes());
+        if trace_enabled() {
+            unsafe { diag(&format!("[binder] ime_tracker code={} -> ok\n", tr.code)) };
+        }
+        return true;
+    }
+    match tr.code {
+        1 => {
+            // addClient(IInputMethodClient, IRemoteInputConnection, int uid)
+            parcel.clear();
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            true
+        }
+        8 => {
+            // startInputOrWindowGainedFocus(startInputReason, IInputMethodClient,
+            //   IBinder windowToken, softInputMode, windowFlags, windowState,
+            //   EditorInfo, IRemoteInputConnection, IRemoteAccessibilityInputConnection,
+            //   IRemoteComputerControlInputConnection, unverifiedUserId, flags,
+            //   ResultReceiver, needsToReport, startInputFlags)
+            //
+            // Walk the typed `EditorInfo`: the binder objects and the two
+            // ints before it are fixed-size, so the `inputType` can be read
+            // at a known offset once the interface token and the first
+            // arguments are accounted for.
+            let (input_type, soft_input_mode) = parse_start_input(data);
+            note_ime_event(ImeEvent {
+                input_type,
+                soft_input_mode,
+            });
+            if trace_enabled() {
+                unsafe {
+                    diag(&format!(
+                        "[binder] input_method startInputOrWindowGainedFocus input_type={input_type} soft_input_mode={soft_input_mode:#x}\n"
+                    ))
+                };
+            }
+            parcel.clear();
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            true
+        }
+        34 => {
+            // getImeTrackerService() -> IImeTracker
+            parcel.clear();
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            push_flat_handle(parcel, objects, handle_for("ime_tracker"));
+            true
+        }
+        21 => {
+            // reportPerceptible(IBinder, boolean)
+            parcel.clear();
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            true
+        }
+        20 => {
+            // getInputMethodWindowVisibleHeight(IInputMethodClient) -> int
+            parcel.clear();
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            parcel.extend_from_slice(&0i32.to_ne_bytes());
+            true
+        }
+        3 | 4 => {
+            // getInputMethodList / getEnabledInputMethodList -> InputMethodInfoSafeList
+            // An empty typed list: presence + empty array.
+            parcel.clear();
+            parcel.extend_from_slice(&0u32.to_ne_bytes());
+            parcel.extend_from_slice(&1i32.to_ne_bytes());
+            parcel.extend_from_slice(&0i32.to_ne_bytes());
+            true
+        }
+        _ => {
+            if trace_enabled() {
+                unsafe { diag(&format!("[binder] input_method unhandled code={}\n", tr.code)) };
+            }
+            false
+        }
+    }
+}
+
+/// Read `(EditorInfo.inputType, softInputMode)` from a
+/// `startInputOrWindowGainedFocus` request parcel.
+///
+/// Layout after the 12-byte libbinder header and the String16 interface token:
+/// int reason, IInputMethodClient binder, IBinder windowToken, int
+/// softInputMode, int windowFlags, int windowState, then `EditorInfo` as a
+/// typed parcelable (presence word + `EditorInfo` fields: inputType,
+/// imeOptions, packageName String16, ...). The binder objects are 24 bytes
+/// plus the 4-byte stability word each.
+fn parse_start_input(data: &[u8]) -> (i32, i32) {
+    let word = |at: usize| -> Option<i32> {
+        Some(i32::from_ne_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    };
+    // Skip the token.
+    let Some(token_len) = word(12).map(|len| len as usize) else {
+        return (-1, 0);
+    };
+    if token_len > 512 {
+        return (-1, 0);
+    }
+    let mut at = 12 + 4 + token_len * 2 + 2; // len + utf16 + NUL
+    while at % 4 != 0 {
+        at += 1;
+    }
+    let Some(_reason) = word(at) else { return (-1, 0) };
+    at += 4;
+    // Two binder objects (28 bytes each on 64-bit: 24 + stability).
+    at += 28 * 2;
+    let Some(soft_input_mode) = word(at) else { return (-1, 0) };
+    at += 4;
+    // windowFlags, windowState.
+    at += 8;
+    // EditorInfo presence, then inputType.
+    match word(at) {
+        Some(1) => (word(at + 4).unwrap_or(-1), soft_input_mode),
+        _ => (-1, soft_input_mode),
+    }
+}
+
 /// A reply prepared for one synchronous transaction.
 struct Reply {
     parcel: Vec<u8>,
@@ -3308,6 +3496,8 @@ fn hosted_interface_descriptor(handle: u32) -> Option<&'static str> {
         "display_event_connection" => Some("android.gui.IDisplayEventConnection"),
         "pengudroid.activity_host" => Some(ACTIVITY_HOST_DESCRIPTOR),
         "clipboard" => Some("android.content.IClipboard"),
+        "input_method" => Some("com.android.internal.view.IInputMethodManager"),
+        "ime_tracker" => Some("com.android.internal.inputmethod.IImeTracker"),
         BILLING_SERVICE => Some("com.android.vending.billing.IInAppBillingService"),
         name => keystore2::descriptor_for_name(name),
     }
@@ -3935,6 +4125,17 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     }
     if let Some(reply) = keystore2::transaction(tr) {
         return reply;
+    }
+    {
+        let mut parcel = Vec::new();
+        let mut objects = Vec::new();
+        if input_method_transaction(tr, &mut parcel, &mut objects) {
+            return Reply {
+                parcel,
+                objects,
+                flags: 0,
+            };
+        }
     }
     if let Some(reply) = clipboard_transaction(tr) {
         return reply;

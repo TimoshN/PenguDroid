@@ -156,6 +156,41 @@ audb -d phone permission grant io.github.denizomer10.PenguDroidQtHost \
 audb -d phone app launch io.github.denizomer10.PenguDroidQtHost
 ```
 
+Release `0.1.0-29.qt` implements the `InputMethodManager` service so the
+Android app drives the keyboard itself. Before, `ServiceManager.getService(
+"input_method")` handed out a binder whose transactions were all
+`UNKNOWN_TRANSACTION`; `InputMethodManagerGlobal` could not even `addClient`,
+became inert and logged `IInputMethodManager is not available`, so no app
+could ever show or hide the IME and our own focus poller was the only
+driver. The binder shim now answers the Android 17
+`com.android.internal.view.IInputMethodManager` transactions the framework
+actually issues (codes read from the loaded `Stub$Proxy`):
+
+| code | method | reply |
+| --- | --- | --- |
+| 1 | `addClient` | status OK |
+| 8 | `startInputOrWindowGainedFocus` | status OK; the parsed `EditorInfo.inputType` and `softInputMode` are queued for the host |
+| 34 | `getImeTrackerService` | a handle to a bookkeeping-only `IImeTracker` |
+| 21 | `reportPerceptible` | status OK |
+| 20 | `getInputMethodWindowVisibleHeight` | 0 |
+| 3/4 | input-method lists | empty typed list |
+
+Every focus change in the app arrives as `startInputOrWindowGainedFocus`
+(the same signal `InputMethodManagerService` uses), and the host now shows
+Maliit when `inputType > 0` (a real editor took focus) and hides it
+otherwise. Once the framework has spoken, the host's own focus poller
+stands down, so the two never fight. `deliver_input_connection_text` also
+prefers the framework's live `InputConnection` (`mAttachInfo.mInputConnection`)
+over re-creating one, which keeps the caret position correct after a popup
+replaced the surface.
+
+Verified on `.110`: the framework reports `TYPE_CLASS_PHONE` (2097155) for
+MAX's number field and shows the keyboard; opening the country selector
+reports `TYPE_CLASS_TEXT` (2097153) for its search field, and typing `be`
+filters the list; selecting Belarus returns `TYPE_CLASS_PHONE` and the
+typed digits land at the end of the number (`12 99`). Captures:
+`imm29-popup2.png`, `imm29-search.png`, `imm29-after.png`.
+
 Release `0.1.0-20.qt` fixes the keyboard staying open over popups and the
 host file picker. The IME poller selects a `ViewRootImpl` and asks its
 `findFocus()` whether a text editor is focused; a popup such as MAX's

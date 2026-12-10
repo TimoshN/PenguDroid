@@ -1258,6 +1258,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     // `RobloxApplication.onCreate` also asks `DisplayManager` for the default
     // display's size, which goes through `IDisplayManager.getDisplayInfo`.
     install_display_replies(env);
+    if std::env::var_os("PENGUDROID_DUMP_IME_AIDL").is_some() {
+        dump_ime_aidl(env);
+    }
     install_window_replies(env);
     // `MediaSessionManager` resolves the `media_session` binder through
     // `MediaFrameworkPlatformInitializer`, whose `MediaServiceManager` is
@@ -6139,6 +6142,9 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut clipboard_smoke_root = 0usize;
         let mut network_smoke_root = 0usize;
         let mut update_ime_focus = || {
+            if FRAMEWORK_IME_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let Some(set_ime) = set_ime else { return };
             let (Some(m_view), Some(find_focus), Some(text_editor)) =
                 (m_view, find_focus, text_editor)
@@ -6211,24 +6217,71 @@ fn spawn_input_pump(env: &JniEnv) {
                     );
                 }
             }
-            // The IME belongs to the window that actually holds the input
-            // focus. A popup (country list, dialog, spinner) is its own
-            // ViewRootImpl and takes the window focus away from the editor's
-            // window; the editor keeps `findFocus()` inside its own hierarchy,
-            // so `hasWindowFocus()` is what tells the two apart. Without this
-            // check the keyboard stayed open over the popup and over the host
-            // file picker, because the underlying window was still polled.
-            let window_focused = env
-                .method_id(view_class, "hasWindowFocus", "()Z")
-                .and_then(|method| env.call_boolean(view, method, &[]))
-                .unwrap_or(false);
+            // The IME belongs to the application window's editor. A popup
+            // (country list, dialog, spinner) is its own ViewRootImpl with a
+            // WindowManager type above TYPE_APPLICATION (1); it is not a text
+            // editor context even though `findFocus()` inside the underlying
+            // window still names the field that opened it. So: an application
+            // window shows the keyboard for its focused editor; anything else
+            // on top hides it. Do not use `hasWindowFocus()` for this:
+            // `keyboard_root` drives that flag itself for key routing.
+            let is_application_window = (|| {
+                let params_class = env.find_class("android/view/WindowManager$LayoutParams")?;
+                let type_field = env.field_id(params_class, "type", "I")?;
+                let params_field = env.field_id(
+                    root_class,
+                    "mWindowAttributes",
+                    "Landroid/view/WindowManager$LayoutParams;",
+                )?;
+                let params = env.object_field(root, params_field);
+                (!params.is_null()).then(|| env.int_field(params, type_field))
+            })()
+            .unwrap_or(1)
+                == 1;
             let focused = env.call_object(view, find_focus, &[]);
-            let accepts = window_focused
-                && focused.is_some_and(|focused| {
-                    !focused.is_null()
-                        && env.call_boolean(focused, text_editor, &[]).unwrap_or(false)
-                        && soft_input_allowed(&env, view_class, focused).unwrap_or(false)
-                });
+            let focused_is_editor = focused.is_some_and(|focused| {
+                !focused.is_null()
+                    && env.call_boolean(focused, text_editor, &[]).unwrap_or(false)
+                    && soft_input_allowed(&env, view_class, focused).unwrap_or(false)
+            });
+            // Diagnostic: what holds the focus while the keyboard state is
+            // being decided. Compose overlays (MAX's country list) are not a
+            // separate window, so this is the only way to see what changed.
+            if std::env::var_os("PENGUDROID_TRACE_IME").is_some() {
+                let describe = |v: JObject| -> String {
+                    if v.is_null() {
+                        return "null".into();
+                    }
+                    let class_class = env.find_class("java/lang/Class");
+                    let get_class = class_class.and_then(|c| {
+                        env.method_id(c, "getClass", "()Ljava/lang/Class;")
+                    });
+                    let name = get_class
+                        .and_then(|m| env.call_object(v, m, &[]))
+                        .and_then(|c| {
+                            let cc = env.find_class("java/lang/Class")?;
+                            let n = env.method_id(cc, "getName", "()Ljava/lang/String;")?;
+                            env.call_object(c, n, &[])
+                        })
+                        .and_then(|n| env.get_string(n))
+                        .unwrap_or_default();
+                    let editable = env
+                        .method_id(view_class, "onCheckIsTextEditor", "()Z")
+                        .and_then(|m| env.call_boolean(v, m, &[]))
+                        .unwrap_or(false);
+                    format!("{name}(editor={editable})")
+                };
+                let wf = env
+                    .method_id(view_class, "hasWindowFocus", "()Z")
+                    .and_then(|m| env.call_boolean(view, m, &[]))
+                    .unwrap_or(false);
+                println!(
+                    "apphost: ime poll app_window={is_application_window} window_focus={wf} focused={} accepts_candidate={focused_is_editor} visible={}",
+                    describe(focused.unwrap_or(std::ptr::null_mut())),
+                    ime_visible.get()
+                );
+            }
+            let accepts = is_application_window && focused_is_editor;
             if accepts == ime_visible.get() {
                 return;
             }
@@ -7068,6 +7121,7 @@ fn spawn_input_pump(env: &JniEnv) {
                     }
                     update_ime_focus();
                 }
+                apply_framework_ime_state(&env);
             }
             if trace_input && input_heartbeat.elapsed() >= std::time::Duration::from_secs(2) {
                 input_heartbeat = std::time::Instant::now();
@@ -8715,6 +8769,29 @@ fn trace_activity_geometry(env: &JniEnv, activity: JObject) -> Option<()> {
     Some(())
 }
 
+/// The `InputConnection` the framework is currently serving for `root`:
+/// `ViewRootImpl.mAttachInfo.mInputConnection`. `None` when no editor is
+/// active (or the field layout differs), in which case callers fall back to
+/// `onCreateInputConnection`.
+fn live_input_connection(env: &JniEnv, root_class: JClass, root: JObject) -> Option<JObject> {
+    let attach_field = env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;")?;
+    let attach = env.object_field(root, attach_field);
+    if attach.is_null() {
+        return None;
+    }
+    let attach_class = env.find_class("android/view/View$AttachInfo")?;
+    let Some(connection_field) = env.field_id(
+        attach_class,
+        "mInputConnection",
+        "Landroid/view/inputmethod/InputConnection;",
+    ) else {
+        env.exception_clear();
+        return None;
+    };
+    let connection = env.object_field(attach, connection_field);
+    (!connection.is_null()).then_some(connection)
+}
+
 /// Deliver Maliit text through the focused View's real InputConnection.
 /// mode: 0=commitText, 1=setComposingText, 2=finishComposingText.
 fn deliver_input_connection_text(env: &JniEnv, root: JObject, text: &str, mode: i32) -> Option<()> {
@@ -8730,14 +8807,26 @@ fn deliver_input_connection_text(env: &JniEnv, root: JObject, text: &str, mode: 
     if focused.is_null() {
         return None;
     }
-    let editor_class = env.find_class("android/view/inputmethod/EditorInfo")?;
-    let (_, editor) = new_instance(env, "android/view/inputmethod/EditorInfo")?;
-    let create = env.method_id(
-        view_class,
-        "onCreateInputConnection",
-        "(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",
-    )?;
-    let connection = env.call_object(focused, create, &[JValue { l: editor }])?;
+    // Prefer the framework's live InputConnection: the Editor keeps it in
+    // sync with the cursor and selection, which is what `commitText` needs to
+    // insert at the caret. Re-creating it with `onCreateInputConnection`
+    // produces a fresh connection that starts from a default position, so
+    // text landed in the middle of the field once a popup had replaced the
+    // surface and the connection was rebuilt.
+    let mut connection = live_input_connection(env, root_class, root);
+    if connection.is_none() {
+        let editor_class = env.find_class("android/view/inputmethod/EditorInfo")?;
+        let (_, editor) = new_instance(env, "android/view/inputmethod/EditorInfo")?;
+        let create = env.method_id(
+            view_class,
+            "onCreateInputConnection",
+            "(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;",
+        )?;
+        connection = env
+            .call_object(focused, create, &[JValue { l: editor }])
+            .filter(|c| !c.is_null());
+    }
+    let connection = connection?;
     if connection.is_null() {
         return None;
     }
@@ -16191,6 +16280,144 @@ fn shim_symbol(name: &str) -> Option<*mut std::ffi::c_void> {
         None
     } else {
         Some(p)
+    }
+}
+
+/// Drive Maliit from the app's own `InputMethodManager` traffic.
+///
+/// With the broker answering `IInputMethodManager`, every focus change the
+/// framework performs arrives as `startInputOrWindowGainedFocus`, carrying
+/// the new `EditorInfo.inputType` and the window's `softInputMode`. That is
+/// the same signal the real `InputMethodManagerService` uses to show or hide
+/// the IME, so honouring it makes the keyboard follow the app instead of our
+/// own focus guess: a `TYPE_NULL`/unknown editor hides it, a real editor shows
+/// it.
+static FRAMEWORK_IME_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn apply_framework_ime_state(env: &JniEnv) {
+    let _ = env;
+    let take = shim_symbol("__pengudroid_binder_take_ime_event");
+    let Some(take) = take else { return };
+    // SAFETY: the shim exports this exact signature.
+    let take: unsafe extern "C" fn(*mut i32) -> i32 = unsafe { std::mem::transmute(take) };
+    loop {
+        let mut event = [-1i32; 2];
+        // SAFETY: `event` is 8 writable bytes.
+        if unsafe { take(event.as_mut_ptr()) } != 0 {
+            return;
+        }
+        let (input_type, soft_input_mode) = (event[0], event[1]);
+        // Once the framework drives the IME, our own focus poller must not
+        // fight it: `InputMethodManager` is the authority on show/hide.
+        FRAMEWORK_IME_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        // EditorInfo.TYPE_NULL (0) or unknown (-1) means no editor is active.
+        let editor_active = input_type > 0;
+        let wants_visible = editor_active;
+        let Some(symbol) = shim_symbol("pengudroid_set_ime_state") else {
+            return;
+        };
+        // SAFETY: the shim exports this exact signature.
+        let set_ime: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(symbol) };
+        let shown = unsafe { set_ime(i32::from(wants_visible)) } == 1;
+        println!(
+            "apphost: framework ime state input_type={input_type} soft_input_mode={soft_input_mode:#x} -> {}{}",
+            if wants_visible { "show" } else { "hide" },
+            if shown { "" } else { " (unchanged)" }
+        );
+        IME_PANEL_VISIBLE.store(wants_visible, std::sync::atomic::Ordering::Release);
+        IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `PENGUDROID_DUMP_IME_AIDL=1`: print the AIDL transaction codes of the
+/// input-method interfaces from the framework that is actually loaded, so
+/// the broker can answer `IInputMethodManager` with the right codes.
+fn dump_ime_aidl(env: &JniEnv) {
+    let _frame = env.local_frame(64);
+    let Some(class_class) = env.find_class("java/lang/Class") else {
+        return;
+    };
+    let Some(get_fields) = env.method_id(class_class, "getFields", "()[Ljava/lang/reflect/Field;")
+    else {
+        return;
+    };
+    let Some(field_class) = env.find_class("java/lang/reflect/Field") else {
+        return;
+    };
+    let get_name = env.method_id(field_class, "getName", "()Ljava/lang/String;");
+    let get_int = env.method_id(field_class, "getInt", "(Ljava/lang/Object;)I");
+    let get_type = env.method_id(field_class, "getType", "()Ljava/lang/Class;");
+    let class_name = env.method_id(class_class, "getName", "()Ljava/lang/String;");
+    let for_name = env.static_method_id(
+        class_class,
+        "forName",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+    );
+    let get_declared = env.method_id(
+        class_class,
+        "getDeclaredFields",
+        "()[Ljava/lang/reflect/Field;",
+    );
+    let _ = get_declared;
+    for name in [
+        "com.android.internal.view.IInputMethodManager$Stub$Proxy",
+        "com.android.internal.inputmethod.IInputMethodClient$Stub$Proxy",
+        "com.android.internal.inputmethod.IInputMethodSession$Stub$Proxy",
+    ] {
+        // `Class.forName` resolves through the boot class path, which is
+        // where the framework's internal interfaces live.
+        let class = for_name
+            .and_then(|m| {
+                env.call_static_object(class_class, m, &[JValue { l: env.new_string(name) }])
+            })
+            .filter(|c| !c.is_null())
+            .map(|c| c as JClass);
+        let Some(class) = class else {
+            println!("ime-aidl: {name} not found");
+            env.describe_exception();
+            continue;
+        };
+        // `TRANSACTION_*` constants live as private static fields of the
+        // generated proxy; read them through reflection.
+        let Some(fields) = get_declared.and_then(|m| env.call_object(class, m, &[])) else {
+            env.describe_exception();
+            continue;
+        };
+        let mut rows = Vec::new();
+        for i in 0..env.array_length(fields) {
+            let field = env.object_array_element(fields, i);
+            if field.is_null() {
+                continue;
+            }
+            let Some(n) = get_name.and_then(|m| env.call_object(field, m, &[])) else {
+                continue;
+            };
+            let Some(n) = env.get_string(n) else { continue };
+            let Some(t) = get_type
+                .and_then(|m| env.call_object(field, m, &[]))
+                .and_then(|t| class_name.and_then(|m| env.call_object(t, m, &[])))
+                .and_then(|t| env.get_string(t))
+            else {
+                continue;
+            };
+            if std::env::var_os("PENGUDROID_DUMP_IME_AIDL_VERBOSE").is_some() {
+                println!("ime-aidl:   field {name}.{n} : {t}");
+            }
+            if n.starts_with("TRANSACTION_") {
+                if let Some(v) = get_int.and_then(|m| env.call_int(field, m, &[JValue { l: class }])) {
+                    rows.push((v, n));
+                }
+            } else if t == "int" {
+                if let Some(v) = get_int.and_then(|m| env.call_int(field, m, &[JValue { l: class }])) {
+                    println!("ime-aidl: {name} {n} = {v}");
+                }
+            }
+        }
+        rows.sort();
+        println!("ime-aidl: {name} transactions ({}):", rows.len());
+        for (v, n) in rows {
+            println!("ime-aidl:   {v} {n}");
+        }
     }
 }
 
