@@ -156,15 +156,25 @@ audb -d phone permission grant io.github.denizomer10.PenguDroidQtHost \
 audb -d phone app launch io.github.denizomer10.PenguDroidQtHost
 ```
 
-Release `0.1.0-18.qt` makes the Android surface fill the whole display:
-`ApplicationWindow.displayMode: ApplicationDisplayMode.FillScreen` removes
-the Silica status bar, so the item is the full 1080x2460 and the guest
+Release `0.1.0-18.qt` made the Android surface fill the whole display
+with `ApplicationDisplayMode.FillScreen`, which hides the Silica status
+bar. Release `0.1.0-19.qt` keeps the clock and indicators while still
+filling the display:
+
+```qml
+displayMode: ApplicationDisplayMode.FullPortrait
+statusbarForceVisible: true
+```
+
+`FullPortrait` lets content run under the status bar instead of reserving
+the top strip, and `statusbarForceVisible` keeps Lipstick from hiding the
+bar when a page asks for it. The item is the full 1080x2460 and the guest
 texture maps 1:1 (the earlier 1080x2328 item needed the scaling below).
 Android still lays its own content out below the camera cutout, because
 the launcher publishes the real `max(statusbar, cutout)` top inset to the
 guest; the app background now extends under the cutout as on Android. The
 1:1 mapping was verified by a flag tap at the new on-screen position
-(`fullscreen18.png`, `fullscreen18-country2.png`).
+(`fullscreen18.png`, `fullportrait19.png`, `fullportrait19-country.png`).
 
 Release `0.1.0-9.qt` verified the complete touch coordinate chain. The
 Silica content item was 1080x2328 inside a 1080x2460 window: its scene
