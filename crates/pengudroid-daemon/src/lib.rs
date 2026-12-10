@@ -29,6 +29,7 @@ pub mod log;
 pub mod parcel;
 pub mod props;
 pub mod qt_extended_surface;
+pub mod qthost;
 pub mod server;
 pub mod services;
 mod software;

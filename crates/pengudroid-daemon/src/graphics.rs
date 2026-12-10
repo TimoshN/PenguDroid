@@ -54,7 +54,7 @@ mod imp {
     };
     use std::collections::HashMap;
     use std::num::NonZeroU32;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::sync::Arc;
     use wayland_protocols::wp::cursor_shape::v1::client::{
         wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
@@ -283,6 +283,10 @@ mod imp {
         wlegl_name: Option<u32>,
         /// EGL presenter: owns EGLSurfaces and presents via eglSwapBuffers.
         egl_presenter: Option<crate::egl::Presenter>,
+        /// Qt/Silica host link: when present, guest frames are forwarded to a
+        /// Qt application that owns the visible window instead of being
+        /// presented through this daemon's own Wayland surface.
+        pub(crate) qt_host: Option<Arc<crate::qthost::QtHostLink>>,
         /// `wl_subcompositor`, used for child layers (`SurfaceView` video).
         pub subcompositor: Option<wl_subcompositor::WlSubcompositor>,
         /// How many `format`/`modifier` events the compositor sent (diagnostic).
@@ -380,6 +384,7 @@ mod imp {
                 wlegl_enabled: false,
                 wlegl_name: None,
                 egl_presenter: None,
+                qt_host: None,
                 subcompositor: None,
                 dmabuf_formats: 0,
                 dmabuf_supported: Vec::new(),
@@ -1496,6 +1501,89 @@ mod imp {
                 }
             };
 
+            // Qt-host mode: the Silica application owns the visible window.
+            // Create the surface bookkeeping (ashmem region, bare wl_surface,
+            // id) but never give the wl_surface a role or commit a buffer, so
+            // Lipstick shows no second window. Frames and status go to the
+            // host; input arrives through `apply_qt_host_event`.
+            if self.state.qt_host.is_some() {
+                let compositor = self.state.compositor.clone()?;
+                let shm = self.state.shm.clone()?;
+                let qh = self.queue.handle();
+                let id = self.state.alloc_id();
+                let wl_surface = compositor.create_surface(&qh, ());
+                // A Surface needs a wl_buffer; a 1x1 transparent one keeps the
+                // object valid while the surface itself stays unmapped.
+                let tiny = match AshmemRegion::create("pengudroid-qt-host", 4) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        crate::warn!("cannot allocate Qt host surface memory: {e}");
+                        return None;
+                    }
+                };
+                let dup = match tiny.try_clone_fd() {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        crate::warn!("cannot dup Qt host buffer fd: {e}");
+                        return None;
+                    }
+                };
+                let pool = shm.create_pool(dup.as_fd(), 4, &qh, ());
+                let buffer = pool.create_buffer(
+                    0,
+                    1,
+                    1,
+                    4,
+                    wl_shm::Format::Argb8888,
+                    &qh,
+                    (),
+                );
+                pool.destroy();
+                self.state.surfaces.insert(
+                    id,
+                    Surface {
+                        wl_surface: wl_surface.clone(),
+                        xdg_surface: None,
+                        xdg_toplevel: None,
+                        shell_surface: None,
+                        subsurface: None,
+                        parent_id: None,
+                        buffer,
+                        region,
+                        dmabuf_fd: None,
+                        pending_frames: Vec::new(),
+                        width,
+                        height,
+                        configured: true,
+                        closed: false,
+                        loading: true,
+                        fps_meter: false,
+                        title: title.to_owned(),
+                        display_width: width,
+                        display_height: height,
+                        viewport: None,
+                        position: (0, 0),
+                        window_state: WindowState::empty(),
+                        desktop_configured: true,
+                    },
+                );
+                if let Some(link) = self.state.qt_host.clone() {
+                    link.send_status(id, false, &self.state.loading_status.clone());
+                }
+                crate::info!(
+                    "created Qt-host surface {id} '{title}' {width}x{height} (window owned by the Silica host)"
+                );
+                return Some(SurfaceInfo {
+                    id,
+                    shm_name: name,
+                    stride,
+                    size,
+                    format: abi::ANDROID_RGBA_8888,
+                    width,
+                    height,
+                });
+            }
+
             let compositor = self.state.compositor.clone()?;
             let qh = self.queue.handle();
             let id = self.state.alloc_id();
@@ -2079,6 +2167,12 @@ mod imp {
         /// Forward a loading-stage or error message to the placeholder screen.
         pub fn set_loading_status(&mut self, text: String) {
             self.state.set_loading_status(text);
+            if let Some(link) = self.state.qt_host.clone() {
+                let text = self.state.loading_status.clone();
+                for id in self.state.surfaces.keys().copied().collect::<Vec<u32>>() {
+                    link.send_status(id, false, &text);
+                }
+            }
             self.repaint_loading_egl();
         }
 
@@ -2092,8 +2186,213 @@ mod imp {
             }
             surface.loading = true;
             self.state.loading_status = text;
+            if let Some(link) = self.state.qt_host.clone() {
+                link.send_status(id, true, &self.state.loading_status.clone());
+            }
             self.state.repaint_loading();
             self.repaint_loading_egl();
+            true
+        }
+
+        /// Attach the Qt/Silica host link: from now on guest frames are
+        /// forwarded to the host application instead of being presented by
+        /// the daemon.
+        pub fn set_qt_host(&mut self, link: Arc<crate::qthost::QtHostLink>) {
+            crate::info!(
+                "graphics: Qt host link attached on {}",
+                link.path().display()
+            );
+            self.state.qt_host = Some(link);
+        }
+
+        pub fn qt_host_enabled(&self) -> bool {
+            self.state.qt_host.is_some()
+        }
+
+        /// Apply one event received from the Qt host. Returns whether the
+        /// event was consumed. Mirrors the `wl_touch`/`wl_keyboard` handlers:
+        /// the same queues and the same coordinate mapping.
+        pub fn apply_qt_host_event(&mut self, event: crate::qthost::HostEvent) -> bool {
+            use crate::qthost::HostEvent;
+            use pengudroid_proto::InputKind;
+            match event {
+                HostEvent::Ready { version } => {
+                    crate::info!("Qt host ready (protocol {version})");
+                    true
+                }
+                HostEvent::Touch {
+                    surface_id,
+                    phase,
+                    slot,
+                    x,
+                    y,
+                } => {
+                    if !self.state.surfaces.contains_key(&surface_id) {
+                        return false;
+                    }
+                    let (gx, gy) = self.state.guest_coordinates(surface_id, x as f64, y as f64);
+                    let slot = slot as i32;
+                    match phase {
+                        crate::qthost::TOUCH_DOWN => {
+                            crate::info!(
+                                "Qt host touch down slot={slot} surface={surface_id} at {x:.0},{y:.0}"
+                            );
+                            self.state.touch_points.insert(slot, surface_id);
+                            self.state.pointer_focus = Some(surface_id);
+                            self.state.pointer_pos = (x as f64, y as f64);
+                            self.state.push_input(InputKind::PointerEnter { x: gx, y: gy });
+                            self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });
+                            self.state.push_input(InputKind::PointerButton {
+                                button: 0x110,
+                                pressed: true,
+                            });
+                        }
+                        crate::qthost::TOUCH_MOTION => {
+                            if !self
+                                .state
+                                .touch_points
+                                .get(&slot)
+                                .is_some_and(|owner| *owner == surface_id)
+                            {
+                                return false;
+                            }
+                            self.state.pointer_focus = Some(surface_id);
+                            self.state.pointer_pos = (x as f64, y as f64);
+                            self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });
+                        }
+                        crate::qthost::TOUCH_UP => {
+                            if !self
+                                .state
+                                .touch_points
+                                .remove(&slot)
+                                .is_some_and(|owner| owner == surface_id)
+                            {
+                                return false;
+                            }
+                            crate::info!(
+                                "Qt host touch up slot={slot} surface={surface_id}"
+                            );
+                            self.state.pointer_focus = Some(surface_id);
+                            self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });
+                            self.state.push_input(InputKind::PointerButton {
+                                button: 0x110,
+                                pressed: false,
+                            });
+                            if self.state.touch_points.is_empty() {
+                                self.state.push_input(InputKind::PointerLeave);
+                                self.state.pointer_focus = None;
+                            }
+                        }
+                        crate::qthost::TOUCH_CANCEL => {
+                            let ids: Vec<i32> = self.state.touch_points.keys().copied().collect();
+                            for id in ids {
+                                self.state.touch_points.remove(&id);
+                                self.state.push_input(InputKind::PointerButton {
+                                    button: 0x110,
+                                    pressed: false,
+                                });
+                            }
+                            self.state.push_input(InputKind::PointerLeave);
+                            self.state.pointer_focus = None;
+                        }
+                        _ => return false,
+                    }
+                    true
+                }
+                HostEvent::Key {
+                    surface_id,
+                    keycode,
+                    pressed,
+                } => {
+                    if !self.state.surfaces.contains_key(&surface_id) {
+                        return false;
+                    }
+                    self.state.keyboard_focus = Some(surface_id);
+                    self.state.keyboard_key(keycode, pressed);
+                    true
+                }
+                HostEvent::Text {
+                    surface_id,
+                    kind,
+                    text,
+                } => {
+                    if !self.state.surfaces.contains_key(&surface_id) {
+                        return false;
+                    }
+                    let event = match kind {
+                        crate::qthost::TEXT_COMMIT => InputKind::CommitText { text },
+                        crate::qthost::TEXT_PREEDIT => InputKind::PreeditText { text },
+                        crate::qthost::TEXT_FINISH => InputKind::FinishComposing,
+                        _ => return false,
+                    };
+                    self.state.input.push((surface_id, event));
+                    true
+                }
+                HostEvent::Geometry {
+                    surface_id,
+                    width,
+                    height,
+                } => {
+                    if let Some(surface) = self.state.surfaces.get_mut(&surface_id) {
+                        if width >= 1 && height >= 1 {
+                            surface.display_width = width;
+                            surface.display_height = height;
+                            crate::info!(
+                                "Qt host geometry for surface {surface_id}: {width}x{height}"
+                            );
+                            return true;
+                        }
+                    }
+                    false
+                }
+                HostEvent::Vsync => {
+                    let ids: Vec<u32> = self.state.surfaces.keys().copied().collect();
+                    let mut any = false;
+                    for id in ids {
+                        any |= self.host_vsync_pulse(id);
+                    }
+                    any
+                }
+                HostEvent::CloseRequest { surface_id } => {
+                    self.state.request_close(surface_id);
+                    true
+                }
+                HostEvent::Visibility {
+                    surface_id,
+                    visible,
+                } => {
+                    if !self.state.surfaces.contains_key(&surface_id) {
+                        return false;
+                    }
+                    self.state.input.push((
+                        surface_id,
+                        InputKind::WindowVisibility { visible },
+                    ));
+                    if !visible {
+                        self.state.hide_ime_surface(surface_id, "Qt host invisibility");
+                    }
+                    true
+                }
+            }
+        }
+
+        /// Emit one compositor-clock edge for a surface whose window lives in
+        /// the Qt host: the same bookkeeping a `wl_surface.frame` callback
+        /// would run, without Wayland being involved.
+        fn host_vsync_pulse(&mut self, id: u32) -> bool {
+            if !self.state.vsync_enabled {
+                return false;
+            }
+            if !self.state.surfaces.contains_key(&id) {
+                return false;
+            }
+            self.state.vsync.entry(id).or_insert_with(|| VsyncState {
+                callback: None,
+                last_ns: 0,
+                last_present_ns: 0,
+                frames: 0,
+            });
+            self.state.on_vsync_done(id, id);
             true
         }
 
@@ -2258,6 +2557,9 @@ mod imp {
                 .collect();
             for child in children {
                 self.destroy_surface(child);
+            }
+            if let Some(link) = self.state.qt_host.clone() {
+                link.send_surface_closed(id);
             }
             if self.state.keyboard_focus == Some(id) {
                 self.state.release_keyboard();
@@ -2628,6 +2930,39 @@ mod imp {
             {
                 return Ok(());
             }
+            // Qt-host mode: the whole native handle travels to the Silica
+            // application, which imports it as an EGLImage texture. The
+            // daemon never touches EGL or the compositor for this frame.
+            if let Some(link) = self.state.qt_host.clone() {
+                let raw: Vec<i32> = fds.iter().map(|fd| fd.as_raw_fd() as i32).collect();
+                let result = link.send_frame(&crate::qthost::HostFrame {
+                    surface_id: id,
+                    width,
+                    height,
+                    // Gralloc stride is pixels per row; the wire carries
+                    // pixels, matching the native buffer's own field.
+                    stride: stride / 4,
+                    format: format as u32,
+                    usage: usage as u32,
+                    alloc_id,
+                    cpu: false,
+                    crop: (0, 0, 0, 0),
+                    ints: &ints,
+                    fds: &raw,
+                });
+                if let Err(error) = result {
+                    // Not connected yet: drop the frame, the guest keeps
+                    // rendering and a later frame succeeds once the host is up.
+                    crate::warn!("Qt host frame dropped: {error}");
+                } else {
+                    if let Some(surface) = self.state.surfaces.get_mut(&id) {
+                        surface.loading = false;
+                    }
+                    self.record_frame(id);
+                    self.host_vsync_pulse(id);
+                }
+                return Ok(());
+            }
             if !self.state.wlegl_enabled {
                 return Err("android_wlegl presentation is disabled".into());
             }
@@ -2827,6 +3162,74 @@ mod imp {
             crop: BufferCrop,
         ) -> Result<(), String> {
             let source_size = crop.dimensions(width, height)?;
+            // Qt-host mode: convert on the CPU exactly like the wl_shm path
+            // would (crop, YUV→RGB, resize) and hand the packed XRGB8888
+            // pixels to the host as a memfd. The host mmaps it and uploads a
+            // texture; video keeps working without wl_shm buffers.
+            if let Some(link) = self.state.qt_host.clone() {
+                let pixels =
+                    crate::software::snapshot(fd, width, height, stride, format, crop)?;
+                let (w, h) = source_size;
+                let memfd = unsafe {
+                    libc::memfd_create(
+                        b"pengudroid-qt-frame\0".as_ptr().cast(),
+                        libc::MFD_CLOEXEC,
+                    )
+                };
+                if memfd < 0 {
+                    return Err(format!(
+                        "Qt host frame memfd: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let rc = unsafe { libc::ftruncate(memfd, pixels.len() as i64) };
+                if rc != 0 {
+                    unsafe { libc::close(memfd) };
+                    return Err("Qt host frame memfd: ftruncate failed".into());
+                }
+                let mut offset = 0usize;
+                while offset < pixels.len() {
+                    let written = unsafe {
+                        libc::write(
+                            memfd,
+                            pixels[offset..].as_ptr().cast(),
+                            pixels.len() - offset,
+                        )
+                    };
+                    if written <= 0 {
+                        unsafe { libc::close(memfd) };
+                        return Err("Qt host frame memfd: write failed".into());
+                    }
+                    offset += written as usize;
+                }
+                let fds = [memfd];
+                let result = link.send_frame(&crate::qthost::HostFrame {
+                    surface_id: id,
+                    width: w,
+                    height: h,
+                    // Bytes per row of the packed output.
+                    stride: w * 4,
+                    // 0 marks "packed XRGB8888 CPU frame" on the wire.
+                    format: 0,
+                    usage: 0,
+                    alloc_id: 0,
+                    cpu: true,
+                    crop: (0, 0, 0, 0),
+                    ints: &[],
+                    fds: &fds,
+                });
+                unsafe { libc::close(memfd) };
+                if let Err(error) = result {
+                    crate::warn!("Qt host CPU frame dropped: {error}");
+                } else {
+                    if let Some(surface) = self.state.surfaces.get_mut(&id) {
+                        surface.loading = false;
+                    }
+                    self.record_frame(id);
+                    self.host_vsync_pulse(id);
+                }
+                return Ok(());
+            }
             if !self.frame_slot_available(id)? {
                 return Ok(());
             }
@@ -4349,6 +4752,7 @@ pub use imp::Graphics;
 #[cfg(not(feature = "wayland"))]
 mod imp {
     use super::SurfaceInfo;
+    use std::sync::Arc;
     /// Graphics-disabled build.
     pub struct Graphics;
     impl Graphics {
@@ -4391,6 +4795,13 @@ mod imp {
             None
         }
         pub fn contains_surface(&self, _id: u32) -> bool {
+            false
+        }
+        pub fn set_qt_host(&mut self, _link: Arc<crate::qthost::QtHostLink>) {}
+        pub fn qt_host_enabled(&self) -> bool {
+            false
+        }
+        pub fn apply_qt_host_event(&mut self, _event: crate::qthost::HostEvent) -> bool {
             false
         }
         pub fn is_toplevel(&self, _id: u32) -> bool {

@@ -1,0 +1,83 @@
+/*
+ * Shared wire-protocol constants and the decoded frame descriptor.
+ * Mirrors crates/pengudroid-daemon/src/qthost.rs (protocol version 1).
+ *
+ * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
+ */
+#ifndef QTHOST_PROTOCOL_H
+#define QTHOST_PROTOCOL_H
+
+#include <QList>
+#include <QRect>
+#include <QSize>
+#include <QtGlobal>
+
+namespace Protocol {
+
+enum HostTags {
+    TagHello = 0x01,
+    TagStatus = 0x02,
+    TagFrame = 0x03,
+    TagSurfaceClosed = 0x04,
+    TagShutdown = 0x05,
+
+    TagReady = 0x81,
+    TagTouch = 0x82,
+    TagKey = 0x83,
+    TagText = 0x84,
+    TagGeometry = 0x85,
+    TagVsync = 0x86,
+    TagCloseRequest = 0x87,
+    TagVisibility = 0x88
+};
+
+enum TouchPhase {
+    TouchDown = 0,
+    TouchMotion = 1,
+    TouchUp = 2,
+    TouchCancel = 3
+};
+
+enum TextKind {
+    TextCommit = 0,
+    TextPreedit = 1,
+    TextFinish = 2
+};
+
+inline const char *touchPhaseName(int phase)
+{
+    switch (phase) {
+    case TouchDown: return "down";
+    case TouchMotion: return "motion";
+    case TouchUp: return "up";
+    case TouchCancel: return "cancel";
+    default: return "?";
+    }
+}
+
+} // namespace Protocol
+
+/** One guest frame decoded from the daemon link. */
+struct GuestFrame
+{
+    GuestFrame()
+        : surface(0), width(0), height(0), stride(0), format(0)
+        , usage(0), allocId(0), cpu(false) { }
+
+    quint32 surface;
+    quint32 width;
+    quint32 height;
+    /** Bytes per row for CPU frames, pixels per row for gralloc frames. */
+    quint32 stride;
+    quint32 format;
+    quint32 usage;
+    quint32 allocId;
+    bool cpu;
+    QList<qint32> ints;
+    /** Raw descriptors; the receiver owns them and must close every one. */
+    QList<int> fds;
+
+    QSize size() const { return QSize(int(width), int(height)); }
+};
+
+#endif // QTHOST_PROTOCOL_H

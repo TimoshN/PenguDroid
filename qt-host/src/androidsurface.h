@@ -1,0 +1,124 @@
+/*
+ * AndroidSurface: a QQuickItem that displays one guest frame as a
+ * scene-graph texture.
+ *
+ * Gralloc frames (the Android HWUI output) are imported zero-copy through
+ * the hybris gralloc / EGL-image path; CPU frames (video snapshots) are
+ * uploaded from their memfd. The item also translates Qt touch/key input
+ * into daemon link events and reports its geometry.
+ *
+ * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
+ */
+#ifndef QTHOST_ANDROIDSURFACE_H
+#define QTHOST_ANDROIDSURFACE_H
+
+#include "gralloc.h"
+#include "hostlink.h"
+#include "qthostprotocol.h"
+
+#include <QQuickItem>
+
+class QSGTexture;
+class QTimer;
+
+class AndroidSurfaceItem : public QQuickItem
+{
+    Q_OBJECT
+    Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+    Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY hasFrameChanged)
+    Q_PROPERTY(bool flipY READ flipY WRITE setFlipY NOTIFY flipYChanged)
+public:
+    explicit AndroidSurfaceItem(QQuickItem *parent = nullptr);
+    ~AndroidSurfaceItem();
+
+    QString status() const { return m_status; }
+    bool hasFrame() const { return m_hasFrame; }
+    bool flipY() const { return m_flipY; }
+    void setFlipY(bool flip);
+
+    void setLink(HostLink *link);
+    HostLink *link() const { return m_link; }
+
+    void applyFrame(const GuestFrame &frame);
+    void applyStatus(quint32 surface, bool isError, const QString &text);
+    void forgetSurface(quint32 surface);
+
+    /** Run an internal gralloc pattern producer instead of the daemon link. */
+    void startSelfTest();
+
+public slots:
+    /** Ask the daemon to close the guest window (Lipstick's swipe). */
+    void requestClose();
+    /** Report task-switcher visibility so the guest pauses and resumes. */
+    void sendWindowVisibility(bool visible);
+
+signals:
+    void statusChanged();
+    void hasFrameChanged();
+    void flipYChanged();
+    void selfTestMessage(const QString &message);
+
+protected:
+    void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry);
+    void touchEvent(QTouchEvent *event);
+    void mousePressEvent(QMouseEvent *event);
+    void mouseMoveEvent(QMouseEvent *event);
+    void mouseReleaseEvent(QMouseEvent *event);
+    void keyPressEvent(QKeyEvent *event);
+    void keyReleaseEvent(QKeyEvent *event);
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *data);
+
+private slots:
+    void produceSelfTestFrame();
+
+private:
+    struct Import
+    {
+        unsigned texture;
+        void *grallocHandle;
+        QList<qint32> key;
+    };
+
+    void sendGeometryNow();
+    void pushTouch(int phase, int slot, const QPointF &position);
+    void pushKey(QKeyEvent *event, bool pressed);
+
+    /** Import the pending frame on the render thread. */
+    void importPending();
+    unsigned importGralloc(const GuestFrame &frame);
+    QSGTexture *importCpu(const GuestFrame &frame);
+
+    QString m_status;
+    bool m_hasFrame = false;
+    bool m_flipY = true;
+    quint32 m_surface = 0;
+
+    HostLink *m_link = nullptr;
+    GrallocImporter m_gralloc;
+
+    // Written on the main thread, consumed during scene-graph sync.
+    GuestFrame m_pending;
+    bool m_pendingValid = false;
+
+    // Render-thread state.
+    QSGTexture *m_texture = nullptr;
+    unsigned m_textureGlId = 0;
+    QSize m_textureSize;
+    bool m_textureIsCpu = false;
+
+    // Gralloc texture cache with the daemon's recycling policy.
+    QList<Import> m_imports;
+
+    // Self-test producer.
+    QTimer *m_selfTestTimer = nullptr;
+    quint32 m_selfTestWidth = 720;
+    quint32 m_selfTestHeight = 1280;
+    int m_selfTestTick = 0;
+};
+
+/** Qt::Key -> Linux KEY_* translation (the daemon's key path expects evdev). */
+namespace QtKeymap {
+quint32 linuxKeycode(int qtKey);
+}
+
+#endif // QTHOST_ANDROIDSURFACE_H

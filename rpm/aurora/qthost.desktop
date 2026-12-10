@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+X-Nemo-Application-Type=silica-qt5
+Name=MaxNext (Qt host)
+Name[ru]=MaxNext (Qt host)
+GenericName=Android App Manager
+GenericName[ru]=Менеджер Android-приложений
+Comment=Experimental Android compatibility layer with the Silica presentation host
+Comment[ru]=Экспериментальный слой совместимости с Android (отрисовка через Silica)
+Exec=io.github.denizomer10.MaxNext.qthost --pengudroid /usr/bin/io.github.denizomer10.MaxNext MaxNext.apk --backend art --log MaxNext.launch.log
+Icon=io.github.denizomer10.MaxNext
+Terminal=false
+Categories=Utility;System;
+MimeType=application/vnd.android.package-archive;
+X-Nemo-Single-Instance=yes
+
+[X-Application]
+Permissions=Internet;Audio;Downloads;Documents
+OrganizationName=io.github.denizomer10
+ApplicationName=MaxNext
+
+[X-Aurora-Application]
+Orientation=All
+IconMode=Scale

@@ -8,6 +8,11 @@ update the rendered UI. On a physical Dialog-S the same Compose Activity renders
 into a visible Lipstick `wl_shell` window, and real Wayland/audb pointer input
 changes its button counter. Vulkan has not been tested.
 
+The `aurora-qt` branch adds an alternative presentation path where a
+Silica (Qt/QML) application owns the visible window and imports each guest
+gralloc frame as an EGL-image texture — see
+[AURORA_QT_HOST.md](AURORA_QT_HOST.md).
+
 ## Implemented in this stage
 
 - The complete Rust workspace, including the Slint GUI, cross-checks for

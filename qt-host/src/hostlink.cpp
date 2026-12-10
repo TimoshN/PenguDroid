@@ -1,0 +1,386 @@
+/*
+ * The daemon link implementation: u32 length-prefixed frames over a unix
+ * stream socket, descriptors as SCM_RIGHTS ancillary data.
+ *
+ * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
+ */
+#include "hostlink.h"
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <string.h>
+#include <errno.h>
+
+#include <QDateTime>
+#include <QDebug>
+#include <QSocketNotifier>
+
+namespace {
+
+const quint32 kMaxFrame = 4 * 1024 * 1024;
+
+template<typename T>
+void append(QByteArray *out, const T &value)
+{
+    const int size = int(sizeof(T));
+    char bytes[sizeof(T)] = { 0 };
+    for (int i = 0; i < size; ++i)
+        bytes[i] = char((quint64(value) >> (8 * i)) & 0xff);
+    out->append(bytes, size);
+}
+
+template<typename T>
+T take(const char *data)
+{
+    quint64 value = 0;
+    for (size_t i = 0; i < sizeof(T); ++i)
+        value |= (quint64(uchar(data[i])) << (8 * i));
+    return T(value);
+}
+
+/** Floats travel as raw IEEE-754 bits, not numeric conversions. */
+template<>
+void append(QByteArray *out, const float &value)
+{
+    quint32 bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    append<quint32>(out, bits);
+}
+
+template<>
+float take(const char *data)
+{
+    const quint32 bits = take<quint32>(data);
+    float value = 0.0f;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/** One recvmsg, collecting SCM_RIGHTS descriptors. */
+qint64 recvOnce(int fd, char *buffer, int length, QList<int> *fds)
+{
+    iovec iov;
+    iov.iov_base = buffer;
+    iov.iov_len = size_t(length);
+    char control[CMSG_SPACE(64 * sizeof(int))];
+    msghdr message;
+    memset(&message, 0, sizeof(message));
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+
+    const qint64 n = ::recvmsg(fd, &message, MSG_DONTWAIT);
+    if (n <= 0)
+        return n;
+    for (cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            const int count = int((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            const int *data = reinterpret_cast<const int *>(CMSG_DATA(cmsg));
+            for (int i = 0; i < count; ++i)
+                fds->append(data[i]);
+        }
+    }
+    return n;
+}
+
+/** Send the whole buffer; fds travel with the first sendmsg. */
+bool sendAllWithFds(int fd, const char *data, int length, const QList<int> &fds)
+{
+    int offset = 0;
+    bool fdsPending = !fds.isEmpty();
+    while (offset < length) {
+        iovec iov;
+        iov.iov_base = const_cast<char *>(data + offset);
+        iov.iov_len = size_t(length - offset);
+        char control[CMSG_SPACE(64 * sizeof(int))];
+        msghdr message;
+        memset(&message, 0, sizeof(message));
+        message.msg_iov = &iov;
+        message.msg_iovlen = 1;
+        if (fdsPending) {
+            message.msg_control = control;
+            message.msg_controllen = CMSG_SPACE(fds.size() * int(sizeof(int)));
+            cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(fds.size() * socklen_t(sizeof(int)));
+            memcpy(CMSG_DATA(cmsg), &fds.first(), fds.size() * sizeof(int));
+        }
+        const qint64 n = ::sendmsg(fd, &message, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        offset += int(n);
+        fdsPending = false;
+    }
+    return true;
+}
+
+} // namespace
+
+HostLink::HostLink(QObject *parent)
+    : QObject(parent)
+{
+}
+
+bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
+{
+    const QByteArray path = socketPath.toLocal8Bit();
+    sockaddr_un address;
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    const bool abstract = !path.isEmpty() && path.at(0) == '@';
+    const QByteArray name = abstract ? path.mid(1) : path;
+    if (name.size() + 1 > int(sizeof(address.sun_path))) {
+        qWarning("HostLink: socket path too long: %s", path.constData());
+        return false;
+    }
+    if (abstract) {
+        for (int i = 0; i < name.size(); ++i)
+            address.sun_path[i + 1] = name.at(i);
+    } else {
+        memcpy(address.sun_path, name.constData(), size_t(name.size()));
+    }
+    const socklen_t length = socklen_t(sizeof(address.sun_family) + 1
+                                       + (abstract ? name.size() : name.size() + 1));
+
+    const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + qint64(timeoutMs);
+    forever {
+        m_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (m_fd >= 0
+            && ::connect(m_fd, reinterpret_cast<sockaddr *>(&address),
+                         abstract ? length : socklen_t(sizeof(address))) == 0) {
+            break;
+        }
+        if (m_fd >= 0) {
+            ::close(m_fd);
+            m_fd = -1;
+        }
+        if (QDateTime::currentMSecsSinceEpoch() >= deadline)
+            return false;
+        usleep(100 * 1000);
+    }
+
+    m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
+    connect(m_notifier, &QSocketNotifier::activated,
+            this, &HostLink::readReady);
+    sendReady();
+    return true;
+}
+
+void HostLink::readReady()
+{
+    forever {
+        QList<int> fds;
+        char chunk[64 * 1024];
+        const qint64 n = recvOnce(m_fd, chunk, sizeof(chunk), &fds);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                return;
+            qWarning("HostLink: recvmsg failed: %s; dropping the link", strerror(errno));
+            for (int fd : fds)
+                ::close(fd);
+            m_notifier->setEnabled(false);
+            emit linkBroken();
+            return;
+        }
+        if (n == 0) {
+            qWarning("HostLink: daemon closed the link");
+            for (int fd : fds)
+                ::close(fd);
+            m_notifier->setEnabled(false);
+            emit linkBroken();
+            return;
+        }
+        m_readBuffer.append(chunk, int(n));
+        // Frames that had their fds in an earlier chunk cannot be decoded
+        // anymore; the daemon always sends header+fds together, so only
+        // complete in-order frames are handled.
+        forever {
+            if (m_readBuffer.size() < 4)
+                break;
+            const quint32 length = take<quint32>(m_readBuffer.constData());
+            if (length == 0 || length > kMaxFrame) {
+                qWarning("HostLink: invalid frame length %u", length);
+                for (int fd : fds)
+                    ::close(fd);
+                m_notifier->setEnabled(false);
+                emit linkBroken();
+                return;
+            }
+            if (quint32(m_readBuffer.size()) < 4 + length)
+                break;
+            QByteArray body = m_readBuffer.mid(4, int(length));
+            m_readBuffer.remove(0, 4 + int(length));
+            handleBody(body, &fds);
+        }
+        if (n < qint64(sizeof(chunk)))
+            return;
+    }
+}
+
+void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
+{
+    if (body.isEmpty())
+        return;
+    const char *data = body.constData();
+    const int size = body.size();
+    switch (uchar(data[0])) {
+    case Protocol::TagHello:
+        emit daemonHello(int(take<quint16>(data + 1)));
+        break;
+    case Protocol::TagStatus: {
+        if (size < 8)
+            return;
+        const quint32 surface = take<quint32>(data + 1);
+        const bool isError = uchar(data[5]) != 0;
+        const int length = take<quint16>(data + 6);
+        if (size < 8 + length)
+            return;
+        const QString text = QString::fromUtf8(data + 8, length);
+        emit statusReceived(surface, isError, text);
+        break;
+    }
+    case Protocol::TagFrame: {
+        // 1 + 7*4 + 1 + 8 + 2 = 40 bytes of header before the int words.
+        if (size < 40)
+            return;
+        GuestFrame frame;
+        frame.surface = take<quint32>(data + 1);
+        frame.width = take<quint32>(data + 5);
+        frame.height = take<quint32>(data + 9);
+        frame.stride = take<quint32>(data + 13);
+        frame.format = take<quint32>(data + 17);
+        frame.usage = take<quint32>(data + 21);
+        frame.allocId = take<quint32>(data + 25);
+        frame.cpu = uchar(data[29]) != 0;
+        const int intCount = take<quint16>(data + 38);
+        if (size < 40 + intCount * 4)
+            return;
+        for (int i = 0; i < intCount; ++i)
+            frame.ints.append(take<qint32>(data + 40 + i * 4));
+        frame.fds = *fds;
+        fds->clear();
+        // Only the newest frame matters: older ones are dropped and their
+        // descriptors closed, which also bounds memory under bursts.
+        if (m_hasPendingFrame) {
+            for (int fd : m_pendingFrame.fds)
+                ::close(fd);
+        }
+        m_pendingFrame = frame;
+        m_hasPendingFrame = true;
+        emit frameReceived();
+        break;
+    }
+    case Protocol::TagSurfaceClosed:
+        if (size >= 5)
+            emit surfaceClosed(take<quint32>(data + 1));
+        break;
+    default:
+        break;
+    }
+}
+
+bool HostLink::takePendingFrame(GuestFrame *out)
+{
+    if (!m_hasPendingFrame)
+        return false;
+    *out = m_pendingFrame;
+    m_pendingFrame = GuestFrame();
+    m_hasPendingFrame = false;
+    return true;
+}
+
+bool HostLink::sendFrame(const QByteArray &body, const QList<int> &fds)
+{
+    if (m_fd < 0)
+        return false;
+    QByteArray frame;
+    append<quint32>(&frame, quint32(body.size()));
+    frame.append(body);
+    if (!sendAllWithFds(m_fd, frame.constData(), frame.size(), fds)) {
+        qWarning("HostLink: send failed: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+void HostLink::sendReady()
+{
+    QByteArray body;
+    body.append(char(Protocol::TagReady));
+    append<quint16>(&body, quint16(1));
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendTouch(quint32 surface, int phase, quint32 slot, float x, float y)
+{
+    QByteArray body;
+    body.append(char(Protocol::TagTouch));
+    append<quint32>(&body, surface);
+    body.append(char(phase));
+    append<quint32>(&body, slot);
+    append<float>(&body, x);
+    append<float>(&body, y);
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendKey(quint32 surface, quint32 keycode, bool pressed)
+{
+    QByteArray body;
+    body.append(char(Protocol::TagKey));
+    append<quint32>(&body, surface);
+    append<quint32>(&body, keycode);
+    body.append(char(pressed ? 1 : 0));
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendText(quint32 surface, int kind, const QString &text)
+{
+    const QByteArray utf8 = text.toUtf8();
+    QByteArray body;
+    body.append(char(Protocol::TagText));
+    append<quint32>(&body, surface);
+    body.append(char(kind));
+    append<quint16>(&body, quint16(utf8.size()));
+    body.append(utf8);
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendGeometry(quint32 surface, quint32 width, quint32 height)
+{
+    QByteArray body;
+    body.append(char(Protocol::TagGeometry));
+    append<quint32>(&body, surface);
+    append<quint32>(&body, width);
+    append<quint32>(&body, height);
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendVsync()
+{
+    QByteArray body;
+    body.append(char(Protocol::TagVsync));
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendCloseRequest(quint32 surface)
+{
+    QByteArray body;
+    body.append(char(Protocol::TagCloseRequest));
+    append<quint32>(&body, surface);
+    sendFrame(body, QList<int>());
+}
+
+void HostLink::sendVisibility(quint32 surface, bool visible)
+{
+    QByteArray body;
+    body.append(char(Protocol::TagVisibility));
+    append<quint32>(&body, surface);
+    body.append(char(visible ? 1 : 0));
+    sendFrame(body, QList<int>());
+}

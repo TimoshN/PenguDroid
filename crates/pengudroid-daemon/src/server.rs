@@ -125,6 +125,9 @@ pub struct Daemon {
     next_window_generation: AtomicU64,
     /// Guest connections that receive compositor-frame pulses, keyed by pid.
     vsync_sinks: Mutex<std::collections::HashMap<i32, (Sender<Message>, VsyncQueue)>>,
+    /// The Qt/Silica host link, when `PENGUDROID_QT_HOST=1` asked for the
+    /// alternative presentation path.
+    qt_host: Option<Arc<crate::qthost::QtHostLink>>,
 }
 
 pub(crate) struct SpawnedRun {
@@ -163,12 +166,20 @@ impl Daemon {
         let audio = AudioBroker::start();
         let mut props = Props::new();
         props.load_into(&props_path);
-        let graphics = if enable_wayland {
+        let mut graphics = if enable_wayland {
             Graphics::connect()
         } else {
             crate::info!("graphics disabled by flag");
             None
         };
+        // The Qt host owns the window when the mode is on; graphics keeps its
+        // broker role but forwards frames and receives input through the link.
+        let qt_host = crate::qthost::QtHostLink::start();
+        if qt_host.is_some() {
+            if let (Some(gfx), Some(link)) = (graphics.as_mut(), qt_host.as_ref()) {
+                gfx.set_qt_host(link.clone());
+            }
+        }
         Daemon {
             start: Instant::now(),
             props: Mutex::new(props),
@@ -192,6 +203,7 @@ impl Daemon {
             pending_wlegl_frames: Mutex::new(std::collections::HashMap::new()),
             next_window_generation: AtomicU64::new(1),
             vsync_sinks: Mutex::new(std::collections::HashMap::new()),
+            qt_host,
         }
     }
 
@@ -251,6 +263,10 @@ impl Daemon {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.reap_children();
                     self.reap_surfaces();
+                    // Qt-host events first: injected input must reach the same
+                    // queue the compositor path feeds before `pump_input`
+                    // drains it into the guest subscriptions.
+                    self.drain_qt_host_events();
                     // This loop is also what reads the compositor's events, so the
                     // sleep is the input latency: 50 ms was noticeable when
                     // dragging. 8 ms keeps a click feeling immediate without
@@ -281,6 +297,19 @@ impl Daemon {
                 crate::debug!("client disconnected: {e}");
             }
         });
+    }
+
+    /// Apply every event the Qt host queued since the last loop iteration.
+    fn drain_qt_host_events(&self) {
+        let Some(link) = self.qt_host.as_ref() else {
+            return;
+        };
+        for event in link.drain() {
+            let mut guard = self.graphics.lock().unwrap();
+            if let Some(gfx) = guard.as_mut() {
+                gfx.apply_qt_host_event(event);
+            }
+        }
     }
 
     fn remember_surface_owner(&self, surface: u32, pid: i32) {

@@ -1,0 +1,558 @@
+//! The Qt/Silica host link: an alternative presentation path for Aurora.
+//!
+//! When `PENGUDROID_QT_HOST=1`, the daemon keeps every broker responsibility
+//! (binder, audio, surfaces, input routing) but no longer owns the visible
+//! Wayland window for guest surfaces. A Qt application ("the Qt host") owns
+//! the window instead: it receives each guest frame as the Android native
+//! handle (fds + int words) over this link, imports it as an EGLImage in its
+//! own scene-graph context, and displays it full-screen. Input events travel
+//! the opposite direction and are injected into the same input queue the
+//! Wayland `wl_touch`/`wl_pointer`/`wl_keyboard` handlers feed.
+//!
+//! The wire protocol is deliberately small and independent of
+//! `pengudroid-proto`: the Qt host is a C++/QML application and should not have
+//! to reimplement the full broker protocol. Frames use the same framing as the
+//! main socket (u32 little-endian length prefix + body, fds passed as
+//! SCM_RIGHTS ancillary data attached to the same sendmsg), so the C++ side
+//! only needs one small framing helper.
+//!
+//! Tags (first body byte):
+//!   daemon -> host:
+//!     0x01 HELLO    { u16 proto }
+//!     0x02 STATUS   { u32 surface, u8 is_error, u16 len, text }
+//!     0x03 FRAME    { u32 surface, u32 width, u32 height, u32 stride,
+//!                     u32 format, u32 usage, u32 alloc_id, u8 cpu,
+//!                     i16 crop_l, i16 crop_t, i16 crop_r, i16 crop_b,
+//!                     u16 int_count, i32 ints[..] } + fds
+//!     0x04 SURFACE_CLOSED { u32 surface }
+//!     0x05 SHUTDOWN { }
+//!   host -> daemon:
+//!     0x81 READY    { u16 proto }
+//!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
+//!     0x83 KEY      { u32 surface, u32 linux_keycode, u8 pressed }
+//!     0x84 TEXT     { u32 surface, u8 kind, u16 len, text }
+//!     0x85 GEOMETRY { u32 surface, u32 width, u32 height }
+//!     0x86 VSYNC    { }
+//!     0x87 CLOSE_REQUEST { u32 surface }
+//!     0x88 VISIBILITY    { u32 surface, u8 visible }
+//!
+//! `stride` is bytes per row for CPU frames (`cpu = 1`, one fd, HAL pixel
+//! format, rows already cropped top-first) and pixels per row for gralloc
+//! frames (`cpu = 0`, the full native handle as fds + int words, exactly what
+//! `PresentShm` with `WLEGL_FD_FLAG` carries).
+
+use std::collections::VecDeque;
+use std::io;
+use std::os::fd::RawFd;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use pengudroid_socket::{Connection, Listener};
+
+use crate::{debug, info, warn};
+
+pub const PROTO_VERSION: u16 = 1;
+
+const TAG_HELLO: u8 = 0x01;
+const TAG_STATUS: u8 = 0x02;
+const TAG_FRAME: u8 = 0x03;
+const TAG_SURFACE_CLOSED: u8 = 0x04;
+const TAG_SHUTDOWN: u8 = 0x05;
+
+const TAG_READY: u8 = 0x81;
+const TAG_TOUCH: u8 = 0x82;
+const TAG_KEY: u8 = 0x83;
+const TAG_TEXT: u8 = 0x84;
+const TAG_GEOMETRY: u8 = 0x85;
+const TAG_VSYNC: u8 = 0x86;
+const TAG_CLOSE_REQUEST: u8 = 0x87;
+const TAG_VISIBILITY: u8 = 0x88;
+
+/// Touch phases, mirrored on the C++ side.
+pub const TOUCH_DOWN: u8 = 0;
+pub const TOUCH_MOTION: u8 = 1;
+pub const TOUCH_UP: u8 = 2;
+pub const TOUCH_CANCEL: u8 = 3;
+
+/// Text kinds: 0 = commit, 1 = preedit, 2 = finish composing.
+pub const TEXT_COMMIT: u8 = 0;
+pub const TEXT_PREEDIT: u8 = 1;
+pub const TEXT_FINISH: u8 = 2;
+
+/// One event received from the Qt host, applied by the daemon's main loop.
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    Ready {
+        version: u16,
+    },
+    Touch {
+        surface_id: u32,
+        phase: u8,
+        slot: u32,
+        x: f32,
+        y: f32,
+    },
+    Key {
+        surface_id: u32,
+        keycode: u32,
+        pressed: bool,
+    },
+    Text {
+        surface_id: u32,
+        kind: u8,
+        text: String,
+    },
+    Geometry {
+        surface_id: u32,
+        width: u32,
+        height: u32,
+    },
+    Vsync,
+    CloseRequest {
+        surface_id: u32,
+    },
+    Visibility {
+        surface_id: u32,
+        visible: bool,
+    },
+}
+
+/// A guest frame handed to the Qt host for display.
+///
+/// `fds` are raw descriptors owned by the caller: `send_frame` duplicates them
+/// into the socket at `sendmsg` time, so they may be closed as soon as the
+/// call returns.
+#[derive(Debug, Clone)]
+pub struct HostFrame<'a> {
+    pub surface_id: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row (`cpu = 1`) or pixels per row (`cpu = 0`).
+    pub stride: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub alloc_id: u32,
+    pub cpu: bool,
+    pub crop: (i16, i16, i16, i16),
+    pub ints: &'a [i32],
+    pub fds: &'a [RawFd],
+}
+
+/// The link between the daemon and the Qt host application.
+///
+/// The listener thread accepts one connection at a time (the Qt host
+/// reconnects after a restart). Sending happens from whatever thread presents
+/// a guest frame; receiving pushes events into a queue drained by the daemon's
+/// main loop.
+pub struct QtHostLink {
+    path: PathBuf,
+    writer: Mutex<Option<Connection>>,
+    events: Mutex<VecDeque<HostEvent>>,
+}
+
+impl QtHostLink {
+    /// Is the Qt host mode requested for this daemon?
+    pub fn requested() -> bool {
+        std::env::var("PENGUDROID_QT_HOST")
+            .map(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+            })
+            .unwrap_or(false)
+    }
+
+    /// Where the daemon should listen for the Qt host.
+    pub fn socket_path() -> PathBuf {
+        if let Some(path) = std::env::var_os("PENGUDROID_QT_HOST_SOCK") {
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        runtime.join("pengudroid-qt-host.sock")
+    }
+
+    /// Bind the listener and start serving. `None` when the mode is off.
+    pub fn start() -> Option<Arc<QtHostLink>> {
+        if !Self::requested() {
+            return None;
+        }
+        let path = Self::socket_path();
+        let listener = match Listener::bind_or_abstract(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(
+                    "cannot bind the Qt host socket {}: {e}; PENGUDROID_QT_HOST ignored",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        info!(
+            "Qt host mode: waiting for the Silica host on {}",
+            listener.display_path().display()
+        );
+        let link = Arc::new(QtHostLink {
+            path,
+            writer: Mutex::new(None),
+            events: Mutex::new(VecDeque::new()),
+        });
+        let accept_link = Arc::clone(&link);
+        std::thread::Builder::new()
+            .name("qt-host-accept".into())
+            .spawn(move || accept_loop(accept_link, listener))
+            .expect("spawn qt-host accept thread");
+        Some(link)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.writer.lock().unwrap().is_some()
+    }
+
+    /// Forward one guest frame. Dropped with a warning when the host is not
+    /// connected: the guest keeps rendering and a later frame succeeds.
+    pub fn send_frame(&self, frame: &HostFrame<'_>) -> Result<(), String> {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return Err("Qt host is not connected".into());
+        };
+        let mut body = Vec::with_capacity(37 + frame.ints.len() * 4);
+        body.push(TAG_FRAME);
+        body.extend_from_slice(&frame.surface_id.to_le_bytes());
+        body.extend_from_slice(&frame.width.to_le_bytes());
+        body.extend_from_slice(&frame.height.to_le_bytes());
+        body.extend_from_slice(&frame.stride.to_le_bytes());
+        body.extend_from_slice(&frame.format.to_le_bytes());
+        body.extend_from_slice(&frame.usage.to_le_bytes());
+        body.extend_from_slice(&frame.alloc_id.to_le_bytes());
+        body.push(u8::from(frame.cpu));
+        body.extend_from_slice(&frame.crop.0.to_le_bytes());
+        body.extend_from_slice(&frame.crop.1.to_le_bytes());
+        body.extend_from_slice(&frame.crop.2.to_le_bytes());
+        body.extend_from_slice(&frame.crop.3.to_le_bytes());
+        body.extend_from_slice(&(frame.ints.len() as u16).to_le_bytes());
+        for word in frame.ints {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+        conn.send_frame(&body, frame.fds)
+            .map_err(|e| format!("Qt host frame send failed: {e}"))
+    }
+
+    /// Loading or error text for the host's overlay.
+    pub fn send_status(&self, surface_id: u32, is_error: bool, text: &str) {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return;
+        };
+        let bytes = text.as_bytes();
+        let mut body = Vec::with_capacity(7 + bytes.len());
+        body.push(TAG_STATUS);
+        body.extend_from_slice(&surface_id.to_le_bytes());
+        body.push(u8::from(is_error));
+        body.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        body.extend_from_slice(bytes);
+        if let Err(e) = conn.send_frame(&body, &[]) {
+            warn!("Qt host status send failed: {e}");
+        }
+    }
+
+    /// A surface went away; the host should drop its textures for it.
+    pub fn send_surface_closed(&self, surface_id: u32) {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else {
+            return;
+        };
+        let mut body = Vec::with_capacity(5);
+        body.push(TAG_SURFACE_CLOSED);
+        body.extend_from_slice(&surface_id.to_le_bytes());
+        if let Err(e) = conn.send_frame(&body, &[]) {
+            warn!("Qt host close send failed: {e}");
+        }
+    }
+
+    /// Drain received events for the daemon main loop.
+    pub fn drain(&self) -> Vec<HostEvent> {
+        let mut guard = self.events.lock().unwrap();
+        guard.drain(..).collect()
+    }
+
+    fn hello(&self, conn: &Connection) -> Result<(), String> {
+        let mut body = Vec::with_capacity(3);
+        body.push(TAG_HELLO);
+        body.extend_from_slice(&PROTO_VERSION.to_le_bytes());
+        conn.send_frame(&body, &[])
+            .map_err(|e| format!("Qt host hello send failed: {e}"))
+    }
+}
+
+impl Drop for QtHostLink {
+    fn drop(&mut self) {
+        let guard = self.writer.lock().unwrap();
+        if let Some(conn) = guard.as_ref() {
+            let mut body = Vec::with_capacity(1);
+            body.push(TAG_SHUTDOWN);
+            let _ = conn.send_frame(&body, &[]);
+        }
+    }
+}
+
+fn accept_loop(link: Arc<QtHostLink>, listener: Listener) {
+    loop {
+        let conn = match listener.accept() {
+            Ok(conn) => conn,
+            Err(e) => {
+                warn!("Qt host accept failed: {e}");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        };
+        if let Err(e) = conn.set_read_timeout(Some(Duration::from_millis(250))) {
+            warn!("Qt host socket timeout setup failed: {e}");
+        }
+        if let Err(e) = link.hello(&conn) {
+            warn!("{e}");
+            continue;
+        }
+        info!("Qt host connected");
+        *link.writer.lock().unwrap() = Some(conn);
+        serve_connection(&link);
+        *link.writer.lock().unwrap() = None;
+        info!("Qt host disconnected; accepting a new connection");
+    }
+}
+
+/// Read frames until the peer goes away. The 250 ms read timeout keeps the
+/// thread responsive to a dropped connection without a poll loop.
+fn serve_connection(link: &Arc<QtHostLink>) {
+    // A duplicate lets the reader and the writer share one endpoint lifetime.
+    let reader = link
+        .writer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(Connection::try_clone)
+        .transpose()
+        .ok()
+        .flatten();
+    let Some(reader) = reader else {
+        return;
+    };
+    loop {
+        match reader.recv_frame() {
+            Ok((body, fds)) => {
+                if !fds.is_empty() {
+                    for fd in fds {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
+                    // Host -> daemon frames never carry fds today.
+                    debug!("Qt host sent unexpected ancillary fds; closed");
+                }
+                match parse_event(&body) {
+                    Ok(event) => link.events.lock().unwrap().push_back(event),
+                    Err(e) => warn!("Qt host sent a malformed frame: {e}"),
+                }
+            }
+            Err(e) if is_would_block(&e) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+fn is_would_block(error: &pengudroid_socket::SocketError) -> bool {
+    match error {
+        pengudroid_socket::SocketError::Io(e) => e.kind() == io::ErrorKind::WouldBlock,
+        _ => false,
+    }
+}
+
+fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
+    let Some((&tag, rest)) = body.split_first() else {
+        return Err("empty frame".into());
+    };
+    let take_u8 = |off: usize| -> Result<u8, String> {
+        rest.get(off)
+            .copied()
+            .ok_or_else(|| "truncated frame".to_string())
+    };
+    let take_u16 = |off: usize| -> Result<u16, String> {
+        let bytes = rest
+            .get(off..off + 2)
+            .ok_or_else(|| "truncated frame".to_string())?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    };
+    let take_u32 = |off: usize| -> Result<u32, String> {
+        let bytes = rest
+            .get(off..off + 4)
+            .ok_or_else(|| "truncated frame".to_string())?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let take_f32 = |off: usize| -> Result<f32, String> {
+        Ok(f32::from_bits(take_u32(off)?))
+    };
+    let take_str = |off: usize, len: usize| -> Result<String, String> {
+        let bytes = rest
+            .get(off..off + len)
+            .ok_or_else(|| "truncated string".to_string())?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| "invalid utf-8".to_string())
+    };
+    match tag {
+        TAG_READY => Ok(HostEvent::Ready {
+            version: take_u16(0)?,
+        }),
+        TAG_TOUCH => Ok(HostEvent::Touch {
+            surface_id: take_u32(0)?,
+            phase: take_u8(4)?,
+            slot: take_u32(5)?,
+            x: take_f32(9)?,
+            y: take_f32(13)?,
+        }),
+        TAG_KEY => Ok(HostEvent::Key {
+            surface_id: take_u32(0)?,
+            keycode: take_u32(4)?,
+            pressed: take_u8(8)? != 0,
+        }),
+        TAG_TEXT => {
+            let len = take_u16(6)? as usize;
+            Ok(HostEvent::Text {
+                surface_id: take_u32(0)?,
+                kind: take_u8(4)?,
+                text: take_str(8, len)?,
+            })
+        }
+        TAG_GEOMETRY => Ok(HostEvent::Geometry {
+            surface_id: take_u32(0)?,
+            width: take_u32(4)?,
+            height: take_u32(8)?,
+        }),
+        TAG_VSYNC => Ok(HostEvent::Vsync),
+        TAG_CLOSE_REQUEST => Ok(HostEvent::CloseRequest {
+            surface_id: take_u32(0)?,
+        }),
+        TAG_VISIBILITY => Ok(HostEvent::Visibility {
+            surface_id: take_u32(0)?,
+            visible: take_u8(4)? != 0,
+        }),
+        other => Err(format!("unknown tag {other:#04x}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_layout_roundtrips() {
+        let body = encode_frame_for_test(7, 1080, 2460, 1088, 5, 0x303, 41, false, (0, 0, 1079, 2459), &[1, -2]);
+        assert_eq!(body[0], TAG_FRAME);
+        let surface = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        assert_eq!(surface, 7);
+        // int_count sits after the fixed fields: 1 + 7*4 + 1 + 8 = 38.
+        let count = u16::from_le_bytes([body[38], body[39]]);
+        assert_eq!(count, 2);
+        let first = i32::from_le_bytes([body[40], body[41], body[42], body[43]]);
+        assert_eq!(first, 1);
+    }
+
+    fn encode_frame_for_test(
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        usage: u32,
+        alloc_id: u32,
+        cpu: bool,
+        crop: (i16, i16, i16, i16),
+        ints: &[i32],
+    ) -> Vec<u8> {
+        // Mirrors send_frame's encoder so the layout stays pinned by a test.
+        let frame = HostFrame {
+            surface_id,
+            width,
+            height,
+            stride,
+            format,
+            usage,
+            alloc_id,
+            cpu,
+            crop,
+            ints,
+            fds: &[],
+        };
+        let mut body = Vec::new();
+        body.push(TAG_FRAME);
+        body.extend_from_slice(&frame.surface_id.to_le_bytes());
+        body.extend_from_slice(&frame.width.to_le_bytes());
+        body.extend_from_slice(&frame.height.to_le_bytes());
+        body.extend_from_slice(&frame.stride.to_le_bytes());
+        body.extend_from_slice(&frame.format.to_le_bytes());
+        body.extend_from_slice(&frame.usage.to_le_bytes());
+        body.extend_from_slice(&frame.alloc_id.to_le_bytes());
+        body.push(u8::from(frame.cpu));
+        body.extend_from_slice(&frame.crop.0.to_le_bytes());
+        body.extend_from_slice(&frame.crop.1.to_le_bytes());
+        body.extend_from_slice(&frame.crop.2.to_le_bytes());
+        body.extend_from_slice(&frame.crop.3.to_le_bytes());
+        body.extend_from_slice(&(frame.ints.len() as u16).to_le_bytes());
+        for word in frame.ints {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+        body
+    }
+
+    #[test]
+    fn parses_every_host_event() {
+        let ready: &[u8] = &[TAG_READY, 1, 0];
+        assert!(matches!(parse_event(ready), Ok(HostEvent::Ready { version: 1 })));
+
+        let touch: &[u8] = &{
+            let mut v = vec![TAG_TOUCH];
+            v.extend_from_slice(&3u32.to_le_bytes());
+            v.push(TOUCH_DOWN);
+            v.extend_from_slice(&2u32.to_le_bytes());
+            v.extend_from_slice(&16.0f32.to_bits().to_le_bytes());
+            v.extend_from_slice(&32.5f32.to_bits().to_le_bytes());
+            v
+        };
+        match parse_event(touch) {
+            Ok(HostEvent::Touch {
+                surface_id,
+                phase,
+                slot,
+                x,
+                y,
+            }) => {
+                assert_eq!((surface_id, phase, slot, x, y), (3, TOUCH_DOWN, 2, 16.0, 32.5));
+            }
+            other => panic!("bad parse: {other:?}"),
+        }
+
+        let geometry: &[u8] = &{
+            let mut v = vec![TAG_GEOMETRY];
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&1080u32.to_le_bytes());
+            v.extend_from_slice(&2460u32.to_le_bytes());
+            v
+        };
+        assert!(matches!(
+            parse_event(geometry),
+            Ok(HostEvent::Geometry {
+                surface_id: 1,
+                width: 1080,
+                height: 2460
+            })
+        ));
+
+        assert!(matches!(parse_event(&[TAG_VSYNC]), Ok(HostEvent::Vsync)));
+    }
+}

@@ -41,6 +41,8 @@ pub fn daemon_command(binary: &Path) -> Command {
             "PENGUDROID_VSYNC_COMPOSITOR",
             "PENGUDROID_EGL_RED_TEST",
             "PENGUDROID_FPS_LOG",
+            "PENGUDROID_QT_HOST",
+            "PENGUDROID_QT_HOST_SOCK",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
