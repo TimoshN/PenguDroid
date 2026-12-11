@@ -19,7 +19,9 @@ const PROCESS_PROLOGUE: [u32; 4] = [0xd503233f, 0xfc180fea, 0x6d0123e9, 0xa9027b
 const WORK_PTS: usize = 24;
 const WORK_INDEX: usize = 32;
 const CTL_STRIDE: usize = 16;
-const PTS_BIAS: u64 = 1 << 40;
+// Keep vendor timestamps near zero without losing negative B-frame offsets
+// or the original Codec2 frame ordinal. Media3 may start at 10^12 µs.
+const VENDOR_PTS_ORIGIN: u64 = 10_000_000;
 // The vendor pipeline needs more queued pictures than libavc's SPS-derived
 // reordering depth. If Codec2 allocates only that many work slots it can stop
 // submitting input before StreamCamera produces the first picture.
@@ -63,6 +65,8 @@ pub(super) struct State {
     conn: Option<Connection>,
     stride: usize,
     pending: VecDeque<(u64, u32)>,
+    pts_origin: Option<i64>,
+    emitted_pts: VecDeque<u64>,
     draining: bool,
 }
 
@@ -70,6 +74,8 @@ impl State {
     fn reset(&mut self) {
         self.conn = None;
         self.pending.clear();
+        self.pts_origin = None;
+        self.emitted_pts.clear();
         self.draining = false;
     }
 
@@ -123,11 +129,10 @@ impl State {
         pts: i64,
         keyframe: bool,
     ) -> Result<Option<Frame>, String> {
-        // droidmedia's timestamp is unsigned. Keep real PTS ordering (B
-        // frames) and reserve room for negative timestamps and ties.
-        let pts = PTS_BIAS
-            .checked_add_signed(pts)
-            .filter(|p| *p < (1 << 50))
+        let origin = *self.pts_origin.get_or_insert(pts);
+        let pts = pts
+            .checked_sub(origin)
+            .and_then(|offset| VENDOR_PTS_ORIGIN.checked_add_signed(offset))
             .ok_or("invalid AVC timestamp")?;
         if self.pending.len() >= 32 {
             return Err("StreamCamera has too many delayed frames".into());
@@ -150,13 +155,18 @@ impl State {
             Message::StreamCameraFrame { frame, drained } => {
                 let frame = frame
                     .map(|(pts, width, height, pixels)| {
-                        let pos = self
-                            .pending
-                            .iter()
-                            .position(|(time, _)| *time == pts)
-                            .ok_or("unexpected StreamCamera output timestamp")?;
-                        let (_, index) = self.pending.remove(pos).unwrap();
-                        Ok::<_, &str>(Frame {
+                        let pos = output_position(&self.pending, pts, &self.emitted_pts).ok_or_else(|| {
+                            format!("unexpected StreamCamera output timestamp {pts} (previous: {:?}, pending: {:?})", self.emitted_pts, self.pending)
+                        })?;
+                        let (expected, index) = self.pending.remove(pos).unwrap();
+                        if trace() && expected != pts {
+                            eprintln!("[avc-streamcamera] mapped vendor timestamp {pts} to {expected}");
+                        }
+                        if self.emitted_pts.len() == 16 {
+                            self.emitted_pts.pop_front();
+                        }
+                        self.emitted_pts.push_back(expected);
+                        Ok::<_, String>(Frame {
                             index,
                             width: width.into(),
                             height: height.into(),
@@ -172,6 +182,36 @@ impl State {
             )),
         }
     }
+}
+
+fn output_position(
+    pending: &VecDeque<(u64, u32)>,
+    pts: u64,
+    emitted: &VecDeque<u64>,
+) -> Option<usize> {
+    if let Some(pos) = pending.iter().position(|(time, _)| *time == pts) {
+        return Some(pos);
+    }
+    let (pos, _) = pending
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (time, _))| time.abs_diff(pts))?;
+    if pending[pos].0.abs_diff(pts) <= 1_000 {
+        return Some(pos);
+    }
+    // Some vendor decoders repeat a recently emitted presentation timestamp
+    // on reordered output. Recover only the next near-term display ordinal;
+    // an unrelated timestamp or discontinuity must still fail closed.
+    let last = *emitted.back()?;
+    if !emitted.iter().any(|time| time.abs_diff(pts) <= 1_000) {
+        return None;
+    }
+    pending
+        .iter()
+        .enumerate()
+        .filter(|(_, (time, _))| *time > last && *time - last <= 100_000)
+        .min_by_key(|(_, (time, _))| *time)
+        .map(|(pos, _)| pos)
 }
 
 struct Frame {
@@ -324,6 +364,13 @@ pub(super) unsafe fn decode(
                 .aurora
                 .open(state.width, state.height, &state.prefix)?;
         }
+        if trace() && state.pictures < 16 {
+            let nals: Vec<_> = nal_units(data).iter().map(|(kind, _)| *kind).collect();
+            eprintln!(
+                "[avc-streamcamera] input index={index} pts={pts} nals={nals:?} bytes={}",
+                data.len()
+            );
+        }
         state.aurora.submit(data, index, pts, keyframe)
     })();
     let frame = match result {
@@ -351,7 +398,9 @@ pub(super) unsafe fn decode(
     if trace() && (state.pictures <= 16 || state.pictures % 120 == 0) {
         eprintln!(
             "[avc-streamcamera] {} submitted, {} pending, returned pixels={}",
-            state.pictures, state.aurora.pending.len(), frame.is_some()
+            state.pictures,
+            state.aurora.pending.len(),
+            frame.is_some()
         );
     }
     if let Some(frame) = frame {

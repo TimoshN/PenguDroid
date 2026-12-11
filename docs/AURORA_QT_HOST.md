@@ -470,16 +470,27 @@ For the packaged ARM64 Android 17 runtime, `PENGUDROID_STREAMCAMERA=1` opts
 into a build-ID-checked AVC Codec2 adapter. The stock component keeps its
 format negotiation and output scheduling. The daemon decodes via StreamCamera
 and returns I420 to the component's ordinary graphic blocks rather than using
-the VA-API dma-buf presenter. Audio, other codecs and non-matching Android
-builds do not use the adapter. `PENGUDROID_TRACE_CODEC2=1` traces discovery;
-`PENGUDROID_TRACE_VIDEO=1` traces decoded output.
+the VA-API dma-buf presenter. The opt-in profile also exposes the stock HIDL
+AAC decoder because the in-process API-37 AAC route can lose output work
+metadata. `PENGUDROID_CODEC2_AVC=1` selects the same store using stock software
+AVC for comparison. Non-matching Android AVC builds are not patched.
 
-On `.110`, release `0.3.0-32.aurora` returned decoded Favorites frames to
-Codec2, but the player crashed while migrating its output Surface. The
-framework `AHardwareBuffer` import fixed that crash. In `0.3.0-35.aurora`,
-MAX selected StreamCamera for both 426×180 and 1920×810 and kept the built-in
-AAC decoder. The viewer still stalled before showing a frame; the experimental
-flag remains off by default. There is no ARMv7 MediaCodec integration yet.
+For a player using nested TextureViews, also set `PENGUDROID_VIDEO_TEXTURES=1`.
+The EGL shim snapshots hosted YUV buffers into RGBA textures and returns the
+app's intermediate EGL swaps to the destination Android BufferQueue. The real
+ViewRoot still presents through Qt. This is a CPU-copy path, not zero-copy
+video. `PENGUDROID_TRACE_CODEC2=1` traces discovery; `PENGUDROID_TRACE_VIDEO=1`
+traces decoded output and nested swaps. The flags remain off by default;
+there is no ARMv7 MediaCodec integration yet.
+
+Verified on `.110` with signed MaxNext `0.3.0-47.aurora`: the Favorites clip
+played inline (426×180) and in MAX's full-screen viewer (1920×810), with
+changing on-screen frames after a seek and after Back and reopening. The
+guest kept the same process through those transitions. Earlier runs exposed
+three independent failures: Media3 aborted when `AudioTrack.getUnderrunCount`
+threw, the vendor could burst or repeat output timestamps, and a guest Binder
+TLS destructor could run on a foreign Hybris value at thread exit. The
+opt-in route keeps Binder's destructor on a separate key when creating it.
 
 ## Status and limitations
 

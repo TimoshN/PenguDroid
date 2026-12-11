@@ -109,6 +109,11 @@ impl VideoConnection {
                     }
                     let timeout = if data.is_empty() {
                         Duration::from_secs(2)
+                    } else if keyframe {
+                        // The first IDR also starts the vendor codec. Allow
+                        // it to deliver an already decodable first frame
+                        // before a player waits for output to preroll.
+                        Duration::from_millis(150)
                     } else {
                         Duration::from_millis(8)
                     };

@@ -105,6 +105,66 @@ pub struct NativeBase {
 
 pub const NATIVE_BUFFER_MAGIC: i32 = i32::from_be_bytes(*b"_bfr");
 
+/// EGL_ANDROID_image_native_buffer takes an ANativeWindowBuffer, unlike the
+/// AHardwareBuffer passed to eglGetNativeClientBufferANDROID. Export the
+/// hosted memfd and descriptor only for handles allocated by this mapper.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_native_buffer_memfd(
+    buffer: *const NativeWindowBuffer,
+    desc: *mut HardwareBufferDesc,
+) -> i32 {
+    if buffer.is_null() || desc.is_null() {
+        return -1;
+    }
+    let native = if buffer.cast::<i32>().read() == NATIVE_BUFFER_MAGIC {
+        buffer
+    } else {
+        // GLES consumers also pass the AHardwareBuffer returned by our
+        // eglGetNativeClientBufferANDROID. Its RefBase is not the native base.
+        AHardwareBuffer_to_ANativeWindowBuffer(buffer.cast_mut().cast()).cast_const()
+    };
+    let Some(buffer) = native.as_ref() else {
+        return -1;
+    };
+    if buffer.common.magic != NATIVE_BUFFER_MAGIC {
+        return -1;
+    }
+    if buffer.common.version as usize != std::mem::size_of::<NativeWindowBuffer>()
+        || buffer.width <= 0
+        || buffer.height <= 0
+        || buffer.stride < buffer.width
+        || buffer.layer_count != 1
+        || buffer.handle.is_null()
+        || !matches!(
+            buffer.format as u32,
+            FORMAT_RGBA_8888
+                | FORMAT_RGBX_8888
+                | FORMAT_YV12
+                | FORMAT_YCBCR_420_888
+                | FORMAT_YCRCB_420_SP
+        )
+    {
+        return -1;
+    }
+    let owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
+    if !owned.contains(&(buffer.handle as usize)) {
+        return -1;
+    }
+    let fd = libc::fcntl((*buffer.handle).data[0], libc::F_DUPFD_CLOEXEC, 0);
+    if fd >= 0 {
+        desc.write(HardwareBufferDesc {
+            width: buffer.width as u32,
+            height: buffer.height as u32,
+            stride: buffer.stride as u32,
+            format: buffer.format as u32,
+            layers: 1,
+            usage: buffer.usage,
+            ..Default::default()
+        });
+    }
+    fd
+}
+
 /// The C `ANativeWindowBuffer` ABI, NOT the private `GraphicBuffer` layout.
 ///
 /// Source: frameworks/native android17-release, commit
@@ -722,8 +782,12 @@ unsafe fn lock_body(
         *bytes_per_pixel = pixel_size(format) as i32;
     }
     if !stride.is_null() {
-        // `data[1]` is the stride we recorded at allocation time.
-        *stride = if h.num_ints >= 1 { h.data[1] } else { 0 };
+        // The mapper reports bytes per row; the handle stores pixels.
+        *stride = if h.num_ints >= 1 {
+            h.data[1].saturating_mul(pixel_size(format) as i32)
+        } else {
+            0
+        };
     }
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
         eprintln!(
@@ -1137,7 +1201,10 @@ type MapperLock = unsafe extern "C" fn(
     *const NativeHandle,
     u64,
     *const c_void,
+    i32,
     *mut *mut c_void,
+    *mut i32,
+    *mut i32,
 ) -> i32;
 type MapperLockYcbcr = unsafe extern "C" fn(
     *mut c_void,
@@ -1147,7 +1214,7 @@ type MapperLockYcbcr = unsafe extern "C" fn(
     i32,
     *mut AndroidYcbcr,
 ) -> i32;
-type MapperUnlock = unsafe extern "C" fn(*mut c_void, *const NativeHandle, *mut i32) -> i32;
+type MapperUnlock = unsafe extern "C" fn(*mut c_void, *const NativeHandle) -> i32;
 type MapperDumpDebugInfo = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 unsafe extern "C" fn mapper_dtor_complete(_this: *mut c_void) {}
@@ -1226,29 +1293,59 @@ unsafe extern "C" fn mapper_get_transport_size(
         num_ints,
     )
 }
+unsafe fn wait_mapper_fence(fence: i32) -> i32 {
+    if fence < 0 {
+        return 0;
+    }
+    let mut fd = libc::pollfd {
+        fd: fence,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let status = libc::poll(&mut fd, 1, 5000);
+    let result = if status == 0 {
+        -libc::ETIMEDOUT
+    } else if status < 0 {
+        -*libc::__errno_location()
+    } else if fd.revents & libc::POLLIN == 0 {
+        -libc::EIO
+    } else {
+        0
+    };
+    libc::close(fence);
+    result
+}
+
+/// Pin the virtual API-37 lock slot's fence and out-argument positions. On
+/// AArch64 x4 contains the fence (-1 for software buffers), not `void**`.
 unsafe extern "C" fn mapper_lock(
     _this: *mut c_void,
     handle: *const NativeHandle,
-    usage: u64,
-    bounds: *const c_void,
+    _usage: u64,
+    _bounds: *const c_void,
+    fence: i32,
     addr: *mut *mut c_void,
+    bytes_per_pixel: *mut i32,
+    bytes_per_stride: *mut i32,
 ) -> i32 {
-    _ZN7android19GraphicBufferMapper4lockEPK13native_handlejRKNS_4RectEPPv(
-        std::ptr::null_mut(),
-        handle,
-        usage as u32,
-        bounds,
-        addr,
-    )
+    let status = wait_mapper_fence(fence);
+    if status != 0 {
+        return status;
+    }
+    lock_body(handle, addr, bytes_per_pixel, bytes_per_stride)
 }
 unsafe extern "C" fn mapper_lock_ycbcr(
     _this: *mut c_void,
     handle: *const NativeHandle,
     usage: u64,
     bounds: *const c_void,
-    _usage: i32,
+    fence: i32,
     out: *mut AndroidYcbcr,
 ) -> i32 {
+    let status = wait_mapper_fence(fence);
+    if status != 0 {
+        return status;
+    }
     _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_handlejRKNS_4RectEP13android_ycbcr(
         std::ptr::null_mut(),
         handle,
@@ -1257,13 +1354,9 @@ unsafe extern "C" fn mapper_lock_ycbcr(
         out,
     )
 }
-unsafe extern "C" fn mapper_unlock(
-    _this: *mut c_void,
-    handle: *const NativeHandle,
-    fence: *mut i32,
-) -> i32 {
-    _ZN7android19GraphicBufferMapper6unlockEPK13native_handlePNS_4base14unique_fd_implINS4_13DefaultCloserEEE(
-        std::ptr::null_mut(), handle, fence)
+unsafe extern "C" fn mapper_unlock(_this: *mut c_void, handle: *const NativeHandle) -> i32 {
+    unlock_body(handle);
+    -1 // This virtual method returns the release fence fd, not a status.
 }
 unsafe extern "C" fn mapper_dump_debug_info(_this: *mut c_void, _out: *mut c_void) {}
 
@@ -1481,12 +1574,25 @@ unsafe fn as_buf<'a>(p: *mut FakeHardwareBuffer) -> Option<&'a FakeHardwareBuffe
 ///
 /// `GraphicBuffer::toAHardwareBuffer()` returns a framework `AHardwareBuffer`
 /// object, not this shim's `FakeHardwareBuffer`. Those objects must be handled
-/// by the real libandroid implementation; answering them from the fake-struct
+/// by the real libnativewindow implementation; answering them from the fake-struct
 /// path produced a null native handle and an all-zero descriptor, which made
 /// `requestBuffer`'s HBuffer conversion fail (`C2BqBuffer: get generationNumber
 /// failed`).
 unsafe fn real_ahb<T: Copy>(name: &[u8]) -> Option<T> {
-    let p = libc::dlsym(libc::RTLD_NEXT, name.as_ptr() as *const libc::c_char);
+    let name = name.as_ptr().cast::<libc::c_char>();
+    let mut p = libc::dlsym(libc::RTLD_NEXT, name);
+    if p.is_null() && std::env::var_os("ANDROID_ROOT").is_some() {
+        // A runtime DSO loaded into a local group is invisible to RTLD_NEXT.
+        // Do not load a second libnativewindow; use the existing framework one.
+        let handle = libc::dlopen(
+            c"libnativewindow.so".as_ptr(),
+            libc::RTLD_NOLOAD | libc::RTLD_NOW,
+        );
+        if !handle.is_null() {
+            p = libc::dlsym(handle, name);
+            libc::dlclose(handle);
+        }
+    }
     if p.is_null() {
         None
     } else {
@@ -1579,9 +1685,16 @@ pub unsafe extern "C" fn AHardwareBuffer_createFromHandle(
     ) -> i32;
     *out = std::ptr::null_mut();
     if let Some(real) = real_ahb::<Real>(b"AHardwareBuffer_createFromHandle\0") {
-        return real(desc, handle, handle_type, out);
+        let result = real(desc, handle, handle_type, out);
+        if result != 0 && std::env::var_os("PENGUDROID_TRACE_VIDEO").is_some() {
+            eprintln!("[ahb] framework buffer import failed: {result}");
+        }
+        return result;
     }
     if std::env::var_os("ANDROID_ROOT").is_some() {
+        if std::env::var_os("PENGUDROID_TRACE_VIDEO").is_some() {
+            eprintln!("[ahb] framework buffer import is unavailable");
+        }
         return -38; // ENOSYS: do not hand a fake object back to Android.
     }
     if (*handle).num_fds < 1 {
@@ -1623,11 +1736,22 @@ pub unsafe extern "C" fn AHardwareBuffer_createFromHandle(
     0
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HardwareBufferPlane {
+    data: *mut c_void,
+    pixel_stride: u32,
+    row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct HardwareBufferPlanes {
+    count: u32,
+    planes: [HardwareBufferPlane; 4],
+}
+
 /// `AHardwareBuffer_lockPlanes(buffer, usage, fence, rect, outPlanes)`.
-///
-/// `AHardwareBuffer_Planes` is `{ uint32_t planeCount; AHardwareBuffer_Plane
-/// planes[4]; }` and each plane is `{ void* data; uint32_t stride; uint32_t
-/// rowStride; uint32_t pixelStride; }`.
 #[no_mangle]
 pub unsafe extern "C" fn AHardwareBuffer_lockPlanes(
     buffer: *mut FakeHardwareBuffer,
@@ -1654,19 +1778,23 @@ pub unsafe extern "C" fn AHardwareBuffer_lockPlanes(
     let Some(b) = as_buf(buffer) else {
         return -22;
     };
-    // `[u32 planeCount][pad][plane0..3]`, each plane 24 bytes on LP64
-    // (`void*` + three `u32` + padding).
-    let out = out_planes as *mut u8;
-    std::ptr::write_bytes(out, 0, 8 + 4 * 24);
     let layout = plane_layout(&b.desc);
-    *(out as *mut u32) = layout.count;
-    for (index, plane) in layout.planes.iter().take(layout.count as usize).enumerate() {
-        let entry = out.add(8 + index * 24);
-        *(entry as *mut *mut c_void) = (addr as *mut u8).add(plane.offset) as *mut c_void;
-        *(entry.add(8) as *mut u32) = plane.row_stride as u32;
-        *(entry.add(12) as *mut u32) = plane.row_stride as u32;
-        *(entry.add(16) as *mut u32) = plane.pixel_stride;
+    let mut out = HardwareBufferPlanes {
+        count: layout.count,
+        ..Default::default()
+    };
+    for (entry, plane) in out
+        .planes
+        .iter_mut()
+        .zip(&layout.planes[..layout.count as usize])
+    {
+        *entry = HardwareBufferPlane {
+            data: addr.cast::<u8>().add(plane.offset).cast(),
+            pixel_stride: plane.pixel_stride,
+            row_stride: plane.row_stride as u32,
+        };
     }
+    out_planes.cast::<HardwareBufferPlanes>().write(out);
     0
 }
 
@@ -1834,7 +1962,11 @@ pub unsafe extern "C" fn AHardwareBuffer_to_ANativeWindowBuffer(
     let b = &mut *buffer;
     if b.magic != AHB_MAGIC {
         type Real = unsafe extern "C" fn(*mut c_void) -> *mut NativeWindowBuffer;
-        return match real_ahb::<Real>(b"AHardwareBuffer_to_ANativeWindowBuffer\0") {
+        return match real_ahb::<Real>(
+            b"_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer\0",
+        )
+        .or_else(|| real_ahb::<Real>(b"AHardwareBuffer_to_ANativeWindowBuffer\0"))
+        {
             Some(real) => real(buffer as *mut c_void),
             None => std::ptr::null_mut(),
         };
@@ -2064,6 +2196,87 @@ mod plane_layout_tests {
         );
         assert_eq!(yv12.planes[1].row_stride, 2, "half the luma stride");
         assert_eq!(yv12.planes[1].pixel_stride, 1);
+    }
+
+    #[test]
+    fn mapper_vtable_locks_rgba_with_a_fence_before_its_output_arguments() {
+        unsafe {
+            let (mut handle, mut pixels, mut pixel, mut row) =
+                (std::ptr::null(), std::ptr::null_mut(), 0, 0);
+            assert_eq!(
+                allocate_buffer(
+                    8,
+                    4,
+                    FORMAT_RGBA_8888 as i32,
+                    1,
+                    0,
+                    &mut handle,
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            assert_eq!(
+                (GRALLOC_MAPPER_VTABLE.lock)(
+                    std::ptr::null_mut(),
+                    handle,
+                    0,
+                    std::ptr::null(),
+                    -1,
+                    &mut pixels,
+                    &mut pixel,
+                    &mut row
+                ),
+                0
+            );
+            assert!(!pixels.is_null());
+            assert_eq!((pixel, row), (4, 32));
+            pixels.cast::<u32>().write(0x1234_5678);
+            assert_eq!(
+                (GRALLOC_MAPPER_VTABLE.unlock)(std::ptr::null_mut(), handle),
+                -1
+            );
+            assert_eq!(mapper_free_buffer(std::ptr::null_mut(), handle), 0);
+        }
+    }
+
+    #[test]
+    fn lock_planes_uses_ndk_layout_and_preserves_the_next_field() {
+        #[repr(C)]
+        struct WithCanary {
+            out: HardwareBufferPlanes,
+            canary: usize,
+        }
+        let mut result = WithCanary {
+            out: HardwareBufferPlanes::default(),
+            canary: 0x1234,
+        };
+        let mut buffer = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                AHardwareBuffer_allocate(&desc(4, 4, FORMAT_YCBCR_420_888, 4), &mut buffer),
+                0
+            );
+            assert_eq!(
+                AHardwareBuffer_lockPlanes(
+                    buffer,
+                    3,
+                    -1,
+                    std::ptr::null(),
+                    (&mut result.out as *mut HardwareBufferPlanes).cast()
+                ),
+                0
+            );
+            assert_eq!(result.out.count, 3);
+            assert_eq!(result.out.planes[1].pixel_stride, 2);
+            assert_eq!(result.out.planes[1].row_stride, 4);
+            assert_eq!(
+                result.out.planes[2].data as usize - result.out.planes[1].data as usize,
+                1
+            );
+            assert_eq!(result.canary, 0x1234);
+            assert_eq!(AHardwareBuffer_unlock(buffer, std::ptr::null_mut()), 0);
+            AHardwareBuffer_release(buffer);
+        }
     }
 
     #[test]

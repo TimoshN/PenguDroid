@@ -3546,6 +3546,53 @@ pub unsafe extern "C" fn art_memfd_create(name: *const c_char, flags: libc::c_ui
     real(name, flags)
 }
 
+/// Allocate the Android Binder destructor's key out of Hybris' low EGL
+/// TLS range from the start. Migrating a live key after EGL init leaves the
+/// old glibc destructor armed: it can run on a foreign value at thread exit.
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn pthread_key_create(
+    key: *mut libc::pthread_key_t,
+    destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
+    type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
+    type Create = unsafe extern "C" fn(*mut libc::pthread_key_t, Destructor) -> c_int;
+    type Delete = unsafe extern "C" fn(libc::pthread_key_t) -> c_int;
+    static CREATE: OnceLock<Option<Create>> = OnceLock::new();
+    let Some(create) = *CREATE.get_or_init(|| dlsym_next(b"pthread_key_create\0")) else {
+        return libc::ENOSYS;
+    };
+    if std::env::var_os("PENGUDROID_VIDEO_TEXTURES").is_none() {
+        return create(key, destructor);
+    }
+    let Some(callback) = destructor else { return create(key, destructor) };
+    let mut dl: libc::Dl_info = std::mem::zeroed();
+    if libc::dladdr(callback as *const c_void, &mut dl) == 0 || dl.dli_fname.is_null() ||
+        !std::ffi::CStr::from_ptr(dl.dli_fname).to_bytes().ends_with(b"/libbinder.so") {
+        return create(key, destructor);
+    }
+    let Some(delete) = dlsym_next::<Delete>(b"pthread_key_delete\0") else { return libc::ENOSYS };
+    if key.is_null() { return libc::EINVAL; }
+    let mut reserved = [0; 16];
+    let mut count = 0;
+    let status = loop {
+        let mut candidate = 0;
+        let status = create(&mut candidate, destructor);
+        if status != 0 { break status; }
+        if candidate >= 16 {
+            *key = candidate;
+            if std::env::var_os("PENGUDROID_TRACE_VIDEO").is_some() {
+                eprintln!("[binder] allocated isolated guest Binder TLS key {candidate}");
+            }
+            break 0;
+        }
+        reserved[count] = candidate;
+        count += 1;
+    };
+    for key in reserved.into_iter().take(count) { delete(key); }
+    status
+}
+
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn pthread_getspecific(key: c_int) -> *mut c_void {
@@ -6594,6 +6641,37 @@ unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
     } else {
         Some(std::mem::transmute_copy(&p))
     }
+}
+
+/// The stock HWUI calls this on its GL RenderThread. The guest BufferQueue
+/// provides a newly acquired frame even when Skia will reuse the old EGLImage.
+#[cfg(target_arch = "aarch64")]
+#[export_name = "_ZN7android29ASurfaceTexture_dequeueBufferEP15ASurfaceTexturePiP19android_dataspace_tP16AHdrMetadataTypeP25android_cta861_3_metadataP26android_smpte2086_metadataPfPjPbPFibPPvSF_S2_SE_EPFiiSE_ESE_P5ARect"]
+pub unsafe extern "C" fn surface_texture_dequeue_buffer(
+    surface: *mut c_void, slot: *mut i32, dataspace: *mut i32, hdr_type: *mut i32,
+    cta861: *mut c_void, smpte2086: *mut c_void, transform: *mut f32,
+    out_transform: *mut u32, new_content: *mut bool, release_fence: *mut c_void,
+    fence_wait: *mut c_void, context: *mut c_void, crop: *mut c_void,
+) -> *mut c_void {
+    type Dequeue = unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32, *mut i32, *mut c_void,
+        *mut c_void, *mut f32, *mut u32, *mut bool, *mut c_void, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type Refresh = unsafe extern "C" fn(*mut c_void);
+    static REAL: OnceLock<Option<Dequeue>> = OnceLock::new();
+    static REFRESH: OnceLock<Option<Refresh>> = OnceLock::new();
+    let Some(real) = *REAL.get_or_init(|| surface_texture_real::<Dequeue>(
+        b"_ZN7android29ASurfaceTexture_dequeueBufferEP15ASurfaceTexturePiP19android_dataspace_tP16AHdrMetadataTypeP25android_cta861_3_metadataP26android_smpte2086_metadataPfPjPbPFibPPvSF_S2_SE_EPFiiSE_ESE_P5ARect\0"))
+    else { return std::ptr::null_mut() };
+    let buffer = real(surface, slot, dataspace, hdr_type, cta861, smpte2086, transform,
+        out_transform, new_content, release_fence, fence_wait, context, crop);
+    if !buffer.is_null() && std::env::var_os("PENGUDROID_VIDEO_TEXTURES").is_some() {
+        if let Some(refresh) = *REFRESH.get_or_init(|| {
+            let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"__pengudroid_refresh_acquired_texture".as_ptr());
+            (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, Refresh>(ptr))
+        }) {
+            refresh(buffer);
+        }
+    }
+    buffer
 }
 
 #[cfg(target_arch = "aarch64")]

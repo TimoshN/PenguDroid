@@ -571,6 +571,7 @@ mod gralloc;
 mod capture;
 mod hud;
 mod hybris_tls;
+mod video_texture;
 
 pub use dmabuf::{export_surface_dmabuf, DmabufExport};
 
@@ -1241,6 +1242,9 @@ struct SurfaceRec {
     /// Only surfaces created here may be destroyed here; injected ids are borrowed.
     owns_surface: bool,
     native_window: usize,
+    texture_window: bool,
+    texture_connected: bool,
+    texture_window_retained: bool,
     layer_resolved: bool,
     child_of_early: bool,
     /// Android ViewRoot window type; separates main and popup recycling pools.
@@ -1572,11 +1576,11 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
         // the first actual present to re-resolve it; otherwise a popup would
         // permanently reuse main surface 1 and paint its transparent root over
         // the application. A concrete main (1) or panel (1000) stays resolved.
-        if rec.window_type == 0 {
+        if rec.window_type == 0 && !rec.texture_window {
             rec.layer_resolved = false;
         }
     }
-    if !rec.targets.iter().any(|target| target.group == info.group) {
+    if !rec.texture_window && !rec.targets.iter().any(|target| target.group == info.group) {
         if let Some(target) = take_pooled_target(info.group, rec.w, rec.h) {
             eprintln!(
                 "[gleshim:gralloc] reusing pooled target group={} type={} {}x{} textures=3",
@@ -1638,7 +1642,8 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
             }
             bind_texture(GL_TEXTURE_2D, tex);
             let mut plain_texture = true;
-            let gralloc_requested = std::env::var_os("PENGUDROID_GRALLOC").is_some()
+            let gralloc_requested = !rec.texture_window
+                && std::env::var_os("PENGUDROID_GRALLOC").is_some()
                 && std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none();
             if gralloc_requested {
                 let attached = gralloc::support(host).and_then(|()| unsafe {
@@ -2036,6 +2041,23 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
         }) => {
             eprintln!("[gleshim] Android layer native={native_window:#x} root={root_id} type={window_type} visible={visible} frame={frame:?} surface_insets={surface_insets:?}");
             rec.window_type = window_type;
+            if window_type == 0 && root_id == 0 && rec.texture_window_retained {
+                // The daemon only knows ViewRoots. Some local producers do
+                // not expose a consumer name through their BufferQueue
+                // wrapper; a real sized native window without a ViewRoot
+                // is still an Android offscreen target, not a Qt root.
+                let window = rec.native_window as *mut c_void;
+                if unsafe { video_texture::is_native_window(window) } {
+                    if let Some((w,h)) = unsafe { video_texture::window_dimensions(window) } {
+                        if w > 1 && h > 1 && (w,h) != (rec.w, rec.h) {
+                            rec.texture_window = true;
+                            rec.w = w;
+                            rec.h = h;
+                            eprintln!("[gleshim] nested SurfaceTexture EGL window {window:p} {w}x{h} (unregistered ViewRoot)");
+                        }
+                    }
+                }
+            }
             if window_type > 1 && visible {
                 rec.child_of_early = true;
                 rec.surface_id = 0;
@@ -3947,6 +3969,12 @@ fn trace_thread_once(what: &'static str) {
 #[no_mangle]
 pub unsafe extern "C" fn eglGetCurrentContext() -> EGLContext {
     trace_thread_once("eglGetCurrentContext");
+    if hosted_video_textures() {
+        let logical = CURRENT_CONTEXT.with(|c| c.get());
+        if logical != 0 {
+            return logical as EGLContext;
+        }
+    }
     if let Some(get_current_context) = host().ok().and_then(|h| h.get_current_context) {
         // SAFETY: plain entry point.
         return get_current_context();
@@ -4017,7 +4045,89 @@ struct AhbDesc {
 struct NativeImage {
     image: usize,
     references: usize,
+    video: Option<VideoImage>,
 }
+struct VideoImage {
+    source: video_texture::Source,
+    texture: u32,
+    group: u64,
+}
+
+fn hosted_video_textures() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_arch = "aarch64") && env_truthy("PENGUDROID_VIDEO_TEXTURES"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn glEGLImageTargetTexture2DOES(target: u32, image: EGLImageKHR) {
+    let Ok(host) = host() else { return };
+    if hosted_video_textures() {
+        let images = native_images().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(video) = images.values()
+            .find(|entry| entry.image == image as usize)
+            .and_then(|entry| entry.video.as_ref())
+        {
+            video.refresh(host);
+        }
+    }
+    if let Some(bind) = host.gl_egl_image_target_texture_2d {
+        if bind as usize != glEGLImageTargetTexture2DOES as usize {
+            bind(target, image);
+        }
+    }
+}
+
+/// HWUI reuses each TextureView slot's SkImage without calling eglCreateImage
+/// again. Refresh its backing texture when the Android consumer acquires a
+/// new frame, on the RenderThread that owns the GL share group.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_refresh_acquired_texture(buffer: *mut c_void) {
+    if buffer.is_null() || !hosted_video_textures() { return; }
+    let (Ok(host), context) = (host(), eglGetCurrentContext()) else { return };
+    if context.is_null() { return; }
+    let group = context_info(context as usize).group;
+    let images = native_images().lock().unwrap_or_else(|e| e.into_inner());
+    let direct = images.get(&(buffer as usize)).and_then(|entry| entry.video.as_ref());
+    if let Some(video) = direct.filter(|video| video.group == group) {
+        video.refresh(host);
+    } else if let Some(source) = video_texture::Source::open(buffer) {
+        for video in images.values().filter_map(|entry| entry.video.as_ref()).filter(|video| {
+            video.group == group && video.source.identity() == source.identity()
+        }) {
+            video.refresh(host);
+        }
+    }
+}
+
+impl VideoImage {
+    unsafe fn refresh(&self, host: &Host) {
+        let Some(bind) = host.gl_bind_texture else { return };
+        type Upload = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+        let upload = host.get_proc_address.map(|get| get(c"glTexSubImage2D".as_ptr()));
+        let Some(upload) = upload.and_then(cast_fn::<Upload>) else { return };
+        let Some(rgba) = self.source.snapshot() else { return };
+        let desc = self.source.desc();
+        trace_video_pixels("upload", desc.format, &rgba);
+        let previous = host_get_integer(host, 0x8069) as u32; // GL_TEXTURE_BINDING_2D
+        bind(GL_TEXTURE_2D, self.texture);
+        upload(GL_TEXTURE_2D, 0, 0, 0, desc.width as i32, desc.height as i32, GL_RGBA as u32, GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+        bind(GL_TEXTURE_2D, previous);
+    }
+}
+fn trace_video_pixels(stage: &str, format: u32, rgba: &[u8]) {
+    if std::env::var_os("PENGUDROID_TRACE_VIDEO").is_none() {
+        return;
+    }
+    static RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static YUV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let counter = if matches!(format, 1 | 2) { &RGB } else { &YUV };
+    let n = counter.fetch_add(1, Ordering::Relaxed);
+    if n < 8 || n % 120 == 0 {
+        let hash = video_texture::fingerprint(rgba);
+        eprintln!("[gleshim] video texture {stage} {n} format={format:#x} hash={hash:08x}");
+    }
+}
+
 fn native_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImage>> {
     static IMAGES: OnceLock<Mutex<std::collections::HashMap<usize, NativeImage>>> = OnceLock::new();
     IMAGES.get_or_init(Default::default)
@@ -4069,10 +4179,16 @@ unsafe fn create_native_buffer_image(
     }
     type Describe = unsafe extern "C" fn(*const c_void, *mut AhbDesc);
     let describe = libc::dlsym(libc::RTLD_DEFAULT, c"AHardwareBuffer_describe".as_ptr());
-    let context = host
+    let mut context = host
         .get_current_context
         .map(|f| f())
         .unwrap_or(std::ptr::null_mut());
+    if context.is_null() && hosted_video_textures() {
+        let logical = CURRENT_CONTEXT.with(|value| value.get()) as EGLContext;
+        if !logical.is_null() && ensure_host_context(host).is_ok() {
+            context = logical;
+        }
+    }
     let (Some(create), Some(gen), Some(bind), Some(upload), Some(parameter), false, false) = (
         host.create_image_khr,
         host.gl_gen_textures,
@@ -4088,7 +4204,18 @@ unsafe fn create_native_buffer_image(
         return std::ptr::null_mut();
     };
     let mut desc = AhbDesc::default();
-    (std::mem::transmute::<*mut c_void, Describe>(describe))(buffer, &mut desc);
+    let video_source = if hosted_video_textures() {
+        video_texture::Source::open(buffer)
+    } else {
+        None
+    };
+    if let Some(source) = video_source.as_ref() {
+        desc.width = source.desc().width;
+        desc.height = source.desc().height;
+        desc.format = 1; // hosted YUV converted into RGBA texture storage
+    } else {
+        (std::mem::transmute::<*mut c_void, Describe>(describe))(buffer, &mut desc);
+    }
     let Some((internal, format, kind)) = gl_format_for_ahb(desc.format) else {
         log_once(format_args!(
             "EGL_NATIVE_BUFFER_ANDROID: unsupported AHardwareBuffer format {:#x}",
@@ -4102,6 +4229,12 @@ unsafe fn create_native_buffer_image(
     // The texture only seeds the image: the image keeps the storage alive,
     // so the name can go at once and nothing is tied to this context.
     let mut texture = 0u32;
+    let previous = host_get_integer(host, 0x8069) as u32; // GL_TEXTURE_BINDING_2D
+    let rgba = video_source.as_ref().and_then(|source| {
+        let rgba = source.snapshot()?;
+        trace_video_pixels("create", source.desc().format, &rgba);
+        Some(rgba)
+    });
     gen(1, &mut texture);
     bind(GL_TEXTURE_2D, texture);
     upload(
@@ -4113,21 +4246,23 @@ unsafe fn create_native_buffer_image(
         0,
         format,
         kind,
-        std::ptr::null(),
+        rgba.as_ref().map_or(std::ptr::null(), |rgba| rgba.as_ptr().cast()),
     );
     parameter(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     parameter(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    let preserve = [0x30D2, EGL_TRUE as i32, EGL_NONE as i32]; // EGL_IMAGE_PRESERVED_KHR
     let image = create(
         dpy,
         context,
         EGL_GL_TEXTURE_2D_KHR_TARGET,
         texture as usize as EGLClientBuffer,
-        std::ptr::null(),
+        if video_source.is_some() { preserve.as_ptr() } else { std::ptr::null() },
     );
-    type Delete = unsafe extern "C" fn(c_int, *const u32);
-    let delete = eglGetProcAddress(c"glDeleteTextures".as_ptr());
-    if !delete.is_null() {
-        (std::mem::transmute::<*mut c_void, Delete>(delete))(1, &texture);
+    bind(GL_TEXTURE_2D, previous);
+    if (video_source.is_none() || image.is_null()) && texture != 0 {
+        if let Some(delete) = host.gl_delete_textures {
+            delete(1, &texture);
+        }
     }
     if image.is_null() {
         log_once(format_args!(
@@ -4135,6 +4270,11 @@ unsafe fn create_native_buffer_image(
         ));
         return image;
     }
+    let video = video_source.map(|source| {
+        let video = VideoImage { source, texture, group: context_info(context as usize).group };
+        eprintln!("[gleshim] hosted video texture {}x{}", desc.width, desc.height);
+        video
+    });
     native_images()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4143,6 +4283,7 @@ unsafe fn create_native_buffer_image(
             NativeImage {
                 image: image as usize,
                 references: 1,
+                video,
             },
         );
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
@@ -4190,7 +4331,9 @@ pub unsafe extern "C" fn eglDestroyImageKHR(dpy: EGLDisplay, image: EGLImageKHR)
             if entry.references > 0 {
                 return EGL_TRUE;
             }
-            images.remove(&key);
+            if let Some(video) = images.remove(&key).and_then(|entry| entry.video) {
+                defer_gl_deletes(video.group, PendingDeletes { textures: vec![video.texture], ..Default::default() });
+            }
         }
     }
     match host.destroy_image_khr {
@@ -4323,6 +4466,7 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
         ),
         (b"eglCreateImageKHR", eglCreateImageKHR as *mut c_void),
         (b"eglDestroyImageKHR", eglDestroyImageKHR as *mut c_void),
+        (b"glEGLImageTargetTexture2DOES", glEGLImageTargetTexture2DOES as *mut c_void),
         (b"eglCreateImage", eglCreateImage as *mut c_void),
         (b"eglDestroyImage", eglDestroyImage as *mut c_void),
         (b"eglCreateSyncKHR", eglCreateSyncKHR as *mut c_void),
@@ -4417,7 +4561,13 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
     // framework laid the surface out at — and hwui renders at that size. Using
     // the window's dimensions keeps the FBO, the viewport and the presented
     // buffer in agreement; the env vars are only a fallback.
-    let (mut w, mut h) = window_size(native_window);
+    let texture_window_retained = hosted_video_textures() && video_texture::retain_window(native_window);
+    let texture_window = texture_window_retained && video_texture::is_texture_window(native_window);
+    let (mut w, mut h) = if texture_window {
+        video_texture::window_dimensions(native_window).unwrap_or_else(|| window_size(native_window))
+    } else {
+        window_size(native_window)
+    };
     if w == 0 || h == 0 {
         w = env_dim("PENGUDROID_SURFACE_W", 720);
         h = env_dim("PENGUDROID_SURFACE_H", 1280);
@@ -4425,9 +4575,14 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
         eprintln!("[gleshim] eglCreateWindowSurface -> {w}x{h}");
     }
-    let early_surface = std::env::var("PENGUDROID_SURFACE_ID")
-        .ok()
-        .and_then(|value| value.trim().parse::<u32>().ok());
+    let early_surface = if texture_window {
+        eprintln!("[gleshim] nested SurfaceTexture EGL window {native_window:p} {w}x{h}");
+        None
+    } else {
+        std::env::var("PENGUDROID_SURFACE_ID")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+    };
     if let Some(id) = early_surface {
         eprintln!("[pengudroid-gleshim] window attaches to early surface {id}");
         subscribe_input(id);
@@ -4445,7 +4600,10 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         surface_id: early_surface.unwrap_or(0),
         owns_surface: false,
         native_window: native_window as usize,
-        layer_resolved: false,
+        texture_window,
+        texture_connected: false,
+        texture_window_retained,
+        layer_resolved: texture_window,
         child_of_early: false,
         window_type: 0,
         window_x: 0,
@@ -4635,6 +4793,7 @@ pub unsafe extern "C" fn eglDestroySurface(_dpy: EGLDisplay, surface: EGLSurface
         return EGL_FALSE;
     }
     eprintln!("[gleshim] eglDestroySurface surface={surface:p}");
+    video_texture::disconnect_window(&mut *(surface as *mut SurfaceRec));
     {
         live_surfaces()
             .lock()
@@ -4681,7 +4840,9 @@ pub unsafe extern "C" fn eglDestroySurface(_dpy: EGLDisplay, surface: EGLSurface
     // SAFETY: `surface` was produced by `Box::into_raw` in
     // `eglCreateWindowSurface` and is dropped exactly once here. GrallocTarget
     // releases every native handle after the GL objects above stop naming it.
-    drop(Box::from_raw(surface as *mut SurfaceRec));
+    let rec = Box::from_raw(surface as *mut SurfaceRec);
+    video_texture::release_window(&rec);
+    drop(rec);
     EGL_TRUE
 }
 
@@ -4719,6 +4880,9 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         surface_id: 0,
         owns_surface: false,
         native_window: 0,
+        texture_window: false,
+        texture_connected: false,
+        texture_window_retained: false,
         layer_resolved: true,
         child_of_early: false,
         window_type: 0,
@@ -5269,6 +5433,17 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     // The render thread often keeps one context bound across surface swaps;
     // this is the other moment deferred GL deletes can be flushed.
     flush_gl_deletes(host);
+    let rec = &mut *(surface as *mut SurfaceRec);
+    if rec.texture_window {
+        return match video_texture::present_window(rec, host) {
+            Ok(()) => EGL_TRUE,
+            Err(status) => {
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| eprintln!("[gleshim] nested SurfaceTexture swap failed: {status}"));
+                EGL_FALSE
+            }
+        };
+    }
     if std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none() {
         gralloc::probe_gralloc_once();
     }

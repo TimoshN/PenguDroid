@@ -163,7 +163,16 @@ impl Callbacks {
     fn frame(&self, frame: Result<Frame, String>) {
         let mut output = self.output.lock().unwrap();
         match frame {
-            Ok(frame) if output.frames.len() < 4 => output.frames.push_back(frame),
+            // The vendor may return its entire reordered batch while Codec2
+            // is between work items. It still has at most 32 pending inputs.
+            Ok(frame)
+                if output.frames.len() < 32
+                    && output.frames.iter().map(|f| f.i420.len()).sum::<usize>()
+                        + frame.i420.len()
+                        <= 128 * 1024 * 1024 =>
+            {
+                output.frames.push_back(frame)
+            }
             Ok(_) => output.error = Some("StreamCamera output queue overflow".into()),
             Err(err) => output.error = Some(err),
         }

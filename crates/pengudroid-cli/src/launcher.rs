@@ -1532,7 +1532,7 @@ fn apply_aurora_package_env(
     if !overridden("PENGUDROID_NO_CODEC2_SERVICE")
         && !(cfg!(target_arch = "aarch64")
             && std::env::var_os("PENGUDROID_QT_HOST").is_some()
-            && flagged("PENGUDROID_STREAMCAMERA"))
+            && (flagged("PENGUDROID_STREAMCAMERA") || flagged("PENGUDROID_CODEC2_AVC")))
     {
         cmd.env("PENGUDROID_NO_CODEC2_SERVICE", "1");
     }

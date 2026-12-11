@@ -29,6 +29,46 @@ use std::sync::OnceLock;
 
 use crate::binder::push_buffer_object;
 
+fn qt_player_codec2() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_arch = "aarch64")
+            && ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_AVC"]
+                .iter()
+                .any(|key| std::env::var(key).as_deref() == Ok("1"))
+    })
+}
+
+/// The stock API-37 in-process AAC decoder can produce bytes without the
+/// frame ordinal required by Codec2Client. Keep discovery and selection on
+/// the HIDL store in the experimental player profile instead.
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn ApexCodec_GetComponentStore() -> *mut c_void {
+    if qt_player_codec2() {
+        return std::ptr::null_mut();
+    }
+    type Get = unsafe extern "C" fn() -> *mut c_void;
+    static ORIGINAL: OnceLock<Option<Get>> = OnceLock::new();
+    let original = ORIGINAL.get_or_init(|| {
+        let handle = libc::dlopen(
+            c"libcom.android.media.swcodec.apexcodecs.so".as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_LOCAL,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = libc::dlsym(handle, c"ApexCodec_GetComponentStore".as_ptr());
+        if symbol.is_null() || symbol == ApexCodec_GetComponentStore as *mut c_void {
+            libc::dlclose(handle);
+            return None;
+        }
+        // The guest may retain the pointer to this library's static store.
+        Some(std::mem::transmute::<*mut c_void, Get>(symbol))
+    });
+    original.map(|get| get()).unwrap_or(std::ptr::null_mut())
+}
+
 /// `android::hardware::Parcel` field offsets, measured from libhidlbase.
 ///
 /// The request bytes live at `0x28` (pointer) and `0x30` (size), whether they
@@ -168,20 +208,22 @@ unsafe fn copy_hidl_string(base: *const u8, off: usize) -> (u64, u64) {
 unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>) {
     let data = *(vec as *const *const u8);
     let count = *(vec.add(8) as *const u32) as usize;
-    let streamcamera = cfg!(target_arch = "aarch64")
-        && std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1");
-    // Do not change the default guest route for AAC or advertise
-    // unrelated software codecs as a side effect of enabling hardware AVC.
+    // Advertise just the codecs used by the experimental Qt player. The
+    // in-process AAC decoder on this guest drops output work metadata; use
+    // the same HIDL service for stock AAC and AVC while this route is enabled.
     let selected: Vec<_> = (0..count)
         .filter(|&i| {
-            if !streamcamera {
+            if !qt_player_codec2() {
                 return true;
             }
             let src = data.add(i * 64);
             let ptr = *(src as *const *const u8);
             let len = *(src.add(8) as *const u32) as usize;
-            let avc = b"c2.android.avc.decoder";
-            !ptr.is_null() && len == avc.len() && std::slice::from_raw_parts(ptr, len) == avc
+            const CODECS: [&[u8]; 2] = [b"c2.android.avc.decoder", b"c2.android.aac.decoder"];
+            !ptr.is_null()
+                && CODECS.iter().any(|codec| {
+                    len == codec.len() && std::slice::from_raw_parts(ptr, len) == *codec
+                })
         })
         .collect();
     let count = selected.len();

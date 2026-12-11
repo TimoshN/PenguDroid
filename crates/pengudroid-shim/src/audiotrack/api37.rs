@@ -955,13 +955,13 @@ unsafe extern "C" fn native_reload(env: Env, thiz: Object) -> i32 {
     }
 }
 unsafe extern "C" fn native_underruns(env: Env, thiz: Object) -> i32 {
-    if track_for(env, thiz).is_ok() {
-        unsupported(
-            env,
-            "host pipe sink does not expose hardware underrun counters",
-        );
+    // AudioTrack exposes a non-negative counter, not a feature probe. A
+    // hosted pipe has no hardware underrun observations to count. Throwing
+    // here aborts Media3 before it has queued enough video to start playback.
+    match track_for(env, thiz) {
+        Ok(_) => 0,
+        Err(e) => e,
     }
-    INVALID_OPERATION
 }
 unsafe extern "C" fn native_flags(env: Env, thiz: Object) -> i32 {
     match track_for(env, thiz) {

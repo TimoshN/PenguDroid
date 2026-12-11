@@ -23,7 +23,7 @@ type GetSpecific = unsafe extern "C" fn(u32) -> *mut c_void;
 type SetSpecific = unsafe extern "C" fn(u32, *mut c_void) -> c_int;
 
 static DONE: AtomicBool = AtomicBool::new(false);
-static LEGACY_KEY: AtomicU32 = AtomicU32::new(2);
+static LEGACY_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 static REKEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Move the guest Android Binder state away from the low key independently
@@ -31,14 +31,19 @@ static REKEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Android object; the old slot is cleared so Hybris constructs its own,
 /// differently-sized hardware::IPCThreadState instead of reinterpreting it.
 pub fn rekey() -> Result<(), String> {
+    let clear_legacy = || {
+        let key = LEGACY_KEY.load(Ordering::Relaxed);
+        if key != u32::MAX {
+            clear_legacy_tls_key(key);
+        }
+        Ok(())
+    };
     if DONE.load(Ordering::Acquire) {
-        clear_legacy_tls_key(LEGACY_KEY.load(Ordering::Relaxed));
-        return Ok(());
+        return clear_legacy();
     }
     let _guard = REKEY_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if DONE.load(Ordering::Acquire) {
-        clear_legacy_tls_key(LEGACY_KEY.load(Ordering::Relaxed));
-        return Ok(());
+        return clear_legacy();
     }
 
     // dlsym resolves Android's public ABI, not a file offset. Calling self()

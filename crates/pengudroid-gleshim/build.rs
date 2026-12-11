@@ -17,6 +17,7 @@ const RESERVED: &[&str] = &[
     "glBindFramebuffer",
     "glClear",
     "glClearColor",
+    "glEGLImageTargetTexture2DOES",
     "glFinish",
     "glFlush",
     "glGetError",
