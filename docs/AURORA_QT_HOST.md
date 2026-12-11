@@ -337,7 +337,14 @@ with the `MediaIndexing` permission. On `.110`, MAX showed images in the
 attachment gallery and added a test document to Favorites after picking it
 from `Documents`. Release `0.3.0-20.aurora` adds a MIME fallback for common
 image extensions; a PNG was then selectable directly in the MAX gallery.
-The test document was queued, but server upload completion was not verified.
+Release `0.3.0-21.aurora` supplies the main guest process name in both
+`ApplicationInfo` and `AppBindData`. With `ApplicationInfo.processName`
+missing, WorkManager treated MAX as a secondary process and skipped the
+queued upload. On `.110`, a previously stuck PNG was sent after the upgrade
+(`UploadFileAttachWorker` reported `SUCCESS` and MAX showed a sent checkmark).
+A newly picked text file still stayed at zero without an upload job appearing
+in WorkManager. The Android `JobScheduler` service is still a stub; this fix
+allows WorkManager to run eligible tasks while the guest is running.
 
 The original picker transport was also verified on `.110` with `PENGUDROID_PROBE_FILE_PICK=1` (calls the real
 `startActivityForResult` on the resumed activity once) and

@@ -186,6 +186,9 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
     };
 
     set_str("packageName", spec.package);
+    // Match AppBindData.processName for our single guest process. WorkManager
+    // compares Application.getProcessName() with this field before it runs work.
+    set_str("processName", spec.package);
     if let Some(app_class) = spec.app_class {
         set_str("className", app_class);
     }
