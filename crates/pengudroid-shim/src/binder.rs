@@ -1355,6 +1355,7 @@ const WS_CLEAR_TOUCHABLE_REGION: u8 = 19;
 const WS_CANCEL_DRAW: u8 = 20;
 const WS_MOVE_FOCUS_TO_ADJACENT_WINDOW: u8 = 21;
 const WS_GRANT_INPUT_CHANNEL: u8 = 22;
+const WS_UPDATE_REQUESTED_VISIBLE_TYPES: u8 = 23;
 
 /// The API-37 `code -> semantic id` table, installed by the host from the
 /// loaded framework's own `IWindowSession$Stub`.
@@ -2105,19 +2106,14 @@ fn push_transaction(out: &mut Vec<u8>, tr: &TransactionData) {
     });
 }
 
-/// Input-method events the broker observed on `com.android.internal.view.
-/// IInputMethodManager`, for the host to act on (show/hide Maliit).
-///
-/// `startInputOrWindowGainedFocus` is the one call Android makes whenever an
-/// editor takes or loses focus; its `softInputMode` and `EditorInfo` decide
-/// whether the keyboard is wanted. The host polls this queue from the app's
-/// main thread, so the broker never calls into the framework itself.
+/// Focus and explicit visibility requests from the Android framework.
 #[derive(Clone, Copy, Debug)]
-pub struct ImeEvent {
-    /// `EditorInfo.inputType`, or `-1` when unknown.
-    pub input_type: i32,
-    /// `WindowManager.LayoutParams.softInputMode`.
-    pub soft_input_mode: i32,
+enum ImeEvent {
+    Focus {
+        input_type: i32,
+        soft_input_mode: i32,
+    },
+    Visibility(bool),
 }
 
 static IME_EVENTS: Mutex<Vec<ImeEvent>> = Mutex::new(Vec::new());
@@ -2131,25 +2127,27 @@ fn note_ime_event(event: ImeEvent) {
 
 /// Pop the newest input-method event.
 ///
-/// Writes `[i32 input_type][i32 soft_input_mode]`; returns `0` when an event
-/// was written, `-1` when there is none.
+/// Writes `[0, input_type, soft_input_mode]` for focus or `[1, visible, 0]`
+/// for an InsetsController request. Returns `0` on success, `-1` if empty.
 ///
 /// # Safety
-/// `out` must point at 8 writable bytes.
+/// `out` must point at three writable `i32`s.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_take_ime_event(out: *mut i32) -> i32 {
+pub unsafe extern "C" fn __pengudroid_binder_take_ime_event_v2(out: *mut i32) -> i32 {
     if out.is_null() {
         return -1;
     }
     let event = IME_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    match event {
-        Some(event) => {
-            *out = event.input_type;
-            *out.add(1) = event.soft_input_mode;
-            0
-        }
-        None => -1,
-    }
+    let words = match event {
+        Some(ImeEvent::Focus {
+            input_type,
+            soft_input_mode,
+        }) => [0, input_type, soft_input_mode],
+        Some(ImeEvent::Visibility(visible)) => [1, i32::from(visible), 0],
+        None => return -1,
+    };
+    std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len());
+    0
 }
 
 /// Answer a `com.android.internal.view.IInputMethodManager` transaction.
@@ -2201,7 +2199,7 @@ fn input_method_transaction(tr: &TransactionData, parcel: &mut Vec<u8>, objects:
             // at a known offset once the interface token and the first
             // arguments are accounted for.
             let (input_type, soft_input_mode) = parse_start_input(data);
-            note_ime_event(ImeEvent {
+            note_ime_event(ImeEvent::Focus {
                 input_type,
                 soft_input_mode,
             });
@@ -2291,6 +2289,20 @@ fn parse_start_input(data: &[u8]) -> (i32, i32) {
         Some(1) => (word(at + 4).unwrap_or(-1), soft_input_mode),
         _ => (-1, soft_input_mode),
     }
+}
+
+/// `IWindowSession.updateRequestedVisibleTypes(IWindow, int, ImeTracker.Token)`.
+fn parse_requested_ime_visibility(data: &[u8]) -> Option<bool> {
+    const IME: u32 = 1 << 3; // WindowInsets.Type.ime()
+    // AIDL header: three native words plus the padded String16 descriptor.
+    const DESCRIPTOR: &str = "android.view.IWindowSession";
+    let binder = (16 + 2 * (DESCRIPTOR.len() + 1)).next_multiple_of(4);
+    if u32::from_ne_bytes(data.get(binder..binder + 4)?.try_into().ok()?) != BINDER_TYPE_BINDER {
+        return None;
+    }
+    let types_at = binder + 2 * std::mem::size_of::<usize>() + 12; // flat binder + stability
+    let types = u32::from_ne_bytes(data.get(types_at..types_at + 4)?.try_into().ok()?);
+    Some(types & IME != 0)
 }
 
 /// A reply prepared for one synchronous transaction.
@@ -2596,7 +2608,8 @@ fn window_session_reply(code: u32, parcel: &mut Vec<u8>, objects: &mut Vec<u64>)
         | Some(WS_UPDATE_POINTER_ICON)
         | Some(WS_UPDATE_TAP_EXCLUDE_REGION)
         | Some(WS_UPDATE_INPUT_CHANNEL)
-        | Some(WS_CLEAR_TOUCHABLE_REGION) => {
+        | Some(WS_CLEAR_TOUCHABLE_REGION)
+        | Some(WS_UPDATE_REQUESTED_VISIBLE_TYPES) => {
             // Everything else is `oneway void` (or `void`): the status word that
             // `make_reply` already wrote is the whole reply.
         }
@@ -5404,6 +5417,15 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("window_session") {
+        if window_session_method(tr.code) == Some(WS_UPDATE_REQUESTED_VISIBLE_TYPES)
+            && tr.data_ptr != 0
+            && tr.data_size > 0
+        {
+            let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+            if let Some(visible) = parse_requested_ime_visibility(data) {
+                note_ime_event(ImeEvent::Visibility(visible));
+            }
+        }
         // The first argument of `relayout` is the app's own `IWindow`, i.e. a
         // local binder, so its cookie identifies the window. Two windows exist
         // in a typical app (an activity and a dialog), and a reply that lands
@@ -7240,6 +7262,19 @@ mod tests {
         fn drop(&mut self) {
             *self.table.lock().unwrap_or_else(|e| e.into_inner()) = self.previous.take().unwrap();
         }
+    }
+
+    #[test]
+    fn requested_ime_visibility_reads_the_mask_after_the_window_binder() {
+        let mut data = aidl_interface_token("android.view.IWindowSession");
+        data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
+        data.resize(data.len() + 2 * std::mem::size_of::<usize>() + 8, 0);
+        assert_eq!(parse_requested_ime_visibility(&data), None);
+        let mask_at = data.len();
+        data.extend_from_slice(&0b1011u32.to_ne_bytes());
+        assert_eq!(parse_requested_ime_visibility(&data), Some(true));
+        data[mask_at..].copy_from_slice(&0b0011u32.to_ne_bytes());
+        assert_eq!(parse_requested_ime_visibility(&data), Some(false));
     }
 
     fn assert_required_transaction_table<const N: usize>(

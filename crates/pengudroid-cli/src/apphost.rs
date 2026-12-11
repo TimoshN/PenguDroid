@@ -7136,7 +7136,7 @@ fn spawn_input_pump(env: &JniEnv) {
                     }
                     update_ime_focus();
                 }
-                apply_framework_ime_state(&env);
+                apply_framework_ime_state();
             }
             if trace_input && input_heartbeat.elapsed() >= std::time::Duration::from_secs(2) {
                 input_heartbeat = std::time::Instant::now();
@@ -9463,6 +9463,9 @@ fn apply_deferred_window_updates(env: &JniEnv) {
     };
     let status_update = STATUSBAR_INSET_PENDING.swap(false, Ordering::AcqRel);
     let ime_update = IME_INSET_PENDING.swap(false, Ordering::AcqRel);
+    if ime_update {
+        let _ = sync_ime_insets_controller(env, root, IME_PANEL_VISIBLE.load(Ordering::Acquire));
+    }
     if (status_update || ime_update) && apply_safe_area_insets(env, root, status_update).is_some() {
         *SAFE_AREA_LAYOUT_PENDING_SINCE
             .lock()
@@ -16046,6 +16049,7 @@ const WINDOW_SESSION_METHODS: &[(&str, u32)] = &[
     ("cancelDraw", 20),
     ("moveFocusToAdjacentWindow", 21),
     ("grantInputChannel", 22),
+    ("updateRequestedVisibleTypes", 23),
 ];
 
 /// Install the loaded framework's generated `IWindowSession$Stub` codes.
@@ -16375,32 +16379,61 @@ fn shim_symbol(name: &str) -> Option<*mut std::ffi::c_void> {
 ///
 /// With the broker answering `IInputMethodManager`, every focus change the
 /// framework performs arrives as `startInputOrWindowGainedFocus`, carrying
-/// the new `EditorInfo.inputType` and the window's `softInputMode`. That is
-/// the same signal the real `InputMethodManagerService` uses to show or hide
-/// the IME, so honouring it makes the keyboard follow the app instead of our
-/// own focus guess: a `TYPE_NULL`/unknown editor hides it, a real editor shows
-/// it.
+/// the new `EditorInfo.inputType` and the window's `softInputMode`. Explicit
+/// show/hide goes via `InsetsController` and `IWindowSession` on API 37.
 static FRAMEWORK_IME_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn apply_framework_ime_state(env: &JniEnv) {
-    let _ = env;
-    let take = shim_symbol("__pengudroid_binder_take_ime_event");
-    let Some(take) = take else { return };
+fn focus_wants_ime(input_type: i32, soft_input_mode: i32) -> bool {
+    const STATE_MASK: i32 = 0x0f;
+    const STATE_HIDDEN: i32 = 2;
+    const STATE_ALWAYS_HIDDEN: i32 = 3;
+    input_type > 0 && !matches!(soft_input_mode & STATE_MASK, STATE_HIDDEN | STATE_ALWAYS_HIDDEN)
+}
+
+/// The physical IME lives on the host. Mirror its visibility in the Android
+/// controller as well as dispatching insets to the view: otherwise an app's
+/// hide request is a no-op (PHASE_CLIENT_ALREADY_HIDDEN). Seed both masks so a
+/// later app request is reported, without echoing this host update to Binder.
+fn sync_ime_insets_controller(env: &JniEnv, root: JObject, visible: bool) -> Option<()> {
+    const IME: i32 = 1 << 3; // WindowInsets.Type.ime()
+    let root_class = env.find_class("android/view/ViewRootImpl")?;
+    let get = env.method_id(root_class, "getInsetsController", "()Landroid/view/InsetsController;")?;
+    let controller = env.call_object(root, get, &[])?;
+    if controller.is_null() {
+        return None;
+    }
+    let class = env.find_class("android/view/InsetsController")?;
+    for name in ["mRequestedVisibleTypes", "mReportedRequestedVisibleTypes"] {
+        let field = env.field_id(class, name, "I")?;
+        let old = env.int_field(controller, field);
+        let next = if visible { old | IME } else { old & !IME };
+        if next != old {
+            env.set_int_field(controller, field, next);
+        }
+    }
+    Some(())
+}
+
+fn apply_framework_ime_state() {
+    let Some(take) = shim_symbol("__pengudroid_binder_take_ime_event_v2") else { return };
     // SAFETY: the shim exports this exact signature.
     let take: unsafe extern "C" fn(*mut i32) -> i32 = unsafe { std::mem::transmute(take) };
     loop {
-        let mut event = [-1i32; 2];
-        // SAFETY: `event` is 8 writable bytes.
+        let mut event = [0i32; 3];
+        // SAFETY: `event` is three writable words.
         if unsafe { take(event.as_mut_ptr()) } != 0 {
             return;
         }
-        let (input_type, soft_input_mode) = (event[0], event[1]);
-        // Once the framework drives the IME, our own focus poller must not
-        // fight it: `InputMethodManager` is the authority on show/hide.
+        let (wants_visible, reason) = match event {
+            [0, input_type, soft_input_mode] => (
+                focus_wants_ime(input_type, soft_input_mode),
+                format!("input_type={input_type} soft_input_mode={soft_input_mode:#x}"),
+            ),
+            [1, visible, _] => (visible != 0, "requested insets visibility".into()),
+            _ => continue,
+        };
+        // Once the framework drives the IME, our own focus poller must not fight it.
         FRAMEWORK_IME_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
-        // EditorInfo.TYPE_NULL (0) or unknown (-1) means no editor is active.
-        let editor_active = input_type > 0;
-        let wants_visible = editor_active;
         let Some(symbol) = shim_symbol("pengudroid_set_ime_state") else {
             return;
         };
@@ -16408,7 +16441,7 @@ fn apply_framework_ime_state(env: &JniEnv) {
         let set_ime: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(symbol) };
         let shown = unsafe { set_ime(i32::from(wants_visible)) } == 1;
         println!(
-            "apphost: framework ime state input_type={input_type} soft_input_mode={soft_input_mode:#x} -> {}{}",
+            "apphost: framework ime state {reason} -> {}{}",
             if wants_visible { "show" } else { "hide" },
             if shown { "" } else { " (unchanged)" }
         );
@@ -17122,6 +17155,14 @@ pub fn attach_current_thread(vm: *mut c_void) -> Option<JniEnv> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_focus_respects_hidden_window_modes_even_with_a_text_editor() {
+        assert!(focus_wants_ime(2244609, 0x07));
+        assert!(!focus_wants_ime(2244609, 0x02));
+        assert!(!focus_wants_ime(2244609, 0x13));
+        assert!(!focus_wants_ime(0, 0x05));
+    }
 
     /// The dp fields must follow the pixel size and the density, not a stale
     /// constant.

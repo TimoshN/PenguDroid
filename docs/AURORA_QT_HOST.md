@@ -247,6 +247,17 @@ filters the list; selecting Belarus returns `TYPE_CLASS_PHONE` and the
 typed digits land at the end of the number (`12 99`). Captures:
 `imm29-popup2.png`, `imm29-search.png`, `imm29-after.png`.
 
+Release `0.3.0-22.aurora` mirrors host IME visibility into Android's
+`InsetsController`, not just the insets dispatched to the view. This lets
+`hide(ime())` reach the host through `IWindowSession.updateRequestedVisibleTypes`
+instead of being discarded as already hidden. Focus-driven requests also
+honour the window's hidden soft-input modes, so returning from MAX's
+attachment menu does not reopen the keyboard just because the editor is
+focused again. Verified in Favorites on `.110`: tapping the paperclip hides
+Maliit, dismissing the menu by either its close button or an outside tap
+keeps it hidden, and tapping the message field reopens it. Swiping Maliit
+away and tapping the editor still works.
+
 Release `0.1.0-20.qt` fixes the keyboard staying open over popups and the
 host file picker. The IME poller selects a `ViewRootImpl` and asks its
 `findFocus()` whether a text editor is focused; a popup such as MAX's
