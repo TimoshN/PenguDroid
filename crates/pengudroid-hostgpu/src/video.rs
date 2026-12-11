@@ -138,6 +138,7 @@ pub fn decode_info(device: &Path) -> Result<VideoDecodeInfo, String> {
 }
 
 mod decode;
+pub mod streamcamera;
 pub use decode::{
     Decoder, ExportedFrame, ExportedPlane, HardwareFrame, Plane, ReceiveStatus, SendStatus,
     MAX_HELD_FRAMES,

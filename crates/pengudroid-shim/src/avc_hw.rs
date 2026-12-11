@@ -31,6 +31,9 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(target_arch = "aarch64")]
+mod aurora;
+
 /// `libcodec2_soft_avcdec.so` from the API-37 `com.android.media.swcodec` APEX.
 const BUILD_ID: [u8; 16] = [
     0x09, 0x4d, 0xf4, 0xe6, 0xcf, 0x76, 0xa4, 0x48, 0x17, 0xe5, 0xfd, 0xa1, 0x64, 0x68, 0x4d, 0x6b,
@@ -103,14 +106,20 @@ enum Policy {
 }
 fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
-    *POLICY.get_or_init(|| match std::env::var("PENGUDROID_HW_VIDEO").as_deref() {
-        // Opt-in for now: a tagged block holds no pixels, so only a consumer
-        // that understands the tag (the BLAST `SurfaceView` path) shows the
-        // picture. `ImageReader`, `TextureView` and ByteBuffer output would
-        // read the tag as pixels.
-        Ok("1") | Ok("on") => Policy::On,
-        Ok("observe") => Policy::Observe,
-        _ => Policy::Off,
+    *POLICY.get_or_init(|| {
+        #[cfg(target_arch = "aarch64")]
+        if std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1") {
+            return Policy::On;
+        }
+        match std::env::var("PENGUDROID_HW_VIDEO").as_deref() {
+            // Opt-in for now: a tagged block holds no pixels, so only a consumer
+            // that understands the tag (the BLAST `SurfaceView` path) shows the
+            // picture. `ImageReader`, `TextureView` and ByteBuffer output would
+            // read the tag as pixels.
+            Ok("1") | Ok("on") => Policy::On,
+            Ok("observe") => Policy::Observe,
+            _ => Policy::Off,
+        }
     })
 }
 fn trace() -> bool {
@@ -231,6 +240,8 @@ fn exchange(conn: &Connection, message: &Message) -> Result<Message, String> {
 #[derive(Default)]
 struct Instance {
     header_mode: bool,
+    #[cfg(target_arch = "aarch64")]
+    aurora: aurora::State,
     /// Decided for good: this instance decodes in libavc.
     software: bool,
     session: Option<Arc<Session>>,
@@ -351,6 +362,8 @@ unsafe extern "C" fn hook(handle: *mut c_void, ip: *mut c_void, op: *mut c_void)
             let sub_command = read_u32(ip, IP_SUB_CMD);
             {
                 let mut state = state.lock().unwrap();
+                #[cfg(target_arch = "aarch64")]
+                state.aurora.control(sub_command, ip);
                 match sub_command {
                     CTL_SETPARAMS => state.header_mode = read_u32(ip, IP_DEC_MODE) == MODE_HEADER,
                     CTL_RESET => {
@@ -421,9 +434,17 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
             if width > 0 && height > 0 {
                 state.width = width;
                 state.height = height;
+                #[cfg(target_arch = "aarch64")]
+                if aurora::installed() {
+                    aurora::advertise_delay(op);
+                }
             }
         }
         return status;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if aurora::installed() {
+        return aurora::decode(&mut state, handle, ip, op, data);
     }
     if data.is_empty() {
         return drain(&mut state, handle, ip, op);
@@ -607,7 +628,7 @@ pub fn present_tagged(fd: c_int, surface_id: u32) -> Option<Result<(), String>> 
 
 struct Located {
     base: usize,
-    build_id: Option<[u8; 16]>,
+    build_id: Option<Vec<u8>>,
 }
 unsafe extern "C" fn find_build_id(
     info: *mut libc::dl_phdr_info,
@@ -636,14 +657,8 @@ unsafe extern "C" fn find_build_id(
             if desc.add(desc_size) > end {
                 break;
             }
-            if kind == 3
-                && name_size == 4
-                && std::slice::from_raw_parts(name, 4) == b"GNU\0"
-                && desc_size == 16
-            {
-                let mut id = [0u8; 16];
-                std::ptr::copy_nonoverlapping(desc, id.as_mut_ptr(), 16);
-                located.build_id = Some(id);
+            if kind == 3 && name_size == 4 && std::slice::from_raw_parts(name, 4) == b"GNU\0" {
+                located.build_id = Some(std::slice::from_raw_parts(desc, desc_size).to_vec());
                 return 1;
             }
             cursor = desc.add((desc_size + 3) & !3);
@@ -686,6 +701,13 @@ unsafe fn try_install() -> Result<(), String> {
         build_id: None,
     };
     libc::dl_iterate_phdr(Some(find_build_id), (&mut located as *mut Located).cast());
+    #[cfg(target_arch = "aarch64")]
+    if std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1") {
+        return aurora::install(base, located.build_id.as_deref());
+    }
+    if !cfg!(target_arch = "x86_64") {
+        return Err("the direct-rendering decoder hook requires x86_64".into());
+    }
     match located.build_id {
         Some(id) if id == BUILD_ID => {}
         Some(id) => {

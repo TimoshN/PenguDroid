@@ -168,6 +168,23 @@ unsafe fn copy_hidl_string(base: *const u8, off: usize) -> (u64, u64) {
 unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>) {
     let data = *(vec as *const *const u8);
     let count = *(vec.add(8) as *const u32) as usize;
+    let streamcamera = cfg!(target_arch = "aarch64")
+        && std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1");
+    // Do not change the default guest route for AAC or advertise
+    // unrelated software codecs as a side effect of enabling hardware AVC.
+    let selected: Vec<_> = (0..count)
+        .filter(|&i| {
+            if !streamcamera {
+                return true;
+            }
+            let src = data.add(i * 64);
+            let ptr = *(src as *const *const u8);
+            let len = *(src.add(8) as *const u32) as usize;
+            let avc = b"c2.android.avc.decoder";
+            !ptr.is_null() && len == avc.len() && std::slice::from_raw_parts(ptr, len) == avc
+        })
+        .collect();
+    let count = selected.len();
     let mut parcel = Vec::new();
     let mut objects = Vec::new();
     parcel.extend_from_slice(&0i32.to_ne_bytes()); // hidl status
@@ -201,8 +218,8 @@ unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>)
         0,
     );
 
-    for i in 0..count {
-        let src = data.add(i * 64);
+    for (i, source) in selected.into_iter().enumerate() {
+        let src = data.add(source * 64);
         let dst = traits_ptr.add(i * 64);
         let (name_ptr, name_len) = copy_hidl_string(src, 0);
         let (mt_ptr, mt_len) = copy_hidl_string(src, 0x20);
@@ -344,7 +361,22 @@ type OnTransact = unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_v
 /// (the reply parcel is already filled in by the time `onTransact` returns).
 type Transact =
     unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void, u32, *const u8) -> i32;
-type GetPlatformStore = unsafe extern "C" fn(*mut [u64; 2]);
+/// libc++ returns the nontrivial shared_ptr indirectly, in x8 on AArch64.
+unsafe fn call_platform_store(f: *mut c_void, out: &mut [u64; 2]) {
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("blr {f}", f = in(reg) f, in("x8") out.as_mut_ptr(), clobber_abi("C"));
+    #[cfg(not(target_arch = "aarch64"))]
+    std::mem::transmute::<_, unsafe extern "C" fn(*mut [u64; 2])>(f)(out);
+}
+
+unsafe fn call_list_components(f: *mut c_void, out: *mut u8, store: *mut c_void, cb: &StdFunction) {
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("blr {f}", f = in(reg) f, in("x8") out, in("x0") store, in("x1") cb, clobber_abi("C"));
+    #[cfg(not(target_arch = "aarch64"))]
+    std::mem::transmute::<_, unsafe extern "C" fn(*mut u8, *mut c_void, *const StdFunction)>(f)(
+        out, store, cb,
+    );
+}
 type StoreCtor = unsafe extern "C" fn(*mut c_void, *const [u64; 2]);
 type BnCtor = unsafe extern "C" fn(*mut c_void, *const *mut c_void);
 
@@ -505,9 +537,8 @@ unsafe fn build() -> Option<Api> {
 
     // `GetCodec2PlatformComponentStore()` returns a `shared_ptr<C2ComponentStore>`
     // by value (sret), so the control block is a real one and the refcounts work.
-    let get_platform_store: GetPlatformStore = std::mem::transmute(get_platform_store);
     let mut platform: [u64; 2] = [0, 0];
-    get_platform_store(&mut platform);
+    call_platform_store(get_platform_store, &mut platform);
     if platform[0] == 0 {
         if trace_enabled() {
             diag("[codec2] GetCodec2PlatformComponentStore returned null\n");
@@ -725,12 +756,14 @@ pub(crate) unsafe fn dispatch(
             f20: f,
             f28: f,
         };
-        // `Return<void> listComponents(std::function<...> cb)` returns a 16-byte
-        // struct, so the first argument is the sret slot: (sret, this, &cb).
-        let mut ret = [0u8; 16];
-        let list: unsafe extern "C" fn(*mut u8, *mut c_void, *const StdFunction) =
-            std::mem::transmute(api.list_components);
-        list(ret.as_mut_ptr(), api.store_impl, &func);
+        // Return<void> is a nontrivial C++ value, so it uses an indirect result.
+        let mut ret = [0u64; 4];
+        call_list_components(
+            api.list_components,
+            ret.as_mut_ptr().cast(),
+            api.store_impl,
+            &func,
+        );
         if let Some(reply) = CAPTURED.with(|c| c.borrow_mut().take()) {
             if trace_enabled() {
                 diag(&format!(

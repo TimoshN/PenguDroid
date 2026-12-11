@@ -1,11 +1,12 @@
 //! Connection-local hardware decoding. Native driver objects never leave the
 //! serving thread; only exported descriptors and release flags cross into graphics.
 use super::{Daemon, Message};
-use pengudroid_hostgpu::video::{Decoder, HardwareFrame, ReceiveStatus, SendStatus};
+use pengudroid_hostgpu::video::{streamcamera, Decoder, HardwareFrame, ReceiveStatus, SendStatus};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 const MAX_HELD: usize = 4;
 
@@ -49,6 +50,7 @@ struct HeldSession {
 pub(super) struct VideoConnection {
     session: Option<Session>,
     held: Option<HeldSession>,
+    streamcamera: Option<streamcamera::Decoder>,
 }
 
 pub(super) fn is_request(message: &Message) -> bool {
@@ -62,6 +64,8 @@ pub(super) fn is_request(message: &Message) -> bool {
             | Message::VideoHeldOpen { .. }
             | Message::VideoHeldDecode { .. }
             | Message::VideoHeldPresent { .. }
+            | Message::StreamCameraOpen { .. }
+            | Message::StreamCameraDecode { .. }
     )
 }
 impl VideoConnection {
@@ -72,6 +76,60 @@ impl VideoConnection {
         }
     }
     fn request(&mut self, daemon: &Daemon, pid: i32, message: Message) -> Result<Message, String> {
+        if let Message::StreamCameraOpen {
+            width,
+            height,
+            extra,
+        } = &message
+        {
+            if self.session.is_some() || self.held.is_some() || self.streamcamera.is_some() {
+                return Err("close the existing hardware decoder first".into());
+            }
+            let decoder =
+                streamcamera::Decoder::open(streamcamera::Codec::H264, *width, *height, 30, extra)?;
+            crate::info!("StreamCamera AVC decoder opened for pid {pid} ({width}x{height})");
+            self.streamcamera = Some(decoder);
+            return Ok(Message::VideoDecoderReady);
+        }
+        if let Some(decoder) = &mut self.streamcamera {
+            return match message {
+                Message::StreamCameraDecode {
+                    pts_us,
+                    keyframe,
+                    eos,
+                    data,
+                } => {
+                    if eos && !data.is_empty() {
+                        return Err("StreamCamera EOS must not carry input".into());
+                    }
+                    if eos {
+                        decoder.end_of_stream()?;
+                    } else if !data.is_empty() {
+                        decoder.send(&data, pts_us, keyframe)?;
+                    }
+                    let timeout = if data.is_empty() {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_millis(8)
+                    };
+                    let frame = decoder
+                        .receive(timeout)?
+                        .map(|f| (f.pts_us, f.width as u16, f.height as u16, f.i420));
+                    Ok(Message::StreamCameraFrame {
+                        drained: decoder.is_drained(),
+                        frame,
+                    })
+                }
+                Message::VideoDecoderClose => {
+                    self.streamcamera = None;
+                    Ok(Message::Ack)
+                }
+                _ => Err("this connection has a StreamCamera decoder".into()),
+            };
+        }
+        if matches!(message, Message::StreamCameraDecode { .. }) {
+            return Err("no StreamCamera decoder on this connection".into());
+        }
         if let Message::VideoHeldOpen {
             codec,
             device,

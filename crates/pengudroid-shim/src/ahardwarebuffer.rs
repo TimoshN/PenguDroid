@@ -1556,17 +1556,33 @@ pub unsafe extern "C" fn AHardwareBuffer_release(buffer: *mut FakeHardwareBuffer
 
 /// `AHardwareBuffer_createFromHandle(desc, handle, handleType, out)`.
 ///
-/// The handle's first int is the dma-buf/memfd; it is duplicated so the new
-/// buffer owns its own descriptor.
+/// Android's HIDL bufferqueue adapter immediately casts the result back to a
+/// real `GraphicBuffer` when a decoder migrates to another Surface. Use the
+/// framework constructor with our hosted mapper; a `FakeHardwareBuffer` is
+/// not ABI-compatible with `GraphicBuffer`/`RefBase`. The standalone fallback
+/// has no Android framework consumers and owns a duplicate of the fd.
 #[no_mangle]
 pub unsafe extern "C" fn AHardwareBuffer_createFromHandle(
     desc: *const HardwareBufferDesc,
     handle: *const NativeHandle,
-    _handle_type: i32,
+    handle_type: i32,
     out: *mut *mut FakeHardwareBuffer,
 ) -> i32 {
     if desc.is_null() || handle.is_null() || out.is_null() {
         return -22;
+    }
+    type Real = unsafe extern "C" fn(
+        *const HardwareBufferDesc,
+        *const NativeHandle,
+        i32,
+        *mut *mut FakeHardwareBuffer,
+    ) -> i32;
+    *out = std::ptr::null_mut();
+    if let Some(real) = real_ahb::<Real>(b"AHardwareBuffer_createFromHandle\0") {
+        return real(desc, handle, handle_type, out);
+    }
+    if std::env::var_os("ANDROID_ROOT").is_some() {
+        return -38; // ENOSYS: do not hand a fake object back to Android.
     }
     if (*handle).num_fds < 1 {
         return -22;

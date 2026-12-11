@@ -154,6 +154,9 @@ pub enum MsgKind {
     VideoHeldDecode = 102,
     VideoHeldFrame = 103,
     VideoHeldPresent = 104,
+    StreamCameraOpen = 118,
+    StreamCameraDecode = 119,
+    StreamCameraFrame = 120,
 }
 
 impl MsgKind {
@@ -232,6 +235,9 @@ impl MsgKind {
             102 => VideoHeldDecode,
             103 => VideoHeldFrame,
             104 => VideoHeldPresent,
+            118 => StreamCameraOpen,
+            119 => StreamCameraDecode,
+            120 => StreamCameraFrame,
             other => return Err(ProtoError::BadKind(other)),
         })
     }
@@ -711,6 +717,24 @@ pub enum Message {
         frame_id: u64,
         surface_id: u32,
     },
+    /// Open an AVC decoder that returns CPU-readable pixels to Codec2.
+    StreamCameraOpen {
+        width: u16,
+        height: u16,
+        extra: Vec<u8>,
+    },
+    /// Submit an access unit, poll (empty), or start draining (empty EOS).
+    StreamCameraDecode {
+        pts_us: u64,
+        keyframe: bool,
+        eos: bool,
+        data: Vec<u8>,
+    },
+    /// A frame in output order: `(pts_us, width, height, packed I420)`.
+    StreamCameraFrame {
+        drained: bool,
+        frame: Option<(u64, u16, u16, Vec<u8>)>,
+    },
 
     GetProp {
         name: String,
@@ -891,6 +915,9 @@ impl Message {
             VideoHeldDecode { .. } => MsgKind::VideoHeldDecode,
             VideoHeldFrame { .. } => MsgKind::VideoHeldFrame,
             VideoHeldPresent { .. } => MsgKind::VideoHeldPresent,
+            StreamCameraOpen { .. } => MsgKind::StreamCameraOpen,
+            StreamCameraDecode { .. } => MsgKind::StreamCameraDecode,
+            StreamCameraFrame { .. } => MsgKind::StreamCameraFrame,
             GetProp { .. } => MsgKind::GetProp,
             PropValue { .. } => MsgKind::PropValue,
             SetProp { .. } => MsgKind::SetProp,
@@ -1252,6 +1279,36 @@ impl Message {
                 e.u64(*frame_id);
                 e.u32(*surface_id);
             }
+            StreamCameraOpen {
+                width,
+                height,
+                extra,
+            } => {
+                e.u16(*width);
+                e.u16(*height);
+                e.bytes(extra);
+            }
+            StreamCameraDecode {
+                pts_us,
+                keyframe,
+                eos,
+                data,
+            } => {
+                e.u64(*pts_us);
+                e.u8(u8::from(*keyframe));
+                e.u8(u8::from(*eos));
+                e.bytes(data);
+            }
+            StreamCameraFrame { drained, frame } => {
+                e.u8(u8::from(*drained));
+                e.u8(u8::from(frame.is_some()));
+                if let Some((pts, width, height, pixels)) = frame {
+                    e.u64(*pts);
+                    e.u16(*width);
+                    e.u16(*height);
+                    e.bytes(pixels);
+                }
+            }
             GetProp { name } => e.str(name),
             SetProp { name, value } => {
                 e.str(name);
@@ -1609,6 +1666,25 @@ impl Message {
             K::VideoDecoderFlush => VideoDecoderFlush,
             K::VideoDecoderClose => VideoDecoderClose,
             K::VideoDecoderPoll => VideoDecoderPoll,
+            K::StreamCameraOpen => StreamCameraOpen {
+                width: d.u16()?,
+                height: d.u16()?,
+                extra: d.bytes()?,
+            },
+            K::StreamCameraDecode => StreamCameraDecode {
+                pts_us: d.u64()?,
+                keyframe: d.u8()? != 0,
+                eos: d.u8()? != 0,
+                data: d.bytes()?,
+            },
+            K::StreamCameraFrame => StreamCameraFrame {
+                drained: d.u8()? != 0,
+                frame: if d.u8()? != 0 {
+                    Some((d.u64()?, d.u16()?, d.u16()?, d.bytes()?))
+                } else {
+                    None
+                },
+            },
             K::VideoHeldOpen => VideoHeldOpen {
                 codec: d.str()?,
                 device: d.str()?,
@@ -2196,6 +2272,35 @@ mod tests {
         roundtrip(Message::VideoHeldPresent {
             frame_id: 7,
             surface_id: 4,
+        });
+    }
+
+    #[test]
+    fn streamcamera_video_protocol_roundtrips_frames_and_eos() {
+        roundtrip(Message::StreamCameraOpen {
+            width: 3,
+            height: 3,
+            extra: vec![0, 0, 1, 0x67],
+        });
+        roundtrip(Message::StreamCameraDecode {
+            pts_us: 1 << 41,
+            keyframe: true,
+            eos: false,
+            data: vec![0, 0, 1, 0x65],
+        });
+        roundtrip(Message::StreamCameraDecode {
+            pts_us: 0,
+            keyframe: false,
+            eos: true,
+            data: vec![],
+        });
+        roundtrip(Message::StreamCameraFrame {
+            drained: false,
+            frame: Some((1 << 41, 3, 3, vec![8; 17])),
+        });
+        roundtrip(Message::StreamCameraFrame {
+            drained: true,
+            frame: None,
         });
     }
 

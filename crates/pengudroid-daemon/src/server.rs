@@ -2272,7 +2272,9 @@ fn handle(
         | Message::VideoDecoderPoll
         | Message::VideoHeldOpen { .. }
         | Message::VideoHeldDecode { .. }
-        | Message::VideoHeldPresent { .. } => (
+        | Message::VideoHeldPresent { .. }
+        | Message::StreamCameraOpen { .. }
+        | Message::StreamCameraDecode { .. } => (
             Some(Message::Error {
                 code: -22,
                 message: "video decoding requires a connection-local session".into(),
@@ -2307,6 +2309,7 @@ fn handle(
         | Message::VideoDecoderReady
         | Message::VideoDecodeStatus { .. }
         | Message::VideoHeldFrame { .. }
+        | Message::StreamCameraFrame { .. }
         | Message::Pong
         | Message::Ack => {
             crate::debug!("unexpected inbound message kind {:?}", msg.kind());

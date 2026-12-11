@@ -450,6 +450,37 @@ showed the actual Digital ID transfer prompt with no profile override and
 returned to Chats. Opening Digital ID does not authorize migration: stop if
 MAX offers to remove an existing ID from another device.
 
+## Experimental StreamCamera video backend
+
+`pengudroid_hostgpu::video::streamcamera` loads Aurora's
+`libstreamcamera-compat.so.0` (the C ABI for `libstreamcamera.so.0`) and requests
+hardware decoding. It accepts access units with presentation timestamps and
+copies output into packed I420 before releasing the vendor buffer. The
+`streamcamera-avc` example accepts Annex B H.264 with access unit delimiters.
+Use a stream without B frames or pass a file containing the real timestamps in
+microseconds, one per access unit **in decode order**.
+
+A native API probe decoded 25/25 H.264 frames on `.110` (NV12) and `.50`
+(planar YUV); both outputs matched FFmpeg byte for byte. With B frames on
+`.110`, supplying the real packet PTS was necessary for a byte-exact match.
+The Rust example cross-builds for both devices. These are backend tests, not
+Android playback tests.
+
+For the packaged ARM64 Android 17 runtime, `PENGUDROID_STREAMCAMERA=1` opts
+into a build-ID-checked AVC Codec2 adapter. The stock component keeps its
+format negotiation and output scheduling. The daemon decodes via StreamCamera
+and returns I420 to the component's ordinary graphic blocks rather than using
+the VA-API dma-buf presenter. Audio, other codecs and non-matching Android
+builds do not use the adapter. `PENGUDROID_TRACE_CODEC2=1` traces discovery;
+`PENGUDROID_TRACE_VIDEO=1` traces decoded output.
+
+On `.110`, release `0.3.0-32.aurora` returned decoded Favorites frames to
+Codec2, but the player crashed while migrating its output Surface. The
+framework `AHardwareBuffer` import fixed that crash. In `0.3.0-35.aurora`,
+MAX selected StreamCamera for both 426×180 and 1920×810 and kept the built-in
+AAC decoder. The viewer still stalled before showing a frame; the experimental
+flag remains off by default. There is no ARMv7 MediaCodec integration yet.
+
 ## Status and limitations
 
 - **Verified on device**: the whole Rust workspace cross-compiles for

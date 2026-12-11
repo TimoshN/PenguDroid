@@ -1529,7 +1529,11 @@ fn apply_aurora_package_env(
     if std::env::var_os("PENGUDROID_SUPPRESS_DESTRUCTORS").is_none() {
         cmd.env("PENGUDROID_SUPPRESS_DESTRUCTORS", "1");
     }
-    if std::env::var_os("PENGUDROID_NO_CODEC2_SERVICE").is_none() {
+    if !overridden("PENGUDROID_NO_CODEC2_SERVICE")
+        && !(cfg!(target_arch = "aarch64")
+            && std::env::var_os("PENGUDROID_QT_HOST").is_some()
+            && flagged("PENGUDROID_STREAMCAMERA"))
+    {
         cmd.env("PENGUDROID_NO_CODEC2_SERVICE", "1");
     }
     if !overridden("PENGUDROID_STATUSBAR_HEIGHT") {
