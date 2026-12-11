@@ -108,6 +108,7 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
         (reply, _) => Err(format!("unexpected relay response: {reply:?}")),
     };
     use pengudroid_proto::MsgKind;
+    let sample_source = std::env::var_os("PENGUDROID_PROBE_STREAMCAMERA_SOURCE").is_some();
     for generation in 0..2 {
         reply(
             Message::StreamCameraNativeOpen {
@@ -115,6 +116,7 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
                 height: 192,
                 fps: 25,
                 extra: extra.clone(),
+                sample_source,
             },
             MsgKind::VideoDecoderReady,
         )?;
@@ -161,7 +163,7 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
                     pts_mismatches += 1;
                 }
                 // Validate order from GPU-visible frame codes, not the vendor PTS.
-                let fd_ids = import_and_sample(host, &desc, &fds, Some(seen), false)
+                let fd_ids = import_and_sample(host, &desc, &fds, Some(seen), sample_source)
                     .map_err(|e| format!("generation {generation} frame {id}: {e}"))?;
                 identities.insert(fd_ids);
                 if let Some(old) = previous.replace(id) {
@@ -460,23 +462,28 @@ unsafe fn check_samples(
         if verbose || matches != [true, true, true, true, true, true, true, false] {
             eprintln!("[streamcamera-fd-probe] in-guest SMPTE samples: {matches:?} (mirrored={mirrored}; last is negative control)");
         }
-        if matches != [true, true, true, true, true, true, true, false] {
-            return Err("SMPTE samples did not match".into());
-        }
         if let Some(index) = index {
+            let mut marker = 0;
             for bit in 0..6 {
                 let x = (30 + bit * 50) as f32 / 320.0;
-                let expected = if (index + 1) & (1 << bit) != 0 {
-                    255
-                } else {
-                    0
-                };
-                if !sample(x, 0.9, [expected; 3])? {
-                    return Err(format!(
-                        "frame code mismatch (source index={index}, bit={bit})"
-                    ));
+                match (sample(x, 0.9, [0; 3])?, sample(x, 0.9, [255; 3])?) {
+                    (true, false) => {}
+                    (false, true) => marker |= 1 << bit,
+                    _ => return Err(format!("guest marker bit {bit} neither black nor white")),
                 }
             }
+            if verbose || marker != index + 1 {
+                eprintln!(
+                    "[streamcamera-fd-probe] guest after import: id={} marker={marker}",
+                    index + 1
+                );
+            }
+            if marker != index + 1 {
+                return Err(format!("expected marker {}, got {marker}", index + 1));
+            }
+        }
+        if matches != [true, true, true, true, true, true, true, false] {
+            return Err("SMPTE samples did not match".into());
         }
         Ok(())
     })();

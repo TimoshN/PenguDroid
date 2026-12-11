@@ -746,6 +746,8 @@ pub enum Message {
         height: u16,
         fps: u16,
         extra: Vec<u8>,
+        /// Diagnostic only: sample the source EGLImage before exporting it.
+        sample_source: bool,
     },
     /// A frame in output order. Descriptor is LE width, height, stride,
     /// HAL format (u32 each), usage (u64), and the native handle's i32 words.
@@ -1334,11 +1336,14 @@ impl Message {
                     e.bytes(pixels);
                 }
             }
-            StreamCameraNativeOpen { width, height, fps, extra } => {
+            StreamCameraNativeOpen { width, height, fps, extra, sample_source } => {
                 e.u16(*width);
                 e.u16(*height);
                 e.u16(*fps);
                 e.bytes(extra);
+                if *sample_source {
+                    e.u8(1);
+                }
             }
             StreamCameraNativeFrame { drained, frame } => {
                 e.u8(u8::from(*drained));
@@ -1728,6 +1733,7 @@ impl Message {
             },
             K::StreamCameraNativeOpen => StreamCameraNativeOpen {
                 width: d.u16()?, height: d.u16()?, fps: d.u16()?, extra: d.bytes()?,
+                sample_source: d.pos < d.buf.len() && d.u8()? != 0,
             },
             K::StreamCameraNativeFrame => StreamCameraNativeFrame {
                 drained: d.u8()? != 0,
@@ -2326,7 +2332,11 @@ mod tests {
 
     #[test]
     fn streamcamera_native_protocol_roundtrips_open_frame_and_release() {
-        roundtrip(Message::StreamCameraNativeOpen { width: 320, height: 192, fps: 25, extra: vec![] });
+        for sample_source in [false, true] {
+            roundtrip(Message::StreamCameraNativeOpen {
+                width: 320, height: 192, fps: 25, extra: vec![], sample_source,
+            });
+        }
         roundtrip(Message::StreamCameraNativeFrame { drained: false, frame: Some((7, 40_000, vec![1; 32])) });
         roundtrip(Message::StreamCameraNativeFrame { drained: true, frame: None });
         roundtrip(Message::StreamCameraRelease { id: 7 });

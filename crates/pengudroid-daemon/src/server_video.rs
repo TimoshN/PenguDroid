@@ -60,6 +60,7 @@ struct NativeSession {
     decoder: streamcamera::Decoder,
     frames: BTreeMap<u64, streamcamera::NativeFrame>,
     next_id: u64,
+    source_probe: Option<streamcamera::SourceProbe>,
 }
 
 impl NativeSession {
@@ -91,6 +92,13 @@ impl NativeSession {
         let (frame, fds) = if let Some(frame) = self.decoder.receive_native(timeout)? {
             let id = self.next_id;
             self.next_id = id.checked_add(1).ok_or("native frame ID overflow")?;
+            if let Some(probe) = &self.source_probe {
+                let code = probe.sample(&frame);
+                crate::info!(
+                    "StreamCamera source before export: id={id} pts={} marker={code:?}",
+                    frame.pts_us
+                );
+            }
             let fds = frame.dup_fds().map_err(|e| e.to_string())?;
             let mut descriptor = Vec::with_capacity(24 + frame.ints.len() * 4);
             for field in [
@@ -168,6 +176,7 @@ impl VideoConnection {
             height,
             fps,
             extra,
+            sample_source,
         } = message
         {
             if self.native.is_some()
@@ -184,10 +193,19 @@ impl VideoConnection {
                 fps,
                 &extra,
             )?;
+            let source_probe = if sample_source {
+                if (width, height) != (320, 192) {
+                    return Err("source probe requires the stamped 320x192 fixture".into());
+                }
+                Some(streamcamera::SourceProbe::open()?)
+            } else {
+                None
+            };
             self.native = Some(NativeSession {
                 decoder,
                 frames: BTreeMap::new(),
                 next_id: 1,
+                source_probe,
             });
             crate::info!("StreamCamera native AVC decoder opened for pid {pid} ({width}x{height})");
             return Ok((Message::VideoDecoderReady, vec![]));

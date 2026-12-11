@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+mod source_probe;
+pub use source_probe::SourceProbe;
+
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_EDGE: usize = 8192;
 const MAX_PIXELS: usize = 4096 * 2160;
@@ -186,6 +189,8 @@ pub struct NativeFrame {
     pub usage: u64,
     pub ints: Vec<i32>,
     fds: Vec<OwnedFd>,
+    // This address is valid only while _graphic holds the decoder slot.
+    client_buffer: usize,
     _graphic: GraphicRef,
 }
 
@@ -252,6 +257,7 @@ impl NativeFrame {
             usage: native.usage,
             ints: ints.to_vec(),
             fds,
+            client_buffer: data.handle as usize,
             _graphic: graphic,
         })
     }

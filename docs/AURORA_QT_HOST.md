@@ -568,6 +568,33 @@ frames without CPU pixel copies, but the failure is **not just a timestamp
 mismatch**. Full-stream recycling, EOS and reopen have not passed this probe.
 Do not enable native mode in Codec2 on the basis of the single-frame test.
 
+To localize a bad frame, also set `PENGUDROID_PROBE_STREAMCAMERA_SOURCE=1`
+in the guest profile. The daemon samples the original StreamCamera buffer
+in its own 1×1 EGL pbuffer before duplicating or sending any FDs; the guest
+logs the decoded marker after importing the handle. Match `id` between the
+source and guest logs within a session. Both sides read only boolean GPU
+queries, and neither maps, uploads or reads back pixels. Leave the source
+flag unset for a control run: the extra GPU work changes decoder pacing.
+
+On `.110` (`0.3.0-57.aurora`), IDs 1–15 matched on both sides. For ID 16 the
+producer already saw an invalid marker (bit 1 matched neither black nor
+white). After import the guest read marker 17 instead of 16. The vendor PTS
+was 1040000 µs (expected 1600000), and the transferred FDs had the same
+backing identities as ID 2, which had that PTS. See
+`target/aurora/streamcamera-check/phone/maxnext57-source-comparison.tsv`.
+
+A second instrumented launch completed the first session: all 48 source and
+imported markers and PTS matched, 15 distinct FD sets were reused, and EOS
+and release checks passed. After reopening at a different PTS base, ID 16
+again failed: source marker 18, guest marker 17, expected 16. The vendor PTS
+again matched ID 2. See `maxnext57-source2-comparison.tsv` in the same folder.
+A separate startup crash and a control launch that never reached the probe
+are not counted as relay runs.
+
+The failure is visible before FD transfer; investigate source readiness and
+slot ownership on reuse. This does not yet distinguish an unfinished write,
+a mistaken output buffer, or other producer-side lifetime errors.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in

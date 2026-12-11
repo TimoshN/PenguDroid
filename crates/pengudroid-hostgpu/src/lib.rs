@@ -1022,7 +1022,7 @@ mod ffi {
     }
 
     impl EglLib {
-        fn load(handle: *mut c_void) -> Result<Self, String> {
+        pub(crate) fn load(handle: *mut c_void) -> Result<Self, String> {
             fn core<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
                 sym_ptr(handle, name)
                     .and_then(cast_fn::<T>)
