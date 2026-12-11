@@ -615,6 +615,59 @@ not recover the expected frame. Logs: `maxnext58-retained-daemon.log`,
 `maxnext58-retained2-daemon.log` and `maxnext58-retained3-daemon.log` in the
 same folder.
 
+### BufferQueue ownership trace
+
+The failure also reproduces without the Android importer: a private
+`--no-wayland` daemon from the signed release 58 and a native diagnostic
+client reproduced the same stale PTS and wrong GPU marker. No app data or
+permissions were changed. In `bq58-binding.log`, two of four traced sessions
+showed the same sequence:
+
+1. BufferQueue acquired slot A for frame 1. The StreamCamera droid plugin
+   wrote `user_data=1` into A, to index its buffer pool.
+2. The plugin cleared its one-entry pool; A retained `user_data=1`. Slot B
+   arrived with frame 2 and got the same index in the new pool.
+3. BufferQueue correctly acquired A again for frame 16, with its current
+   PTS. StreamCamera's pool lookup for A instead returned B, still naming
+   frame 2 at that point. The daemon exported B under ID 16; the GPU later
+   read marker 17, when BufferQueue acquired B for frame 17.
+4. BufferQueue received two releases for B's frame 17. The first succeeded,
+   the second returned `-EINVAL`; A's frame 16 was not released normally.
+
+This explains the stale PTS and wrong content without a missing FD transfer
+or a GPU-side timeout. Treat this as a StreamCamera droid plugin association
+bug on the tested build, not a general BufferQueue failure. A fix needs to
+invalidate the old per-buffer association along with the pool, or bypass
+that pool using another decoder interface and keep explicit frame ownership.
+
+To reproduce, copy the stamped fixture and both scripts in
+[`tools/diagnostics`](../tools/diagnostics/) to a private scratch directory on
+`.110`. In that directory, in one developer shell run:
+
+```sh
+r=/usr/share/io.github.denizomer10.MaxNext/runtime-bin/pengudroid
+s="$PWD/relay.sock"
+gdb -q -nx --batch -ex 'set print thread-events off' \
+  -ex 'set auto-solib-add off' -ex 'set disable-randomization off' \
+  -ex 'handle SIGUSR1 stop print nopass' -ex run \
+  -ex 'source droidmedia-queue.gdb.py' -ex continue \
+  --args /lib/ld-linux-aarch64.so.1 "$r" __daemon --socket "$s" --no-wayland >bq.log 2>&1
+```
+
+In another shell in the same directory:
+
+```sh
+python3 streamcamera-queue-client.py "$PWD/relay.sock" sc-relay-bars.h264 \
+  --gdb-ready bq.log --delay-ms 0 --sessions 4
+```
+
+The client pauses between `NativeOpen` and the first packet, and exits the
+private daemon at the end. The trace verifies the two library hashes before
+using any instruction offsets, reads only metadata, and does not attach to
+or change the permissions of MaxNext. GDB stops can change scheduling; also
+run the private daemon/client without GDB for a control. The logs are in
+`target/aurora/streamcamera-check/phone/`.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in
