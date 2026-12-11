@@ -917,6 +917,8 @@ pub fn font_debug(env: &JniEnv) {
 /// input pump can read the keymap for this package without threading a
 /// parameter through the JNI setup.
 static APP_PACKAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static WEBVIEW_PROVIDER_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static WEBVIEW_STUB_TOAST_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static MEMORY_GC_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -949,11 +951,24 @@ fn memory_gc_threshold_bytes() -> Option<u64> {
     (mib != 0).then(|| mib.checked_mul(1024 * 1024)).flatten()
 }
 
+fn digital_id_uses_stub(
+    package: &str,
+    qt_provider_ready: bool,
+    override_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    package == "ru.oneme.app"
+        && override_value.map_or(!qt_provider_ready, |value| value == "0")
+}
+
 fn webview_stub_enabled() -> bool {
-    APP_PACKAGE
-        .get()
-        .is_some_and(|package| package == "ru.oneme.app")
-        && std::env::var_os("PENGUDROID_WEBVIEW_REAL").is_none()
+    APP_PACKAGE.get().is_some_and(|package| {
+        digital_id_uses_stub(
+            package,
+            WEBVIEW_PROVIDER_READY.load(std::sync::atomic::Ordering::Acquire)
+                && std::env::var_os("PENGUDROID_QT_HOST").is_some(),
+            std::env::var_os("PENGUDROID_WEBVIEW_REAL").as_deref(),
+        )
+    })
 }
 
 fn show_toast(env: &JniEnv, message: &str) {
@@ -1437,9 +1452,12 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             "apphost: handleBindApplication returned normally in {} ms",
             bind_started.elapsed().as_millis()
         );
-        if std::env::var_os("PENGUDROID_WEBVIEW").is_some() && webview::prepare(env, spec).is_none()
-        {
-            eprintln!("webview: experimental provider setup failed");
+        if std::env::var_os("PENGUDROID_WEBVIEW").is_some() {
+            let ready = webview::prepare(env, spec).is_some();
+            WEBVIEW_PROVIDER_READY.store(ready, std::sync::atomic::Ordering::Release);
+            if !ready {
+                eprintln!("webview: experimental provider setup failed");
+            }
         }
         if let Some(compat) = compat {
             report_include_code(env, thread, app_info, compat, data);
@@ -17173,6 +17191,17 @@ pub fn attach_current_thread(vm: *mut c_void) -> Option<JniEnv> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digital_id_uses_real_provider_in_qt_and_keeps_stub_as_fallback() {
+        use std::ffi::OsStr;
+        let max = "ru.oneme.app";
+        assert!(digital_id_uses_stub(max, false, None));
+        assert!(!digital_id_uses_stub(max, true, None));
+        assert!(digital_id_uses_stub(max, true, Some(OsStr::new("0"))));
+        assert!(!digital_id_uses_stub(max, false, Some(OsStr::new("1"))));
+        assert!(!digital_id_uses_stub("org.example.other", false, None));
+    }
 
     #[test]
     fn ime_focus_respects_hidden_window_modes_even_with_a_text_editor() {

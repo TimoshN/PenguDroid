@@ -440,8 +440,15 @@ signed `0.3.0-29.aurora` RPM launched through RuntimeManager with no profile
 flags, loaded the actual Channels catalog with avatars, and responded to
 scrolling (`maxnext29-channels.png` and `maxnext29-channels-scrolled.png` in
 the same directory). Chromium still logs tile-memory warnings on this path;
-GPU-only content is not verified. The Android APK and the separate Digital
-ID stub are unchanged.
+GPU-only content is not verified. The Android APK is unchanged.
+
+The MAX Digital ID tab opens normally in the Qt host when provider setup
+succeeds. The input stub remains the default without a prepared Qt provider;
+`PENGUDROID_WEBVIEW_REAL=0` explicitly keeps the stub, while `=1` forces the
+real route for diagnostics. On `.110`, `0.3.0-30.aurora` through RuntimeManager
+showed the actual Digital ID transfer prompt with no profile override and
+returned to Chats. Opening Digital ID does not authorize migration: stop if
+MAX offers to remove an existing ID from another device.
 
 ## Status and limitations
 
