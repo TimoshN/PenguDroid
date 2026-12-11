@@ -409,11 +409,23 @@ loader is pinned to WebView `145.0.7632.218` and uses an in-process renderer:
 Android's isolated renderer service is not implemented. This is a development
 build, not an isolated browser. In MAX the smoke-test route is **Chats →
 Search → Каналы**. On `.110`, release `0.3.0-25.aurora` verifies the APK,
-loads Chromium, and reaches native WebView startup, but the Channels route
-still dies in `strchr` called from `strstr`. The separate local HTML probe
-with a software Canvas layer also fails natively (`android::VectorImpl::_grow`
-in the device's `libutils.so`); its HTML/JavaScript success marker is not
-reached. This does not change the separate Digital ID stub.
+loads Chromium, and reaches native WebView startup. In the Channels crash,
+`strchr`/`strstr` are called from the device's Android `libEGL.so`, not from
+Chromium. At `egl_display_t::initialize` (file offset `0x15ed8` on `.110`),
+EGL searches for `EGL_KHR_gl_colorspace` using the result of the driver's
+`eglQueryString(display, EGL_EXTENSIONS)` without validating it. That result
+was the same invalid pointer (`0xa945eb9b19010b9a`) across multiple runs.
+The crashing EGL mapping was loaded in a second Hybris namespace during
+WebView startup; the APK, Chromium and the resident guest EGL were already
+mapped before the tap. The Qt RPM now ships gleshim only as `libEGL.so` and
+preloads that file, so an explicit EGL load shares one `Host` instead of
+creating another set of globals. Do not copy the DSO under a second name
+or use a hard link (the device's package manager rejected that RPM).
+Verified on `.110` with `0.3.0-27.aurora` through RuntimeManager: only one
+Hybris `libEGL.so` is mapped, the Channels screen stays open without the
+EGL crash, but its catalog remains on the loading spinner. A separate local
+HTML startup probe still faults in the device's `android::VectorImpl::_grow`
+(`libutils.so`), even with only one EGL mapping. The Digital ID stub is unchanged.
 
 ## Status and limitations
 

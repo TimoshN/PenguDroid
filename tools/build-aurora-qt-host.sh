@@ -141,8 +141,10 @@ if [ "$PACK_ONLY" -eq 0 ]; then
                    libpengudroid_hybris_pthread.so libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
         install -m 0644 "$ARTIFACTS/$library" "$DEST/lib/$library"
     done
-    # Host graphics and audio stand-ins, matching the MaxNext dev package.
-    install -m 0644 "$DEST/lib/libpengudroid_gleshim.so" "$DEST/lib/libEGL.so"
+    # Keep one EGL implementation on disk. The Qt launcher preloads libEGL.so
+    # itself; a second copy creates a second Host/Hybris namespace on dlopen.
+    mv -f "$DEST/lib/libpengudroid_gleshim.so" "$DEST/lib/libEGL.so"
+    # Host audio stand-ins, matching the MaxNext dev package.
     install -m 0644 "$DEST/lib/libpengudroid_shim.so" "$DEST/lib/libaaudio.so"
     install -m 0644 "$DEST/lib/libpengudroid_shim.so" "$DEST/lib/libOpenSLES.so"
 

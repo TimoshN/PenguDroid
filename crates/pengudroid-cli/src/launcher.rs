@@ -1558,7 +1558,15 @@ fn apply_aurora_package_env(
         cmd.env("PENGUDROID_NATIVE_LIB_DIR", &app_lib);
         cmd.env("PENGUDROID_NATIVE_LIB_DIRS", &app_lib);
     }
-    if std::env::var_os("PENGUDROID_QT_HOST").is_some()
+    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+    if qt_host && !overridden("PENGUDROID_GLESHIM") {
+        let egl = lib.join("libEGL.so");
+        if egl.is_file() {
+            // Preload the same object an Android client opens by its EGL name.
+            cmd.env("PENGUDROID_GLESHIM", egl);
+        }
+    }
+    if qt_host
         && app_lib.join("libwebviewchromium.so").is_file()
         && lib.parent().is_some_and(|share| {
             share
