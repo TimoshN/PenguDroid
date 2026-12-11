@@ -1132,16 +1132,16 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                     .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
                     .collect();
                 if video::is_request(&other) {
-                    let reply = if _unexpected.is_empty() {
+                    let (reply, out_fds) = if _unexpected.is_empty() {
                         video.handle(&daemon, peer.pid, other)
                     } else {
-                        Message::Error {
+                        (Message::Error {
                             code: -22,
                             message: "hardware video packets do not accept attached descriptors"
                                 .into(),
-                        }
+                        }, vec![])
                     };
-                    (Some(reply), vec![], false)
+                    (Some(reply), out_fds, false)
                 } else {
                     handle(&daemon, &peer, &_keepalive, other)
                 }
@@ -2274,7 +2274,9 @@ fn handle(
         | Message::VideoHeldDecode { .. }
         | Message::VideoHeldPresent { .. }
         | Message::StreamCameraOpen { .. }
-        | Message::StreamCameraDecode { .. } => (
+        | Message::StreamCameraDecode { .. }
+        | Message::StreamCameraNativeOpen { .. }
+        | Message::StreamCameraRelease { .. } => (
             Some(Message::Error {
                 code: -22,
                 message: "video decoding requires a connection-local session".into(),
@@ -2310,6 +2312,7 @@ fn handle(
         | Message::VideoDecodeStatus { .. }
         | Message::VideoHeldFrame { .. }
         | Message::StreamCameraFrame { .. }
+        | Message::StreamCameraNativeFrame { .. }
         | Message::Pong
         | Message::Ack => {
             crate::debug!("unexpected inbound message kind {:?}", msg.kind());

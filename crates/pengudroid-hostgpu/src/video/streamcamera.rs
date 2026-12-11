@@ -4,6 +4,7 @@
 use super::Library;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -87,6 +88,7 @@ api! {
     unref: "sc_video_decoder_unref" => Release,
     map: "sc_graphic_buffer_map_ycbcr" => unsafe extern "C" fn(Handle) -> Handle,
     graphic_unref: "sc_graphic_buffer_unref" => Release,
+    graphic_data: "sc_graphic_buffer_get_data" => unsafe extern "C" fn(Handle, *mut GraphicData),
     frame_data: "sc_ycbcr_frame_get_data" => unsafe extern "C" fn(Handle, *mut Planes),
     frame_unref: "sc_ycbcr_frame_unref" => Release,
 }
@@ -146,29 +148,151 @@ impl Planes {
     }
 }
 
+#[repr(C)]
+struct GraphicData {
+    width: u16,
+    height: u16,
+    pts_us: u64,
+    format: c_int,
+    handle: *const c_void,
+    kind: c_int,
+}
+
+// Layout used by Aurora's LP64 Hybris EGL backend. Data after the handle
+// differs among vendor builds; use the known handle offset and 64-bit usage,
+// never copy reserved fields or pointers to another process.
+#[repr(C)]
+struct NativeBuffer {
+    magic: i32,
+    version: i32,
+    common_ptrs: [*const c_void; 6],
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: i32,
+    reserved: [usize; 3],
+    handle: *const i32,
+    usage: u64,
+}
+
+/// Holds a decoded slot out of the vendor's reuse pool. Duplicating the FDs
+/// alone preserves the allocation, not the contents of a recycled slot.
+pub struct NativeFrame {
+    pub width: u16,
+    pub height: u16,
+    pub pts_us: u64,
+    pub stride: i32,
+    pub format: i32,
+    pub usage: u64,
+    pub ints: Vec<i32>,
+    fds: Vec<OwnedFd>,
+    _graphic: GraphicRef,
+}
+
+struct GraphicRef(Handle);
+// StreamCamera's graphic-buffer refs outlive the callback; the receiver of
+// that callback already owns one reference and may unref on another thread.
+unsafe impl Send for GraphicRef {}
+impl Drop for GraphicRef {
+    fn drop(&mut self) {
+        unsafe { (api().expect("loaded API").graphic_unref)(self.0) }
+    }
+}
+
+impl NativeFrame {
+    pub fn dup_fds(&self) -> std::io::Result<Vec<OwnedFd>> {
+        self.fds.iter().map(OwnedFd::try_clone).collect()
+    }
+
+    unsafe fn from_graphic(graphic: GraphicRef) -> Result<Self, String> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err("StreamCamera native export requires ARM64 Hybris".into());
+        }
+        let mut data: GraphicData = unsafe { std::mem::zeroed() };
+        unsafe { (api()?.graphic_data)(graphic.0, &mut data) };
+        if data.kind != 1 || data.handle.is_null() || data.width == 0 || data.height == 0 {
+            return Err("StreamCamera did not provide an EGL native buffer".into());
+        }
+        let native = unsafe { &*data.handle.cast::<NativeBuffer>() };
+        if native.magic != i32::from_be_bytes(*b"_bfr")
+            || native.version != 168
+            || native.width != i32::from(data.width)
+            || native.height != i32::from(data.height)
+            || native.stride < native.width
+            || native.stride > 32768
+            || native.handle.is_null()
+        {
+            return Err("unsupported StreamCamera native buffer layout".into());
+        }
+        let header = unsafe { std::slice::from_raw_parts(native.handle, 3) };
+        let [version, nfds, nints] = <[i32; 3]>::try_from(header).unwrap();
+        if version != 12 || !(1..=16).contains(&nfds) || !(0..=256).contains(&nints) {
+            return Err("invalid StreamCamera native handle header".into());
+        }
+        let words =
+            unsafe { std::slice::from_raw_parts(native.handle.add(3), (nfds + nints) as usize) };
+        let (raw_fds, ints) = words.split_at(nfds as usize);
+        let fds = raw_fds
+            .iter()
+            .map(|&fd| {
+                if fd < 0 {
+                    return Err("invalid StreamCamera descriptor".to_owned());
+                }
+                unsafe { BorrowedFd::borrow_raw(fd) }
+                    .try_clone_to_owned()
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            width: data.width,
+            height: data.height,
+            pts_us: data.pts_us,
+            stride: native.stride,
+            format: native.format,
+            usage: native.usage,
+            ints: ints.to_vec(),
+            fds,
+            _graphic: graphic,
+        })
+    }
+}
+
+enum Decoded {
+    Pixels(Frame),
+    Native(NativeFrame),
+}
+
 #[derive(Default)]
 struct Output {
-    frames: VecDeque<Frame>,
+    frames: VecDeque<Decoded>,
     error: Option<String>,
     eos: bool,
 }
 
 #[derive(Default)]
 struct Callbacks {
+    native: bool,
     output: Mutex<Output>,
     ready: Condvar,
 }
 
 impl Callbacks {
-    fn frame(&self, frame: Result<Frame, String>) {
+    fn frame(&self, frame: Result<Decoded, String>) {
         let mut output = self.output.lock().unwrap();
         match frame {
             // The vendor may return its entire reordered batch while Codec2
             // is between work items. It still has at most 32 pending inputs.
             Ok(frame)
-                if output.frames.len() < 32
-                    && output.frames.iter().map(|f| f.i420.len()).sum::<usize>()
-                        + frame.i420.len()
+                if output.frames.len() < if self.native { 8 } else { 32 }
+                    && output
+                        .frames
+                        .iter()
+                        .chain(std::iter::once(&frame))
+                        .map(|f| match f {
+                            Decoded::Pixels(f) => f.i420.len(),
+                            Decoded::Native(_) => 0,
+                        })
+                        .sum::<usize>()
                         <= 128 * 1024 * 1024 =>
             {
                 output.frames.push_back(frame)
@@ -182,8 +306,12 @@ impl Callbacks {
 
 unsafe extern "C" fn on_ycbcr(planes: *const Planes, context: Handle) {
     let callbacks = unsafe { &*context.cast::<Callbacks>() };
+    if callbacks.native {
+        callbacks.frame(Err("StreamCamera supplied CPU planes in native mode".into()));
+        return;
+    }
     callbacks.frame(match unsafe { planes.as_ref() } {
-        Some(planes) => unsafe { planes.copy() },
+        Some(planes) => unsafe { planes.copy() }.map(Decoded::Pixels),
         None => Err("StreamCamera returned a null frame".into()),
     });
 }
@@ -193,6 +321,11 @@ unsafe extern "C" fn on_graphic(buffer: Handle, context: Handle) {
     let api = api().expect("API is loaded before allocating listeners");
     if buffer.is_null() {
         callbacks.frame(Err("StreamCamera returned a null graphic buffer".into()));
+        return;
+    }
+    if callbacks.native {
+        callbacks
+            .frame(unsafe { NativeFrame::from_graphic(GraphicRef(buffer)) }.map(Decoded::Native));
         return;
     }
     let frame = unsafe { (api.map)(buffer) };
@@ -216,7 +349,7 @@ unsafe extern "C" fn on_graphic(buffer: Handle, context: Handle) {
         copied
     };
     unsafe { (api.graphic_unref)(buffer) };
-    callbacks.frame(result);
+    callbacks.frame(result.map(Decoded::Pixels));
 }
 
 unsafe extern "C" fn on_error(error: *const c_char, context: Handle) {
@@ -277,6 +410,30 @@ impl Decoder {
         fps: u16,
         extra: &[u8],
     ) -> Result<Self, String> {
+        Self::open_mode(codec, width, height, fps, extra, false)
+    }
+
+    pub fn open_native(
+        codec: Codec,
+        width: u16,
+        height: u16,
+        fps: u16,
+        extra: &[u8],
+    ) -> Result<Self, String> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err("StreamCamera native export requires ARM64 Hybris".into());
+        }
+        Self::open_mode(codec, width, height, fps, extra, true)
+    }
+
+    fn open_mode(
+        codec: Codec,
+        width: u16,
+        height: u16,
+        fps: u16,
+        extra: &[u8],
+        native: bool,
+    ) -> Result<Self, String> {
         if width == 0
             || height == 0
             || width as usize > MAX_EDGE
@@ -313,7 +470,10 @@ impl Decoder {
             api,
             decoder,
             listener: null_mut(),
-            callbacks: Box::default(),
+            callbacks: Box::new(Callbacks {
+                native,
+                ..Callbacks::default()
+            }),
             packets: Vec::new(),
             extra: extra.into(),
             failed: false,
@@ -400,6 +560,22 @@ impl Decoder {
     }
 
     pub fn receive(&self, timeout: Duration) -> Result<Option<Frame>, String> {
+        match self.receive_inner(timeout)? {
+            Some(Decoded::Pixels(frame)) => Ok(Some(frame)),
+            Some(Decoded::Native(_)) => Err("native frame on pixel decoder".into()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn receive_native(&self, timeout: Duration) -> Result<Option<NativeFrame>, String> {
+        match self.receive_inner(timeout)? {
+            Some(Decoded::Native(frame)) => Ok(Some(frame)),
+            Some(Decoded::Pixels(_)) => Err("pixel frame on native decoder".into()),
+            None => Ok(None),
+        }
+    }
+
+    fn receive_inner(&self, timeout: Duration) -> Result<Option<Decoded>, String> {
         let (mut output, _) = self
             .callbacks
             .ready

@@ -7,6 +7,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
+use std::{collections::BTreeMap, os::fd::OwnedFd};
 
 const MAX_HELD: usize = 4;
 
@@ -51,6 +52,73 @@ pub(super) struct VideoConnection {
     session: Option<Session>,
     held: Option<HeldSession>,
     streamcamera: Option<streamcamera::Decoder>,
+    native: Option<NativeSession>,
+}
+
+/// The decoder stops before the exported-frame references drop (field order).
+struct NativeSession {
+    decoder: streamcamera::Decoder,
+    frames: BTreeMap<u64, streamcamera::NativeFrame>,
+    next_id: u64,
+}
+
+impl NativeSession {
+    fn decode(
+        &mut self,
+        pts: u64,
+        keyframe: bool,
+        eos: bool,
+        data: &[u8],
+    ) -> Result<(Message, Vec<OwnedFd>), String> {
+        if self.frames.len() >= 2 {
+            return Err("release a StreamCamera native frame before decoding more".into());
+        }
+        if eos && !data.is_empty() {
+            return Err("StreamCamera EOS must not carry input".into());
+        }
+        if eos {
+            self.decoder.end_of_stream()?;
+        } else if !data.is_empty() {
+            self.decoder.send(data, pts, keyframe)?;
+        }
+        let timeout = if data.is_empty() {
+            Duration::from_secs(2)
+        } else if keyframe {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(8)
+        };
+        let (frame, fds) = if let Some(frame) = self.decoder.receive_native(timeout)? {
+            let id = self.next_id;
+            self.next_id = id.checked_add(1).ok_or("native frame ID overflow")?;
+            let fds = frame.dup_fds().map_err(|e| e.to_string())?;
+            let mut descriptor = Vec::with_capacity(24 + frame.ints.len() * 4);
+            for field in [
+                i32::from(frame.width),
+                i32::from(frame.height),
+                frame.stride,
+                frame.format,
+            ] {
+                descriptor.extend(field.to_le_bytes());
+            }
+            descriptor.extend(frame.usage.to_le_bytes());
+            for word in &frame.ints {
+                descriptor.extend(word.to_le_bytes());
+            }
+            let pts = frame.pts_us;
+            self.frames.insert(id, frame);
+            (Some((id, pts, descriptor)), fds)
+        } else {
+            (None, vec![])
+        };
+        Ok((
+            Message::StreamCameraNativeFrame {
+                drained: self.decoder.is_drained(),
+                frame,
+            },
+            fds,
+        ))
+    }
 }
 
 pub(super) fn is_request(message: &Message) -> bool {
@@ -66,15 +134,90 @@ pub(super) fn is_request(message: &Message) -> bool {
             | Message::VideoHeldPresent { .. }
             | Message::StreamCameraOpen { .. }
             | Message::StreamCameraDecode { .. }
+            | Message::StreamCameraNativeOpen { .. }
+            | Message::StreamCameraRelease { .. }
     )
 }
 impl VideoConnection {
-    pub(super) fn handle(&mut self, daemon: &Daemon, pid: i32, message: Message) -> Message {
-        match self.request(daemon, pid, message) {
-            Ok(reply) => reply,
-            Err(message) => Message::Error { code: -22, message },
+    pub(super) fn handle(
+        &mut self,
+        daemon: &Daemon,
+        pid: i32,
+        message: Message,
+    ) -> (Message, Vec<OwnedFd>) {
+        let result = if self.native.is_some()
+            || matches!(
+                message,
+                Message::StreamCameraNativeOpen { .. } | Message::StreamCameraRelease { .. }
+            ) {
+            self.request_native(pid, message)
+        } else {
+            self.request(daemon, pid, message)
+                .map(|reply| (reply, vec![]))
+        };
+        result.unwrap_or_else(|message| (Message::Error { code: -22, message }, vec![]))
+    }
+
+    fn request_native(
+        &mut self,
+        pid: i32,
+        message: Message,
+    ) -> Result<(Message, Vec<OwnedFd>), String> {
+        if let Message::StreamCameraNativeOpen {
+            width,
+            height,
+            fps,
+            extra,
+        } = message
+        {
+            if self.native.is_some()
+                || self.streamcamera.is_some()
+                || self.session.is_some()
+                || self.held.is_some()
+            {
+                return Err("close the existing hardware decoder first".into());
+            }
+            let decoder = streamcamera::Decoder::open_native(
+                streamcamera::Codec::H264,
+                width,
+                height,
+                fps,
+                &extra,
+            )?;
+            self.native = Some(NativeSession {
+                decoder,
+                frames: BTreeMap::new(),
+                next_id: 1,
+            });
+            crate::info!("StreamCamera native AVC decoder opened for pid {pid} ({width}x{height})");
+            return Ok((Message::VideoDecoderReady, vec![]));
+        }
+        let session = self
+            .native
+            .as_mut()
+            .ok_or("no native StreamCamera decoder on this connection")?;
+        match message {
+            Message::StreamCameraDecode {
+                pts_us,
+                keyframe,
+                eos,
+                data,
+            } => session.decode(pts_us, keyframe, eos, &data),
+            Message::StreamCameraRelease { id } => {
+                session
+                    .frames
+                    .remove(&id)
+                    .ok_or("unknown native StreamCamera frame ID")?;
+                Ok((Message::Ack, vec![]))
+            }
+            Message::VideoDecoderClose if session.frames.is_empty() => {
+                self.native = None;
+                Ok((Message::Ack, vec![]))
+            }
+            _ => Err("invalid request for an active native StreamCamera decoder".into()),
         }
     }
+
     fn request(&mut self, daemon: &Daemon, pid: i32, message: Message) -> Result<Message, String> {
         if let Message::StreamCameraOpen {
             width,

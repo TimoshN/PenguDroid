@@ -527,6 +527,47 @@ buffer negotiation, or video playback by this path. The sender was a test
 process, not the production daemon. Probe script, fixture and logs are in
 `target/aurora/streamcamera-check/phone/`.
 
+### Daemon relay diagnostic
+
+The opt-in native session sends only a descriptor and its FDs over the existing
+video socket. The daemon retains the StreamCamera reference by session-local
+frame ID until `StreamCameraRelease`. It rejects decode requests when two
+exported frames are outstanding, refuses close with outstanding frames, and
+stops the decoder before dropping held frames on disconnect. The callback
+queue is bounded separately. The existing Codec2 I420 path is unchanged.
+
+Initial relay runs exposed stale or repeated vendor timestamps after buffer
+recycling. A trial against the lower-level droidmedia timestamp accessor
+produced correct values in a standalone decoder, but did not solve the
+problem in the daemon relay. Do not rely on these timestamps for Codec2
+work matching yet.
+
+For the Android-side probe, generate a small AVC fixture with AUDs, four
+alternating runs of regular/mirrored SMPTE bars, and six black/white patches
+that encode each source frame's ordinal independently of PTS:
+
+```sh
+sh tools/make-streamcamera-relay-fixture.sh sc-relay-bars.h264
+```
+
+Set `PENGUDROID_PROBE_STREAMCAMERA_RELAY` to the absolute path of this fixture
+in a directory accessible under Sailjail. The one-shot probe runs on the
+Android GLES render thread, validates GPU colors, frame ordinals and buffer
+recycling, and counts vendor PTS mismatches separately. It drains and closes,
+then opens a second session with a different PTS base. It uses `glFinish`
+before releasing each imported frame and does not replace the application's
+video. This is a transport/lifetime diagnostic, not a real-time throughput
+test or evidence of seek handling in the player.
+
+On Dialog-S `.110` (`0.3.0-56.aurora`), two Sailjail launches verified the
+first 16 and 14 ordered GPU frames respectively, including the two-frame
+hold limit and duplicate-release rejection. In both runs the next frame
+carried the earlier PTS 1040000 µs (expected 1640000 and 1560000), and its GPU
+frame code or colors also failed. Therefore the relay transports real video
+frames without CPU pixel copies, but the failure is **not just a timestamp
+mismatch**. Full-stream recycling, EOS and reopen have not passed this probe.
+Do not enable native mode in Codec2 on the basis of the single-frame test.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in

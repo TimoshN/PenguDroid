@@ -157,6 +157,9 @@ pub enum MsgKind {
     StreamCameraOpen = 118,
     StreamCameraDecode = 119,
     StreamCameraFrame = 120,
+    StreamCameraNativeOpen = 121,
+    StreamCameraNativeFrame = 122,
+    StreamCameraRelease = 123,
 }
 
 impl MsgKind {
@@ -238,6 +241,9 @@ impl MsgKind {
             118 => StreamCameraOpen,
             119 => StreamCameraDecode,
             120 => StreamCameraFrame,
+            121 => StreamCameraNativeOpen,
+            122 => StreamCameraNativeFrame,
+            123 => StreamCameraRelease,
             other => return Err(ProtoError::BadKind(other)),
         })
     }
@@ -735,6 +741,22 @@ pub enum Message {
         drained: bool,
         frame: Option<(u64, u16, u16, Vec<u8>)>,
     },
+    StreamCameraNativeOpen {
+        width: u16,
+        height: u16,
+        fps: u16,
+        extra: Vec<u8>,
+    },
+    /// A frame in output order. Descriptor is LE width, height, stride,
+    /// HAL format (u32 each), usage (u64), and the native handle's i32 words.
+    /// The handle FDs travel separately via SCM_RIGHTS; no pixels or pointers.
+    /// `pts_us` is raw backend metadata, not trusted as a Codec2 work ID.
+    StreamCameraNativeFrame {
+        drained: bool,
+        frame: Option<(u64, u64, Vec<u8>)>, // (release ID, pts_us, descriptor)
+    },
+    /// Release after all GPU access to this frame is complete.
+    StreamCameraRelease { id: u64 },
 
     GetProp {
         name: String,
@@ -918,6 +940,9 @@ impl Message {
             StreamCameraOpen { .. } => MsgKind::StreamCameraOpen,
             StreamCameraDecode { .. } => MsgKind::StreamCameraDecode,
             StreamCameraFrame { .. } => MsgKind::StreamCameraFrame,
+            StreamCameraNativeOpen { .. } => MsgKind::StreamCameraNativeOpen,
+            StreamCameraNativeFrame { .. } => MsgKind::StreamCameraNativeFrame,
+            StreamCameraRelease { .. } => MsgKind::StreamCameraRelease,
             GetProp { .. } => MsgKind::GetProp,
             PropValue { .. } => MsgKind::PropValue,
             SetProp { .. } => MsgKind::SetProp,
@@ -1309,6 +1334,22 @@ impl Message {
                     e.bytes(pixels);
                 }
             }
+            StreamCameraNativeOpen { width, height, fps, extra } => {
+                e.u16(*width);
+                e.u16(*height);
+                e.u16(*fps);
+                e.bytes(extra);
+            }
+            StreamCameraNativeFrame { drained, frame } => {
+                e.u8(u8::from(*drained));
+                e.u8(u8::from(frame.is_some()));
+                if let Some((id, pts, descriptor)) = frame {
+                    e.u64(*id);
+                    e.u64(*pts);
+                    e.bytes(descriptor);
+                }
+            }
+            StreamCameraRelease { id } => e.u64(*id),
             GetProp { name } => e.str(name),
             SetProp { name, value } => {
                 e.str(name);
@@ -1685,6 +1726,14 @@ impl Message {
                     None
                 },
             },
+            K::StreamCameraNativeOpen => StreamCameraNativeOpen {
+                width: d.u16()?, height: d.u16()?, fps: d.u16()?, extra: d.bytes()?,
+            },
+            K::StreamCameraNativeFrame => StreamCameraNativeFrame {
+                drained: d.u8()? != 0,
+                frame: if d.u8()? != 0 { Some((d.u64()?, d.u64()?, d.bytes()?)) } else { None },
+            },
+            K::StreamCameraRelease => StreamCameraRelease { id: d.u64()? },
             K::VideoHeldOpen => VideoHeldOpen {
                 codec: d.str()?,
                 device: d.str()?,
@@ -2273,6 +2322,14 @@ mod tests {
             frame_id: 7,
             surface_id: 4,
         });
+    }
+
+    #[test]
+    fn streamcamera_native_protocol_roundtrips_open_frame_and_release() {
+        roundtrip(Message::StreamCameraNativeOpen { width: 320, height: 192, fps: 25, extra: vec![] });
+        roundtrip(Message::StreamCameraNativeFrame { drained: false, frame: Some((7, 40_000, vec![1; 32])) });
+        roundtrip(Message::StreamCameraNativeFrame { drained: true, frame: None });
+        roundtrip(Message::StreamCameraRelease { id: 7 });
     }
 
     #[test]
