@@ -692,6 +692,50 @@ same folder. This validates the association fix under the debugger; no
 shippable plugin fix, Android import, seek or Codec2 playback was tested
 with it enabled.
 
+#### Pool identity guard without GDB
+
+The optional `--streamcamera-pool-guard` packaging flag includes a diagnostic
+AArch64 interposer. MaxNext does not load it. It is for a private developer-shell
+relay daemon only and checks the StreamCamera plugin's ELF build ID and
+call site. While the plugin's pool lock is held, it compares the chosen
+item's `DroidMediaBuffer*` to the live callback argument **before** creating
+an object that would own a release. On mismatch it returns an empty result,
+so the plugin binds the right buffer and retries. This is equivalent to
+rejecting the stale lookup at source, without writing to private buffer
+fields or changing any installed vendor library. A shippable plugin should
+perform this check in `DroidGraphicBufferPool::acquire` itself, not interpose
+on a private C++ ABI.
+
+Build and install an ordinary signed Qt-host RPM with `--android-webview
+--streamcamera-pool-guard` and a new release. Aurora rejected a preload from
+the developer's scratch directory. In a private `/tmp/pd-bq.*` directory on
+`.110`, use the same fixture/client as above, but replace the GDB command by:
+
+```sh
+r=/usr/share/io.github.denizomer10.MaxNext/runtime-bin
+/lib/ld-linux-aarch64.so.1 --preload "$r/libstreamcamera-pool-guard.so" \
+  "$r/pengudroid" __daemon --socket "$PWD/relay.sock" --no-wayland >daemon.log 2>&1
+```
+
+Run the client without `--gdb-ready`. Drop `--preload` and its argument for
+the control. `POOL_GUARD verified Dialog-S plugin` in `daemon.log` confirms
+that the guard was actually active. To repeat with moving content, pass the
+[MDN CC0 flower clip](https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4)
+as the second argument to `tools/make-streamcamera-relay-fixture.sh`. This
+re-encodes the video and adds the diagnostic strip; it is not a test of
+unmodified MP4 timestamps or visible presentation.
+
+On `.110` (`0.3.0-59.aurora`), six 12-session runs without GDB delivered
+1,728 frames with the guard and 1,728 without. The controls had 17 wrong
+ordinals/PTS on bars and 5 on the moving clip. The guard rejected 16 wrong
+items on bars and 3 on the moving clip, with no wrong ordinals or PTS. All
+runs drained to EOS. A separate read-only GDB run with the guard confirmed
+correct FDs and one successful release per acquire for all 288 frames,
+including two corrected lookups. See `bq59-pool-guard-report.tsv` in the same
+folder. Stock MaxNext playback also showed changing Favorites frames on
+release 59, using its unchanged I420 path. Native Codec2 playback with the
+fix, seek and guest GPU release are still unverified.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in

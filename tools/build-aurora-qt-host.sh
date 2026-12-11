@@ -16,7 +16,7 @@
 #   tools/build-aurora-qt-host.sh [--arch aarch64] [--release N]
 #                                 [--package io.github.denizomer10.MaxNext]
 #                                 [--skip-build] [--skip-qt] [--pack-only]
-#                                 [--no-sign]
+#                                 [--streamcamera-pool-guard] [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
 # (--no-rpm) under the package name; this script then adds the MaxNext
@@ -51,6 +51,7 @@ SKIP_BUILD=0
 SKIP_QT=0
 PACK_ONLY=0
 ANDROID_WEBVIEW=0
+STREAMCAMERA_POOL_GUARD=0
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -75,6 +76,7 @@ while [ $# -gt 0 ]; do
         --skip-qt) SKIP_QT=1 ;;
         --pack-only) PACK_ONLY=1 ;;
         --android-webview) ANDROID_WEBVIEW=1 ;;
+        --streamcamera-pool-guard) STREAMCAMERA_POOL_GUARD=1 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -211,6 +213,16 @@ echo "=== stage the Silica binary as /usr/bin/$PACKAGE ==="
 RUNTIME_BIN="$STAGE/usr/share/$PACKAGE/runtime-bin"
 mkdir -p "$RUNTIME_BIN"
 install -m 0644 "$STAGE/usr/bin/$PACKAGE" "$RUNTIME_BIN/pengudroid"
+# Inert unless explicitly preloaded into the separate developer-shell
+# diagnostic daemon. Aurora won't map unsigned scratch shared objects.
+GUARD="$RUNTIME_BIN/libstreamcamera-pool-guard.so"
+rm -f "$GUARD"
+if [ "$STREAMCAMERA_POOL_GUARD" -eq 1 ]; then
+    "${PENGUDROID_AARCH64_CC:-aarch64-linux-gnu-gcc}" -O2 -Wall -Wextra -Werror \
+        -shared -fPIC -Wl,-z,now,-z,relro -o "$GUARD" \
+        tools/diagnostics/streamcamera-pool-guard.c tools/diagnostics/streamcamera-pool-guard.S -ldl
+    chmod 0644 "$GUARD"
+fi
 rm -f "$STAGE/usr/bin/$PACKAGE"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"
 install -m 0644 "$DESKTOP" "$STAGE/usr/share/applications/$PACKAGE.desktop"
