@@ -1158,7 +1158,35 @@ fn cond_lock() -> std::sync::MutexGuard<'static, BTreeMap<usize, Box<HostCond>>>
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+unsafe fn host_cond_symbol<T: Copy>(name: &[u8]) -> Option<T> {
+    // Older x86-64 glibc's unversioned RTLD_NEXT lookup can select the
+    // GLIBC_2.2.5 compatibility ABI, which does not support a custom clock.
+    // Resolve the whole condvar family against one ABI.
+    #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+    {
+        let symbol = unsafe {
+            libc::dlvsym(libc::RTLD_NEXT, name.as_ptr().cast(), c"GLIBC_2.3.2".as_ptr())
+        };
+        if !symbol.is_null() {
+            return Some(unsafe { std::mem::transmute_copy(&symbol) });
+        }
+        return None;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_env = "gnu")))]
+    unsafe {
+        dlsym_next(name)
+    }
+}
+
 fn host_cond(guest: *mut c_void, create: bool) -> *mut libc::pthread_cond_t {
+    host_cond_with_clock(guest, create, libc::CLOCK_REALTIME)
+}
+
+fn host_cond_with_clock(
+    guest: *mut c_void,
+    create: bool,
+    clock: libc::clockid_t,
+) -> *mut libc::pthread_cond_t {
     if guest.is_null() {
         return std::ptr::null_mut();
     }
@@ -1169,12 +1197,29 @@ fn host_cond(guest: *mut c_void, create: bool) -> *mut libc::pthread_cond_t {
     if !create {
         return std::ptr::null_mut();
     }
-    type Init = unsafe extern "C" fn(*mut libc::pthread_cond_t, *const c_void) -> c_int;
-    let Some(init) = (unsafe { dlsym_next::<Init>(b"pthread_cond_init\0") }) else {
+    type Init =
+        unsafe extern "C" fn(*mut libc::pthread_cond_t, *const libc::pthread_condattr_t) -> c_int;
+    let Some(init) = (unsafe { host_cond_symbol::<Init>(b"pthread_cond_init\0") }) else {
         return std::ptr::null_mut();
     };
     let mut host = Box::<HostCond>::new(unsafe { std::mem::zeroed() });
-    if unsafe { init(&mut host.0, std::ptr::null()) } != 0 {
+    let result = if clock == libc::CLOCK_REALTIME {
+        unsafe { init(&mut host.0, std::ptr::null()) }
+    } else {
+        // Condvars are backed by a process-local map. Preserve the clock,
+        // not an optional process-shared bit from the guest attr.
+        unsafe {
+            let mut attr: libc::pthread_condattr_t = std::mem::zeroed();
+            if libc::pthread_condattr_init(&mut attr) != 0 {
+                return std::ptr::null_mut();
+            }
+            let set = libc::pthread_condattr_setclock(&mut attr, clock);
+            let result = if set == 0 { init(&mut host.0, &attr) } else { set };
+            libc::pthread_condattr_destroy(&mut attr);
+            result
+        }
+    };
+    if result != 0 {
         return std::ptr::null_mut();
     }
     let pointer = &mut host.0 as *mut libc::pthread_cond_t;
@@ -1185,12 +1230,21 @@ fn host_cond(guest: *mut c_void, create: bool) -> *mut libc::pthread_cond_t {
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_init(
     guest: *mut c_void,
-    _attr: *const c_void,
+    attr: *const c_void,
 ) -> c_int {
     if guest.is_null() {
         return invalid();
     }
-    if host_cond(guest, true).is_null() {
+    // The guest's condattr functions currently resolve to glibc, and
+    // Bionic also encodes CLOCK_MONOTONIC in bit 1 of the low word.
+    let mut clock = libc::CLOCK_REALTIME;
+    if !attr.is_null() {
+        let rc = unsafe { libc::pthread_condattr_getclock(attr.cast(), &mut clock) };
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if host_cond_with_clock(guest, true, clock).is_null() {
         invalid()
     } else {
         0
@@ -1200,7 +1254,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_init(
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_destroy(guest: *mut c_void) -> c_int {
     type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_destroy\0") }) else {
+    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_destroy\0") }) else {
         return libc::ENOSYS;
     };
     let Some(host) = cond_lock().remove(&(guest as usize)) else {
@@ -1213,7 +1267,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_destroy(guest: *mut c_
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_signal(guest: *mut c_void) -> c_int {
     type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_signal\0") }) else {
+    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_signal\0") }) else {
         return libc::ENOSYS;
     };
     let host = host_cond(guest, true);
@@ -1228,7 +1282,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_signal(guest: *mut c_v
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_broadcast(guest: *mut c_void) -> c_int {
     type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_broadcast\0") }) else {
+    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_broadcast\0") }) else {
         return libc::ENOSYS;
     };
     let host = host_cond(guest, true);
@@ -1246,7 +1300,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_wait(
     mutex: *mut c_void,
 ) -> c_int {
     type Real = unsafe extern "C" fn(*mut c_void, *mut libc::pthread_mutex_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_wait\0") }) else {
+    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_wait\0") }) else {
         return libc::ENOSYS;
     };
     let host = unsafe { prepare_cond_mutex(mutex) };
@@ -1275,7 +1329,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_timedwait(
         *mut libc::pthread_mutex_t,
         *const libc::timespec,
     ) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_timedwait\0") }) else {
+    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_timedwait\0") }) else {
         return libc::ENOSYS;
     };
     let host = unsafe { prepare_cond_mutex(mutex) };
@@ -1779,6 +1833,43 @@ mod tests {
         });
         assert_eq!(entered.load(Ordering::Acquire), 1);
         assert_eq!(state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn bionic_cond_timedwait_uses_the_initialized_clock() {
+        for clock in [libc::CLOCK_MONOTONIC, libc::CLOCK_REALTIME] {
+            let mut cond_storage = 0u64;
+            let mut mutex_storage = 0u64;
+            let cond = (&mut cond_storage as *mut u64).cast();
+            let mutex = (&mut mutex_storage as *mut u64).cast();
+            unsafe {
+                let mut attr: libc::pthread_condattr_t = std::mem::zeroed();
+                assert_eq!(libc::pthread_condattr_init(&mut attr), 0);
+                assert_eq!(libc::pthread_condattr_setclock(&mut attr, clock), 0);
+                assert_eq!(
+                    __pengudroid_bionic_pthread_cond_init(cond, (&raw const attr).cast()),
+                    0
+                );
+                assert_eq!(libc::pthread_condattr_destroy(&mut attr), 0);
+                assert_eq!(pthread_mutex_lock(mutex), 0);
+                let start = std::time::Instant::now();
+                let mut deadline: libc::timespec = std::mem::zeroed();
+                assert_eq!(libc::clock_gettime(clock, &mut deadline), 0);
+                deadline.tv_nsec += 25_000_000;
+                if deadline.tv_nsec >= 1_000_000_000 {
+                    deadline.tv_nsec -= 1_000_000_000;
+                    deadline.tv_sec += 1;
+                }
+                assert_eq!(
+                    __pengudroid_bionic_pthread_cond_timedwait(cond, mutex, &deadline),
+                    libc::ETIMEDOUT
+                );
+                assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+                assert_eq!(pthread_mutex_unlock(mutex), 0);
+                assert_eq!(__pengudroid_bionic_pthread_cond_destroy(cond), 0);
+                assert_eq!(pthread_mutex_destroy(mutex), 0);
+            }
+        }
     }
 
     #[test]

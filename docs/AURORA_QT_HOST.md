@@ -450,6 +450,35 @@ showed the actual Digital ID transfer prompt with no profile override and
 returned to Chats. Opening Digital ID does not authorize migration: stop if
 MAX offers to remove an existing ID from another device.
 
+### WebView CPU after first use
+
+Chromium sets `CLOCK_MONOTONIC` on its pthread condition variables and
+passes absolute monotonic deadlines to `pthread_cond_timedwait`. The Bionic
+shim ignored the condition attribute and created a `CLOCK_REALTIME` glibc
+condition instead. Monotonic deadlines were then already in the past;
+Chromium's renderer and worker loops repeatedly timed out instead of sleeping,
+even after returning to Chats. Release `0.3.0-61.aurora` preserves the clock
+when constructing the host condition. No WebView APK, renderer mode, or
+profile flags changed.
+
+Measured on `.110` with 1-second `/proc` CPU deltas (median, `100%` is one
+logical CPU). The named Chromium group sums `Chrome_*` and `ThreadPool*`
+threads before taking the median; `Compositor` is reported separately.
+
+| State | Guest CPU: 60 → 61 | Named Chromium group: 60 → 61 |
+| --- | ---: | ---: |
+| Chats before first WebView | 125.0% → 133.0% | not running |
+| Digital ID open, no interaction (10 s) | 212.6% → 7.9% | 198.5% → 0.0% |
+| Chats after closing Digital ID (8 s) | 268.9% → 116.5% | 182.1% → 0.0% |
+| Channels catalog, idle (8 s after a 6 s settle) | 219.8% → 143.9% | 65.7% → 3.7% |
+
+The catalog still spends about 59% of one core in `Compositor` and 44% in
+HWUI `RenderThread`, so eliminating the timed-wait spin does not eliminate
+rendering cost. The signed release showed the real Digital ID prompt and
+Channels pixels; scrolling, opening a channel and Back worked. No transfer
+was attempted. Samples and screenshots are in
+`target/aurora/qthost-110/webview-cpu/`.
+
 ## Experimental StreamCamera video backend
 
 `pengudroid_hostgpu::video::streamcamera` loads Aurora's
