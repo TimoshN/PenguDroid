@@ -5450,6 +5450,10 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     // this is the other moment deferred GL deletes can be flushed.
     flush_gl_deletes(host);
     let rec = &mut *(surface as *mut SurfaceRec);
+    #[cfg(target_arch = "aarch64")]
+    if !rec.texture_window && rec.w >= 600 && rec.h >= 600 {
+        gralloc::video_fd_probe::maybe_run(host);
+    }
     if rec.texture_window {
         return match video_texture::present_window(rec, host) {
             Ok(()) => EGL_TRUE,

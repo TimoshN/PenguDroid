@@ -507,6 +507,26 @@ sample was also observed with the CPU route in the same build. Keep GPU post
 opt-in until startup and transitions are consistently verified; the existing
 readback implementation remains the default fallback when GPU post is off.
 
+### Native decoder buffer transfer check
+
+On Dialog-S `.110` with signed `0.3.0-53.aurora`, a standalone StreamCamera
+producer held a decoded 320×192 SMPTE-bars frame. It sent the vendor handle's
+three FDs with `SCM_RIGHTS` and 76 integer words, not the native object pointer
+or any pixel bytes. The one-shot `PENGUDROID_PROBE_STREAMCAMERA_FD` receiver
+ran on the real guest's GLES render thread under Sailjail. The sender checked
+`SO_PEERCRED` against the `ru.oneme.app` ART process. Both ends reported the
+same device/inode pairs for the FDs. The guest imported through Hybris gralloc
+and `EGL_NATIVE_BUFFER_ANDROID`, then sampled `GL_TEXTURE_EXTERNAL_OES` on
+Mali: seven expected colors passed and the negative control did not.
+
+The producer released its StreamCamera reference only after `GPU_DONE`, sent
+following `glFinish` and EGLImage teardown. The diagnostic did not run CPU
+YUV conversion, pixel uploads, or `glReadPixels`. This proves single-frame
+cross-process import, not repeated recycling, explicit fences, Codec2 output
+buffer negotiation, or video playback by this path. The sender was a test
+process, not the production daemon. Probe script, fixture and logs are in
+`target/aurora/streamcamera-check/phone/`.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in

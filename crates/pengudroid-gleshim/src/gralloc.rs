@@ -1456,6 +1456,9 @@ impl GrallocProfile {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(super) mod video_fd_probe;
+
 #[repr(C)]
 struct ProbeNativeBase {
     magic: i32,
