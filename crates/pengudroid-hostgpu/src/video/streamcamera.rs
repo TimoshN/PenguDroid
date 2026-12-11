@@ -8,7 +8,7 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod source_probe;
 pub use source_probe::SourceProbe;
@@ -191,6 +191,7 @@ pub struct NativeFrame {
     fds: Vec<OwnedFd>,
     // This address is valid only while _graphic holds the decoder slot.
     client_buffer: usize,
+    acquired_at: Instant,
     _graphic: GraphicRef,
 }
 
@@ -210,6 +211,7 @@ impl NativeFrame {
     }
 
     unsafe fn from_graphic(graphic: GraphicRef) -> Result<Self, String> {
+        let acquired_at = Instant::now();
         if !cfg!(target_arch = "aarch64") {
             return Err("StreamCamera native export requires ARM64 Hybris".into());
         }
@@ -258,6 +260,7 @@ impl NativeFrame {
             ints: ints.to_vec(),
             fds,
             client_buffer: data.handle as usize,
+            acquired_at,
             _graphic: graphic,
         })
     }

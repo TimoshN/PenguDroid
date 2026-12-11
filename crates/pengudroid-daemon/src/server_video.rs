@@ -61,6 +61,7 @@ struct NativeSession {
     frames: BTreeMap<u64, streamcamera::NativeFrame>,
     next_id: u64,
     source_probe: Option<streamcamera::SourceProbe>,
+    previous_source_pts: Option<u64>,
 }
 
 impl NativeSession {
@@ -93,11 +94,36 @@ impl NativeSession {
             let id = self.next_id;
             self.next_id = id.checked_add(1).ok_or("native frame ID overflow")?;
             if let Some(probe) = &self.source_probe {
-                let code = probe.sample(&frame);
-                crate::info!(
-                    "StreamCamera source before export: id={id} pts={} marker={code:?}",
-                    frame.pts_us
-                );
+                let repeated_pts = self
+                    .previous_source_pts
+                    .replace(frame.pts_us)
+                    .is_some_and(|previous| frame.pts_us <= previous);
+                match probe.observe(&frame, id, repeated_pts) {
+                    Ok(observation) => {
+                        crate::info!(
+                            "StreamCamera source before export: id={id} pts={} marker={:?} callback_age_us={}",
+                            frame.pts_us, observation.initial, observation.callback_age_us
+                        );
+                        if !observation.descriptors_before.is_empty() {
+                            crate::info!(
+                                "StreamCamera retained descriptors: id={id} before={:?} after={:?}",
+                                observation.descriptors_before,
+                                observation.descriptors_after
+                            );
+                        }
+                        if !observation.retries.is_empty() {
+                            crate::info!(
+                                "StreamCamera retained samples: id={id} pts={} again_us={:?}",
+                                frame.pts_us,
+                                observation.retries
+                            );
+                        }
+                    }
+                    Err(err) => crate::info!(
+                        "StreamCamera source before export: id={id} pts={} probe error: {err}",
+                        frame.pts_us
+                    ),
+                }
             }
             let fds = frame.dup_fds().map_err(|e| e.to_string())?;
             let mut descriptor = Vec::with_capacity(24 + frame.ints.len() * 4);
@@ -206,6 +232,7 @@ impl VideoConnection {
                 frames: BTreeMap::new(),
                 next_id: 1,
                 source_probe,
+                previous_source_pts: None,
             });
             crate::info!("StreamCamera native AVC decoder opened for pid {pid} ({width}x{height})");
             return Ok((Message::VideoDecoderReady, vec![]));

@@ -3,7 +3,9 @@
 use super::{Library, NativeFrame};
 use crate::ffi::EglLib;
 use libc::{c_char, c_void};
+use std::os::fd::AsRawFd;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 type Ptr = *mut c_void;
 type DestroySurface = unsafe extern "C" fn(Ptr, Ptr) -> u32;
@@ -55,6 +57,15 @@ gl_api! {
     draw: "glDrawArrays"(u32, i32, i32);
     finish: "glFinish"();
     error: "glGetError"() -> u32;
+}
+
+/// Times are measured from the first draw on the already-held source slot.
+pub struct SourceObservation {
+    pub initial: Result<u8, String>,
+    pub callback_age_us: u128,
+    pub retries: Vec<(u128, Result<u8, String>)>,
+    pub descriptors_before: Vec<String>,
+    pub descriptors_after: Vec<String>,
 }
 
 /// One private context per diagnostic session, used only by the serving thread.
@@ -140,7 +151,7 @@ impl SourceProbe {
     unsafe fn build_shader(&mut self) -> Result<(), String> {
         let gl = self.gl.as_ref().unwrap();
         let vs = c"#version 300 es\nvoid main(){ vec2 p=vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position=vec4(p*2.-1.,0.,1.); }";
-        let fs = c"#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision mediump float; uniform samplerExternalOES image; uniform float x, expected; out vec4 colour; void main(){ vec3 v=texture(image,vec2(x,.9)).rgb; if(any(greaterThan(abs(v-vec3(expected)),vec3(.11)))) discard; colour=vec4(v,1.); }";
+        let fs = c"#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision mediump float; uniform samplerExternalOES image; uniform float x, expected; out vec4 colour; bool matches(float u, float v){return all(lessThanEqual(abs(texture(image,vec2(u,.9)).rgb-vec3(v)),vec3(.11)));} void main(){if(x < 0.){ for(int i=0;i<6;i++) if(!matches(float(30+i*50)/320.,float((int(expected)>>i)&1))) discard; } else if(!matches(x,expected)) discard; colour=vec4(1.); }";
         unsafe {
             self.program = (gl.create_program)();
             for (kind, src) in [(0x8b31, vs), (0x8b30, fs)] {
@@ -172,7 +183,12 @@ impl SourceProbe {
         }
     }
 
-    pub fn sample(&self, frame: &NativeFrame) -> Result<u8, String> {
+    pub fn observe(
+        &self,
+        frame: &NativeFrame,
+        expected: u64,
+        repeated_pts: bool,
+    ) -> Result<SourceObservation, String> {
         if (frame.width, frame.height) != (320, 192) {
             return Err("source probe requires the stamped 320x192 fixture".into());
         }
@@ -209,48 +225,124 @@ impl SourceProbe {
             ] {
                 (gl.param)(EXTERNAL, key, value);
             }
-            let result = self.sample_bits(gl);
+            let start = Instant::now();
+            let callback_age_us = start.duration_since(frame.acquired_at).as_micros();
+            let initial = self.sample_marker(gl, expected);
+            let suspect =
+                initial.as_ref().map(|&code| u64::from(code)) != Ok(expected) || repeated_pts;
+            let descriptors_before = if suspect || expected == 1 {
+                fd_status(frame)
+            } else {
+                vec![]
+            };
+            let mut retries = Vec::new();
+            if suspect {
+                // The exact same native reference, EGLImage and texture stay
+                // alive; there is no new input or release on this connection.
+                for delay in [0, 2, 8, 24, 64] {
+                    std::thread::sleep(
+                        Duration::from_millis(delay).saturating_sub(start.elapsed()),
+                    );
+                    let age_us = start.elapsed().as_micros();
+                    retries.push((age_us, self.sample_marker(gl, expected)));
+                }
+            }
+            let descriptors_after = if suspect { fd_status(frame) } else { vec![] };
             (gl.finish)();
             (gl.delete)(1, &tex);
             destroy(self.display, image);
-            result
+            Ok(SourceObservation {
+                initial,
+                callback_age_us,
+                retries,
+                descriptors_before,
+                descriptors_after,
+            })
         }
     }
 
-    unsafe fn sample_bits(&self, gl: &Gl) -> Result<u8, String> {
-        let mut code = 0;
+    unsafe fn sample_marker(&self, gl: &Gl, expected: u64) -> Result<u8, String> {
         unsafe {
             let x = (gl.uniform)(self.program, c"x".as_ptr());
-            let expected = (gl.uniform)(self.program, c"expected".as_ptr());
-            for bit in 0..6 {
-                (gl.value)(x, (30 + bit * 50) as f32 / 320.0);
-                let mut matches = [false; 2];
-                for v in [1, 0] {
-                    (gl.value)(expected, v as f32);
-                    (gl.begin)(ANY_SAMPLES, self.query);
-                    (gl.draw)(4, 0, 3);
-                    (gl.end)(ANY_SAMPLES);
-                    let mut passed = 0;
-                    (gl.result)(self.query, 0x8866, &mut passed);
-                    let err = (gl.error)();
-                    if err != 0 {
-                        return Err(format!("source query: GL {err:#x}"));
-                    }
-                    matches[v] = passed != 0;
+            let value = (gl.uniform)(self.program, c"expected".as_ptr());
+            let test = |u, v| {
+                (gl.value)(x, u);
+                (gl.value)(value, v);
+                (gl.begin)(ANY_SAMPLES, self.query);
+                (gl.draw)(4, 0, 3);
+                (gl.end)(ANY_SAMPLES);
+                let mut passed = 0;
+                (gl.result)(self.query, 0x8866, &mut passed);
+                let err = (gl.error)();
+                if err != 0 {
+                    Err(format!("source query: GL {err:#x}"))
+                } else {
+                    Ok(passed != 0)
                 }
-                match matches {
-                    [true, false] => {}
-                    [false, true] => code |= 1 << bit,
+            };
+            if expected < 64 && test(-1., expected as f32)? {
+                return Ok(expected as u8);
+            }
+            let mut code = 0;
+            for bit in 0..6 {
+                let u = (30 + bit * 50) as f32 / 320.0;
+                match (test(u, 0.)?, test(u, 1.)?) {
+                    (true, false) => {}
+                    (false, true) => code |= 1 << bit,
                     _ => {
                         return Err(format!(
-                            "source frame marker bit {bit} neither black nor white"
+                            "marker bit {bit} was not consistently black or white"
                         ))
                     }
                 }
             }
+            // A candidate assembled from separate draws can be a mixture of
+            // two frames. Confirm all six patches in one shader invocation.
+            if test(-1., code as f32)? {
+                Ok(code)
+            } else {
+                Err(format!("marker {code} changed during sampling"))
+            }
         }
-        Ok(code)
     }
+}
+
+fn fd_status(frame: &NativeFrame) -> Vec<String> {
+    frame
+        .fds
+        .iter()
+        .map(|fd| {
+            let fd = fd.as_raw_fd();
+            let target = std::fs::read_link(format!("/proc/self/fd/{fd}"));
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let identity = if unsafe { libc::fstat(fd, &mut stat) } == 0 {
+                format!("({},{})", stat.st_dev, stat.st_ino)
+            } else {
+                std::io::Error::last_os_error().to_string()
+            };
+            let target = match target {
+                Ok(target) => target.display().to_string(),
+                Err(err) => return format!("{identity} readlink: {err}"),
+            };
+            if matches!(
+                target.as_str(),
+                "anon_inode:[sync_file]" | "anon_inode:sync_file"
+            ) {
+                let mut poll_fd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let count = unsafe { libc::poll(&mut poll_fd, 1, 0) };
+                format!(
+                    "{identity} {target} poll={count} revents={:#x}",
+                    poll_fd.revents
+                )
+            } else {
+                format!("{identity} {target}")
+            }
+        })
+        .collect()
 }
 
 impl Drop for SourceProbe {

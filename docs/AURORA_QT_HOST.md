@@ -595,6 +595,26 @@ The failure is visible before FD transfer; investigate source readiness and
 slot ownership on reuse. This does not yet distinguish an unfinished write,
 a mistaken output buffer, or other producer-side lifetime errors.
 
+The `0.3.0-58.aurora` source probe additionally checks each marker in a
+single shader invocation. On a mismatch or non-increasing PTS it resamples
+the same held native buffer, EGLImage and texture five times. It submits no
+new input, sends no FDs and releases no frame on that connection during the
+samples; the backend may still process already queued input. It reports the
+actual elapsed time for every retry and inspects the native handle's FDs.
+
+Three runs on `.110` failed at ID 15. One completed a 48-frame session
+with EOS before failing after reopen. The initial source marker was
+inconsistent in two runs and already 16 in the third. All five retries in
+each run showed marker 16, not 15, and MAX then saw 16 as well. The last
+retries started 64.1, 104.5 and 64.2 ms after the first sample. On all three
+failures the source PTS and backing FD identities matched the earlier ID 2.
+The handle carried `gralloc_extra`, a gralloc DMA-BUF and `ashmem`, **not**
+a `sync_file`. That does not rule out an acquire fence inside droidmedia,
+but there was none to wait on in the exported handle. Delaying the read did
+not recover the expected frame. Logs: `maxnext58-retained-daemon.log`,
+`maxnext58-retained2-daemon.log` and `maxnext58-retained3-daemon.log` in the
+same folder.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in
