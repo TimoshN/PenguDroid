@@ -4051,6 +4051,7 @@ struct VideoImage {
     source: video_texture::Source,
     texture: u32,
     group: u64,
+    gpu_slot: Option<std::sync::Arc<video_texture::GpuSlot>>,
 }
 
 fn hosted_video_textures() -> bool {
@@ -4101,6 +4102,12 @@ pub unsafe extern "C" fn __pengudroid_refresh_acquired_texture(buffer: *mut c_vo
 
 impl VideoImage {
     unsafe fn refresh(&self, host: &Host) {
+        if let Some(slot) = &self.gpu_slot {
+            if let Err(status) = slot.copy_to(host, self.texture, self.source.desc()) {
+                log_once(format_args!("GPU SurfaceTexture consumer copy failed: {status}"));
+            }
+            return;
+        }
         let Some(bind) = host.gl_bind_texture else { return };
         type Upload = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
         let upload = host.get_proc_address.map(|get| get(c"glTexSubImage2D".as_ptr()));
@@ -4230,7 +4237,8 @@ unsafe fn create_native_buffer_image(
     // so the name can go at once and nothing is tied to this context.
     let mut texture = 0u32;
     let previous = host_get_integer(host, 0x8069) as u32; // GL_TEXTURE_BINDING_2D
-    let rgba = video_source.as_ref().and_then(|source| {
+    let gpu_slot = video_source.as_ref().and_then(video_texture::gpu_slot_for_source);
+    let rgba = video_source.as_ref().filter(|_| gpu_slot.is_none()).and_then(|source| {
         let rgba = source.snapshot()?;
         trace_video_pixels("create", source.desc().format, &rgba);
         Some(rgba)
@@ -4250,6 +4258,14 @@ unsafe fn create_native_buffer_image(
     );
     parameter(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     parameter(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    if let Some(slot) = &gpu_slot {
+        if let Err(status) = slot.copy_to(host, texture, &desc) {
+            log_once(format_args!("GPU SurfaceTexture initial consumer copy failed: {status}"));
+            if let Some(delete) = host.gl_delete_textures { delete(1, &texture); }
+            bind(GL_TEXTURE_2D, previous);
+            return std::ptr::null_mut();
+        }
+    }
     let preserve = [0x30D2, EGL_TRUE as i32, EGL_NONE as i32]; // EGL_IMAGE_PRESERVED_KHR
     let image = create(
         dpy,
@@ -4271,7 +4287,7 @@ unsafe fn create_native_buffer_image(
         return image;
     }
     let video = video_source.map(|source| {
-        let video = VideoImage { source, texture, group: context_info(context as usize).group };
+        let video = VideoImage { source, texture, group: context_info(context as usize).group, gpu_slot };
         eprintln!("[gleshim] hosted video texture {}x{}", desc.width, desc.height);
         video
     });

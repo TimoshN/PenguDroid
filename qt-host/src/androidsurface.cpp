@@ -22,6 +22,7 @@
 #include <QTouchEvent>
 #include <QQuickWindow>
 #include <QGuiApplication>
+#include <QElapsedTimer>
 #include <QInputMethod>
 #include <QInputMethodEvent>
 #include <QFocusEvent>
@@ -36,6 +37,12 @@ const int kMaxImports = 8;
 
 /** The mouse is one synthetic touch slot. */
 const int kMouseSlot = 0;
+
+qint64 profileNs()
+{
+    static const QElapsedTimer clock = []() { QElapsedTimer t; t.start(); return t; }();
+    return clock.nsecsElapsed();
+}
 
 QList<qint32> frameKey(const GuestFrame &frame)
 {
@@ -95,6 +102,35 @@ void AndroidSurfaceItem::setFlipY(bool flip)
     update();
 }
 
+void AndroidSurfaceItem::startFrameProfile()
+{
+    if (!window() || m_profileFrames)
+        return;
+    m_profileFrames = true;
+    connect(this, &AndroidSurfaceItem::frameProfileReport, this,
+            [](int received, int replaced, const QByteArray &samples) {
+        qInfo("guest-frame-profile received=%d replaced=%d samples_us=queue/import/swap %s",
+              received, replaced, samples.constData());
+    }, Qt::QueuedConnection);
+    connect(window(), &QQuickWindow::frameSwapped, this, [this]() {
+        if (!m_frameImportNs)
+            return;
+        const qint64 swapped = profileNs();
+        m_profileSamples += QByteArray::number((m_frameImportNs - m_frameArrivalNs) / 1000 - m_frameImportUs);
+        m_profileSamples += '/';
+        m_profileSamples += QByteArray::number(m_frameImportUs);
+        m_profileSamples += '/';
+        m_profileSamples += QByteArray::number((swapped - m_frameImportNs) / 1000);
+        m_profileSamples += ' ';
+        m_frameImportNs = 0;
+        if (++m_profileCount == 60) {
+            emit frameProfileReport(m_renderReceived, m_renderReplaced, m_profileSamples);
+            m_profileSamples.clear();
+            m_profileCount = m_renderReceived = m_renderReplaced = 0;
+        }
+    }, Qt::DirectConnection);
+}
+
 void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
 {
     Layer &layer = m_layers[frame.surface];
@@ -107,6 +143,12 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
             m_surface = frame.surface;
             sendGeometryNow();
         }
+    }
+    if (m_profileFrames && frame.surface == m_surface) {
+        layer.pendingNs = profileNs();
+        ++m_profileReceived;
+        if (layer.pendingValid)
+            ++m_profileReplaced;
     }
     if (layer.pendingValid) {
         for (int fd : layer.pending.fds)
@@ -415,10 +457,24 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
     }
     m_pendingClose.clear();
 
+    if (m_profileFrames) {
+        m_renderReceived += m_profileReceived;
+        m_renderReplaced += m_profileReplaced;
+        m_profileReceived = m_profileReplaced = 0;
+    }
     for (auto it = m_layers.begin(); it != m_layers.end(); ++it) {
         if (it->pendingValid) {
+            const bool measure = m_profileFrames && it.key() == m_surface && it->pendingNs != 0;
+            const qint64 started = measure ? profileNs() : 0;
             importPending(*it);
             it->pendingValid = false;
+            if (measure) {
+                m_frameImportNs = profileNs();
+                // Waiting for QSG sync and EGLImage import are timed separately.
+                m_frameArrivalNs = it->pendingNs;
+                m_frameImportUs = (m_frameImportNs - started) / 1000;
+                it->pendingNs = 0;
+            }
         }
     }
 

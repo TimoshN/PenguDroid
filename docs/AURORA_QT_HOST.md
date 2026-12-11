@@ -492,6 +492,64 @@ threw, the vendor could burst or repeat output timestamps, and a guest Binder
 TLS destructor could run on a foreign Hybris value at thread exit. The
 opt-in route keeps Binder's destructor on a separate key when creating it.
 
+A second opt-in, `PENGUDROID_VIDEO_GPU_POST=1` (with
+`PENGUDROID_VIDEO_TEXTURES=1`), avoids `glReadPixels` in the nested
+SurfaceTexture swap. The hosted BufferQueue still uses memfd handles to
+identify slots, but their RGBA pixels travel through EGLImages: a GPU blit
+writes each slot and HWUI copies it into its cached texture on acquisition.
+This does not remove the earlier CPU conversion of decoded YUV, and the
+producer still waits with `glFinish` rather than exporting a native fence.
+
+On `.110` with `0.3.0-52.aurora`, five consecutive viewer screenshots in a
+repeat run contained different frames with the GPU route active. An earlier
+run returned a black viewer until interacting with the player, and one black
+sample was also observed with the CPU route in the same build. Keep GPU post
+opt-in until startup and transitions are consistently verified; the existing
+readback implementation remains the default fallback when GPU post is off.
+
+## Chats latency baseline on Dialog-S
+
+On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in
+each direction on the same Chats list. Compare `PENGUDROID_VSYNC_INTERVAL_US`
+33333 → 16667 → 16667 → 33333 with `PENGUDROID_TRACE_INPUT_TIMING=1` and
+`PENGUDROID_PROFILE_GRALLOC=1`. For each distinct MOVE sequence observed in a
+successful guest present, keep only the first sample; repeated stamps on later
+frames are not additional input events.
+
+| Guest interval | Run | MOVE samples | Guest receipt → daemon ACK p50 / p95 | GPU fence wait p50 / p95 |
+| --- | --- | ---: | ---: | ---: |
+| 33.3 ms | A1 | 387 | 12 / 22 ms | 3.43 / 8.27 ms |
+| 16.7 ms | B1 | 406 | 13 / 22 ms | 3.18 / 7.35 ms |
+| 16.7 ms | B2 | 407 | 12 / 21 ms | 3.34 / 6.72 ms |
+| 33.3 ms | A2 | 390 | 12 / 22 ms | 3.57 / 7.20 ms |
+
+The socket send/ACK median was 0.58–0.60 ms across runs. Lowering the guest
+interval did not materially reduce this measured latency, so leave the default
+alone. The trace starts after input reaches the guest and ends at the daemon
+reply: it does not prove a pixel change or capture Qt's frame queue, Qt swap,
+or Lipstick presentation. To measure the Qt stages, create an empty
+`guest-frame-profile` marker in the Qt host's cache (beside `ui.log`) and
+restart MaxNext. The host logs groups of 60 root-frame samples in microseconds:
+arrival → QSG sync, import, and end of import → `frameSwapped`. It also counts
+pending root frames replaced by a newer one. Delete the marker and restart to
+disable it. A Qt swap is not a physical display timestamp.
+
+Release `0.3.0-52.aurora`, with the same swipe sequence and a 33.3 ms guest
+interval: 1,020 root-frame samples in 17 complete batches collected around
+the test, with 112 of 1,132 received frames replaced before QSG sync (9.9%).
+
+| Qt stage | p50 | p95 |
+| --- | ---: | ---: |
+| Host receipt → scene-graph sync | 6.83 ms | 15.79 ms |
+| Texture import / cache lookup | 0.05 ms | 0.09 ms |
+| Import complete → Qt swap | 5.27 ms | 20.21 ms |
+| Host receipt → Qt swap | 14.75 ms | 31.50 ms |
+
+Prioritize phase alignment and buffer release feedback over optimizing the
+current texture-cache lookup. These are separate runs and clocks from the
+guest MOVE samples above; adding the reported percentiles would not produce
+an end-to-end input latency estimate.
+
 ## Status and limitations
 
 - **Verified on device**: the whole Rust workspace cross-compiles for

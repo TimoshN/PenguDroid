@@ -17,6 +17,7 @@
 #include "qthostprotocol.h"
 
 #include <QQuickItem>
+#include <QByteArray>
 #include <QMap>
 
 class QSGTexture;
@@ -43,6 +44,8 @@ public:
     HostLink *link() const { return m_link; }
 
     void applyFrame(const GuestFrame &frame);
+    // Opt-in host-stage timing; enabled before the first guest frame.
+    void startFrameProfile();
     /** A popup's rectangle in guest display coordinates (parent 0 = base). */
     void setSurfaceLayout(quint32 surface, quint32 parent,
                           qint32 x, qint32 y, quint32 width, quint32 height);
@@ -78,6 +81,7 @@ signals:
     void flipYChanged();
     void selfTestMessage(const QString &message);
     void keyboardVisibleChanged();
+    void frameProfileReport(int received, int replaced, const QByteArray &samples);
     /** Forwarded from the daemon link: the guest wants a file picked. */
     void filePickRequested(const QString &mime);
 
@@ -120,6 +124,7 @@ private:
         // Written on the main thread, consumed during scene-graph sync.
         GuestFrame pending;
         bool pendingValid = false;
+        qint64 pendingNs = 0;
         // Render-thread state.
         QSGTexture *texture = nullptr;
         unsigned textureGlId = 0;
@@ -153,6 +158,19 @@ private:
 
     // Gralloc texture cache with the daemon's recycling policy.
     QList<Import> m_imports;
+
+    // GUI counters are transferred while Qt blocks the GUI for scene-graph
+    // sync. Timing samples and swap counters are render-thread-only.
+    bool m_profileFrames = false;
+    int m_profileReceived = 0;
+    int m_profileReplaced = 0;
+    int m_renderReceived = 0;
+    int m_renderReplaced = 0;
+    qint64 m_frameArrivalNs = 0;
+    qint64 m_frameImportNs = 0;
+    qint64 m_frameImportUs = 0;
+    QByteArray m_profileSamples;
+    int m_profileCount = 0;
 
     // Self-test producer.
     QTimer *m_selfTestTimer = nullptr;

@@ -50,6 +50,15 @@ QString applicationName()
     return name;
 }
 
+QString hostCachePath()
+{
+    const QString cache = QString::fromLocal8Bit(qgetenv("XDG_CACHE_HOME"));
+    if (!cache.isEmpty())
+        return cache;
+    return QDir::homePath() + QStringLiteral("/.cache/io.github.denizomer10/")
+           + applicationName() + QStringLiteral("/cache");
+}
+
 void logMessage(QtMsgType type, const QMessageLogContext &, const QString &message)
 {
     static const char *const labels[] = { "debug", "warning", "critical", "fatal", "info" };
@@ -63,14 +72,7 @@ void logMessage(QtMsgType type, const QMessageLogContext &, const QString &messa
     // Sailjail exports XDG_CACHE_HOME as the whitelisted per-package cache
     // directory (~/.cache/<organization>/<ApplicationName>/cache); anything
     // outside it is not writable, so the log must not invent its own path.
-    static QFile log([] {
-        const QString cache = QString::fromLocal8Bit(qgetenv("XDG_CACHE_HOME"));
-        if (!cache.isEmpty())
-            return cache + QStringLiteral("/ui.log");
-        return QDir::homePath()
-               + QStringLiteral("/.cache/io.github.denizomer10/")
-               + applicationName() + QStringLiteral("/cache/ui.log");
-    }());
+    static QFile log(hostCachePath() + QStringLiteral("/ui.log"));
     if (!log.isOpen()) {
         QDir().mkpath(QFileInfo(log).absolutePath());
         log.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
@@ -328,8 +330,11 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             }
             surface = qobject_cast<AndroidSurfaceItem *>(
                 view->rootObject()->findChild<QQuickItem *>(QStringLiteral("androidSurface")));
-            if (surface)
+            if (surface) {
+                if (QFile::exists(hostCachePath() + QStringLiteral("/guest-frame-profile")))
+                    surface->startFrameProfile();
                 wireSurface(&link, surface);
+            }
             if (options.launchGuest)
                 launchGuest(options);
         });
