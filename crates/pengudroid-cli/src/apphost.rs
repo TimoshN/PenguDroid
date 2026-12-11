@@ -1439,7 +1439,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         );
         if std::env::var_os("PENGUDROID_WEBVIEW").is_some() && webview::prepare(env, spec).is_none()
         {
-            eprintln!("webview: experimental provider setup or page probe failed");
+            eprintln!("webview: experimental provider setup failed");
         }
         if let Some(compat) = compat {
             report_include_code(env, thread, app_info, compat, data);
@@ -1468,9 +1468,6 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         }
         if let Ok(name) = std::env::var("PENGUDROID_LAUNCH_ACTIVITY") {
             launch_activity(env, thread, data, spec, &name);
-            if std::env::var_os("PENGUDROID_PROBE_WEBVIEW").is_some() {
-                let _ = webview::attach_probe(env, thread);
-            }
         }
     } else {
         eprintln!("apphost: handleBindApplication threw");
@@ -4366,14 +4363,28 @@ pub fn loop_forever(env: &JniEnv) {
     spawn_dconf_statusbar_listener();
     let mut scratch = vec![0u8; ACTIVITY_REQUEST_SCRATCH];
     let mut consecutive_looper_exceptions = 0u32;
+    let webview_probe_thread = if std::env::var_os("PENGUDROID_PROBE_WEBVIEW").is_some() {
+        current_activity_thread(env)
+    } else {
+        None
+    };
+    let webview_software = webview::software_enabled();
+    let mut next_webview_scan = std::time::Instant::now();
     loop {
         drain_activity_requests(env, &mut scratch);
         show_webview_stub_toast(env);
         if MEMORY_GC_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
             request_art_gc_and_heap_trim(env, "memory threshold");
         }
-        webview::probe_tick(env);
+        if let Some(thread) = webview_probe_thread {
+            webview::probe_tick(env, thread);
+        }
         attach_new_windows(env);
+        let now = std::time::Instant::now();
+        if webview_software && now >= next_webview_scan {
+            next_webview_scan = now + std::time::Duration::from_millis(500);
+            let _ = webview::software_window_tick(env);
+        }
         register_window_layers(env);
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);

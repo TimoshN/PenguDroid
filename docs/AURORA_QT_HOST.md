@@ -421,11 +421,27 @@ mapped before the tap. The Qt RPM now ships gleshim only as `libEGL.so` and
 preloads that file, so an explicit EGL load shares one `Host` instead of
 creating another set of globals. Do not copy the DSO under a second name
 or use a hard link (the device's package manager rejected that RPM).
-Verified on `.110` with `0.3.0-27.aurora` through RuntimeManager: only one
-Hybris `libEGL.so` is mapped, the Channels screen stays open without the
-EGL crash, but its catalog remains on the loading spinner. A separate local
-HTML startup probe still faults in the device's `android::VectorImpl::_grow`
-(`libutils.so`), even with only one EGL mapping. The Digital ID stub is unchanged.
+Release `0.3.0-27.aurora` removed that EGL crash, but Chromium's tasks were
+posted to the standalone native looper instead of ART's message queue. With
+`PENGUDROID_FRAMEWORK_LOOPER=1` the Channels renderer produces frames, but
+Hybris still reports `EGL_BAD_CONTEXT` for Chromium's EGLImages and missing
+mailboxes for raster tiles. The optional package now selects the framework
+looper and, on Hybris, sets `LAYER_TYPE_SOFTWARE` on attached WebViews only.
+The ordinary Android windows are still hardware accelerated. Set
+`PENGUDROID_WEBVIEW_SOFTWARE=0` to diagnose the hardware WebView path.
+
+`PENGUDROID_PROBE_WEBVIEW=1` is test-only: it replaces the Activity content
+with local HTML once the main looper is running. The built-in SVG must
+actually draw, and the image load handler must update the visible message
+and the page title. Release 28 with both flags enabled passed the title
+check and showed the expected yellow circle on a teal background on `.110`
+(`target/aurora/qthost-110/maxnext28-image-software.png`). On `.110`, the
+signed `0.3.0-29.aurora` RPM launched through RuntimeManager with no profile
+flags, loaded the actual Channels catalog with avatars, and responded to
+scrolling (`maxnext29-channels.png` and `maxnext29-channels-scrolled.png` in
+the same directory). Chromium still logs tile-memory warnings on this path;
+GPU-only content is not verified. The Android APK and the separate Digital
+ID stub are unchanged.
 
 ## Status and limitations
 

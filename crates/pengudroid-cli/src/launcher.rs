@@ -1576,11 +1576,23 @@ fn apply_aurora_package_env(
                 .is_file()
         })
     {
-        // The hosted framework does not provide Chromium's isolated renderer service.
-        for key in ["PENGUDROID_WEBVIEW", "PENGUDROID_WEBVIEW_SINGLE_PROCESS"] {
+        // The hosted framework does not provide Chromium's isolated renderer
+        // service. The in-process renderer needs to post to ART's real looper,
+        // not to the standalone NativeActivity queue that ART never drains.
+        for key in [
+            "PENGUDROID_WEBVIEW",
+            "PENGUDROID_WEBVIEW_SINGLE_PROCESS",
+            "PENGUDROID_FRAMEWORK_LOOPER",
+        ] {
             if !overridden(key) {
                 cmd.env(key, "1");
             }
+        }
+        // Hybris can present HWUI, but Chromium's EGLImage tile path loses
+        // WebView textures on this backend. Use a software layer on just the
+        // WebView; the rest of the Android window stays hardware accelerated.
+        if hybris && !overridden("PENGUDROID_WEBVIEW_SOFTWARE") {
+            cmd.env("PENGUDROID_WEBVIEW_SOFTWARE", "1");
         }
     }
 }

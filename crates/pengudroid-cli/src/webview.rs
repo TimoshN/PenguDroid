@@ -13,56 +13,118 @@ fn publish_file(path: &std::path::Path, bytes: &[u8]) -> Option<()> {
 static PAGE_PROBE: std::sync::Mutex<Option<(usize, std::time::Instant)>> =
     std::sync::Mutex::new(None);
 
+pub(super) fn software_enabled() -> bool {
+    std::env::var_os("PENGUDROID_WEBVIEW_SOFTWARE").is_some_and(|value| value != "0")
+}
+
 pub(super) fn software_views(env: &JniEnv, activity: JObject) -> Option<()> {
-    if std::env::var_os("PENGUDROID_WEBVIEW_SOFTWARE").is_none() {
+    if !software_enabled() {
         return Some(());
     }
+    let _frame = env.local_frame(16)?;
     let activity_class = env.find_class("android/app/Activity")?;
     let window = env.method_id(activity_class, "getWindow", "()Landroid/view/Window;")?;
     let window = env.call_object(activity, window, &[])?;
     let window_class = env.find_class("android/view/Window")?;
     let decor = env.method_id(window_class, "getDecorView", "()Landroid/view/View;")?;
     let root = env.call_object(window, decor, &[])?;
-    fn visit(env: &JniEnv, view: JObject, depth: usize) -> Option<()> {
+    SoftwareLayers::new(env)?.visit(env, root, 0)
+}
+
+// WebViews may be added after onCreate (including MAX's Channels sheet) or
+// into a different window. Inspect attached roots on the UI thread, not just
+// the initial activity decor, and keep the rest of the app on HWUI.
+pub(super) fn software_window_tick(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(24)?;
+    let wmg = env.find_class("android/view/WindowManagerGlobal")?;
+    let get_instance =
+        env.static_method_id(wmg, "getInstance", "()Landroid/view/WindowManagerGlobal;")?;
+    let global = env.call_static_object(wmg, get_instance, &[])?;
+    let views = env.object_field(
+        global,
+        env.field_id(wmg, "mViews", "Ljava/util/ArrayList;")?,
+    );
+    let list = env.find_class("java/util/ArrayList")?;
+    let size = env.method_id(list, "size", "()I")?;
+    let get = env.method_id(list, "get", "(I)Ljava/lang/Object;")?;
+    let layers = SoftwareLayers::new(env)?;
+    for i in 0..env.call_int(views, size, &[])? {
+        let _root_frame = env.local_frame(8)?;
+        let root = env.call_object(views, get, &[JValue { i }])?;
+        layers.visit(env, root, 0)?;
+    }
+    Some(())
+}
+
+const LAYER_TYPE_SOFTWARE: i32 = 1;
+
+struct SoftwareLayers {
+    web: JClass,
+    group: JClass,
+    instance: JMethodId,
+    layer: JMethodId,
+    set_layer: JMethodId,
+    children: JMethodId,
+    child_at: JMethodId,
+}
+
+impl SoftwareLayers {
+    fn new(env: &JniEnv) -> Option<Self> {
+        let class = env.find_class("java/lang/Class")?;
+        let web = env.find_class("android/webkit/WebView")?;
+        let group = env.find_class("android/view/ViewGroup")?;
+        Some(Self {
+            web,
+            group,
+            instance: env.method_id(class, "isInstance", "(Ljava/lang/Object;)Z")?,
+            layer: env.method_id(web, "getLayerType", "()I")?,
+            set_layer: env.method_id(web, "setLayerType", "(ILandroid/graphics/Paint;)V")?,
+            children: env.method_id(group, "getChildCount", "()I")?,
+            child_at: env.method_id(group, "getChildAt", "(I)Landroid/view/View;")?,
+        })
+    }
+
+    fn apply(&self, env: &JniEnv, view: JObject) -> Option<()> {
+        if env.call_int(view, self.layer, &[])? == LAYER_TYPE_SOFTWARE {
+            return Some(());
+        }
+        env.call_void(
+            view,
+            self.set_layer,
+            &[
+                JValue {
+                    i: LAYER_TYPE_SOFTWARE,
+                },
+                JValue {
+                    l: std::ptr::null_mut(),
+                },
+            ],
+        )
+        .then_some(())?;
+        println!("webview: software Canvas layer selected");
+        Some(())
+    }
+
+    fn visit(&self, env: &JniEnv, view: JObject, depth: usize) -> Option<()> {
         if view.is_null() || depth > 64 {
             return Some(());
         }
-        let _frame = env.local_frame(16)?;
-        let class = env.find_class("java/lang/Class")?;
-        let instance = env.method_id(class, "isInstance", "(Ljava/lang/Object;)Z")?;
-        let web = env.find_class("android/webkit/WebView")?;
-        if env.call_boolean(web, instance, &[JValue { l: view }])? {
-            let set = env.method_id(web, "setLayerType", "(ILandroid/graphics/Paint;)V")?;
-            if !env.call_void(
-                view,
-                set,
-                &[
-                    JValue { i: 1 },
-                    JValue {
-                        l: std::ptr::null_mut(),
-                    },
-                ],
-            ) {
-                return None;
-            }
-            println!("webview: software Canvas layer selected");
+        if env.call_boolean(self.web, self.instance, &[JValue { l: view }])? {
+            return self.apply(env, view);
         }
-        let group = env.find_class("android/view/ViewGroup")?;
-        if env.call_boolean(group, instance, &[JValue { l: view }])? {
-            let count = env.method_id(group, "getChildCount", "()I")?;
-            let get = env.method_id(group, "getChildAt", "(I)Landroid/view/View;")?;
-            for i in 0..env.call_int(view, count, &[])? {
-                visit(env, env.call_object(view, get, &[JValue { i }])?, depth + 1)?;
+        if env.call_boolean(self.group, self.instance, &[JValue { l: view }])? {
+            for i in 0..env.call_int(view, self.children, &[])? {
+                let _frame = env.local_frame(8)?;
+                let child = env.call_object(view, self.child_at, &[JValue { i }])?;
+                self.visit(env, child, depth + 1)?;
             }
         }
         Some(())
     }
-    visit(env, root, 0)
 }
 
-pub(super) fn attach_probe(env: &JniEnv, thread: JObject) -> Option<()> {
-    let probe = PAGE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, _) = (*probe)?;
+fn start_probe(env: &JniEnv, thread: JObject) -> Option<()> {
+    let _frame = env.local_frame(32)?;
     let class = env.find_class("android/app/ActivityThread")?;
     let activities = env.object_field(
         thread,
@@ -76,16 +138,37 @@ pub(super) fn attach_probe(env: &JniEnv, thread: JObject) -> Option<()> {
         record,
         env.field_id(rc, "activity", "Landroid/app/Activity;")?,
     );
-    let ac = env.find_class("android/app/Activity")?;
-    let content = env.method_id(ac, "setContentView", "(Landroid/view/View;)V")?;
-    if !env.call_void(activity, content, &[JValue { l: view as JObject }]) {
+    if activity.is_null() {
         return None;
     }
+    let view = make_probe(env, activity)?;
+    let ac = env.find_class("android/app/Activity")?;
+    let content = env.method_id(ac, "setContentView", "(Landroid/view/View;)V")?;
+    if !env.call_void(activity, content, &[JValue { l: view }]) {
+        return None;
+    }
+    let view = env.new_global_ref(view)?;
+    *PAGE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((view as usize, std::time::Instant::now()));
     println!("webview: page probe attached to the activity window");
     Some(())
 }
 
-pub(super) fn probe_tick(env: &JniEnv) {
+pub(super) fn probe_tick(env: &JniEnv, thread: JObject) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static ATTEMPT: std::sync::Once = std::sync::Once::new();
+    if START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        >= 3
+    {
+        ATTEMPT.call_once(|| {
+            if start_probe(env, thread).is_none() {
+                eprintln!("webview: failed to start page probe");
+            }
+        });
+    }
     let mut probe = PAGE_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((view, started)) = *probe else {
         return;
@@ -604,79 +687,77 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
             }
         }
     }
-    if std::env::var_os("PENGUDROID_PROBE_WEBVIEW").is_some()
-        || std::env::var_os("PENGUDROID_WEBVIEW_PREWARM").is_some()
-    {
-        let cookies = env.find_class("android/webkit/CookieManager")?;
-        let get =
-            env.static_method_id(cookies, "getInstance", "()Landroid/webkit/CookieManager;")?;
-        let manager = env.call_static_object(cookies, get, &[])?;
-        if manager.is_null() {
-            return None;
-        }
-        println!("webview: real CookieManager initialized");
-        let view_class = env.find_class("android/webkit/WebView")?;
-        let ctor = env.method_id(view_class, "<init>", "(Landroid/content/Context;)V")?;
-        let view = env.new_object(view_class, ctor, &[JValue { l: app }])?;
-        report_aux_bitmap_flag(env);
-        if std::env::var_os("PENGUDROID_WEBVIEW_SOFTWARE").is_some() {
-            let set = env.method_id(view_class, "setLayerType", "(ILandroid/graphics/Paint;)V")?;
-            if !env.call_void(
-                view,
-                set,
-                &[
-                    JValue { i: 1 },
-                    JValue {
-                        l: std::ptr::null_mut(),
-                    },
-                ],
-            ) {
-                return None;
-            }
-        }
-        let settings =
-            env.method_id(view_class, "getSettings", "()Landroid/webkit/WebSettings;")?;
-        let settings = env.call_object(view, settings, &[])?;
-        let settings_class = env.find_class("android/webkit/WebSettings")?;
-        let enable = env.method_id(settings_class, "setJavaScriptEnabled", "(Z)V")?;
-        if !env.call_void(settings, enable, &[JValue { z: 1 }]) {
-            return None;
-        }
-        let load = env.method_id(view_class, "loadDataWithBaseURL", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V")?;
-        // `PENGUDROID_PROBE_WEBVIEW_HTML=<file>` (test only) loads another page;
-        // it must set `document.title = 'PenguDroid JS OK'` once it worked.
-        let custom = std::env::var_os("PENGUDROID_PROBE_WEBVIEW_HTML")
-            .and_then(|path| std::fs::read_to_string(path).ok());
-        let html = custom.as_deref().unwrap_or("<!doctype html><title>Loading</title><script>document.title='PenguDroid JS OK'</script><p>PenguDroid WebView</p>");
-        if !env.call_void(
-            view,
-            load,
-            &[
-                JValue {
-                    l: env.new_string("https://pengudroid.invalid/"),
-                },
-                JValue {
-                    l: env.new_string(html),
-                },
-                JValue {
-                    l: env.new_string("text/html"),
-                },
-                JValue {
-                    l: env.new_string("UTF-8"),
-                },
-                JValue {
-                    l: std::ptr::null_mut(),
-                },
-            ],
-        ) {
-            return None;
-        }
-        let view = env.new_global_ref(view)?;
-        *PAGE_PROBE.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((view as usize, std::time::Instant::now()));
-        println!("webview: HTML/JavaScript page probe queued");
+    if std::env::var_os("PENGUDROID_WEBVIEW_PREWARM").is_some() {
+        prewarm(env)?;
     }
     Some(())
+}
+
+fn prewarm(env: &JniEnv) -> Option<()> {
+    let cookies = env.find_class("android/webkit/CookieManager")?;
+    let get = env.static_method_id(cookies, "getInstance", "()Landroid/webkit/CookieManager;")?;
+    let manager = env.call_static_object(cookies, get, &[])?;
+    if manager.is_null() {
+        return None;
+    }
+    println!("webview: real CookieManager initialized");
+    Some(())
+}
+
+fn make_probe(env: &JniEnv, activity: JObject) -> Option<JObject> {
+    let view_class = env.find_class("android/webkit/WebView")?;
+    let ctor = env.method_id(view_class, "<init>", "(Landroid/content/Context;)V")?;
+    let view = env.new_object(view_class, ctor, &[JValue { l: activity }])?;
+    report_aux_bitmap_flag(env);
+    if software_enabled() {
+        SoftwareLayers::new(env)?.apply(env, view)?;
+    }
+    let settings = env.method_id(view_class, "getSettings", "()Landroid/webkit/WebSettings;")?;
+    let settings = env.call_object(view, settings, &[])?;
+    let settings_class = env.find_class("android/webkit/WebSettings")?;
+    let enable = env.method_id(settings_class, "setJavaScriptEnabled", "(Z)V")?;
+    if !env.call_void(settings, enable, &[JValue { z: 1 }]) {
+        return None;
+    }
+    let load = env.method_id(view_class, "loadDataWithBaseURL", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V")?;
+    // `PENGUDROID_PROBE_WEBVIEW_HTML=<file>` (test only) loads another page;
+    // it must set `document.title = 'PenguDroid JS OK'` once it worked.
+    let custom = std::env::var_os("PENGUDROID_PROBE_WEBVIEW_HTML")
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let html = custom.as_deref().unwrap_or(concat!(
+            "<!doctype html><meta name='viewport' content='width=device-width, initial-scale=1'>",
+            "<title>Loading</title><h1>PenguDroid WebView</h1>",
+            "<img alt='Rendering test' width='260' height='180' ",
+            "onload=\"document.title='PenguDroid JS OK';document.querySelector('p').textContent='Image and JavaScript OK'\" ",
+            "src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 260 180'%3E",
+            "%3Crect width='260' height='180' fill='%230e7490'/%3E",
+            "%3Ccircle cx='130' cy='90' r='58' fill='%23facc15'/%3E%3C/svg%3E\"><p>Loading image…</p>"
+        ));
+    if !env.call_void(
+        view,
+        load,
+        &[
+            JValue {
+                l: env.new_string("https://pengudroid.invalid/"),
+            },
+            JValue {
+                l: env.new_string(html),
+            },
+            JValue {
+                l: env.new_string("text/html"),
+            },
+            JValue {
+                l: env.new_string("UTF-8"),
+            },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+        ],
+    ) {
+        return None;
+    }
+    println!("webview: HTML/JavaScript page probe queued");
+    Some(view)
 }
 
 /// Probe diagnostic: WebView 145 keeps `FORCE_AUXILIARY_BITMAP_RENDERING`
