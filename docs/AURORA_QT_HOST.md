@@ -229,7 +229,7 @@ actually issues (codes read from the loaded `Stub$Proxy`):
 | 34 | `getImeTrackerService` | a handle to a bookkeeping-only `IImeTracker` |
 | 21 | `reportPerceptible` | status OK |
 | 20 | `getInputMethodWindowVisibleHeight` | 0 |
-| 3/4 | input-method lists | empty typed list |
+| 3/4 | input-method lists | `InputMethodInfoSafeList.empty()` (a present parcelable with a null blob) |
 
 Every focus change in the app arrives as `startInputOrWindowGainedFocus`
 (the same signal `InputMethodManagerService` uses), and the host now shows
@@ -389,6 +389,31 @@ stage. It is visible from QML construction and fades out over 250 ms when
 loaded states were captured on the device as
 `target/aurora/qthost-110/loading-release7.png` and
 `loaded-release7.png`.
+
+## Experimental Android System WebView
+
+Build with `tools/build-aurora-qt-host.sh --release N --android-webview`.
+The optional payload uses the original signed `com.android.webview` APK from
+Android 17 and matching ARM64 libraries prepared for the PenguDroid loader.
+Set `PENGUDROID_WEBVIEW_APK` and `PENGUDROID_WEBVIEW_LIBS` to override the build
+inputs; by default the script looks in `target/aurora/android17-arm64-full`
+and `target/aurora/webview-provider-arm64`. Never unpack and repack the APK:
+Android verifies its signatures. The native libraries are installed in the
+package, not extracted into Sailjail's noexec home. The provider has its own
+class path even when the hosted app uses unpacked DEX. Chromium also queries
+`getInputMethodList()` during WebView construction; a zero-length blob without
+a storage tag is invalid, so the broker returns the framework's null blob.
+
+Only this optional build enables the provider in the Qt host. The current
+loader is pinned to WebView `145.0.7632.218` and uses an in-process renderer:
+Android's isolated renderer service is not implemented. This is a development
+build, not an isolated browser. In MAX the smoke-test route is **Chats →
+Search → Каналы**. On `.110`, release `0.3.0-25.aurora` verifies the APK,
+loads Chromium, and reaches native WebView startup, but the Channels route
+still dies in `strchr` called from `strstr`. The separate local HTML probe
+with a software Canvas layer also fails natively (`android::VectorImpl::_grow`
+in the device's `libutils.so`); its HTML/JavaScript success marker is not
+reached. This does not change the separate Digital ID stub.
 
 ## Status and limitations
 

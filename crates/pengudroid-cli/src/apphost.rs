@@ -1380,7 +1380,13 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             match env.call_object(thread, get_info, &[JValue { l: app_info }, JValue { l: compat }]) {
                 Some(apk) if !apk.is_null() => {
                     if !install_class_loader_on(
-                        env, apk, spec.apk, spec.native_lib_dir, spec.package, spec.version_name,
+                        env,
+                        apk,
+                        spec.apk,
+                        spec.native_lib_dir,
+                        spec.package,
+                        spec.version_name,
+                        crate::apk::runtime_dex_class_path(),
                     ) {
                         return false;
                     }
@@ -13010,6 +13016,7 @@ fn install_class_loader_on(
     native_lib_dir: &Path,
     package: &str,
     version_name: Option<&str>,
+    unpacked_dex: Option<&str>,
 ) -> bool {
     if loaded_apk.is_null() {
         return false;
@@ -13051,7 +13058,7 @@ fn install_class_loader_on(
             return false;
         }
     };
-    let class_path = if let Some(dex_path) = crate::apk::runtime_dex_class_path() {
+    let class_path = if let Some(dex_path) = unpacked_dex {
         let original = apk.display().to_string();
         let suffix = format!(":{original}");
         if original_class_path == original {
@@ -13103,7 +13110,7 @@ fn install_class_loader_on(
         } else {
             eprintln!("apphost: LoadedApk.mLibDir not found");
         }
-        if crate::apk::runtime_dex_class_path().is_some() {
+        if unpacked_dex.is_some() {
             println!(
                 "apphost: installed a PathClassLoader for unpacked DEX; resources and signatures use {}",
                 apk.display()

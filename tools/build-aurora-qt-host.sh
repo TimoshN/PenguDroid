@@ -50,6 +50,7 @@ VERSION=0.3.0
 SKIP_BUILD=0
 SKIP_QT=0
 PACK_ONLY=0
+ANDROID_WEBVIEW=0
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -73,6 +74,7 @@ while [ $# -gt 0 ]; do
         --skip-build) SKIP_BUILD=1 ;;
         --skip-qt) SKIP_QT=1 ;;
         --pack-only) PACK_ONLY=1 ;;
+        --android-webview) ANDROID_WEBVIEW=1 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -87,6 +89,17 @@ done
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
 WORK="$TARGET/aurora"
 STAGE="$WORK/package/pengudroid-aurora"
+
+if [ "$ANDROID_WEBVIEW" -eq 1 ]; then
+    [ "$PACK_ONLY" -eq 0 ] || { echo 'error: --android-webview requires payload assembly (without --pack-only)' >&2; exit 2; }
+    WEBVIEW_APK=${PENGUDROID_WEBVIEW_APK:-$WORK/android17-arm64-full/android17-arm64/system/product/app/webview/webview.apk}
+    WEBVIEW_LIBS=${PENGUDROID_WEBVIEW_LIBS:-$WORK/webview-provider-arm64}
+    for input in "$WEBVIEW_APK" "$WEBVIEW_LIBS/libwebviewchromium.so" \
+        "$WEBVIEW_LIBS/libwebviewchromium_plat_support.so" "$WEBVIEW_LIBS/libwebviewchromium_loader.so" \
+        "$WEBVIEW_LIBS/libcrashpad_handler_trampoline.so"; do
+        [ -s "$input" ] || { echo "error: missing Android WebView input: $input" >&2; exit 1; }
+    done
+fi
 
 if [ "$PACK_ONLY" -eq 0 ]; then
     echo "=== base PenguDroid build and staging (tools/build-aurora-rpm.sh) ==="
@@ -136,6 +149,18 @@ if [ "$PACK_ONLY" -eq 0 ]; then
     install -m 0444 "$PAYLOAD/apps/MaxNext.apk" "$DEST/apps/MaxNext.apk"
     rm -rf "$DEST/runtime/android17-arm64"
     cp -a "$MIN_RUNTIME" "$DEST/runtime/android17-arm64"
+
+    if [ "$ANDROID_WEBVIEW" -eq 1 ]; then
+        # Keep the original signed APK intact. Sailjail cannot map executables
+        # from the guest's data directory, so ship prepared native code in /opt/app.
+        install -D -m 0444 "$WEBVIEW_APK" \
+            "$DEST/runtime/android17-arm64/system/product/app/webview/webview.apk"
+        mkdir -p "$DEST/lib/ru.oneme.app"
+        for library in libwebviewchromium.so libwebviewchromium_plat_support.so \
+                       libwebviewchromium_loader.so libcrashpad_handler_trampoline.so; do
+            install -m 0644 "$WEBVIEW_LIBS/$library" "$DEST/lib/ru.oneme.app/$library"
+        done
+    fi
 
     test -f "$DEST/lib/libart.so"
     test -f "$DEST/apps/MaxNext.apk"

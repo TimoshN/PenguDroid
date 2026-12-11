@@ -460,7 +460,9 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
         get,
         &[JValue { l: application }, JValue { l: compat }],
     )?;
-    if !install_class_loader_on(env, loaded, &apk, &libdir, "", None) {
+    // The guest's unpacked DEX belongs to the guest APK, not the WebView
+    // provider. Load the provider's classes from its own signed APK.
+    if !install_class_loader_on(env, loaded, &apk, &libdir, &name, None, None) {
         return None;
     }
     let loader_class = env.find_class("android/webkit/WebViewLibraryLoader")?;

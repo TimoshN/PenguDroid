@@ -1558,6 +1558,23 @@ fn apply_aurora_package_env(
         cmd.env("PENGUDROID_NATIVE_LIB_DIR", &app_lib);
         cmd.env("PENGUDROID_NATIVE_LIB_DIRS", &app_lib);
     }
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some()
+        && app_lib.join("libwebviewchromium.so").is_file()
+        && lib.parent().is_some_and(|share| {
+            share
+                .join("runtime")
+                .join(crate::runtime::RUNTIME_DIR)
+                .join("system/product/app/webview/webview.apk")
+                .is_file()
+        })
+    {
+        // The hosted framework does not provide Chromium's isolated renderer service.
+        for key in ["PENGUDROID_WEBVIEW", "PENGUDROID_WEBVIEW_SINGLE_PROCESS"] {
+            if !overridden(key) {
+                cmd.env(key, "1");
+            }
+        }
+    }
 }
 
 fn configure_aurora_user_dirs() {

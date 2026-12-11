@@ -2236,11 +2236,12 @@ fn input_method_transaction(tr: &TransactionData, parcel: &mut Vec<u8>, objects:
         }
         3 | 4 => {
             // getInputMethodList / getEnabledInputMethodList -> InputMethodInfoSafeList
-            // An empty typed list: presence + empty array.
+            // InputMethodInfoSafeList.empty() writes a null blob, not an array.
+            // A zero length is a non-null blob and readBlob then expects a storage tag.
             parcel.clear();
-            parcel.extend_from_slice(&0u32.to_ne_bytes());
-            parcel.extend_from_slice(&1i32.to_ne_bytes());
-            parcel.extend_from_slice(&0i32.to_ne_bytes());
+            parcel.extend_from_slice(&0i32.to_ne_bytes()); // success
+            parcel.extend_from_slice(&1i32.to_ne_bytes()); // typed object present
+            parcel.extend_from_slice(&(-1i32).to_ne_bytes()); // null blob
             true
         }
         _ => {
@@ -7261,6 +7262,22 @@ mod tests {
     impl<T> Drop for RestoreTable<'_, T> {
         fn drop(&mut self) {
             *self.table.lock().unwrap_or_else(|e| e.into_inner()) = self.previous.take().unwrap();
+        }
+    }
+
+    #[test]
+    fn input_method_list_reply_matches_the_framework_empty_safe_list() {
+        for code in [3, 4] {
+            let tr = TransactionData {
+                target_handle: handle_for("input_method"),
+                code,
+                ..Default::default()
+            };
+            let mut parcel = Vec::new();
+            let mut objects = Vec::new();
+            assert!(input_method_transaction(&tr, &mut parcel, &mut objects));
+            assert_eq!(parcel, [0i32, 1, -1].map(i32::to_ne_bytes).concat());
+            assert!(objects.is_empty());
         }
     }
 
