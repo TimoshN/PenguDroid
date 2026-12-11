@@ -2,13 +2,26 @@
 
 Source after stopping on SIGUSR1 between NativeOpen and the first Decode.
 The daemon must be GDB's own child. No inferior functions are called.
+Trace-only by default; PENGUDROID_BQ_REBIND_TEST=1 enables the scratch
+experiment that resets a stale pool index before the plugin's lookup.
 """
 import hashlib
 import os
 import struct
+import sys
 import gdb
 
 inf = gdb.selected_inferior()
+repair = os.environ.get('PENGUDROID_BQ_REBIND_TEST') == '1'
+if repair:
+    # Never modify an attached process or the primary application daemon.
+    cmd = open('/proc/%d/cmdline' % inf.pid, 'rb').read().split(b'\0')
+    ppid = int(next(line.split()[1] for line in open('/proc/%d/status' % inf.pid)
+                    if line.startswith('PPid:')))
+    if ppid != os.getpid() or b'__daemon' not in cmd or b'--no-wayland' not in cmd:
+        raise gdb.GdbError('rebind experiment requires a private daemon started by this GDB')
+    if b'--socket' not in cmd or not cmd[cmd.index(b'--socket') + 1].startswith(b'/tmp/pd-bq.'):
+        raise gdb.GdbError('rebind experiment requires a scratch /tmp/pd-bq.* socket')
 
 
 def verified_base(suffix, digest):
@@ -24,6 +37,8 @@ def verified_base(suffix, digest):
 
 base = verified_base('/libdroidmedia.so', '2cdc95bf8ae4c35cec580625198c7d20185f18252bef0be94692cd13ceb2c37a')
 plugin = verified_base('/libstreamcamera-droid.so', 'dba4c44d1f055c8b7e6ad110bb97677aeeb159da3a697698d24753970fd09d56')
+trace_path = os.environ.get('PENGUDROID_BQ_TRACE_PATH')
+events = open(trace_path, 'x', buffering=1) if trace_path else sys.stdout
 
 
 def reg(name):
@@ -39,12 +54,15 @@ def thread():
 
 
 def emit(event, **fields):
-    print('BQ ' + event + ' ' + ' '.join('%s=%s' % (key, value) for key, value in fields.items()))
+    print('BQ ' + event + ' ' + ' '.join('%s=%s' % (key, value) for key, value in fields.items()),
+          file=events)
 
 
 # Key by consumer and slot, not just slot: a reopen creates a new consumer.
 held = {}
 releasing = {}
+pool_epochs = {}
+associations = {}
 
 
 def acquire():
@@ -113,7 +131,34 @@ def association():
 
 def pool_clear():
     pool = reg('x0')
-    emit('POOL_CLEAR', pool=hex(pool), size=(load(pool + 8, 'Q') - load(pool, 'Q')) // 16)
+    pool_epochs[pool] = pool_epochs.get(pool, 0) + 1
+    emit('POOL_CLEAR', pool=hex(pool), size=(load(pool + 8, 'Q') - load(pool, 'Q')) // 16,
+         epoch=pool_epochs[pool])
+
+
+def pool_bind():
+    # The plugin owns this DroidMediaBuffer and is about to store its index.
+    pool, obj, index = reg('x19'), reg('x0'), reg('x1')
+    associations[pool, obj] = (pool_epochs.get(pool, 0), index)
+
+
+def pool_before_lookup():
+    pool, obj = reg('x0'), reg('x1')
+    old = associations.get((pool, obj))
+    epoch = pool_epochs.get(pool, 0)
+    if old is None or old[0] == epoch or old[1] == 0:
+        return
+    actual = load(obj + 240, 'Q')
+    if actual != old[1]:
+        return
+    emit('STALE_ASSOC', pool=hex(pool), object=hex(obj), frame=load(obj + 208, 'Q'),
+         index=actual, old_epoch=old[0], epoch=epoch)
+    if repair:
+        # The input is the live callback argument, not an object retained
+        # from a previous pool epoch. A null index selects the plugin's
+        # existing bind-and-retry branch. Only scratch process memory changes.
+        inf.write_memory(obj + 240, struct.pack('<Q', 0))
+        emit('REBIND', object=hex(obj), frame=load(obj + 208, 'Q'), old_index=actual)
 
 
 class Trace(gdb.Breakpoint):
@@ -141,6 +186,8 @@ for call, source in ((0x17474, 'buffer'), (0x173f8, 'slot'), (0x16aac, 'discard'
 # ProcessMediaBuffer's first lookup and fallback rebind+lookup follow two
 # distinct C++ indirect-return call sites, with shared_ptr locals on stack.
 Trace(plugin, 0x327a4, pool_clear)
+Trace(plugin, 0x333d4, pool_bind)
+Trace(plugin, 0x2ad58, pool_before_lookup)
 Trace(plugin, 0x2ad5c, lambda: pool_result(72))
 Trace(plugin, 0x2b00c, lambda: pool_result(88))
-print('BQ TRACE_READY pid=%d base=%#x plugin=%#x' % (inf.pid, base, plugin))
+print('BQ TRACE_READY pid=%d base=%#x plugin=%#x rebind_test=%d' % (inf.pid, base, plugin, repair))

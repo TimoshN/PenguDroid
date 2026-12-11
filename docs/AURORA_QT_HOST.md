@@ -668,6 +668,30 @@ or change the permissions of MaxNext. GDB stops can change scheduling; also
 run the private daemon/client without GDB for a control. The logs are in
 `target/aurora/streamcamera-check/phone/`.
 
+#### Rebinding experiment
+
+Set `PENGUDROID_BQ_REBIND_TEST=1` in the **GDB developer shell only** to test
+lazy invalidation after a pool clear. The trace records each pool epoch and
+binding. At the next lookup, if the live callback buffer still has the old
+epoch's index, the debugger zeros that field and lets StreamCamera's
+existing bind-and-retry branch handle it. The script refuses to make this
+write unless the daemon is its own child running `--no-wayland` on a
+`/tmp/pd-bq.*` socket. Neither installed libraries nor app state change.
+Set `PENGUDROID_BQ_TRACE_PATH` to an unused log filename to keep trace events
+separate from daemon output.
+
+On `.110` with release 58, a matched A/B/B/A run at 0 and 8 ms client delays
+completed six 48-frame sessions per run. In the two controls, 10 of 576
+outputs had the wrong GPU marker, PTS and FD set; the trace counted 10
+wrong pool objects and 10 failed releases. With the experiment enabled the
+same stale-index condition occurred five times and all five were rebound.
+All 576 outputs then had the expected GPU marker, PTS and FD set; each
+BufferQueue acquire had exactly one successful release. Each session
+reached EOS. See `bq58-rebind-report.tsv` and `bq58-split-*-events.log` in the
+same folder. This validates the association fix under the debugger; no
+shippable plugin fix, Android import, seek or Codec2 playback was tested
+with it enabled.
+
 ## Chats latency baseline on Dialog-S
 
 On MaxNext `0.3.0-47.aurora`, alternate twelve 750 ms swipes per run, six in
