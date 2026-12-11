@@ -9,6 +9,7 @@ import hashlib
 import os
 import struct
 import sys
+import time
 import gdb
 
 inf = gdb.selected_inferior()
@@ -99,7 +100,8 @@ def release(source):
     consumer, slot, frame = reg('x0'), reg('x1') & 0xffffffff, reg('x2')
     key = consumer, slot
     releasing[thread()] = key, frame
-    emit('RELEASE', path=source, c=hex(consumer), slot=slot, frame=frame, owning=held.get(key, '-'))
+    emit('RELEASE', path=source, c=hex(consumer), slot=slot, frame=frame,
+         owning=held.get(key, '-'), t_ns=time.monotonic_ns())
 
 
 def result():

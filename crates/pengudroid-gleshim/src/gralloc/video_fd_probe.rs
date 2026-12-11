@@ -78,7 +78,17 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
     if starts.len() != 49 || extra.is_empty() {
         return Err("unexpected relay fixture structure".into());
     }
-    let conn = Connection::connect_endpoint(&default_socket_path()).map_err(|e| e.to_string())?;
+    // A scratch daemon can be selected for this probe without moving the
+    // guest's ordinary graphics, audio or Codec2 connections.
+    let socket = std::env::var_os("PENGUDROID_PROBE_STREAMCAMERA_RELAY_SOCKET")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let trace_ready = std::env::var_os("PENGUDROID_PROBE_STREAMCAMERA_TRACE_READY");
+    if trace_ready.is_some() && socket == default_socket_path() {
+        return Err("trace sync requires a private relay endpoint".into());
+    }
+    let scratch = socket != default_socket_path();
+    let conn = Connection::connect_endpoint(&socket).map_err(|e| e.to_string())?;
     conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let exchange = |msg: Message| -> Result<(Message, Vec<OwnedFd>), String> {
@@ -90,7 +100,9 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
     };
     let (hello, fds) = exchange(Message::Hello {
         version: PROTO_VERSION,
-        role: Role::Guest,
+        // A scratch daemon must not register the app for lifecycle teardown:
+        // the launcher and scratch daemon live in different PID namespaces.
+        role: if scratch { Role::Cli } else { Role::Guest },
         pid: std::process::id() as i32,
     })?;
     if !matches!(
@@ -120,6 +132,18 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
             },
             MsgKind::VideoDecoderReady,
         )?;
+        if generation == 0 {
+            if let Some(ready) = trace_ready.as_ref() {
+                let ready = std::path::Path::new(ready);
+                let start = std::time::Instant::now();
+                while !ready.is_file() {
+                    if start.elapsed() >= std::time::Duration::from_secs(8) {
+                        return Err("scratch relay trace did not become ready".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
         let base = 1_000_000 + generation * 10_000_000;
         let mut previous = None;
         let mut seen = 0;
@@ -165,6 +189,16 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
                 // Validate order from GPU-visible frame codes, not the vendor PTS.
                 let fd_ids = import_and_sample(host, &desc, &fds, Some(seen), sample_source)
                     .map_err(|e| format!("generation {generation} frame {id}: {e}"))?;
+                if trace_ready.is_some() {
+                    // import_and_sample returns after glFinish, EGLImage
+                    // destruction and destruction of the imported handle.
+                    let mut ts = std::mem::zeroed::<libc::timespec>();
+                    if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) != 0 {
+                        return Err("guest GPU completion clock unavailable".into());
+                    }
+                    let t_ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+                    eprintln!("[streamcamera-fd-probe] GPU_COMPLETE generation={generation} id={id} pts={pts} t_ns={t_ns} fds={fd_ids:?}");
+                }
                 identities.insert(fd_ids);
                 if let Some(old) = previous.replace(id) {
                     if !checked_pressure {
@@ -211,6 +245,11 @@ unsafe fn run_relay(host: &Host, path: &std::path::Path) -> Result<(), String> {
             return Err(format!("relay generation {generation} incomplete: {seen} frames, drained={drained}, distinct FD sets {}", identities.len()));
         }
         eprintln!("[streamcamera-fd-probe] relay generation {generation}: {seen} ordered frames verified on GPU, {} distinct FD sets, EOS, backpressure and duplicate release verified; vendor PTS mismatches={pts_mismatches}", identities.len());
+        if pts_mismatches != 0 {
+            return Err(format!(
+                "relay generation {generation} had {pts_mismatches} mismatched PTS"
+            ));
+        }
     }
     Ok(())
 }

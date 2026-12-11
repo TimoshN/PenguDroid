@@ -734,7 +734,47 @@ correct FDs and one successful release per acquire for all 288 frames,
 including two corrected lookups. See `bq59-pool-guard-report.tsv` in the same
 folder. Stock MaxNext playback also showed changing Favorites frames on
 release 59, using its unchanged I420 path. Native Codec2 playback with the
-fix, seek and guest GPU release are still unverified.
+fix and seek remain unverified; guest GPU release is covered below.
+
+#### Android import and release after GPU completion
+
+`PENGUDROID_PROBE_STREAMCAMERA_RELAY_SOCKET` can direct only the probe's
+video connection to a scratch daemon; ordinary guest graphics, audio and
+Codec2 still use the normal endpoint. On a scratch endpoint the probe uses
+the `Cli` role so its sandbox PID cannot accidentally register the app for
+lifecycle teardown. `PENGUDROID_PROBE_STREAMCAMERA_TRACE_READY` names a
+synchronization file for a private GDB run and also enables `GPU_COMPLETE`
+records. Both options require the explicit relay probe and are off normally.
+
+The guest record follows GPU marker/color queries, `glFinish`, EGLImage
+destruction and destruction of the imported gralloc handle. Only then does
+the probe send `StreamCameraRelease`; the daemon removes the native frame
+before acknowledging it. The BufferQueue trace timestamps the actual
+release call. To check these events together:
+
+```sh
+python3 tools/diagnostics/check-streamcamera-guest-ownership.py \
+  maxnext60-guest-traced3-guest.log maxnext60-guest-traced3-events.log
+```
+
+On `.110` (`0.3.0-60.aurora`), two uninstrumented protected Sailjail runs
+each imported two complete generations of 48 frames in the real ART guest.
+All 192 GPU ordinals and PTS matched; each run reused 15 FD sets, reached
+EOS and passed backpressure and duplicate-release checks. The guard
+corrected one wrong pool lookup per run. One unguarded control also passed,
+consistent with the intermittent timing seen in earlier runs.
+
+Two additional protected runs with read-only BufferQueue tracing each
+matched all 96 guest GPU completions to the corresponding callback FDs,
+PTS and exactly one successful release. Every release followed the guest's
+post-`glFinish` record, by 4.850–84.393 ms and 1.409–59.621 ms in the two
+traced runs; one and two wrong pool lookups were corrected respectively.
+See `maxnext60-guest-report.txt` and `maxnext60-guest-traced{3,4}-*.{log}`
+under `target/aurora/streamcamera-check/phone/`. These timings include GDB
+stops and are not playback latency measurements. The tests establish
+transport and release ordering, not physical presentation, real-time
+playback, seek behavior or Codec2 integration. The normal MaxNext profile
+was restored and its daemon does not map the guard.
 
 ## Chats latency baseline on Dialog-S
 
