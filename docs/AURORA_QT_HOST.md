@@ -302,6 +302,57 @@ Two diagnostic findings must not be hidden:
   component objects and then uses `_Exit(probe_result)` to avoid that unrelated
   singleton teardown. This is not a test of clean global-library unloading.
 
+##### Source-built ARM32 AVC: creation/lifecycle verified, not decoding
+
+The same isolated check now also passes with the real
+`c2.android.avc.decoder` (`video/avc`). The component comes from the pinned
+frameworks/av source above; its decoder is public `external/libavc`
+`android17-release` revision `4275faf783bc1ce1eb67fe56043f6f052c0de355`.
+Additional media-plugin/OpenMAX headers come from frameworks/native revision
+`ae266dcb706d083868578cfedce381ef44488a07`; stagefright headers use the same
+frameworks/av revision as the component. No ARM64 binaries or substitute codec
+implementations are used.
+
+`build-android17-codec2-hidl-armv7.py --creation-smoke-test --libavc SOURCE`
+reproduces the build. In addition to the earlier `--include` inputs, supply:
+
+- frameworks/native `headers/media_plugin`;
+- frameworks/native `headers/media_plugin/media/openmax`;
+- frameworks/av `media/libstagefright/include`.
+
+The builder invokes upstream libavc CMake for the ARMv7/NEON C/assembly
+`libavcdec.a` target (Android API 29, PIC, no NDK C++ runtime). It compiles the
+stock `C2SoftAvcDec.cpp` and full `Codec2Mapper.cpp`, then links them with that
+archive, original ARM32 GSI dependencies and platform `libc++.so`, with all
+own undefined symbols required to resolve. All external/libavc input files,
+commands and output hashes are recorded in the manifest. The component is an
+Android **soft-float-ABI ELF32 ARM** DSO, as required for the guest; it is not an
+Aurora hard-float C++ library.
+
+Build evidence: `target/aurora/codec2-armv7-src/avc-repro-build/build-manifest.json`
+and `target/aurora/qthost-50/video-port/avc-repro-build.log`. To run:
+
+```sh
+bash tools/diagnostics/run-codec2-create-qemu.sh \
+  "$SDK_SYSROOT" "$PACKAGED_ARM_LIBS" "$ARM_SHIM" \
+  "$AVC_BUILD" "$GSI_SYSTEM" "$OUTPUT_DIR" c2.android.avc.decoder
+```
+
+The runner selects the actual AVC factory for this component name. Three
+fresh QEMU processes returned status 0 for list/create/start/stop/release,
+without listener errors:
+`target/aurora/qthost-50/video-port/avc-create-run{1,2,3}/run.log`.
+A RAW regression against the same freshly built adapter also passed
+(`avc-build-raw-regression/run.log`). The prior positive-vs-negative HIDL error
+status discrepancy and process-lifetime singleton teardown caveat still apply.
+
+This milestone does **not** enqueue compressed input, allocate/check decoded
+output frames, exercise Binder transport or Rust callbacks, prove pixel
+presentation, or make the default platform store usable with its other absent
+plugins. The candidate is not in an RPM and has not been installed on `.50`;
+the regular release-68 profile is unchanged. Actual AVC input/output decoding
+is the next separate validation before considering device enablement.
+
 ### Self-test
 
 ```sh

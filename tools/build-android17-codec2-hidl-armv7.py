@@ -56,7 +56,15 @@ def main():
     parser.add_argument('--include', type=Path, action='append', default=[])
     parser.add_argument('--creation-smoke-test', action='store_true',
                         help='also build the real RAW decoder and private creation probe')
+    parser.add_argument('--libavc', type=Path,
+                        help='also build AVC from this external/libavc source tree; requires '
+                             '--creation-smoke-test and media_plugin/openmax/stagefright includes')
+    parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
+    if args.libavc and not args.creation_smoke_test:
+        parser.error('--libavc requires --creation-smoke-test')
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
     root = Path(__file__).resolve().parent.parent
     codec2, system, out = (p.resolve() for p in (args.codec2, args.system, args.out))
     compiler = args.ndk.resolve() / 'toolchains/llvm/prebuilt/linux-x86_64/bin/clang++'
@@ -122,10 +130,53 @@ def main():
              '-o', str(probe_library)],
         ])
         test_outputs = [raw_library, probe_library]
+    libavc_sources = []
+    if args.libavc:
+        libavc = args.libavc.resolve()
+        for path in [libavc / 'CMakeLists.txt', libavc / 'decoder/ih264d_api.c']:
+            if not path.is_file():
+                parser.error(f'Missing libavc input: {path}')
+        libavc_build = out / 'libavc-build'
+        # Only the C/assembly decoder archive is used, never an NDK C++ runtime.
+        commands[:0] = [
+            ['cmake', '-S', str(libavc), '-B', str(libavc_build), '-G', 'Ninja',
+             f'-DCMAKE_TOOLCHAIN_FILE={args.ndk.resolve() / "build/cmake/android.toolchain.cmake"}',
+             '-DANDROID_ABI=armeabi-v7a', '-DANDROID_PLATFORM=android-29',
+             '-DANDROID_STL=none', '-DSYSTEM_NAME=Android', '-DSYSTEM_PROCESSOR=aarch32',
+             '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
+             '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'],
+            ['cmake', '--build', str(libavc_build), '--target', 'libavcdec',
+             '-j', str(args.jobs)],
+        ]
+        avc_source = codec2 / 'components/avc/C2SoftAvcDec.cpp'
+        mapper_source = codec2 / 'sfplugin/utils/Codec2Mapper.cpp'
+        for path in [avc_source, mapper_source]:
+            if not path.is_file():
+                parser.error(f'Missing AVC input: {path}')
+        test_sources.extend([avc_source, mapper_source])
+        avc_obj, mapper_obj = out / 'obj/avcdec.o', out / 'obj/Codec2Mapper.o'
+        avc_flags = [*flags, f'-I{codec2 / "components/base/include"}',
+                     f'-I{codec2 / "sfplugin/utils"}',
+                     f'-I{libavc / "common"}', f'-I{libavc / "decoder"}']
+        avc_library = out / 'libcodec2_soft_avcdec.so'
+        commands.extend([
+            [str(compiler), *avc_flags, '-c', str(avc_source), '-o', str(avc_obj)],
+            [str(compiler), *avc_flags, '-c', str(mapper_source), '-o', str(mapper_obj)],
+            [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
+             '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined',
+             '-Wl,-soname,libcodec2_soft_avcdec.so', str(avc_obj), str(mapper_obj),
+             str(libavc_build / 'libavcdec.a'),
+             *(str(p) for p in test_libraries), *(str(p) for p in libraries),
+             '-o', str(avc_library)],
+        ])
+        test_outputs.append(avc_library)
+        libavc_sources = sorted(p for p in libavc.rglob('*')
+                                if p.is_file() and '.git' not in p.parts)
     manifest = {
         'experimental': True, 'variant': 'API-37 APEX ARM32',
         'source_files': {str(p): digest(p) for p in [*sources, *test_sources]},
         'dependency_files': {str(p): digest(p) for p in [*libraries, *test_libraries]},
+        'libavc_source_files': {str(p): digest(p) for p in libavc_sources},
         'compiler': subprocess.check_output([str(compiler), '--version'], text=True),
         'include_directories': [str(p) for p in includes],
         'commands': commands,
