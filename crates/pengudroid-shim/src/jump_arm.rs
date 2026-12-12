@@ -62,7 +62,7 @@ jump_function sigsetjmp
     add r2, r1, #16
     stmia r2, {r8-r11}
     str lr, [r1, #32]
-    mov r2, sp
+    add r2, sp, #4            /* caller's SP, before the saved r7. */
     str r2, [r1, #36]
     mov r2, #0
     str r2, [r12, #124]        /* private checksum/reserved word */

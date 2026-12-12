@@ -1105,10 +1105,10 @@ no experimental Codec2/StreamCamera flags. SIGABRT/status 134 followed
 `stack smashing detected`. A separate signed-binary developer launch under
 GDB stopped at `__stack_chk_fail` in thread `computation-sha…` before abort:
 `libhwui.so` return PC `+0x23f41a`, symbolized using its own `.gnu_debugdata`
-as `SkPngCodec::processData()`. The exact corrupting operation is not yet
-established. The second, read-watchpoint launch did not present a usable
-window to the user; stopped it and restored the normal RuntimeManager
-launch, without editing the saved profile. Log: `r83-canary-gdb.log`.
+as `SkPngCodec::processData()`. At the time this established the failing
+frame, not the cause. The second, read-watchpoint launch did not present a
+usable window; it was stopped and the normal RuntimeManager launch restored.
+Log: `r83-canary-gdb.log`. See the release-89 regression below for the cause.
 
 The user confirmed the missing sound is the video's soundtrack (not a voice
 note). No PulseAudio sink-input for MaxNext appeared in the playback
@@ -1153,9 +1153,9 @@ and relaunched via RuntimeManager with the same StreamCamera profile but
 without AAC. The user confirmed video was back. The fresh 1920×810 capture
 recorded 190 successful surface queues and 188 matched distinct texture
 updates in 32.86 s, including ~9 s of initial non-render releases
-(`r84-aac/without-aac-summary.log`). The saved profile was restored. Leave
-AAC disabled for interactive playback pending an end-to-end fix; the PNG
-crash is separate and also remains open.
+(`r84-aac/without-aac-summary.log`). The saved profile was restored and AAC
+stayed disabled until the end-to-end fix in release 88. The PNG crash was
+tracked separately.
 
 ##### ARMv7 AudioTrack sink and JNI volume
 
@@ -1233,6 +1233,48 @@ sound in the actual MaxNext video. The same run logged `c2.android.aac.decoder`,
 PulseAudio `PenguDroid` stream at 48 kHz stereo on the phone's hardware sink
 (`r88-audio/live-user-audio.log`). The experimental mode remains scoped to
 that running process; no default profile or app data was changed.
+
+##### ARMv7 non-local return and the PNG abort
+
+On `.50`, standalone `PngBitmapProbe` against release 88 decoded a generated
+128×128 RGB image with `BitmapFactory` but aborted with `stack smashing
+detected` when cropping the same valid image with `BitmapRegionDecoder`.
+The probe uses a private ART process, not the user APK, and checks every
+pixel against the generated raster (`r89-png/phone-art-before.log`).
+
+The packaged `SkPngCodec::processData()` goes through `setjmp` and accepts a
+non-local return value of 2 before checking its SP-relative canary. The
+ARMv7 shim saved SP *after* pushing `r7`, so `longjmp` resumed with SP four
+bytes below the caller's frame. The canary lookup read the final four bytes
+of the adjacent PNG buffer, not the saved canary. The shim now saves the
+caller's original SP. This does not bypass the canary, change libpng's
+buffer sizes, or alter the AArch64 implementation.
+
+`check-armv7-jump-stack.c` uses the real versioned guest exports and checks
+both the restored SP and an SP-relative guard when jumping back with status
+2. In Aurora QEMU, all three pairs read `0badf00d` at SP − 4 with the r88
+shim and the correct `c001cafe` at unchanged SP with r89
+(`r89-png/qemu-{before,after}.log`). The ARMv7 signed RPM can include this
+inert executable with `--armv7-jump-probe FILE`; run it explicitly via
+`/lib/ld-linux-armhf.so.3 --preload DATA_DIR/lib/libpengudroid_shim.so DATA_DIR/runtime-bin/check-armv7-jump-stack`.
+Compile the Java probe with an Android SDK jar and D8, set the DEX jar
+read-only, and pass it to `tools/diagnostics/run-aurora-png-phone.sh`.
+
+At the user's request the known-working AAC and StreamCamera settings were
+saved in the local `.50` MaxNext profile, with a SHA-256-checked backup and
+without diagnostic flags. No package default or `.110` setting was changed.
+
+Signed regular-profile RPM 89
+(`c042ee4096c31db3e8a548465c719b4fa2626716a9e95346aded540f4e427f48`)
+was installed serially on `.50`. The installed runtime, shim, original
+WebView and codecs matched their expected hashes. All three physical jump
+pairs returned with unchanged SP and intact guards. The same PNG probe that
+aborted on release 88 then passed full and cropped pixel checks. The signed
+Java AAC→AudioTrack→PulseAudio regression also passed with 22,625/22,647
+nonzero stereo samples. MaxNext was launched via RuntimeManager with the
+saved playback settings and the release-89 mapping verified
+(`install89.log`, `r89-png/phone-{abi,art-after,aac-after}.log`). Actual
+Chats↔Settings navigation remains the final interactive regression gate.
 
 ### Self-test
 
