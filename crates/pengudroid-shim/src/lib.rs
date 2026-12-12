@@ -6674,7 +6674,11 @@ const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 ///
 /// Returns `None` when the host libc does not export the symbol, letting each
 /// wrapper fall back gracefully instead of crashing.
-#[cfg(target_arch = "aarch64")]
+// libandroid's public SurfaceTexture API forwards to route* symbols in
+// libnativedisplay. Calls back to public symbols there must bypass global
+// interposition or the two libraries tail-call each other forever. ARM32
+// needs the same routing override as ARM64 (without its dequeue ABI hook).
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
     debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
     let handle = libc::dlopen(
@@ -6723,7 +6727,7 @@ pub unsafe extern "C" fn surface_texture_dequeue_buffer(
     buffer
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 fn trace_surface_texture(stage: &str, operation: &str, call: u32, started: std::time::Instant) {
     if std::env::var_os("PENGUDROID_TRACE_SURFACE_TEXTURE").is_none() {
         return;
@@ -6738,7 +6742,7 @@ fn trace_surface_texture(stage: &str, operation: &str, call: u32, started: std::
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android39ASurfaceTexture_routeFromSurfaceTextureEP7_JNIEnvP8_jobject(
     env: *mut c_void,
@@ -6757,7 +6761,7 @@ pub unsafe extern "C" fn _ZN7android39ASurfaceTexture_routeFromSurfaceTextureEP7
     result
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android28ASurfaceTexture_routeReleaseEP15ASurfaceTexture(
     surface: *mut c_void,
@@ -6773,7 +6777,7 @@ pub unsafe extern "C" fn _ZN7android28ASurfaceTexture_routeReleaseEP15ASurfaceTe
     trace_surface_texture("exit", "release", call, started);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android39ASurfaceTexture_getCurrentTextureTargetEP15ASurfaceTexture(
     surface: *mut c_void,

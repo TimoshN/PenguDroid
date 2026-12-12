@@ -183,6 +183,17 @@ while rejecting new writable mappings and attempts to widen protection. The
 preload test passes on `.50` with release 67, and the Sailjail launch reaches
 visible UI. A later stack-canary abort is a separate open issue.
 
+Opening a chat containing video on ARMv7 exposed a separate SurfaceTexture
+routing loop. Two SIGQUIT dumps on release 67 placed the busy main thread in
+`TextureLayer.nSetSurfaceTexture`; GDB stopped it in `libnativedisplay`'s PLT
+entry for `ASurfaceTexture_fromSurfaceTexture`. The public `libandroid` symbol
+forwards to `ASurfaceTexture_routeFromSurfaceTexture`, whose stock implementation
+calls the public symbol again through global interposition. Release 68 extends
+the existing ARM64 routeFrom/release/getTarget shim wrappers to ARMv7: resolve
+the implementation through the `libnativedisplay` handle, not the global scope.
+The newer ARM64 dequeue-buffer ABI hook remains ARM64-only. This routing fix
+alone is not evidence that video decoding or playback works on ARMv7.
+
 ### Self-test
 
 ```sh
