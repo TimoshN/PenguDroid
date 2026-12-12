@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a private five-frame 160x96 H.264 fixture and FFmpeg I420 reference."""
+"""Make a private five-frame H.264 fixture and FFmpeg I420 reference."""
 import argparse
 import hashlib
 import json
@@ -10,13 +10,17 @@ import subprocess
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('out', type=Path)
 parser.add_argument('--ffmpeg', default='/usr/bin/ffmpeg')
+parser.add_argument('--width', type=int, default=160)
+parser.add_argument('--height', type=int, default=96)
 args = parser.parse_args()
+if any(edge < 2 or edge > 2048 or edge % 2 for edge in (args.width, args.height)):
+    parser.error('fixture width and height must be even and in 2..2048')
 args.out.mkdir(parents=True, exist_ok=True)
 stream = args.out / 'fixture.h264'
 packets = args.out / 'fixture.packets'
 reference = args.out / 'reference.i420'
 command = [args.ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-           '-f', 'lavfi', '-i', 'testsrc2=size=160x96:rate=5', '-frames:v', '5',
+           '-f', 'lavfi', '-i', f'testsrc2=size={args.width}x{args.height}:rate=5', '-frames:v', '5',
            '-c:v', 'libx264', '-bf', '0', '-pix_fmt', 'yuv420p',
            '-x264-params', 'aud=1:repeat-headers=1:keyint=5', '-f', 'h264', str(stream)]
 subprocess.run(command, check=True)
@@ -41,9 +45,9 @@ with packets.open('wb') as out:
         packet = data[starts[i]:starts[i+1]]
         out.write(struct.pack('<IQ', len(packet), i * 200000))
         out.write(packet)
-assert reference.stat().st_size == 5 * 160 * 96 * 3 // 2
+assert reference.stat().st_size == 5 * args.width * args.height * 3 // 2
 manifest = {
-    'width': 160, 'height': 96, 'frames': 5, 'pts_us': [i * 200000 for i in range(5)],
+    'width': args.width, 'height': args.height, 'frames': 5, 'pts_us': [i * 200000 for i in range(5)],
     'command': command,
     'files': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
               for p in (stream, packets, reference)},

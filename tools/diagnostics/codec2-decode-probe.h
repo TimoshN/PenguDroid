@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -64,10 +65,11 @@ public:
     std::mutex mutex;
     std::condition_variable changed;
     FILE* output;
+    const unsigned width, height;
     unsigned frames = 0, errors = 0, returned = 0;
     bool eos = false;
     std::vector<int64_t> timestamps;
-    explicit DecodeListener(FILE* file) : output(file) {}
+    DecodeListener(FILE* file, unsigned w, unsigned h) : output(file), width(w), height(h) {}
     void onWorkDone_nb(std::weak_ptr<C2Component>,
                        std::list<std::unique_ptr<C2Work>> work) override {
         std::lock_guard<std::mutex> guard(mutex);
@@ -84,7 +86,7 @@ public:
                         auto view = block.map().get();
                         auto crop = view.crop();
                         const auto& layout = view.layout();
-                        if (view.error() != C2_OK || crop.width != 160 || crop.height != 96
+                        if (view.error() != C2_OK || crop.width != width || crop.height != height
                                 || layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes != 3) {
                             ++errors;
                             std::fprintf(stderr, "bad decoded view: error=%d crop=%ux%u planes=%u\n",
@@ -93,7 +95,8 @@ public:
                         }
                         for (unsigned plane = 0; plane < 3; ++plane) {
                             const auto& info = layout.planes[plane];
-                            const unsigned w = plane ? 80 : 160, h = plane ? 48 : 96;
+                            const unsigned w = plane ? (width + 1) / 2 : width;
+                            const unsigned h = plane ? (height + 1) / 2 : height;
                             if (!view.data()[plane] || info.rowInc <= 0 || info.colInc <= 0) {
                                 ++errors;
                                 break;
@@ -138,7 +141,17 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
         output ? std::fopen(output, "wb") : nullptr, std::fclose);
     if (!in || !out) return 30;
     std::shared_ptr<C2Component> component;
-    auto listener = std::make_shared<DecodeListener>(out.get());
+    auto dimension = [](const char* key, unsigned fallback) -> unsigned {
+        const char* text = std::getenv(key);
+        if (!text) return fallback;
+        char* end = nullptr;
+        const auto value = std::strtoul(text, &end, 10);
+        return end != text && *end == '\0' && value >= 1 && value <= 8192 ? value : 0;
+    };
+    const unsigned width = dimension("PENGUDROID_CODEC2_PROBE_WIDTH", 160);
+    const unsigned height = dimension("PENGUDROID_CODEC2_PROBE_HEIGHT", 96);
+    if (!width || !height) return 30;
+    auto listener = std::make_shared<DecodeListener>(out.get(), width, height);
     auto status = store->createComponent(name, &component);
     if (status != C2_OK || !component) return 31;
     if (component->setListener_vb(listener, C2_DONT_BLOCK) != C2_OK) return 32;

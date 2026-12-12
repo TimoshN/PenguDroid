@@ -972,6 +972,29 @@ PTS and EOS, no software fallback. The real MaxNext instance was then
 launched via RuntimeManager with the experimental flags; its on-disk normal
 profile was restored. Fullscreen player FPS is still to be measured.
 
+##### Release 80: crop MTK horizontal and vertical padding
+
+The first ARMv7 MaxNext test stalled before displaying video: the first
+hardware image for the 426×180 thumbnail had coded dimensions 432×192.
+Release 79 accepted only a padded height and rejected that frame
+(`video-port/r79sc-player-failure.log`), terminating the codec work. Release
+80 accepts exact visible or macroblock-aligned dimensions independently on
+each axis. The I420 crop uses coded source row pitches and plane offsets,
+then copies only the visible luma/chroma rectangle into Codec2's own strides.
+The ARM64 dimension policy is unchanged.
+
+The 426×180 regression fixture extends the native probe to read the expected
+size from the packaged fixture manifest. In QEMU the real ARMv7 Codec2
+component received 432×192 I420 with deliberately non-image right/bottom
+padding. The release-79 shim reproduced the exact error; release 80 returned
+5/5 byte-exact visible frames and the expected PTS through drain
+(`r80-qemu-before.log`, `r80-qemu-after.log`). Signed RPM 80
+(`32b7e59793153c77d7bbe8af29a305ae5f08a409c881c247aab9a06ac142c310`)
+was validated and installed on `.50`. The physical signed StreamCamera
+probe decoded 5/5 visible 426×180 frames, with EOS, matching PTS and a
+byte-exact FFmpeg hash (`r80-signed-streamcamera-check.log`). The
+experimental MaxNext instance was launched and the normal profile restored.
+
 ### Self-test
 
 ```sh

@@ -285,13 +285,15 @@ struct Frame {
 unsafe fn copy_frame(
     frame: &Frame,
     stride: usize,
+    width: usize,
     height: usize,
     ip: *mut c_void,
 ) -> Result<(), String> {
-    let width = frame.width;
-    if !(1..=8192).contains(&width)
+    if !(1..=8192).contains(&frame.width)
         || !(1..=8192).contains(&frame.height)
+        || width == 0
         || height == 0
+        || width > frame.width
         || height > frame.height
         || stride < width
         || stride > 32768
@@ -302,15 +304,15 @@ unsafe fn copy_frame(
         return Err("invalid Codec2 AVC image layout".into());
     }
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let chroma_rows = frame.height.div_ceil(2);
-    if frame.pixels.len() != width * frame.height + 2 * cw * chroma_rows {
+    let (src_cw, src_ch) = (frame.width.div_ceil(2), frame.height.div_ceil(2));
+    if frame.pixels.len() != frame.width * frame.height + 2 * src_cw * src_ch {
         return Err("invalid StreamCamera I420 length".into());
     }
     let mut offset = 0;
-    for (plane, (w, h, rows, stride)) in [
-        (width, height, frame.height, stride),
-        (cw, ch, chroma_rows, stride / 2),
-        (cw, ch, chroma_rows, stride / 2),
+    for (plane, (w, h, source_stride, source_rows, stride)) in [
+        (width, height, frame.width, frame.height, stride),
+        (cw, ch, src_cw, src_ch, stride / 2),
+        (cw, ch, src_cw, src_ch, stride / 2),
     ]
     .into_iter()
     .enumerate()
@@ -325,12 +327,12 @@ unsafe fn copy_frame(
         }
         for row in 0..h {
             std::ptr::copy_nonoverlapping(
-                frame.pixels.as_ptr().add(offset + row * w),
+                frame.pixels.as_ptr().add(offset + row * source_stride),
                 ptr.add(row * stride),
                 w,
             );
         }
-        offset += w * rows;
+        offset += source_stride * source_rows;
     }
     Ok(())
 }
@@ -341,17 +343,19 @@ unsafe fn write_frame(
     ip: *mut c_void,
     op: *mut c_void,
 ) -> Result<(), String> {
-    let height = state.height as usize;
-    // The MTK decoder reports coded rows, e.g. 816 for a 810-line AVC picture.
-    // Clip only this trailing macroblock padding; never guess an arbitrary crop.
-    let padded = cfg!(target_arch = "arm") && frame.height == height.next_multiple_of(16);
-    if frame.width != state.width as usize || (frame.height != height && !padded) {
+    let (width, height) = (state.width as usize, state.height as usize);
+    // MTK can report coded dimensions (e.g. 432×192 for 426×180). Clip
+    // right/bottom macroblock padding only, not an arbitrary size change.
+    let matches = |coded, visible: usize| {
+        coded == visible || (cfg!(target_arch = "arm") && coded == visible.next_multiple_of(16))
+    };
+    if !matches(frame.width, width) || !matches(frame.height, height) {
         return Err(format!(
             "unexpected StreamCamera frame size {}x{} for {}x{}",
             frame.width, frame.height, state.width, state.height
         ));
     }
-    copy_frame(&frame, state.aurora.stride, height, ip)?;
+    copy_frame(&frame, state.aurora.stride, width, height, ip)?;
     write_u32(op, OP_OUTPUT_PRESENT, 1);
     write_u32(op, OP_TS, frame.index);
     Ok(())
