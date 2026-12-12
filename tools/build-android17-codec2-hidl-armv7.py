@@ -79,7 +79,8 @@ def main():
     try:
         libraries = [arm32_library(system, name) for name in DEPENDENCIES]
         test_libraries = ([arm32_library(system, 'libcodec2_soft_common'),
-                           arm32_library(system, 'libstagefright_foundation')]
+                           arm32_library(system, 'libstagefright_foundation'),
+                           arm32_library(system, 'libdmabufheap')]
                           if args.creation_smoke_test else [])
     except ValueError as error:
         parser.error(str(error))
@@ -109,7 +110,8 @@ def main():
     if args.creation_smoke_test:
         raw_source = codec2 / 'components/raw/C2SoftRawDec.cpp'
         probe_source = root / 'tools/diagnostics/check-codec2-create.cpp'
-        test_sources = [raw_source, probe_source]
+        test_sources = [raw_source, probe_source,
+                        root / 'tools/diagnostics/codec2-decode-probe.h']
         for path in test_sources:
             if not path.is_file():
                 parser.error(f'Missing smoke-test source: {path}')
@@ -126,7 +128,8 @@ def main():
             [str(compiler), *flags, '-c', str(probe_source), '-o', str(probe_obj)],
             [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
              '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined',
-             str(probe_obj), str(library), *(str(p) for p in libraries),
+             str(probe_obj), str(library), *(str(p) for p in test_libraries),
+             *(str(p) for p in libraries),
              '-o', str(probe_library)],
         ])
         test_outputs = [raw_library, probe_library]

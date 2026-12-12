@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include "codec2-decode-probe.h"
 
 namespace hidl_c2 = android::hardware::media::c2::V1_0;
 using Store = hidl_c2::utils::ComponentStore;
@@ -129,7 +130,12 @@ extern "C" int pengudroid_check_codec2_create(const char* name) {
     component.clear();
     if (listener->errors.load() != 0) return 20;
     store.clear();
+    std::puts("Store/create/start/stop/release smoke test passed");
+    if (const char* input = std::getenv("PENGUDROID_CODEC2_PROBE_INPUT")) {
+        return check_native_decode(platform, name, input,
+            std::getenv("PENGUDROID_CODEC2_PROBE_OUTPUT"));
+    }
     platform.reset();
-    std::puts("Store/create/start/stop/release smoke test passed (no decoding tested)");
+    std::puts("No decoding requested");
     return 0;
 }

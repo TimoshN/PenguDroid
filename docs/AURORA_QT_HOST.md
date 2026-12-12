@@ -353,6 +353,122 @@ plugins. The candidate is not in an RPM and has not been installed on `.50`;
 the regular release-68 profile is unchanged. Actual AVC input/output decoding
 is the next separate validation before considering device enablement.
 
+##### ARM32 compressed-input and signed on-device diagnostic (releases 69–70)
+
+The creation probe now accepts `PENGUDROID_CODEC2_PROBE_INPUT` and
+`PENGUDROID_CODEC2_PROBE_OUTPUT` for a **private native C2 data-path** test.
+`codec2-decode-probe.h` creates a second real component, imports compressed
+input via the platform allocator, queues five access units plus EOS, receives
+`C2Component::Listener` callbacks, maps the actual graphic output and writes
+packed I420. PTS, geometry, EOS, work errors, stop and release are checked.
+This does not exercise Rust callback fabrication or HIDL/Binder transport.
+
+The API-37 VNDK directly invokes `C2DmaBufAllocator::Map` when using dmabuf
+allocation handles, so a custom malloc-backed `C2LinearAllocation` is **not**
+a valid substitute there (it returned mapping error 22 and no frames). The
+working input route imports CPU ashmem FDs and uses real allocation objects.
+On `.50`, release 69's platform allocator selection chose legacy ION, whose
+API-37 ioctls (`c0044901`/`c0084905`) fail with EINVAL on this old kernel. The
+on-phone creation/start/stop/release check passed, but input allocation then
+failed (probe status 37). Release 70 explicitly constructs the guest's real
+`C2DmaBufAllocator` for **import**, without allocating hardware DMA memory or
+opening a dma_heap. The matching libdmabufheap headers are from
+`android17-release` revision `09fe72b6ce0feead1b97c2859979b125f815d9b0`
+(add its `include` directory with `--include`). The probe links the original
+ARM32 `libdmabufheap.so`; no alternate allocator implementation is supplied.
+This is a CPU decode test, not a claim that ashmem is hardware DMA memory.
+
+The first real output allocation exposed an ARM32 interposition gap:
+`GraphicBufferAllocator::allocateHelper` uses `uint64_t` mangling `y`, whereas
+the existing LP64 export used `m`. `ahardwarebuffer.rs` now supplies the exact
+ARM32 allocation/helper/import symbols. The helper has no buffer-id argument
+before the invisible `std::string` reference; its new wrapper follows the
+measured ARM32 export signature. LP64 exports and decoder instruction patches
+are unchanged; no ARM64 code patch is applied on ARM32.
+
+Generate and independently verify a small deterministic fixture:
+
+```sh
+python3 tools/diagnostics/make-codec2-avc-fixture.py "$FIXTURE_DIR"
+# Set these before run-codec2-create-qemu.sh, selecting c2.android.avc.decoder:
+export PENGUDROID_CODEC2_PROBE_INPUT="$FIXTURE_DIR/fixture.packets"
+export PENGUDROID_CODEC2_PROBE_OUTPUT="$OUTPUT_I420"
+python3 tools/diagnostics/check-codec2-decoded-frames.py \
+  "$FIXTURE_DIR" "$RUN_LOG" "$OUTPUT_I420"
+```
+
+Three independent QEMU processes produced 5/5 changing 160x96 frames with
+PTS 0/200000/400000/600000/800000 us, EOS and no errors. The 115200 I420 bytes
+match the separately decoded FFmpeg reference exactly:
+`1e8ac1648604ba2ce92f67682323fba847d166736a810ee80cdc2d111f6a3d41`.
+Evidence: `target/aurora/qthost-50/video-port/avc-decode-qemu-run{1,2,3}.{log,json}`.
+The host shim tests remain 210/210 passing; the ARMv7 release shim cross-build
+also passes.
+
+Unsigned scratch ELF mappings are denied on `.50` (also under `/tmp`, which
+is not a noexec mount). Do not bypass that policy. The explicit packager
+option `--codec2-armv7-probe DIR` ships only the prepared private diagnostic
+assets under `runtime-bin/codec2-armv7-probe/` in a signed regular-profile RPM.
+That directory is outside the normal library search path. The probe is not
+autostarted, does not alter codec discovery/defaults, and is omitted on builds
+without the option. Its files are non-executable as required by the regular
+profile and are mapped through the trusted native loader.
+
+The packaged `run.sh` uses the installed signed shim, a fresh output directory
+under the app's cache, temporary compatibility symlinks to signed code, and a
+bounded watchdog for its own child. It does not modify the user's app profile
+or database. Shell execution of that script is diagnostic only, never evidence
+of a RuntimeManager/Sailjail app launch or visible video. Release 69 was signed,
+validated as `regular`, installed over 68, and the normal app was separately
+launched via RuntimeManager; both host and guest remained alive during the
+initial diagnostic. The user's profile hash stayed
+`b69c25741cba3578acafa2f02430ed7d131b8d76dfcc7047b8f9b8e92f57616a`.
+The failed native decode evidence is `avc-decode-phone.log` (status 37), not
+playback evidence. Release-69 RPM SHA-256:
+`376e5d11c74eb62d8d1cb46ad31baf164d74733a23dd2fba5772f80b362b9248`.
+
+**On-device result, release 70:** the signed/regular-validated RPM was installed
+without an overlapping install, and the normal app was launched via
+RuntimeManager. Active path is `0.3.0-70.aurora`; the real guest's `/proc/PID/maps`
+confirms version-70 libraries. Both host and guest were alive with fresh root
+frame activity after the tests. The profile hash above remains unchanged.
+The post-install APM `GetPackage` call timed out; do not describe that metadata
+query as successful. The install response, active path, mapped ELF paths and
+signed RPM validation are retained separately.
+
+Two **actual `.50` native processes** completed the full test, each producing
+five changing 160x96 frames, the exact expected PTS sequence, EOS, no listener
+errors, and successful component stop/release. Both 115200-byte I420 outputs
+match the FFmpeg reference SHA-256 above. This is measured device execution,
+not QEMU evidence, library loading, or a callback-only check.
+
+- Evidence: `target/aurora/qthost-50/video-port/avc-decode-phone70-run{1,2}-run.log`
+  and `avc-decode-phone70-run{1,2}-verified.json`.
+- Native decoded sample sheet (not a screenshot):
+  `target/aurora/qthost-50/video-port/avc-decode-phone70-frames.png`.
+- Installation/default-profile evidence: `install70.log`, `validate70.log`,
+  `video-port/r70-normal-status.log`, `r70-normal-launch-tail.log`, and
+  `r70-installed-code.log` under `target/aurora/qthost-50/`.
+- Release-70 RPM SHA-256:
+  `58d2e93b626fd7abad9b0f473d0aa21fd8febfd308f77c59c0f326a77e896b47`.
+
+A malformed input is separately rejected with status 34 before native decoding
+starts; the frame verifier also rejects truncated output. Creation-only mode
+remains available by leaving the two decode environment variables unset.
+
+**Not claimed:** Android MediaCodec/MaxNext playback, Rust's fabricated
+std::function callbacks, HIDL transaction replay, Qt texture presentation,
+hardware decoding or physical display pixels. The default ARM32 Codec2
+service and video-texture route remain off/architecture-gated. The private
+single-factory test store is not installed as MaxNext's default store; other
+software plugins are still absent. The native import workaround also does not
+fix the app's default linear-allocation policy on the old kernel.
+
+The recurring normal-profile stack-canary abort remains separate and open:
+it also occurred later in release 69 (`r69-final-launch-tail.log`), after its
+successful initial startup. Do not infer general app stability or a fix for
+that abort from either decoder run or the fresh release-70 startup.
+
 ### Self-test
 
 ```sh

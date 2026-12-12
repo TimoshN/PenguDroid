@@ -16,7 +16,8 @@
 #   tools/build-aurora-qt-host.sh [--arch aarch64|armv7hl] [--release N]
 #                                 [--package io.github.denizomer10.MaxNext]
 #                                 [--skip-build] [--skip-qt] [--pack-only]
-#                                 [--streamcamera-pool-guard] [--no-sign]
+#                                 [--streamcamera-pool-guard] [--codec2-armv7-probe DIR]
+#                                 [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
 # (--no-rpm) under the package name; this script then adds the MaxNext
@@ -52,6 +53,7 @@ SKIP_QT=0
 PACK_ONLY=0
 ANDROID_WEBVIEW=0
 STREAMCAMERA_POOL_GUARD=0
+CODEC2_ARMV7_PROBE=
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -77,6 +79,7 @@ while [ $# -gt 0 ]; do
         --pack-only) PACK_ONLY=1 ;;
         --android-webview) ANDROID_WEBVIEW=1 ;;
         --streamcamera-pool-guard) STREAMCAMERA_POOL_GUARD=1 ;;
+        --codec2-armv7-probe) shift; CODEC2_ARMV7_PROBE=${1:?--codec2-armv7-probe needs a directory} ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -258,6 +261,28 @@ if [ "$STREAMCAMERA_POOL_GUARD" -eq 1 ]; then
         -shared -fPIC -Wl,-z,now,-z,relro -o "$GUARD" \
         tools/diagnostics/streamcamera-pool-guard.c tools/diagnostics/streamcamera-pool-guard.S -ldl
     chmod 0644 "$GUARD"
+fi
+# The decoder check is inert and outside the app's library search path.
+# Aurora refuses mmap(PROT_EXEC) for unsigned scratch ELF files, even in /tmp.
+PROBE_DST="$RUNTIME_BIN/codec2-armv7-probe"
+rm -rf "$PROBE_DST"
+if [ -n "$CODEC2_ARMV7_PROBE" ]; then
+    [ "$ARCH" = armv7hl ] || { echo 'error: Codec2 ARM32 probe requires armv7hl' >&2; exit 2; }
+    mkdir -p "$PROBE_DST"
+    for input in load create-probe.so libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so \
+                 libcodec2_soft_common.so fixture.packets fixture.json; do
+        install -m 0644 "$CODEC2_ARMV7_PROBE/$input" "$PROBE_DST/$input"
+    done
+    python3 - "$PROBE_DST" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for path in [root / 'load', *root.glob('*.so')]:
+    header = path.read_bytes()[:20]
+    if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') != 40:
+        raise SystemExit(f'Not ELF32 ARM: {path}')
+PY
+    install -m 0644 tools/diagnostics/run-codec2-create-phone.sh "$PROBE_DST/run.sh"
 fi
 rm -f "$STAGE/usr/bin/$PACKAGE"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"

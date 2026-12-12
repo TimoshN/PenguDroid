@@ -535,7 +535,42 @@ pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator14allocateHelperEjji
     )
 }
 
-/// Shared body of the two allocation entry points.
+// API-37 ARM32 spells uint64_t as `y`, not LP64's `m`. These are
+// separate exports, not aliases of mangled LP64 signatures. In particular
+// allocateHelper has no buffer-id argument before its invisible string ref.
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator14allocateHelperEjjijyPPK13native_handlePjNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEEb(
+    _this: *mut c_void, width: u32, height: u32, format: i32,
+    layers: u32, usage: u64, handle: *mut *const NativeHandle,
+    stride: *mut u32, _requestor: *mut c_void, _flag: u8,
+) -> i32 {
+    allocate_buffer(width, height, format, layers, usage, handle, stride)
+}
+
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator8allocateEjjijyPPK13native_handlePjyNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE(
+    _this: *mut c_void, width: u32, height: u32, format: i32,
+    layers: u32, usage: u64, handle: *mut *const NativeHandle,
+    stride: *mut u32, _buffer_id: u64, _requestor: *mut c_void,
+) -> i32 {
+    allocate_buffer(width, height, format, layers, usage, handle, stride)
+}
+
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper12importBufferEPK13native_handlejjjiyjPS3_(
+    this: *mut c_void, handle: *const NativeHandle, width: u32, height: u32,
+    layers: u32, format: i32, usage: u64, stride: u32,
+    output: *mut *const NativeHandle,
+) -> i32 {
+    _ZN7android19GraphicBufferMapper12importBufferEPK13native_handlejjjimjPS3_(
+        this, handle, width, height, layers, format, usage, stride, output,
+    )
+}
+
+/// Shared body of allocation entry points.
 unsafe fn allocate_buffer(
     width: u32,
     height: u32,
