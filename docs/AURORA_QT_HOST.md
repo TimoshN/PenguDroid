@@ -171,11 +171,17 @@ with a null bitmap. The shared-bitmap allocation path maps a writer, then
 makes later mappings read-only. The installed shim returned `EINVAL` when
 asked to do that with `F_SEAL_FUTURE_WRITE`, which this kernel lacks. Release
 66 probes for the seal and falls back to the real `/dev/ashmem` device on old
-kernels. On `.50`, the installed release-66 shim passed the shared-bitmap
-memory sequence: an existing writer and a new reader shared contents, while
-a new writable mapping and widening protection were rejected. The hosted app
-then hit a different startup fault (PC zero in an `io-shared` worker, also
-with `-Xint`); the memory test is not a successful app-launch claim.
+kernels. Release 66 passed a standalone test that loaded the shim after
+libc, but still crashed at startup (PC zero in an `io-shared` worker, also
+with `-Xint`). With the shim preloaded as in ART, its legacy ashmem check
+bound `stat` and `fstat` to the guest wrappers. On ARM32 these wrappers
+write a 104-byte Bionic struct into an 88-byte glibc buffer, corrupting the
+stack. `tools/diagnostics/check-legacy-ashmem-preload.py` reproduces the
+crash during `ashmem_set_prot_region` even without ART. Release 67 resolves
+the host functions explicitly and keeps the existing writable mapping
+while rejecting new writable mappings and attempts to widen protection. The
+preload test passes on `.50` with release 67, and the Sailjail launch reaches
+visible UI. A later stack-canary abort is a separate open issue.
 
 ### Self-test
 

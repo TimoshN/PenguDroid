@@ -16,17 +16,26 @@ const PIN: libc::c_ulong = WRITE | (8 << 16) | IO | 7;
 const UNPIN: libc::c_ulong = WRITE | (8 << 16) | IO | 8;
 
 pub(crate) fn matches(fd: RawFd) -> bool {
+    // Our guest stat/fstat symbols write a Bionic struct, which on ARM32
+    // is larger than libc::stat. Resolve the host functions explicitly:
+    // preloading this shim can route even libc::stat calls to the guest ABI.
+    type HostStat = unsafe extern "C" fn(*const libc::c_char, *mut libc::stat) -> libc::c_int;
+    type HostFstat = unsafe extern "C" fn(RawFd, *mut libc::stat) -> libc::c_int;
     static DEVICE: OnceLock<Option<libc::dev_t>> = OnceLock::new();
+    static FSTAT: OnceLock<Option<HostFstat>> = OnceLock::new();
     let device = DEVICE.get_or_init(|| unsafe {
+        let stat: HostStat = crate::dlsym_next(b"stat\0")?;
         let mut st = std::mem::zeroed::<libc::stat>();
-        (libc::stat(c"/dev/ashmem".as_ptr(), &mut st) == 0
-            && st.st_mode & libc::S_IFMT == libc::S_IFCHR)
+        (stat(c"/dev/ashmem".as_ptr(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFCHR)
             .then_some(st.st_rdev)
     });
     let Some(device) = device else { return false };
+    let Some(fstat) = *FSTAT.get_or_init(|| unsafe { crate::dlsym_next(b"fstat\0") }) else {
+        return false;
+    };
     unsafe {
         let mut st = std::mem::zeroed::<libc::stat>();
-        libc::fstat(fd, &mut st) == 0
+        fstat(fd, &mut st) == 0
             && st.st_mode & libc::S_IFMT == libc::S_IFCHR
             && st.st_rdev == *device
     }
