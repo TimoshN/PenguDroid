@@ -567,6 +567,78 @@ has not been tested. The temporary build helper `/tmp/pd-build-aac.py` and its
 manifest record this prototype; this is not yet a reproducible committed AAC
 packaging feature.
 
+##### Release-71 video-render crash: native/Bionic fstat collision (fixed in 72)
+
+The user's actual video attempt crashed with **SIGSEGV**, not the earlier
+normal-profile stack-canary abort. Fresh evidence is
+`target/aurora/qthost-50/video-port/r71-player-crash.log`: thread
+`OneVideoRenderT`, null fault at libEGL relative PC `0x48e34`, build ID
+`6654e9b24797624a0dfbb5cca727e2908bf23ffd`, immediately after the nested
+SurfaceTexture window was recognized.
+
+`video_texture::Source::map` called global `libc::fstat` with an **88-byte glibc
+stat**. In the actual guest preload namespace that symbol is the Bionic wrapper,
+which writes **104 bytes**. Disassembly of the exact signed release-71 graphics
+ELF shows the stat buffer at SP+48 in a 140-byte frame; the extra write overlaps
+saved R4/R5/R6. The caller then dereferences the corrupted R6 (zero in the crash).
+A symbol-bearing rebuild identifies that caller as the `present_window` closure;
+its text layout shifts by eight bytes, so it is not misrepresented as identical
+to the original stripped ELF. The original signed ELF and its disassembly are
+retained in `r71-libEGL-stripped.so` and `r71-source-map-disassembly.log`.
+
+The mismatch was independently reproduced **on `.50` under the installed shim
+preload**, using oversized guarded storage, with no EGL rendering:
+`r71-fstat-abi-repro.log` reports native writes through byte 88 and interposed
+writes through byte 104. This is the same class of ABI collision as the older
+ashmem fix, but a separate caller newly reached by the ARM32 video route; it
+is not proof of the cause of the earlier video-disabled stack-canary aborts.
+
+`native_stat.rs` now resolves fstat through the explicit **libc.so.6** handle,
+never `RTLD_DEFAULT`, `libc.so`, or the guest symbol. Both graphics-side native
+fstat callers use it (texture mapping and the opt-in source-FD diagnostic).
+Resolution failure rejects the mapping rather than assuming valid metadata.
+The signed diagnostic entry exercises that exact helper with canaries, correct
+and incorrect sizes, and an invalid FD. Regression tools are
+`tools/diagnostics/check-video-fstat-preload.{c,py}`.
+
+The ARMv7 release cross-build passes. Host GLES tests pass **25**, with the same
+one Mesa DMA-BUF-export test excluded as before. The ARM QEMU preload regression
+also passes and confirms that the global guest fstat remains Bionic while the
+new native graphics helper preserves its guards and validates file size.
+Evidence: `r72-gles-tests.log`, `r72-fstat-qemu.log` under the video-port directory.
+
+RPM 72 is built, signed and regular-profile validated (only the known
+nonfatal RPATH warning). SHA-256:
+`c88a337a98f5893ce7d0fcc89bbda402d07074f7656f6046448f031a84f50b2d`.
+APM initially blocked deployment again. After the user confirmed another service
+restart, Peer.Ping responded, active version 71 and stopped app processes were
+confirmed, and exactly one install of 72 completed. The transferred RPM hash
+matched. Post-install GetPackage was deliberately not called; a later Peer.Ping
+still responded. This avoids repeating the known metadata-query hang without
+claiming to have diagnosed its internal cause. No PIN operation was attempted.
+
+The normal app was launched through RuntimeManager. The installed graphics ELF
+SHA-256 matches the packaged one:
+`c1d2e0fab9db5904ac1fd3183eb90fe9989423148668ea311ac5bc152cc0f4e1`.
+On `.50`, `check-video-fstat-preload.py` then passed against **that signed installed
+libEGL** under the actual guest preload: native 88-byte vs guest 104-byte writes
+were observed, while the graphics helper preserved canaries, accepted the
+correct file size, and rejected a wrong size and invalid FD. Evidence:
+`video-port/r72-fstat-phone.log`, `r72-normal-status.log`, and `install72.log`
+under `target/aurora/qthost-50/`.
+
+A fresh experimental-player launch followed via RuntimeManager/Sailjail,
+with the same profile-backup and immediate on-disk restore policy as 71. The
+live guest flags and mapped libEGL/shim paths confirm version 72. MaxNext again
+advertised the actual Codec2 default service and `video/avc`, with host/guest
+alive and fresh root frames. The regular on-disk profile hash is unchanged.
+Evidence: `video-port/r72-player-{active-environment.log,fresh.log,test-launch.log}`
+and `r72-player-final-status-and-tail.log`. The current process retains the
+experimental flags, but a full restart reverts to the regular disabled player
+profile. User verification of the **same video** is still pending; visible
+frames, seek and Back/reopen are not claimed. The older normal-profile
+stack-canary abort is not declared fixed by this targeted crash repair.
+
 ### Self-test
 
 ```sh

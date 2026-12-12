@@ -68,7 +68,7 @@ impl Source {
             _ => return None,
         };
         let mut stat: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd.as_raw_fd(), &mut stat) != 0 || stat.st_size < len as libc::off_t {
+        if !super::native_stat::fstat(fd.as_raw_fd(), &mut stat) || stat.st_size < len as libc::off_t {
             return None;
         }
         let addr = libc::mmap(

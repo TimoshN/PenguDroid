@@ -278,7 +278,7 @@ unsafe fn import_and_sample(
     let mut identities = Vec::new();
     for fd in fds {
         let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+        if !crate::native_stat::fstat(fd.as_raw_fd(), &mut st) {
             return Err("bad received fd".into());
         }
         identities.push((st.st_dev, st.st_ino));

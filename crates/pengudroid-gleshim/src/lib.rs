@@ -572,6 +572,7 @@ mod capture;
 mod hud;
 mod hybris_tls;
 mod video_texture;
+mod native_stat;
 
 pub use dmabuf::{export_surface_dmabuf, DmabufExport};
 
