@@ -1025,7 +1025,30 @@ received all 180 complete frames at 1920×816 coded dimensions, versus a
 truncated first reply on release 80 (`video-port/r81-packed-slow-reader.log`).
 The run measured 36.7 decoded-and-transferred frames/s and one vendor PTS
 mismatch; it is not a measurement of MaxNext presentation. The experimental
-MaxNext launch is active and the normal profile restored.
+MaxNext launch was tested with the normal profile restored.
+
+The first release-81 MaxNext session reached fullscreen playback with the
+852×360 hardware decoder. Near the end of the run the TextureView acquired
+about 30 new frames/s. The player then opened a 1920×810 StreamCamera
+session, presented about another 0.6 s of already-decoded lower-resolution
+frames and stopped producing video output. There was no socket or Codec2
+fatal error in this capture; the UI and guest remained alive. Evidence:
+`video-port/r81sc-player-handoff.log` and `r81sc-freeze-sigquit.log`.
+A separate signed private fixture with B frames drained all 16 frames at
+852×360 and reached a decoded 1920×810 output on this same device (the old
+probe deliberately rejected the second crop because it expects one size).
+Thus opening and decoding after a resolution change can work; this does
+not yet explain why the application stopped.
+
+The opt-in AVC trace reports an SPS change, drain outputs and the first 16
+submissions of **each** hardware session, even within a long-lived Codec2
+instance. This distinguishes no new Codec2 inputs from inputs without
+returned pixels, and from pixels that did not become MediaCodec outputs.
+An ARMv7 QEMU run with delayed mock outputs confirmed that the trace records
+all six drained works and the first returned frame of the second session.
+Diagnostic RPM 82 (`2170bb6dfc1d06b95f69e56d5ee61620dce0cd8bd7b6b142bf14b74925094326`)
+was signed and validated with the regular profile; it was not installed
+while the release-81 playback session was under investigation.
 
 ### Self-test
 

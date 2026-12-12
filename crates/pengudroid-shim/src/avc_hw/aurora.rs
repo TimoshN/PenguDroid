@@ -391,6 +391,12 @@ pub(super) unsafe fn decode(
         }
         let eos = !state.aurora.draining;
         state.aurora.draining = true;
+        if eos && trace() {
+            eprintln!(
+                "[avc-streamcamera] drain {handle:p} {}x{} pending={}",
+                state.width, state.height, state.aurora.pending.len()
+            );
+        }
         match state.aurora.request(Message::StreamCameraDecode {
             pts_us: 0,
             keyframe: false,
@@ -400,6 +406,12 @@ pub(super) unsafe fn decode(
             Ok((Some(frame), _)) => {
                 if !clear_output(op) {
                     return 1;
+                }
+                if trace() {
+                    eprintln!(
+                        "[avc-streamcamera] drain {handle:p} output index={} pending={}",
+                        frame.index, state.aurora.pending.len()
+                    );
                 }
                 return match write_frame(state, frame, ip, op) {
                     Ok(()) => 0,
@@ -428,11 +440,20 @@ pub(super) unsafe fn decode(
         if !clear_output(op) {
             return 1;
         }
+        if trace() {
+            eprintln!(
+                "[avc-streamcamera] SPS change {handle:p} {}x{} input index={} pending={}",
+                state.width, state.height, read_u32(ip, IP_TS), state.aurora.pending.len()
+            );
+        }
         write_u32(op, OP_ERROR, ERROR_RES_CHANGED);
         return 0;
     }
     let keyframe = nal_units(data).iter().any(|(kind, _)| *kind == 5);
     let first = state.aurora.conn.is_none();
+    // `pictures` is lifetime-scoped for fallback safety, but `sent` resets
+    // when the vendor session changes. Record the start of *every* session.
+    let log_input = trace() && state.sent < 16;
     let result = (|| {
         let index = read_u32(ip, IP_TS);
         let pts = WORK
@@ -449,11 +470,11 @@ pub(super) unsafe fn decode(
                 .aurora
                 .open(state.width, state.height, &state.prefix)?;
         }
-        if trace() && state.pictures < 16 {
+        if log_input {
             let nals: Vec<_> = nal_units(data).iter().map(|(kind, _)| *kind).collect();
             eprintln!(
-                "[avc-streamcamera] input index={index} pts={pts} nals={nals:?} bytes={}",
-                data.len()
+                "[avc-streamcamera] input {handle:p} {}x{} index={index} pts={pts} nals={nals:?} bytes={}",
+                state.width, state.height, data.len()
             );
         }
         state.aurora.submit(data, index, pts, keyframe)
@@ -480,18 +501,17 @@ pub(super) unsafe fn decode(
     write_u32(op, OP_PIC_WD, state.width);
     write_u32(op, OP_PIC_HT, state.height);
     write_u32(op, OP_FRAME_DECODED, 1);
-    if trace() && (state.pictures <= 16 || state.pictures % 120 == 0) {
-        eprintln!(
-            "[avc-streamcamera] {} submitted, {} pending, returned pixels={}",
-            state.pictures,
-            state.aurora.pending.len(),
-            frame.is_some()
-        );
-    }
+    let output_index = frame.as_ref().map(|frame| frame.index);
     if let Some(frame) = frame {
         if let Err(error) = write_frame(state, frame, ip, op) {
             return fatal(op, &error);
         }
+    }
+    if log_input || (trace() && state.sent % 120 == 0) {
+        eprintln!(
+            "[avc-streamcamera] {} submitted, {} pending, returned pixels={} {handle:p} {}x{} output index={output_index:?}",
+            state.sent, state.aurora.pending.len(), output_index.is_some(), state.width, state.height
+        );
     }
     0
 }
