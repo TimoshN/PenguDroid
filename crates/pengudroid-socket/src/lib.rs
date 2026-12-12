@@ -143,6 +143,11 @@ impl Connection {
         set_socket_timeouts(self.fd.as_raw_fd(), timeout)
     }
 
+    /// Override the write deadline without changing the read/poll interval.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        set_socket_timeout(self.fd.as_raw_fd(), libc::SO_SNDTIMEO, timeout)
+    }
+
     /// Set the socket non-blocking.
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         let flags = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_GETFL) };
@@ -203,25 +208,27 @@ impl Connection {
 /// Apply `SO_RCVTIMEO`/`SO_SNDTIMEO` to a socket (a no-op timeout means
 /// "block indefinitely").
 fn set_socket_timeouts(fd: RawFd, timeout: Option<Duration>) -> io::Result<()> {
-    let tv = timeout.map(|d| libc::timeval {
+    set_socket_timeout(fd, libc::SO_RCVTIMEO, timeout)?;
+    set_socket_timeout(fd, libc::SO_SNDTIMEO, timeout)
+}
+
+fn set_socket_timeout(fd: RawFd, option: libc::c_int, timeout: Option<Duration>) -> io::Result<()> {
+    let d = timeout.unwrap_or_default();
+    let tv = libc::timeval {
         tv_sec: d.as_secs() as libc::time_t,
         tv_usec: d.subsec_micros() as libc::suseconds_t,
-    });
-    let ptr = match &tv {
-        Some(t) => t as *const libc::timeval,
-        None => std::ptr::null(),
     };
-    let len = mem::size_of::<libc::timeval>() as libc::socklen_t;
-    // Timeouts are plain socket state; setting them cannot invalidate the fd.
-    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-        // SAFETY: `fd` is a live socket and `ptr`/`len` describe a `timeval`.
-        let rc =
-            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, ptr as *const libc::c_void, len) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    // SAFETY: `fd` is live and `tv` describes a complete `timeval`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            (&tv as *const libc::timeval).cast(),
+            mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// A listening control socket.

@@ -53,6 +53,18 @@ const GUEST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// daemon.
 const INBOX_POLL: Duration = Duration::from_millis(5);
 
+/// The dedicated packed StreamCamera connection can send megabytes per reply.
+/// Do not apply the 5 ms inbox poll budget to a decoder waiting to be scheduled.
+/// Keep a finite write deadline so a peer that stops reading cannot pin it.
+const STREAMCAMERA_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn configure_video_connection(conn: &Connection, message: &Message) -> io::Result<()> {
+    if matches!(message, Message::StreamCameraOpen { .. }) {
+        conn.set_write_timeout(Some(STREAMCAMERA_WRITE_TIMEOUT))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Default)]
 struct WindowLayerState {
     root_id: u64,
@@ -1133,7 +1145,13 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                     .collect();
                 if video::is_request(&other) {
                     let (reply, out_fds) = if _unexpected.is_empty() {
-                        video.handle(&daemon, peer.pid, other)
+                        match configure_video_connection(&conn, &other) {
+                            Ok(()) => video.handle(&daemon, peer.pid, other),
+                            Err(error) => (Message::Error {
+                                code: -libc::EIO,
+                                message: format!("StreamCamera socket setup: {error}"),
+                            }, vec![]),
+                        }
                     } else {
                         (Message::Error {
                             code: -22,
@@ -1151,7 +1169,11 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
             let raw: Vec<RawFd> = out_fds.iter().map(|f| f.as_raw_fd()).collect();
             // `out_fds` must outlive the send call.
             if let Err(e) = conn.send_message(&r, &raw) {
-                crate::debug!("send failed: {e}");
+                if matches!(r, Message::StreamCameraFrame { .. }) {
+                    crate::warn!("packed StreamCamera reply to pid={} failed: {e}", peer.pid);
+                } else {
+                    crate::debug!("send failed: {e}");
+                }
                 break Ok(());
             }
             drop(out_fds);
@@ -2537,6 +2559,44 @@ mod tests {
     ) -> (Option<Message>, Vec<OwnedFd>, bool) {
         let (tx, _rx) = std::sync::mpsc::channel();
         handle(daemon, peer, &tx, m)
+    }
+
+    #[test]
+    fn packed_streamcamera_reply_survives_slow_reader() {
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let (send, mut recv) = UnixStream::pair().unwrap();
+        let conn = Connection::from_stream(send);
+        conn.set_read_timeout(Some(INBOX_POLL)).unwrap();
+        configure_video_connection(&conn, &Message::StreamCameraOpen {
+            width: 1920,
+            height: 810,
+            extra: vec![],
+        }).unwrap();
+        // Force backpressure even if a test host has a large socket buffer.
+        let fd = conn.as_raw_fd();
+        let buffer: libc::c_int = 64 * 1024;
+        let result = unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF,
+                (&buffer as *const libc::c_int).cast(), std::mem::size_of_val(&buffer) as _)
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        let writer = std::thread::spawn(move || {
+            conn.send_message(&Message::StreamCameraFrame {
+                drained: false,
+                frame: Some((42, 1920, 816, vec![0x5a; 1920 * 816 * 3 / 2])),
+            }, &[])
+        });
+        let mut length = [0; 4];
+        recv.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        recv.read_exact(&mut length).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut body = vec![0; u32::from_le_bytes(length) as usize];
+        recv.read_exact(&mut body).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(matches!(Message::from_body(&body).unwrap(), Message::StreamCameraFrame {
+            frame: Some((42, 1920, 816, bytes)), drained: false,
+        } if bytes.len() == 1920 * 816 * 3 / 2 && bytes.iter().all(|&b| b == 0x5a)));
     }
 
     #[test]

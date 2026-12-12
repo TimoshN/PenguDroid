@@ -995,6 +995,38 @@ probe decoded 5/5 visible 426×180 frames, with EOS, matching PTS and a
 byte-exact FFmpeg hash (`r80-signed-streamcamera-check.log`). The
 experimental MaxNext instance was launched and the normal profile restored.
 
+##### Release 81: keep large packed StreamCamera replies intact
+
+The release-80 MaxNext trace shows the 426×180 thumbnail working, then a
+1920×810 decoder submitting over 120 access units. Before it could show a
+fullscreen frame the guest saw `peer closed the control socket`; Codec2
+reported `UNKNOWN_ERROR`. All 139 fullscreen outputs were released without
+rendering; their PTS ended before the first displayed thumbnail PTS, so this
+is consistent with interruption during preroll, not a GPU upload error.
+The same failure is reproducible with the signed
+release-80 broker independently of MaxNext: pause the reader for 50 ms just
+after the length of a 2,350,099-byte packed reply. The broker fails a partial
+send with `EAGAIN` and closes after 219,260 bytes
+(`video-port/r80-packed-slow-reader.log`). This is not a crop failure.
+
+The 5 ms inbox poll was also applied as `SO_SNDTIMEO`. The packed
+StreamCamera connection now overrides **only its write timeout** to two
+seconds after `StreamCameraOpen`; all other socket deadlines, including its
+read poll, are unchanged. Sending an incomplete packed reply is logged
+explicitly. A host socket test uses the real 1920×816 reply size and forces
+50 ms of backpressure after the header. The private physical test client is
+`tools/diagnostics/check-streamcamera-pixel-socket.py`; pass an Annex B AVC
+fixture with access-unit delimiters, packet PTS in decode order, and
+`--width 1920 --height 810 --pause-ms 50`.
+
+Signed RPM 81 (`0f88d3d01270cbb694689819bc29eabffe216bd8d0b9a37b54ab911650222dd7`)
+was validated and installed on `.50`. The same 50 ms paused-reader test
+received all 180 complete frames at 1920×816 coded dimensions, versus a
+truncated first reply on release 80 (`video-port/r81-packed-slow-reader.log`).
+The run measured 36.7 decoded-and-transferred frames/s and one vendor PTS
+mismatch; it is not a measurement of MaxNext presentation. The experimental
+MaxNext launch is active and the normal profile restored.
+
 ### Self-test
 
 ```sh
