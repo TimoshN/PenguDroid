@@ -912,6 +912,23 @@ that the media PTS equals the display timestamp. It reports discard requests,
 missing/ambiguous matches, and per-stage durations. A release with `render=0`
 is not automatically a late-frame drop (for example during seek or teardown).
 
+The `.50` fullscreen user run is in `video-port/r78h-player-handoff.log`.
+The 45 s steady segment `212970020634016..213015020634016` ns
+(`r78h-fullscreen-summary.log`) had 739 output buffers from the live software
+`c2.android.avc.decoder` (16.42/s), 322 render requests and 412 successful
+non-render releases (56% of releases). All 324 successful Codec2 queues
+were acquired by the same `SurfaceTexture` with exactly matching timestamps
+(7.20/s, zero acquire or queue errors). A successful queue call took a median
+0.87 ms and queue entry to texture acquisition took 4.33 ms. The decoded
+output PTS spacing was 16.67 ms (60 fps cadence) at 1920×810; the on-device
+software pipeline delivered much less than real time and the player itself
+discarded more than half of the outputs before they reached EGL. The trace
+establishes where frames disappear, not the player policy's reason for each
+individual discard or which decoder/input subsystem accounts for all of the
+throughput loss. Retain the zero-copy path; compare a lower-rate/resolution
+track or hardware AVC rather than trying to recover these frames with a
+faster SurfaceTexture upload.
+
 ### Self-test
 
 ```sh
