@@ -571,6 +571,7 @@ mod gralloc;
 mod capture;
 mod hud;
 mod hybris_tls;
+mod video_profile;
 mod video_texture;
 mod native_stat;
 mod video_gralloc;
@@ -4124,8 +4125,11 @@ pub unsafe extern "C" fn __pengudroid_refresh_acquired_texture(buffer: *mut c_vo
 impl VideoImage {
     unsafe fn refresh(&self, host: &Host) {
         if let Some(slot) = &self.gpu_slot {
-            if let Err(status) = slot.copy_to(host, self.texture, self.source.desc()) {
-                log_once(format_args!("GPU SurfaceTexture consumer copy failed: {status}"));
+            let start = video_profile::start();
+            let desc = self.source.desc();
+            match slot.copy_to(host, self.texture, desc) {
+                Ok(()) => video_profile::record("consumer-copy", (desc.width, desc.height), start, None),
+                Err(status) => log_once(format_args!("GPU SurfaceTexture consumer copy failed: {status}")),
             }
             return;
         }

@@ -225,6 +225,7 @@ pub unsafe extern "C" fn __pengudroid_gralloc_lock(
     if vaddr.is_null() {
         return -22;
     }
+    let start = super::video_profile::start();
     vaddr.write(std::ptr::null_mut());
     let Some((handle, width, height)) = allocations(|map| {
         map.get(&(cookie as usize))
@@ -256,15 +257,18 @@ pub unsafe extern "C" fn __pengudroid_gralloc_lock(
         return -12;
     }
     vaddr.write(address as *mut u8);
+    super::video_profile::record("yuv-lock", (width, height), start, None);
     0
 }
 
 /// End a CPU mapping; the vendor module flushes what the decoder wrote.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_gralloc_unlock(cookie: u64) -> i32 {
-    let Some(handle) =
-        allocations(|map| map.get(&(cookie as usize)).map(|a| a.handle as *mut c_void))
-    else {
+    let start = super::video_profile::start();
+    let Some((handle, width, height)) = allocations(|map| {
+        map.get(&(cookie as usize))
+            .map(|a| (a.handle as *mut c_void, a.width, a.height))
+    }) else {
         return -22;
     };
     let Ok(api) = api() else {
@@ -278,6 +282,7 @@ pub unsafe extern "C" fn __pengudroid_gralloc_unlock(cookie: u64) -> i32 {
         }
         return -5;
     }
+    super::video_profile::record("yuv-unlock", (width, height), start, None);
     0
 }
 

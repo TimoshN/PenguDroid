@@ -537,7 +537,12 @@ pub(super) fn gpu_slot_for_source(source: &Source) -> Option<Arc<GpuSlot>> {
         .map(|(_, slot)| Arc::clone(slot))
 }
 
-unsafe fn gpu_blit(rec: &super::SurfaceRec, host: &super::Host, dst: &Source) -> Result<(), i32> {
+unsafe fn gpu_blit(
+    rec: &super::SurfaceRec,
+    host: &super::Host,
+    dst: &Source,
+    finish_elapsed: &mut std::time::Duration,
+) -> Result<(), i32> {
     use super::{GL_RGBA, GL_TEXTURE_2D, GL_UNSIGNED_BYTE};
     let gen = host.gl_gen_textures.ok_or(-libc::ENOSYS)?;
     let bind = host.gl_bind_texture.ok_or(-libc::ENOSYS)?;
@@ -672,7 +677,9 @@ unsafe fn gpu_blit(rec: &super::SurfaceRec, host: &super::Host, dst: &Source) ->
             enable(super::GL_SCISSOR_TEST);
         }
         // Synchronous GPU completion until we can queue a native fence fd.
+        let finish_started = super::video_profile::start();
         finish();
+        *finish_elapsed = super::video_profile::elapsed(finish_started);
         let mut map = slots().lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&dst.identity()) {
             if map.len() >= 64 {
@@ -701,6 +708,8 @@ pub(super) unsafe fn present_window(
     rec: &mut super::SurfaceRec,
     host: &super::Host,
 ) -> Result<(), i32> {
+    use super::video_profile::{elapsed, record, start};
+    let started = start();
     let api = window_api().ok_or(-libc::ENOSYS)?;
     let gpu_post = gpu_post_enabled();
     let (w, h) = (rec.w as usize, rec.h as usize);
@@ -708,6 +717,7 @@ pub(super) unsafe fn present_window(
         return Err(-libc::EINVAL);
     }
     let mut rgba = Vec::new();
+    let read_started = start();
     if !gpu_post {
         let read = host.gl_read_pixels.ok_or(-libc::ENOSYS)?;
         rgba.resize(w * h * 4, 0_u8);
@@ -726,6 +736,7 @@ pub(super) unsafe fn present_window(
             rgba.as_mut_ptr().cast(),
         );
     }
+    let read_elapsed = elapsed(read_started);
     let window = rec.native_window as *mut c_void;
     if !rec.texture_connected {
         let status = (api.connect)(
@@ -752,10 +763,13 @@ pub(super) unsafe fn present_window(
     }
     let mut buffer = ptr::null_mut();
     let mut fence = -1;
+    let dequeue_started = start();
     let status = (api.dequeue)(window, &mut buffer, &mut fence);
     if status != 0 {
         return Err(status);
     }
+    let dequeue_elapsed = elapsed(dequeue_started);
+    let fence_started = start();
     if fence >= 0 {
         let mut p = libc::pollfd {
             fd: fence,
@@ -768,6 +782,9 @@ pub(super) unsafe fn present_window(
         }
         libc::close(fence);
     }
+    let fence_elapsed = elapsed(fence_started);
+    let copy_started = start();
+    let mut finish_elapsed = std::time::Duration::ZERO;
     let copy = (|| {
         let dst = if gpu_post {
             Source::open(buffer)
@@ -785,7 +802,7 @@ pub(super) unsafe fn present_window(
             return Err(-libc::EINVAL);
         }
         if gpu_post {
-            return gpu_blit(rec, host, &dst);
+            return gpu_blit(rec, host, &dst, &mut finish_elapsed);
         }
         let (dw, dh, ds) = (
             desc.width as usize,
@@ -809,7 +826,24 @@ pub(super) unsafe fn present_window(
         (api.cancel)(window, buffer, -1);
         return Err(status);
     }
+    let transfer_elapsed = elapsed(copy_started).saturating_sub(finish_elapsed);
+    let queue_started = start();
     let status = (api.queue)(window, buffer, -1);
+    if status == 0 {
+        record(
+            if gpu_post { "gpu-post" } else { "cpu-post" },
+            (w as u32, h as u32),
+            started,
+            Some([
+                read_elapsed,
+                dequeue_elapsed,
+                fence_elapsed,
+                transfer_elapsed,
+                finish_elapsed,
+                elapsed(queue_started),
+            ]),
+        );
+    }
     if status == 0 && gpu_post && std::env::var_os("PENGUDROID_TRACE_VIDEO").is_some() {
         use std::sync::atomic::{AtomicU32, Ordering};
         static GPU_SWAPS: AtomicU32 = AtomicU32::new(0);

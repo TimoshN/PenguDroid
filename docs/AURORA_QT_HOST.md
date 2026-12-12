@@ -841,12 +841,34 @@ RPM 76 was installed as one transaction after a Peer.Ping (active path
 the cross-build (`9fbff613…1ef9` was 74/75's shim; 76 carries the flat layout),
 the packaged probe is the tested one. A fresh experimental launch followed with
 `PENGUDROID_VIDEO_ZERO_COPY=1` (guest 4626, host 4595), the on-disk profile
-restored at once and unchanged. The user's video test is pending: smoother
-playback is expected, not claimed. The AAC audio gap and the older
-normal-profile stack-canary abort are untouched by this work.
+restored at once and unchanged. The user confirmed that the thumbnail plays but
+fullscreen playback remains slow. The AAC audio gap and the older stack-canary
+abort are untouched by this work.
 
-Deployment and on-device evidence (RPM 76, SHA-256
-`aefa0f8852fb6ea84c6d4da56dd112b0c603266911a347b779129c5f4a12815b`):
+##### Release 77: profiling the low frame rate
+
+On `.50`, release 76 also ran with `PENGUDROID_VIDEO_GPU_POST=1`. This
+removed the nested SurfaceTexture readback but did not solve the reported
+slow playback. The 720×303 producer posted 2,520 frames in 351 seconds
+(about 7.2/s), with 1920×810 gralloc-backed decoder buffers. A later
+320×135 run posted at a similar rate. These are SurfaceTexture posts, not
+physical display updates. The initial CPU sampler was invalid (it treated the
+previous `(name, ticks)` tuple as a counter); its zeros are not measurements.
+
+`PENGUDROID_PROFILE_VIDEO=1` reports one `[video-profile]` line per active
+thread, stage and resolution about every two seconds: YUV gralloc lock and
+unlock, nested post (CPU readback or GPU transfer, dequeue, acquire fence,
+GPU finish and queue), and the GPU copy into HWUI's consumer texture.
+`yuv-unlock` counts completed CPU write mappings, not compressed input frames.
+`PENGUDROID_PROFILE_GRALLOC=1` separately measures the root swap, including
+root GPU finish and time waiting for the host to accept a frame. Keep the
+verbose per-buffer `PENGUDROID_TRACE_AHB` off during this comparison.
+
+The signed diagnostic RPM 77
+(`3b2f63289a9979e668dafc85c54b5aed3eb01ee96d430e3a5d33187ca23ceb36`)
+was validated, installed and launched on `.50`. The normal profile was
+restored after the opt-in launch. This release adds measurements, not a
+playback speed fix.
 
 ### Self-test
 
