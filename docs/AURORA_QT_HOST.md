@@ -1273,8 +1273,9 @@ aborted on release 88 then passed full and cropped pixel checks. The signed
 Java AAC→AudioTrack→PulseAudio regression also passed with 22,625/22,647
 nonzero stereo samples. MaxNext was launched via RuntimeManager with the
 saved playback settings and the release-89 mapping verified
-(`install89.log`, `r89-png/phone-{abi,art-after,aac-after}.log`). Actual
-Chats↔Settings navigation remains the final interactive regression gate.
+(`install89.log`, `r89-png/phone-{abi,art-after,aac-after}.log`). The user
+then confirmed repeated Chats↔Settings navigation worked in MaxNext itself,
+closing the interactive PNG-crash regression gate.
 
 ### Self-test
 
