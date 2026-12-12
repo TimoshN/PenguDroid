@@ -888,6 +888,30 @@ acquisition); they do not prove which call holds the frame or whether the
 player discarded a late frame. A YUV unlock is a decode-side mapping event,
 not a count of successfully completed codec work items.
 
+##### Release 78: trace codec output to texture acquisition
+
+With `PENGUDROID_PROFILE_VIDEO_HANDOFF=1`, the ARMv7 shim records four events
+on one monotonic clock. `output` is the published MediaCodec output slot and
+its `timeUs`; `release` says whether the player asked to render or discard it;
+`queue` records `QueueBufferInput`'s display timestamp, any enclosing release,
+and the result of the Codec2 queue call; `acquire` records what timestamp
+`updateTexImage` actually advanced to, including the time spent in the call.
+No buffers are kept and no timestamp or scheduling decision is changed. The
+hooks forward to the original Android libraries; the log is off by default.
+The ARM32 symbol signatures and the timestamp at offset zero were checked
+against the packaged API 37 libraries. A private QEMU mock checks forwarding
+with tracing on and off, refcount-temporary addresses, and a four-stage join.
+Signed RPM 78 (`c95a47d8d56e9b656a475d8acdd9cdebc30962aa33d2b4e6e2a01ddc6de278e1`)
+was validated and installed on `.50`. The experimental RuntimeManager launch
+was checked against the mapped shim; the normal profile was then restored.
+
+Run `python3 tools/diagnostics/check-video-handoff.py LOG` (optionally with
+`--start-ns` and `--end-ns` to isolate steady fullscreen playback). It joins
+by codec and recycled slot, then by the queue's timestamp, **not** by assuming
+that the media PTS equals the display timestamp. It reports discard requests,
+missing/ambiguous matches, and per-stage durations. A release with `render=0`
+is not automatically a late-frame drop (for example during seek or teardown).
+
 ### Self-test
 
 ```sh
