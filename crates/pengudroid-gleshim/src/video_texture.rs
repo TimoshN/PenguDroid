@@ -210,7 +210,7 @@ pub(super) unsafe fn is_native_window(window: *mut c_void) -> bool {
     !window.is_null() && window.cast::<u32>().read() == u32::from_be_bytes(*b"_wnd")
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub(super) unsafe fn is_texture_window(window: *mut c_void) -> bool {
     if !is_native_window(window) {
         return false;
@@ -229,11 +229,18 @@ pub(super) unsafe fn is_texture_window(window: *mut c_void) -> bool {
     if name.is_null() || destroy.is_null() {
         return false;
     }
-    // Native Surface is the container of the ANativeWindow base (+16 on LP64).
-    // `String8` is a single pointer, with an indirect AArch64 C++ return.
+    // RefBase precedes the native-window base: +16 LP64, +8 ILP32.
+    // String8 is a nontrivial single-pointer return: x8 on AArch64, r0 on ARM.
+    let surface = window.cast::<u8>().sub(2 * std::mem::size_of::<usize>());
     let mut result: *const libc::c_char = ptr::null();
+    #[cfg(target_arch = "aarch64")]
     std::arch::asm!("blr {call}", call = in(reg) name,
-        in("x0") window.cast::<u8>().sub(16), in("x8") &mut result, clobber_abi("C"));
+        in("x0") surface, in("x8") &mut result, clobber_abi("C"));
+    #[cfg(target_arch = "arm")]
+    {
+        let get: unsafe extern "C" fn(*mut *const libc::c_char, *mut u8) = std::mem::transmute(name);
+        get(&mut result, surface);
+    }
     let name = (!result.is_null())
         .then(|| std::ffi::CStr::from_ptr(result).to_bytes())
         .unwrap_or_default();
@@ -249,7 +256,7 @@ pub(super) unsafe fn is_texture_window(window: *mut c_void) -> bool {
     texture
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
 pub(super) unsafe fn is_texture_window(_window: *mut c_void) -> bool {
     false
 }
@@ -348,7 +355,7 @@ pub(super) unsafe fn disconnect_window(rec: &mut super::SurfaceRec) {
     if rec.texture_connected {
         if let Some(api) = window_api() {
             (api.disconnect)(
-                (rec.native_window as *mut u8).sub(16).cast(),
+                (rec.native_window as *mut u8).sub(2 * std::mem::size_of::<usize>()).cast(),
                 NATIVE_WINDOW_API_CPU,
                 0,
             );
@@ -574,7 +581,7 @@ pub(super) unsafe fn present_window(
     }
     let window = rec.native_window as *mut c_void;
     if !rec.texture_connected {
-        let status = (api.connect)(window.cast::<u8>().sub(16).cast(), NATIVE_WINDOW_API_CPU);
+        let status = (api.connect)(window.cast::<u8>().sub(2 * std::mem::size_of::<usize>()).cast(), NATIVE_WINDOW_API_CPU);
         if status != 0 {
             return Err(status);
         }

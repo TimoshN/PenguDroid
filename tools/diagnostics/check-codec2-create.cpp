@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <hidl/HidlTransportSupport.h>
 #include "codec2-decode-probe.h"
 
 namespace hidl_c2 = android::hardware::media::c2::V1_0;
@@ -64,7 +65,16 @@ extern "C" int pengudroid_check_codec2_create(const char* name) {
     if (!platform) return 10;
     std::printf("Creating real HIDL ComponentStore (sizeof=%zu)\n", sizeof(Store));
     std::fflush(stdout);
-    android::sp<Store> store = new Store(platform);
+    android::sp<hidl_c2::IComponentStore> store;
+    if (std::getenv("PENGUDROID_CODEC2_PROBE_IPC")) {
+        std::puts("Using HIDL servicemanager/Codec2 proxy");
+        std::fflush(stdout);
+        android::hardware::configureRpcThreadpool(1, false);
+        store = hidl_c2::IComponentStore::getService("default");
+    } else {
+        store = new Store(platform);
+    }
+    if (!store) return 21;
     bool listed = false, found = false;
     auto list = store->listComponents([&](hidl_c2::Status status, const auto& traits) {
         std::printf("listComponents: status=%d count=%zu\n", int(status), traits.size());

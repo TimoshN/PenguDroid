@@ -24,7 +24,7 @@ DEPENDENCIES = (
     'android.hardware.media.bufferpool@2.0', 'android.hardware.media.c2@1.0',
     'android.hardware.media.omx@1.0', 'libbase', 'libcodec2',
     'libcodec2_hal_common', 'libcodec2_vndk', 'libcutils', 'libhidlbase',
-    'liblog', 'libstagefright_bufferpool@2.0.1', 'libui', 'libutils', 'libc++',
+    'liblog', 'libstagefright_bufferpool@2.0.1', 'libui', 'libutils', 'libc++', 'libdmabufheap',
 )
 
 
@@ -73,6 +73,7 @@ def main():
                 codec2 / 'core/include', codec2 / 'vndk/include',
                 codec2 / 'vndk/internal', *(p.resolve() for p in args.include)]
     sources = [source_dir / name for name in SOURCES]
+    sources.append(root / 'tools/diagnostics/codec2-armv7-runtime.cpp')
     for path in [compiler, *sources, *includes]:
         if not path.exists():
             parser.error(f'Missing input: {path}')

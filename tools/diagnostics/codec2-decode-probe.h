@@ -5,6 +5,7 @@
 #pragma once
 #include <C2BlockInternal.h>
 #include <C2DmaBufAllocator.h>
+#include <C2AllocatorIon.h>
 #include <C2Work.h>
 #include <cutils/ashmem.h>
 #include <cutils/native_handle.h>
@@ -17,6 +18,22 @@
 #include <vector>
 
 static std::shared_ptr<C2LinearAllocation> make_probe_input(const std::vector<uint8_t>& bytes) {
+    if (std::getenv("PENGUDROID_CODEC2_PROBE_RUNTIME_ALLOC")) {
+        // Exercise the same original ION virtual entry that the old-kernel
+        // platform store selects. The opt-in shim must route this to real
+        // CPU allocations without depending on the incompatible ION ioctls.
+        android::C2AllocatorIon allocator(android::C2PlatformAllocatorStore::ION);
+        std::shared_ptr<C2LinearAllocation> result;
+        auto status = allocator.newLinearAllocation(bytes.size(),
+            C2MemoryUsage(C2MemoryUsage::CPU_READ | C2MemoryUsage::CPU_WRITE), &result);
+        if (status != C2_OK || !result) return nullptr;
+        void* memory = nullptr;
+        if (result->map(0, bytes.size(), C2MemoryUsage(C2MemoryUsage::CPU_WRITE),
+                        nullptr, &memory) != C2_OK || !memory) return nullptr;
+        std::memcpy(memory, bytes.data(), bytes.size());
+        if (result->unmap(memory, bytes.size(), nullptr) != C2_OK) return nullptr;
+        return result;
+    }
     int fd = ashmem_create_region("codec2-probe-input", bytes.size());
     if (fd < 0) return nullptr;
     void* memory = mmap(nullptr, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

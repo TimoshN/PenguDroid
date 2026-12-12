@@ -429,7 +429,20 @@ unsafe fn is_emulated_device(path: *const c_char) -> bool {
         return false;
     }
     let bytes = std::ffi::CStr::from_ptr(path).to_bytes();
-    crate::binder::is_binder_device(bytes) || bytes == b"/dev/ashmem"
+    if crate::binder::is_binder_device(bytes) || bytes == b"/dev/ashmem" {
+        return true;
+    }
+    // Newer libhwbinder gates transport on a manager executable's presence,
+    // even though our manager and Codec2 service live in this process.
+    // This is only an availability marker for the explicit ARM32 player;
+    // no executable is mapped or run from any of these virtual paths.
+    #[cfg(target_arch = "arm")]
+    if crate::codec2_arm32::enabled()
+        && matches!(bytes, b"/system/bin/hwservicemanager"
+            | b"/system_ext/bin/hwservicemanager" | b"/system/system_ext/bin/hwservicemanager") {
+        return true;
+    }
+    false
 }
 
 /// `faccessat(dirfd, path, mode, flags)`.

@@ -17,6 +17,7 @@
 #                                 [--package io.github.denizomer10.MaxNext]
 #                                 [--skip-build] [--skip-qt] [--pack-only]
 #                                 [--streamcamera-pool-guard] [--codec2-armv7-probe DIR]
+#                                 [--codec2-armv7-runtime DIR]
 #                                 [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
@@ -54,6 +55,7 @@ PACK_ONLY=0
 ANDROID_WEBVIEW=0
 STREAMCAMERA_POOL_GUARD=0
 CODEC2_ARMV7_PROBE=
+CODEC2_ARMV7_RUNTIME=
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -80,6 +82,7 @@ while [ $# -gt 0 ]; do
         --android-webview) ANDROID_WEBVIEW=1 ;;
         --streamcamera-pool-guard) STREAMCAMERA_POOL_GUARD=1 ;;
         --codec2-armv7-probe) shift; CODEC2_ARMV7_PROBE=${1:?--codec2-armv7-probe needs a directory} ;;
+        --codec2-armv7-runtime) shift; CODEC2_ARMV7_RUNTIME=${1:?--codec2-armv7-runtime needs a directory} ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -261,6 +264,23 @@ if [ "$STREAMCAMERA_POOL_GUARD" -eq 1 ]; then
         -shared -fPIC -Wl,-z,now,-z,relro -o "$GUARD" \
         tools/diagnostics/streamcamera-pool-guard.c tools/diagnostics/streamcamera-pool-guard.S -ldl
     chmod 0644 "$GUARD"
+fi
+# Library presence alone does not enable the ARM32 player. It additionally
+# requires the explicit experimental profile flags; defaults remain unchanged.
+if [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
+    [ "$ARCH" = armv7hl ] || { echo 'error: Codec2 ARM32 runtime requires armv7hl' >&2; exit 2; }
+    for input in libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so libcodec2_soft_common.so; do
+        install -m 0644 "$CODEC2_ARMV7_RUNTIME/$input" "$DEST/lib/$input"
+    done
+    python3 - "$DEST/lib" <<'PY'
+from pathlib import Path
+import sys
+for name in ('libcodec2_hidl@1.0.so', 'libcodec2_soft_avcdec.so', 'libcodec2_soft_common.so'):
+    path = Path(sys.argv[1]) / name
+    header = path.read_bytes()[:20]
+    if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') != 40:
+        raise SystemExit(f'Not ELF32 ARM: {path}')
+PY
 fi
 # The decoder check is inert and outside the app's library search path.
 # Aurora refuses mmap(PROT_EXEC) for unsigned scratch ELF files, even in /tmp.

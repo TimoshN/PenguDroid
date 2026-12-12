@@ -469,6 +469,104 @@ it also occurred later in release 69 (`r69-final-launch-tail.log`), after its
 successful initial startup. Do not infer general app stability or a fix for
 that abort from either decoder run or the fresh release-70 startup.
 
+##### ARM32 player integration candidate 71 — installed, presentation awaiting user test
+
+Release 70 does **not** enable video inside MaxNext. The following candidate
+work connects the missing routes, still behind explicit experimental flags
+`PENGUDROID_CODEC2_ARM32=1`, `PENGUDROID_CODEC2_AVC=1`,
+`PENGUDROID_NO_CODEC2_SERVICE=0`, and `PENGUDROID_VIDEO_TEXTURES=1`:
+
+- Source-compiled `codec2-armv7-runtime.cpp` constructs a real restricted AVC
+  HIDL store; the stock platform store cannot enumerate its absent plugins.
+- `codec2_arm32.rs` forwards the old-kernel ION allocation/import virtual
+  entries to real CPU-backed C2 allocations only in that opt-in configuration.
+  Normal-profile calls retain the original VNDK implementation.
+- The in-process HIDL manager supplies its availability marker for the newer
+  ARM32 libhwbinder gate; there is no external hwservicemanager executable.
+- `StdFunction` uses the measured native alignment. The Rust callback/traits
+  route and actual generated HIDL proxy discovery/create/start/stop/release
+  are now tested under QEMU, not just direct C++ component calls.
+- ARM32 video-texture support uses an 8-byte Surface-to-ANativeWindow offset
+  and ARM's indirect String8 return convention, rather than LP64's 16 bytes/x8.
+  The ARM32 dequeue export was checked against the exact GSI symbol before
+  enabling its pointer-only forwarding/texture-refresh hook.
+- The explicit `--codec2-armv7-runtime DIR` packager option supplies the source
+  adapter/AVC/common libraries on the actual app search path; merely including
+  them in the earlier private probe directory never enabled app playback.
+
+QEMU HIDL-proxy creation plus CPU decode passes with and without prewarming
+the service, including when /dev/ion is absent. Evidence:
+`video-port/runtime-ipc-qemu/run.log` and `runtime-ipc-qemu-verified.json` under
+`target/aurora/qthost-50/`. The shim tests pass 211/211; GLES tests pass 24/24
+when excluding `tests::create_context_and_swap_geometry`. That one host test
+segfaults inside Mesa DMA-BUF export at PC zero (`runtime-gles-host-gdb.log`),
+so do not report the complete host GLES suite as passing. ARMv7 shim/GLES
+release cross-builds pass. No physical video/presentation result is claimed.
+
+Candidate RPM 71 was signed and regular-profile validated (same nonfatal
+RPATH warning), SHA-256:
+`c7625d1944a6a5681a15504d8d79fef81de6171fae50419bb7a5803cbaac72f5`.
+The phone's APM daemon then stopped responding even to DBus Peer.Ping, with
+no CPU progress observed. The install did not activate candidate 71; active
+path remains release 70. Waiting install-client and verification-watcher
+processes were stopped, but a client disconnect is not proof of server-side
+transaction cancellation. Do not retry/overlap installs until the user has
+rebooted `.50` and package-manager liveness is confirmed. No APM daemon restart
+or device PIN entry was attempted. Normal profile hash remains the value above;
+no player-test profile was applied and no user DB/media was modified.
+Evidence: `install71.log`, `validate71.log`, and
+`video-port/r71-apm-blocked-status.log`.
+
+After a user-controlled reboot/unlock: confirm the actual active version and
+APM liveness first (the stalled request may have had server-side state), finish
+the signed upgrade if needed, run the signed native HIDL-proxy diagnostic,
+then test the experimental profile via a genuine RuntimeManager/Sailjail
+launch. Visible MaxNext video, seek, Back/reopen and cleanup are still required.
+The regular profile must be backed up/restored around that test.
+
+**Retry after the user restarted APM:** Peer.Ping and GetPackage were responsive
+before retrying, and confirmed version 70 with both app processes stopped.
+The existing remote RPM hash matched the signed local candidate exactly. One
+non-overlapping install completed successfully and activated version 71.
+Post-install GetPackage timed out again; this query is not counted as successful
+verification. The normal app was then launched through RuntimeManager, and the
+actual guest's mapped signed shim path confirms `0.3.0-71.aurora`.
+Evidence: `install71-retry.log`, `video-port/r71-runtime-launch.log`.
+
+The signed private on-phone test also passed with the real HIDL manager/proxy,
+Rust reply/traits callback path, original ION virtual allocation entry redirected
+to CPU buffers, create/start/stop/release, and five correctly timed decoded
+frames. I420 is again byte-identical to the independent reference. Evidence:
+`video-port/runtime-ipc-phone71-{run.log,verified.json}`. This remains a private
+native test, not the presentation result.
+
+For the actual MaxNext check, the normal profile was hash-guarded and backed
+up before temporarily adding the four player flags above, disabling StreamCamera,
+and enabling codec/video diagnostics. A **fresh RuntimeManager/Sailjail** launch
+was made. Its live guest environment confirmed the flags and version-71 shim;
+then the on-disk normal profile was restored byte-for-byte (hash unchanged).
+The running guest retains its test environment; a full app restart returns to
+the normal disabled ARM32-player profile. No authorization DB or media changed.
+
+MaxNext itself now logs `Codec2Client: Available Codec2 services: "default"`,
+real store/interface transactions, and `Codec2InfoBuilder: adding type 'video/avc'`.
+This verifies that the route is finally connected to the app's discovery path,
+not just the private loader. Both host and guest were alive with fresh root-frame
+activity. Evidence: `video-port/r71-player-active-environment.log`,
+`r71-player-runtime-launch.log`, `r71-player-test-launch.log`,
+`r71-player-fresh.log`. The user must still open the same video in this **current
+running test instance** to establish changing visible frames, seek, Back/reopen,
+and cleanup. No visible MaxNext video is claimed yet.
+
+AAC is another expected dependency for videos with sound. Public external/aac
+revision `41f344ffc0bacea87cac5bb1756bd40761265d1e` was privately source-built
+for ARM32 in `target/aurora/codec2-armv7-src/aac-build/`; its real AAC component
+passes creation/start/stop/release under QEMU (`video-port/aac-create-qemu.log`).
+It is not in RPM 71 or the restricted runtime store, and actual AAC decoding
+has not been tested. The temporary build helper `/tmp/pd-build-aac.py` and its
+manifest record this prototype; this is not yet a reproducible committed AAC
+packaging feature.
+
 ### Self-test
 
 ```sh

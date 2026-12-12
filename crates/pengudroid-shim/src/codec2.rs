@@ -32,7 +32,9 @@ use crate::binder::push_buffer_object;
 fn qt_player_codec2() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        cfg!(target_arch = "aarch64")
+        (cfg!(target_arch = "aarch64")
+            || (cfg!(target_arch = "arm")
+                && std::env::var("PENGUDROID_CODEC2_ARM32").as_deref() == Ok("1")))
             && ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_AVC"]
                 .iter()
                 .any(|key| std::env::var(key).as_deref() == Ok("1"))
@@ -42,7 +44,7 @@ fn qt_player_codec2() -> bool {
 /// The stock API-37 in-process AAC decoder can produce bytes without the
 /// frame ordinal required by Codec2Client. Keep discovery and selection on
 /// the HIDL store in the experimental player profile instead.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn ApexCodec_GetComponentStore() -> *mut c_void {
     if qt_player_codec2() {
@@ -148,6 +150,8 @@ struct FuncObj {
 /// (`utils::ComponentStore::listComponents` reads `0x28(%rsi)`), so both slots
 /// carry it.
 #[repr(C)]
+#[cfg_attr(target_pointer_width = "32", repr(align(8)))]
+#[cfg_attr(target_pointer_width = "64", repr(align(16)))]
 struct StdFunction {
     buf: [usize; 4],
     f20: *const FuncObj,
@@ -598,22 +602,29 @@ unsafe fn build() -> Option<Api> {
     // `GetCodec2PlatformComponentStore()` returns a `shared_ptr<C2ComponentStore>`
     // by value (sret), so the control block is a real one and the refcounts work.
     let mut platform: PlatformStorePtr = [0, 0];
-    call_platform_store(get_platform_store, &mut platform);
-    if platform[0] == 0 {
-        if trace_enabled() {
-            diag("[codec2] GetCodec2PlatformComponentStore returned null\n");
+    let arm32_player = cfg!(target_arch = "arm") && qt_player_codec2();
+    let store = if arm32_player {
+        // The default store enumerates absent ARM32 plugins and aborts.
+        // The source-compiled helper owns a real, restricted AVC factory store.
+        type Create = unsafe extern "C" fn() -> *mut c_void;
+        let create = sym(b"libcodec2_hidl@1.0.so\0", b"pengudroid_codec2_arm32_store\0")?;
+        std::mem::transmute::<*mut c_void, Create>(create)()
+    } else {
+        call_platform_store(get_platform_store, &mut platform);
+        if platform[0] == 0 {
+            return None;
         }
-        return None;
-    }
-
-    // `utils::ComponentStore` is a `RefBase` with a vtable at +0 and another at
-    // +0xf8; 4 KiB is comfortably larger than the class.
-    let store_ctor: StoreCtor = std::mem::transmute(store_ctor);
-    let store = libc::calloc(1, 4096) as *mut c_void;
+        let store_ctor: StoreCtor = std::mem::transmute(store_ctor);
+        let store = libc::calloc(1, 4096) as *mut c_void;
+        if store.is_null() {
+            return None;
+        }
+        store_ctor(store, &platform);
+        store
+    };
     if store.is_null() {
         return None;
     }
-    store_ctor(store, &platform);
 
     // `BnHwComponentStore(const sp<IComponentStore>&)`; an `sp<T>` is just the
     // object pointer, and the constructor takes it by reference.
@@ -653,7 +664,7 @@ fn api() -> Option<&'static Api> {
     // Disabling it or failing initialization makes manager discovery return
     // typed absence and component calls fail; no codec list or handle is faked.
     // The private C++ ABI below still needs target-matched API-37 validation.
-    if std::env::var_os("PENGUDROID_NO_CODEC2_SERVICE").is_some() {
+    if std::env::var("PENGUDROID_NO_CODEC2_SERVICE").is_ok_and(|value| value != "0") {
         return None;
     }
     API.get_or_init(|| unsafe { build() }).as_ref()
@@ -662,6 +673,19 @@ fn api() -> Option<&'static Api> {
 /// Whether the in-process codec2 service is available.
 pub(crate) fn available() -> bool {
     api().is_some()
+}
+
+/// Diagnostic entry for the real ARM32 service and Rust callback/traits path.
+/// Never invoked by normal startup; the signed private loader opts in.
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_check_codec2_service() -> i32 {
+    if !crate::codec2_arm32::enabled() { return 40; }
+    let Some((bytes, objects)) = dispatch(3, &[], &[]) else { return 41; };
+    if bytes.len() < 8 || bytes[..8] != [0; 8] || objects.is_empty() { return 42; }
+    diag(&format!("[codec2-arm32] real service/Rust list callback passed: bytes={} objects={}\n",
+        bytes.len(), objects.len()));
+    0
 }
 
 /// `binder_buffer_object` type tag, as written by `Parcel::writeEmbeddedBuffer`.
@@ -979,6 +1003,9 @@ mod abi_tests {
         }
         // ARMv7 is not opted into the ARM64-specific decoder patch/output
         // ABI by these foundational layout changes.
-        assert!(!cfg!(target_arch = "arm") || !qt_player_codec2());
+        // ARM32 remains opt-in; enabling it also requires the AVC player flag.
+        assert!(!cfg!(target_arch = "arm")
+            || std::env::var("PENGUDROID_CODEC2_ARM32").as_deref() == Ok("1")
+            || !qt_player_codec2());
     }
 }

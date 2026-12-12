@@ -117,6 +117,8 @@ mod bridge_exec;
 mod bridge_tls;
 mod clipboard;
 mod codec2;
+#[cfg(any(target_arch = "arm", test))]
+mod codec2_arm32;
 mod mediasession;
 mod netdb;
 mod pathshim;
@@ -6677,7 +6679,8 @@ const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 // libandroid's public SurfaceTexture API forwards to route* symbols in
 // libnativedisplay. Calls back to public symbols there must bypass global
 // interposition or the two libraries tail-call each other forever. ARM32
-// needs the same routing override as ARM64 (without its dequeue ABI hook).
+// needs the same routing override as ARM64. Its API-37 dequeue export was
+// checked against the ARM32 ELF too: all ABI arguments are pointers.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
     debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
@@ -6698,7 +6701,7 @@ unsafe fn surface_texture_real<T: Copy>(name: &[u8]) -> Option<T> {
 
 /// The stock HWUI calls this on its GL RenderThread. The guest BufferQueue
 /// provides a newly acquired frame even when Skia will reuse the old EGLImage.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[export_name = "_ZN7android29ASurfaceTexture_dequeueBufferEP15ASurfaceTexturePiP19android_dataspace_tP16AHdrMetadataTypeP25android_cta861_3_metadataP26android_smpte2086_metadataPfPjPbPFibPPvSF_S2_SE_EPFiiSE_ESE_P5ARect"]
 pub unsafe extern "C" fn surface_texture_dequeue_buffer(
     surface: *mut c_void, slot: *mut i32, dataspace: *mut i32, hdr_type: *mut i32,

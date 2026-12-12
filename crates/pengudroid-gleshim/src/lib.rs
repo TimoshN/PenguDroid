@@ -4056,7 +4056,10 @@ struct VideoImage {
 
 fn hosted_video_textures() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| cfg!(target_arch = "aarch64") && env_truthy("PENGUDROID_VIDEO_TEXTURES"))
+    *ENABLED.get_or_init(||
+        (cfg!(target_arch = "aarch64")
+            || (cfg!(target_arch = "arm") && env_truthy("PENGUDROID_CODEC2_ARM32")))
+        && env_truthy("PENGUDROID_VIDEO_TEXTURES"))
 }
 
 #[no_mangle]

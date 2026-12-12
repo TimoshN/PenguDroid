@@ -37,7 +37,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "probe dlsym: %s\n", dlerror());
             return 1;
         }
-        int result = run(argv[3]);
+        int result = 0;
+        if (getenv("PENGUDROID_CODEC2_PROBE_SERVICE")) {
+            int (*check_service)(void) = dlsym(RTLD_DEFAULT, "__pengudroid_check_codec2_service");
+            result = check_service ? check_service() : 44;
+            fprintf(stdout, "real service probe result=%d\n", result);
+        }
+        if (result == 0) result = run(argv[3]);
         fprintf(stdout, "creation probe result=%d\n", result);
         fflush(NULL);
         // AOSP InputBufferManager owns a process-lifetime joinable thread;
