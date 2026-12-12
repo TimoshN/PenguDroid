@@ -191,8 +191,12 @@ forwards to `ASurfaceTexture_routeFromSurfaceTexture`, whose stock implementatio
 calls the public symbol again through global interposition. Release 68 extends
 the existing ARM64 routeFrom/release/getTarget shim wrappers to ARMv7: resolve
 the implementation through the `libnativedisplay` handle, not the global scope.
-The newer ARM64 dequeue-buffer ABI hook remains ARM64-only. This routing fix
-alone is not evidence that video decoding or playback works on ARMv7.
+The newer ARM64 dequeue-buffer ABI hook remains ARM64-only. On `.50`, the
+user confirmed that release 68 opens the same chat without freezing, but video
+is not displayed. The regular ARMv7 process still has
+`PENGUDROID_NO_CODEC2_SERVICE=1`; the StreamCamera Codec2 bridge and hosted
+video-texture path are gated to AArch64. Removing the routing loop does not
+port those components or establish working ARMv7 video playback.
 
 ### Self-test
 
