@@ -1084,7 +1084,19 @@ using its packaged native Codec2 fixture: 32/32 exact visible frames and
 PTS, plus EOS (`video-port/r83-timestamp/phone-after.log`). A separate real
 StreamCamera run passed the packaged 426×180 fixture with 5/5 FFmpeg-exact
 frames and EOS. MaxNext was launched experimentally and the on-disk profile
-restored. The adaptive startup stall and the live seek retest remain open.
+restored.
+
+The user reported no freezes on the release-83 retest. Over the captured
+124.25 s window, the 1920×810 decoder produced 3,964 MediaCodec outputs
+(31.90/s, nominal source cadence 60/s), of which 3,048 were released without
+rendering. TextureView acquired 915 distinct updates (7.36/s). The shim
+recovered seven timestamps across the session, including a 266.68 ms-old
+repeat. There was no fatal decoder or socket error in the capture
+(`video-port/r83sc-user-retest-summary.log`, `r83sc-player-handoff.log`).
+This run opened fullscreen directly at 1920×810, so it does not verify the
+original 852×360→1920×810 adaptive startup transition. Repeated same-size
+vendor drain/reopen cycles were visible; their trigger and impact on cadence
+are separate from the timestamp recovery.
 
 ### Self-test
 
