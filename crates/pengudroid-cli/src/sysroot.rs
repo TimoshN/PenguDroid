@@ -2067,6 +2067,14 @@ pub fn art_main(args: &[String]) -> i32 {
                 crate::apphost::print_java_props(&env);
                 return 0;
             }
+            // Standalone Java probes can request only the framework main
+            // thread and ServiceManager ABI, without binding a user APK.
+            if !bind_app && std::env::var_os("PENGUDROID_PROBE_MAIN_THREAD").is_some()
+                && !crate::apphost::prepare_main_thread(&env)
+            {
+                eprintln!("apphost: main-thread probe failed");
+                return 1;
+            }
             if let Some(class) = main_class {
                 if std::env::var_os("PENGUDROID_BINDER_POOL").is_some() {
                     start_binder_pool(libs.as_deref());
@@ -2089,12 +2097,6 @@ pub fn art_main(args: &[String]) -> i32 {
                     return 0;
                 }
                 return run_main(&env, &class, &app_args);
-            }
-            if std::env::var_os("PENGUDROID_PROBE_MAIN_THREAD").is_some()
-                && !crate::apphost::prepare_main_thread(&env)
-            {
-                eprintln!("apphost: main-thread probe failed");
-                return 1;
             }
             if std::env::var_os("PENGUDROID_PROBE_PROCESS_IDENTITY").is_some()
                 && !crate::process_identity::probe(&env)

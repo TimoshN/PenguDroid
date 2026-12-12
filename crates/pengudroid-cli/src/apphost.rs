@@ -3217,6 +3217,13 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         let head = env.method_id(track_class, "getPlaybackHeadPosition", "()I")?;
         let stop = env.method_id(track_class, "stop", "()V")?;
         let release = env.method_id(track_class, "release", "()V")?;
+        // Exercise the Java float argument ABI explicitly. The stereo gains
+        // are checked independently by the isolated PCM capture on ARMv7.
+        let gain = env.method_id(track_class, "setStereoVolume", "(FF)I")?;
+        if env.call_int(track, gain, &[JValue { f: 0.75 }, JValue { f: 0.5 }])? != 0 {
+            eprintln!("audio: AudioTrack.setStereoVolume failed");
+            return None;
+        }
         if !env.call_void(track, play, &[]) {
             eprintln!("audio: play() threw");
             return None;
@@ -3226,8 +3233,9 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         stage!("AudioTrack write");
         let mut pcm = Vec::with_capacity(frames as usize * 4);
         for n in 0..frames {
-            let t = n as f32 / RATE as f32;
-            let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 8_000.0) as i16;
+            // Avoid an external libm ABI dependency in a known PCM fixture.
+            let phase = n * 880 / RATE;
+            let sample: i16 = if phase % 2 == 0 { 8_000 } else { -8_000 };
             pcm.extend_from_slice(&sample.to_le_bytes());
             pcm.extend_from_slice(&sample.to_le_bytes());
         }
@@ -3250,8 +3258,8 @@ pub fn probe_audio_api37(env: &JniEnv) -> bool {
         env.call_void(track, stop, &[]);
         env.call_void(track, release, &[]);
 
-        if accepted < 0 {
-            eprintln!("audio: write() rejected {accepted} bytes");
+        if accepted != pcm.len() as i32 || after != frames {
+            eprintln!("audio: incomplete PCM write {accepted}/{} or playback head {after}/{frames}", pcm.len());
             return None;
         }
         println!(

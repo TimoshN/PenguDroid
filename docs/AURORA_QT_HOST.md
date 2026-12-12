@@ -1157,6 +1157,79 @@ updates in 32.86 s, including ~9 s of initial non-render releases
 AAC disabled for interactive playback pending an end-to-end fix; the PNG
 crash is separate and also remains open.
 
+##### ARMv7 AudioTrack sink and JNI volume
+
+A standalone API-37 `AudioTrack` (the signed release-84 ART binary, without
+loading MaxNext) initialized successfully and then aborted in PulseAudio's
+`pa_mutex_new` during `play()`. ARMv7 guest pthread interposition was also
+reproduced at the native Pulse loader boundary in QEMU:
+`check-pulse-guest-scope.c` failed with the default scope and returned an
+ordinary connection error with `--native-first` and the same missing server
+socket. The guest now loads PulseAudio with native dependency precedence
+(`RTLD_DEEPBIND` on glibc), keeping the daemon and non-ARMv7 sink path unchanged.
+
+Signed release 85 removed the Pulse abort in the physical test and delivered
+bytes to a private null sink. It did not pass the audio test: the monitor
+captured silence even though Java's playback head advanced. GDB confirmed
+zero PCM supplied to `pa_simple_write`, before PulseAudio or the output
+route. As a control, the same private PulseAudio setup captured nonzero input
+from native `pacat` (`r85-audio/{tap-samples,sink-native-control}.log`).
+
+ARMv7's ART passes JNI scalar floats in core registers, while host Rust
+`extern "C"` uses the hardware floating-point register ABI. The
+`JniFloat` wrapper preserves Java's descriptor validation while taking
+Android's float bits at the native boundary (`setVolume`, auxiliary level,
+and audio-description level). The independent stereo gate requests gains
+0.75/0.5 and uses integer-generated PCM so an advancing playback head,
+identical channels, or a zero-filled stream cannot count as success. The
+standalone `Codec2AacPlaybackProbe` feeds the same audio fixture through Java
+`MediaCodec` and direct `ByteBuffer` writes to `AudioTrack`. It uses the
+private `PENGUDROID_PROBE_MAIN_THREAD` diagnostic context, not the user's APK.
+
+Release 86's native trace confirmed the two JNI gains arrived correctly,
+but the pre-PulseAudio payload was still zero. The ARMv7 ELF calls its own
+Bionic `roundf` stub from the host PCM conversion (`f32::round()`), causing
+a separate softfp/hard-float collision. AudioTrack and AAudio now round PCM
+with local arithmetic and a saturating integer conversion. The rebuilt
+ARMv7 shim no longer calls that `roundf` stub from the host conversion.
+
+The Java AAC probe also reproduced the application failure independently:
+MediaCodec emitted PCM but its output format was missing both `sample-rate`
+and `channel-count`. The restricted store and the real AOSP factories used
+different parameter reflectors; the platform store accessor also holds only
+a weak reference. The generated ARMv7 HIDL adapter now pins the real
+platform store and uses its reflector as a fallback without enumerating its
+full codec list. The QEMU regression requires real struct descriptors for
+both fields: the old adapter returned `-12` and zero descriptors; the fixed
+adapter returned both, then decoded all 23 blocks with expected PTS and EOS.
+Use `tools/diagnostics/run-aurora-audio-phone.sh` with an isolated PulseAudio
+null sink to check that PCM reaches the sink, not just its playback head.
+
+Release 87 exposed a separate `--pack-only` defect: the staged Silica
+frontend replaced `runtime-bin/pengudroid`. The already submitted APM
+transaction was allowed to finish, but the package was not launched. The
+build helper now preserves the staged runtime on repack and refuses a
+missing or identical frontend/runtime pair. The release-88 RPM was rebuilt
+from the real CLI and signed/validated with the regular profile
+(`449e6b480f7be49f29222e17214a154ffa9d359a8c457bf8a4a2fe6ef8fd74c0`). Its
+installed 16,244,536-byte runtime and library hashes were verified.
+
+On the physical `.50`, release 88 passed three independent checks:
+
+- Isolated stereo tone: PulseAudio recorded 10,550 nonzero samples per channel
+  with exact peaks 6,000/4,000 from the two JNI gains.
+- Native HIDL/native AAC: both descriptors were present; all 23 blocks had
+  the expected PTS and EOS and matched the independent FFmpeg signals.
+- Java AAC→MediaCodec→AudioTrack→PulseAudio: `audio/raw`, 48 kHz stereo,
+  23 blocks (94,208 PCM bytes), correct PTS/EOS, and 22,660/22,682 nonzero
+  samples recorded from the sink.
+
+Evidence is in `r88-audio/{isolated-sink-test,phone-run,isolated-aac-playback}.log`.
+MaxNext was subsequently launched via RuntimeManager with AAC, StreamCamera
+and a process-local 40 ms Pulse latency request; the saved environment was
+restored and the live version-88 mapping verified. The user's soundtrack is
+not claimed verified by the private synthetic probes.
+
 ### Self-test
 
 ```sh

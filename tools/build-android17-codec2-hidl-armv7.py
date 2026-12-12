@@ -73,6 +73,27 @@ def prepare_avc_source(source, build_dir):
     return generated
 
 
+def prepare_store_source(source, build_dir):
+    """Describe real decoder params from the reflector the factories use."""
+    text = source.read_text()
+    marker = '    mParamReflectors.push_back(mStore->getParamReflector());\n'
+    platform = '    std::shared_ptr<C2ComponentStore> platformStore = android::GetCodec2PlatformComponentStore();'
+    if text.count(marker) != 1 or text.count(platform) != 1:
+        raise ValueError(f'Unsupported Codec2 ComponentStore source: {source}')
+    # The stock accessor holds only a weak_ptr. Retain the actual store, not
+    # just its reflector, so a later factory can obtain that same reflector.
+    text = text.replace(platform, '    static const ' + platform.strip())
+    # GetTestComponentStore has a different reflector. Share the real
+    # descriptors, not the stock store's unfiltered codec list.
+    extra = ('    if (platformStore && platformStore != mStore) {\n'
+             '        mParamReflectors.push_back(platformStore->getParamReflector());\n'
+             '    }\n')
+    build_dir.mkdir(parents=True, exist_ok=True)
+    generated = build_dir / source.name
+    generated.write_text(text.replace(marker, marker + extra))
+    return generated
+
+
 def aac_commands(compiler, flags, codec2, aac, out, libraries):
     """Use AOSP FDK and its Codec2 client, never an ARM64 or NDK C++ DSO."""
     cpp = aac / 'cpp'
@@ -141,6 +162,7 @@ def main():
     includes = [source_dir / 'include', codec2 / 'hal/common/include',
                 codec2 / 'core/include', codec2 / 'vndk/include',
                 codec2 / 'vndk/internal', *(p.resolve() for p in args.include)]
+    upstream_store = source_dir / 'ComponentStore.cpp'
     sources = [source_dir / name for name in SOURCES]
     sources.append(root / 'tools/diagnostics/codec2-armv7-runtime.cpp')
     for path in [compiler, *sources, *includes]:
@@ -162,6 +184,10 @@ def main():
              '-O2', '-fPIC', *(f'-I{path}' for path in includes)]
     commands = []
     objects = []
+    try:
+        sources[sources.index(upstream_store)] = prepare_store_source(upstream_store, out / 'hidl-source')
+    except ValueError as error:
+        parser.error(str(error))
     for source in sources:
         obj = out / 'obj' / (source.stem + '.o')
         commands.append([str(compiler), *flags, '-c', str(source), '-o', str(obj)])
@@ -259,7 +285,7 @@ def main():
             parser.error(str(error))
     manifest = {
         'experimental': True, 'variant': 'API-37 APEX ARM32',
-        'source_files': {str(p): digest(p) for p in [*sources, *test_sources]},
+        'source_files': {str(p): digest(p) for p in [upstream_store, *sources, *test_sources]},
         'dependency_files': {str(p): digest(p) for p in [*libraries, *test_libraries]},
         'libavc_source_files': {str(p): digest(p) for p in libavc_sources},
         'compiler': subprocess.check_output([str(compiler), '--version'], text=True),

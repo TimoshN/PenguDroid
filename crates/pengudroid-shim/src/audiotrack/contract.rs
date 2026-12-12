@@ -28,7 +28,18 @@ impl JniType for i32 {
 impl JniType for i64 {
     const ABI: Abi = Abi::Long;
 }
-impl JniType for f32 {
+/// A Java float argument at an Android native entry point, not at a host
+/// C ABI boundary. On ARMv7 its bits travel in the core registers.
+#[repr(transparent)]
+pub(super) struct JniFloat(crate::BionicFloat);
+
+impl JniFloat {
+    pub(super) fn value(self) -> f32 {
+        crate::bionic_float(self.0)
+    }
+}
+
+impl JniType for JniFloat {
     const ABI: Abi = Abi::Float;
 }
 impl JniType for u8 {

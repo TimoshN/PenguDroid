@@ -381,9 +381,9 @@ fn to_s16(encoding: i32, bytes: &[u8], channels: u32, volume: [f32; 2]) -> Vec<u
         let sample = if encoding == PCM_FLOAT {
             let v = f32::from_le_bytes(chunk.try_into().unwrap());
             let v = if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
-            (v * gain * 32767.0).round() as i16
+            crate::round_pcm16(v * gain * 32767.0)
         } else {
-            (i16::from_le_bytes(chunk.try_into().unwrap()) as f32 * gain).round() as i16
+            crate::round_pcm16(i16::from_le_bytes(chunk.try_into().unwrap()) as f32 * gain)
         };
         out.extend_from_slice(&sample.to_le_bytes());
     }

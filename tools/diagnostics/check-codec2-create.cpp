@@ -1,10 +1,12 @@
 // Experimental ARM32 C++ store/component smoke test, loaded by
 // check-codec2-hidl-load.c in a private process, never into the user's app.
+#include <C2Config.h>
 #include <C2PlatformSupport.h>
 #include <codec2/hidl/1.0/ComponentStore.h>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <hidl/HidlTransportSupport.h>
 #include "codec2-decode-probe.h"
@@ -116,6 +118,26 @@ extern "C" int pengudroid_check_codec2_create(const char* name) {
             std::fflush(stdout);
         });
     if (!create.isOk() || !created) return 14;
+    if (std::strcmp(name, "c2.android.aac.decoder") == 0) {
+        // Native decoded blocks alone do not prove MediaCodec can publish
+        // the AudioFormat keys. Its HIDL reflector must see the real factory
+        // descriptors as well as the restricted store's own descriptors.
+        C2StreamSampleRateInfo::output rate(0u, 48000);
+        C2StreamChannelCountInfo::output channels(0u, 2);
+        android::hardware::hidl_vec<uint32_t> indices = {
+            rate.coreIndex().coreIndex(), channels.coreIndex().coreIndex()
+        };
+        bool described = false;
+        auto query = store->getStructDescriptors(indices, [&](hidl_c2::Status status, const auto& descs) {
+            described = status == hidl_c2::Status::OK && descs.size() == indices.size();
+            for (size_t i = 0; described && i < descs.size(); ++i) {
+                described = descs[i].type == indices[i] && descs[i].fields.size() != 0;
+            }
+            std::printf("AAC output descriptors: status=%d count=%zu valid=%d\n",
+                        int(status), descs.size(), described);
+        });
+        if (!query.isOk() || !described) return 22;
+    }
     auto started = component->start();
     if (!started.isOk()) {
         std::fprintf(stderr, "start transport failed: %s\n", started.description().c_str());

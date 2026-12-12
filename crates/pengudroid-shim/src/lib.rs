@@ -7974,10 +7974,22 @@ thread_local! {
     static IN_BQ_CALLBACK: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
+/// PCM rounding on the host's float ABI. `f32::round()` can resolve to this
+/// DSO's Bionic softfp `roundf` export on ARMv7, even in hosted Rust code.
+#[inline]
+fn round_pcm16(value: f32) -> i16 {
+    if value < 0.0 { (value - 0.5) as i16 } else { (value + 0.5) as i16 }
+}
+
 /// Open PulseAudio through libpulse-simple, or a host PCM helper as fallback.
 pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
     let channels = u16::try_from(channels).ok()?;
-    match Sink::spawn(rate, channels) {
+    let sink = if cfg!(target_arch = "arm") {
+        Sink::spawn_for_preloaded_guest(rate, channels)
+    } else {
+        Sink::spawn(rate, channels)
+    };
+    match sink {
         Ok(sink) => {
             static REPORTED_BACKEND: Mutex<Option<AudioBackend>> = Mutex::new(None);
             let mut reported = REPORTED_BACKEND.lock().unwrap_or_else(|e| e.into_inner());

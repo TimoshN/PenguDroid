@@ -135,7 +135,7 @@ impl Stream {
             pcm.extend_from_slice(std::slice::from_raw_parts(data as *const u8, samples * 2));
         } else {
             for sample in std::slice::from_raw_parts(data as *const f32, samples) {
-                let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                let value = crate::round_pcm16(sample.clamp(-1.0, 1.0) * 32767.0);
                 pcm.extend_from_slice(&value.to_le_bytes());
             }
         }

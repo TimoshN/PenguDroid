@@ -1,5 +1,5 @@
 //! Exact API37 JNI entry points. Never call a real AudioTrack instance native.
-use super::contract::{self, required_class, required_method, JniType, Spec};
+use super::contract::{self, required_class, required_method, JniFloat, JniType, Spec};
 #[cfg(test)]
 use super::engine::DEAD_OBJECT;
 use super::engine::{self, ChannelMasks, Track, BAD_VALUE, INVALID_OPERATION};
@@ -13,6 +13,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static READY: AtomicBool = AtomicBool::new(false);
 static METADATA: OnceLock<Metadata> = OnceLock::new();
+
+fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("PENGUDROID_TRACE_AUDIO37").is_some())
+}
 
 /// Four boot-class globals for one VM's lifetime; no per-track Java references.
 /// Store opaque IDs as integers so JNIEnv/local references are never shared.
@@ -215,7 +220,7 @@ pub(super) fn track_specs() -> Vec<Spec> {
         entry!(c"native_write_native_bytes", c"(Ljava/nio/ByteBuffer;IIIZ)I", false, native_write_native_bytes, (Object, i32, i32, i32, u8) -> i32),
         entry!(c"native_write_short", c"([SIIIZ)I", false, native_write_short, (Object, i32, i32, i32, u8) -> i32),
         entry!(c"native_write_float", c"([FIIIZ)I", false, native_write_float, (Object, i32, i32, i32, u8) -> i32),
-        entry!(c"native_setVolume", c"(FF)V", false, native_set_volume, (f32, f32) -> ()),
+        entry!(c"native_setVolume", c"(FF)V", false, native_set_volume, (JniFloat, JniFloat) -> ()),
         entry!(c"native_get_buffer_size_frames", c"()I", false, native_buffer_size, () -> i32),
         entry!(c"native_set_buffer_size_frames", c"(I)I", false, native_resize, (i32) -> i32),
         entry!(c"native_get_buffer_capacity_frames", c"()I", false, native_buffer_capacity, () -> i32),
@@ -239,7 +244,7 @@ pub(super) fn track_specs() -> Vec<Spec> {
         entry!(c"native_reload_static", c"()I", false, native_reload, () -> i32),
         entry!(c"native_get_output_sample_rate", c"(I)I", true, native_output_rate, (i32) -> i32),
         entry!(c"native_get_min_buff_size", c"(III)I", true, native_min_buffer, (i32, i32, i32) -> i32),
-        entry!(c"native_setAuxEffectSendLevel", c"(F)I", false, native_aux_level, (f32) -> i32),
+        entry!(c"native_setAuxEffectSendLevel", c"(F)I", false, native_aux_level, (JniFloat) -> i32),
         entry!(c"native_attachAuxEffect", c"(I)I", false, native_attach_aux, (i32) -> i32),
         entry!(c"native_setOutputDevice", c"(I)Z", false, native_set_device, (i32) -> u8),
         entry!(c"native_getRoutedDeviceIds", c"()[I", false, native_routed_devices, () -> Object),
@@ -250,7 +255,7 @@ pub(super) fn track_specs() -> Vec<Spec> {
         entry!(c"native_setPresentation", c"(II)I", false, native_presentation, (i32, i32) -> i32),
         entry!(c"native_getPortId", c"()I", false, native_port, () -> i32),
         entry!(c"native_set_delay_padding", c"(II)V", false, native_delay_padding, (i32, i32) -> ()),
-        entry!(c"native_set_audio_description_mix_level_db", c"(F)I", false, native_set_description, (f32) -> i32),
+        entry!(c"native_set_audio_description_mix_level_db", c"(F)I", false, native_set_description, (JniFloat) -> i32),
         entry!(c"native_get_audio_description_mix_level_db", c"([F)I", false, native_get_description, (Object) -> i32),
         entry!(c"native_set_dual_mono_mode", c"(I)I", false, native_set_dual_mono, (i32) -> i32),
         entry!(c"native_get_dual_mono_mode", c"([I)I", false, native_get_dual_mono, (Object) -> i32),
@@ -333,7 +338,11 @@ unsafe extern "C" fn native_min_buffer(
     channel_count: i32,
     encoding: i32,
 ) -> i32 {
-    engine::min_buffer(rate, channel_count, encoding)
+    let size = engine::min_buffer(rate, channel_count, encoding);
+    if trace_enabled() {
+        eprintln!("audio37: min_buffer rate={rate} channels={channel_count} encoding={encoding} bytes={size}");
+    }
+    size
 }
 unsafe extern "C" fn native_output_rate(_env: Env, _class: Object, _stream_type: i32) -> i32 {
     // All stream types use the same hosted output; this argument is NEVER Hz.
@@ -381,6 +390,9 @@ unsafe extern "C" fn native_setup(
     _op_package_name: Object,
     _codec_provenance: Object,
 ) -> i32 {
+    if trace_enabled() {
+        eprintln!("audio37: native_setup encoding={encoding} buffer_bytes={buffer_bytes} mode={memory_mode} offload={offload} encapsulation={encapsulation} existing={}", native_audio_track != 0);
+    }
     if env.is_null() || !READY.load(Ordering::Acquire) {
         return INVALID_OPERATION;
     }
@@ -438,7 +450,12 @@ unsafe extern "C" fn native_setup(
     if jni::exception_check(env) {
         return BAD_VALUE;
     }
-    let masks = match read_masks(env, masks, metadata).and_then(ChannelMasks::channels) {
+    let masks = match read_masks(env, masks, metadata).and_then(|masks| {
+        if trace_enabled() {
+            eprintln!("audio37: native_setup masks={masks:?} flags={flags:#x}");
+        }
+        masks.channels()
+    }) {
         Ok(channels) => channels,
         Err(error) => return error,
     };
@@ -457,6 +474,9 @@ unsafe extern "C" fn native_setup(
     } else {
         rate[0]
     };
+    if trace_enabled() {
+        eprintln!("audio37: native_setup rate={rate} channels={masks} requested_session={}", requested_session[0]);
+    }
     let track = match Track::new(rate, masks, encoding, buffer_bytes) {
         Ok(track) => track,
         Err(error) => return error,
@@ -525,6 +545,9 @@ unsafe extern "C" fn native_release(env: Env, thiz: Object) {
 }
 unsafe extern "C" fn native_start(env: Env, thiz: Object) {
     if let Ok(track) = track_for(env, thiz) {
+        if trace_enabled() {
+            eprintln!("audio37: native_start");
+        }
         if track.start().is_err() {
             jni::throw(
                 env,
@@ -743,7 +766,13 @@ unsafe extern "C" fn native_write_native_bytes(
     )
 }
 
-unsafe extern "C" fn native_set_volume(env: Env, thiz: Object, left: f32, right: f32) {
+unsafe extern "C" fn native_set_volume(env: Env, thiz: Object, left: JniFloat, right: JniFloat) {
+    // ART calls JNI using Android's softfp ABI on ARMv7. A hard-float f32
+    // parameter here reads unrelated VFP registers instead of r2/r3.
+    let (left, right) = (left.value(), right.value());
+    if trace_enabled() {
+        eprintln!("audio37: native_set_volume left={left} right={right}");
+    }
     if !left.is_finite()
         || !right.is_finite()
         || !(0.0..=1.0).contains(&left)
@@ -975,7 +1004,8 @@ unsafe extern "C" fn native_metrics(env: Env, thiz: Object) -> Object {
     }
     std::ptr::null_mut()
 }
-unsafe extern "C" fn native_aux_level(env: Env, thiz: Object, level: f32) -> i32 {
+unsafe extern "C" fn native_aux_level(env: Env, thiz: Object, level: JniFloat) -> i32 {
+    let level = level.value();
     match track_for(env, thiz) {
         Ok(_) if !level.is_finite() || !(0.0..=1.0).contains(&level) => BAD_VALUE,
         Ok(_) if level == 0.0 => 0,
@@ -1052,7 +1082,7 @@ unsafe extern "C" fn native_delay_padding(env: Env, thiz: Object, _delay: i32, _
         );
     }
 }
-unsafe extern "C" fn native_set_description(env: Env, thiz: Object, _level: f32) -> i32 {
+unsafe extern "C" fn native_set_description(env: Env, thiz: Object, _level: JniFloat) -> i32 {
     match track_for(env, thiz) {
         Ok(_) => INVALID_OPERATION,
         Err(e) => e,

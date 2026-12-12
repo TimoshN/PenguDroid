@@ -124,12 +124,27 @@ impl AudioSink {
         Self::spawn_with_backends(rate, channels, &configured_backends()?)
     }
 
+    /// Open a host sink from the Bionic-preloaded guest. Prefer PulseAudio's
+    /// native dependency scope over the guest's global libc interpositions.
+    pub fn spawn_for_preloaded_guest(rate: u32, channels: u16) -> Result<Self, String> {
+        Self::spawn_with_pulse_scope(rate, channels, &configured_backends()?, true)
+    }
+
     /// Open a stream with an explicit fallback order. Primarily useful for
     /// diagnostics; an empty order is rejected.
     pub fn spawn_with_backends(
         rate: u32,
         channels: u16,
         backends: &[Backend],
+    ) -> Result<Self, String> {
+        Self::spawn_with_pulse_scope(rate, channels, backends, false)
+    }
+
+    fn spawn_with_pulse_scope(
+        rate: u32,
+        channels: u16,
+        backends: &[Backend],
+        prefer_native: bool,
     ) -> Result<Self, String> {
         if rate == 0 || channels == 0 {
             return Err("audio sample rate and channel count must be nonzero".into());
@@ -141,7 +156,8 @@ impl AudioSink {
         let mut errors = Vec::new();
         for &backend in backends {
             let opened = match backend {
-                Backend::PulseAudio => PulseConnection::new(rate, channels).map(Inner::Pulse),
+                Backend::PulseAudio => PulseConnection::new(rate, channels, prefer_native)
+                    .map(Inner::Pulse),
                 Backend::PipeWire | Backend::Alsa => {
                     ProcessSink::spawn(backend, rate, channels).map(Inner::Process)
                 }
@@ -377,10 +393,19 @@ struct PulseApi {
 }
 
 impl PulseApi {
-    fn load() -> Result<Self, String> {
+    fn load(prefer_native: bool) -> Result<Self, String> {
         let name = CString::new(PULSE_SIMPLE_SONAME).unwrap();
+        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
+        // Pulse's host pthread_mutex_init must see glibc's attributes and
+        // priority-inheritance protocol, not the preloaded Bionic shim.
+        // Keep ordinary daemon/CLI loads unchanged. No Pulse object or
+        // allocation is handed back to the guest libc interpositions.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let flags = flags | if prefer_native { libc::RTLD_DEEPBIND } else { 0 };
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = prefer_native;
         // SAFETY: dlopen returns an owned handle valid until dlclose below.
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let handle = unsafe { libc::dlopen(name.as_ptr(), flags) };
         if handle.is_null() {
             return Err(dl_error());
         }
@@ -460,8 +485,8 @@ struct PulseConnection {
 unsafe impl Send for PulseConnection {}
 
 impl PulseConnection {
-    fn new(rate: u32, channels: u16) -> Result<Self, String> {
-        let api = PulseApi::load()?;
+    fn new(rate: u32, channels: u16, prefer_native: bool) -> Result<Self, String> {
+        let api = PulseApi::load(prefer_native)?;
         let application = c"PenguDroid";
         let stream_name = c"Android PCM output";
         let spec = PaSampleSpec {

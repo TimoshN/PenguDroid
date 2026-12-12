@@ -259,7 +259,14 @@ echo "=== stage the Silica binary as /usr/bin/$PACKAGE ==="
 # time, so its location is free.
 RUNTIME_BIN="$STAGE/usr/share/$PACKAGE/runtime-bin"
 mkdir -p "$RUNTIME_BIN"
-install -m 0644 "$STAGE/usr/bin/$PACKAGE" "$RUNTIME_BIN/pengudroid"
+if [ "$PACK_ONLY" -eq 0 ]; then
+    install -m 0644 "$STAGE/usr/bin/$PACKAGE" "$RUNTIME_BIN/pengudroid"
+fi
+# On a re-pack /usr/bin already contains the Silica frontend, not the CLI.
+if [ ! -s "$RUNTIME_BIN/pengudroid" ] || cmp -s "$RUNTIME_BIN/pengudroid" "$APP_BIN"; then
+    echo 'error: staging has no distinct PenguDroid runtime; rebuild without --pack-only' >&2
+    exit 1
+fi
 # Inert unless explicitly preloaded into the separate developer-shell
 # diagnostic daemon. Aurora won't map unsigned scratch shared objects.
 GUARD="$RUNTIME_BIN/libstreamcamera-pool-guard.so"
