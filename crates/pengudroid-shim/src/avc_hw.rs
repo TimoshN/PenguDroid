@@ -31,7 +31,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod aurora;
 
 /// `libcodec2_soft_avcdec.so` from the API-37 `com.android.media.swcodec` APEX.
@@ -67,9 +67,17 @@ const IP_CMD: usize = 4;
 const IP_TS: usize = 8;
 const IP_NUM_BYTES: usize = 12;
 const IP_STREAM: usize = 16;
+// The separately built ARMv7 component checks these against its libavc
+// headers at compile time. The existing pinned binaries are unchanged.
+#[cfg(target_arch = "arm")]
+const IP_NUM_BUFS: usize = 20;
+#[cfg(not(target_arch = "arm"))]
 const IP_NUM_BUFS: usize = 24;
+#[cfg(target_arch = "arm")]
+const IP_BUF0: usize = 24;
+#[cfg(not(target_arch = "arm"))]
 const IP_BUF0: usize = 32;
-const IP_MIN_SIZE0: usize = 32 + 64 * 8;
+const IP_MIN_SIZE0: usize = IP_BUF0 + 64 * std::mem::size_of::<usize>();
 // `ivd_ctl_set_config_ip_t`.
 const IP_SUB_CMD: usize = 8;
 const IP_DEC_MODE: usize = 12;
@@ -84,9 +92,15 @@ const OP_PIC_WD: usize = 12;
 const OP_PIC_HT: usize = 16;
 const OP_FRAME_DECODED: usize = 24;
 const OP_OUTPUT_PRESENT: usize = 32;
+#[cfg(target_arch = "arm")]
+const OP_TS: usize = 112;
+#[cfg(not(target_arch = "arm"))]
 const OP_TS: usize = 132;
+#[cfg(target_arch = "arm")]
+const OP_REORDER_DEPTH: usize = 120;
+#[cfg(not(target_arch = "arm"))]
 const OP_REORDER_DEPTH: usize = 140;
-const OP_MIN_SIZE: usize = 148;
+const OP_MIN_SIZE: usize = OP_REORDER_DEPTH + 8;
 
 /// What a tagged output block starts with, followed by the session token and
 /// the frame id (little-endian `u64` each).
@@ -107,8 +121,8 @@ enum Policy {
 fn policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
-        #[cfg(target_arch = "aarch64")]
-        if std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1") {
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        if aurora::requested() {
             return Policy::On;
         }
         match std::env::var("PENGUDROID_HW_VIDEO").as_deref() {
@@ -240,7 +254,7 @@ fn exchange(conn: &Connection, message: &Message) -> Result<Message, String> {
 #[derive(Default)]
 struct Instance {
     header_mode: bool,
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     aurora: aurora::State,
     /// Decided for good: this instance decodes in libavc.
     software: bool,
@@ -362,7 +376,7 @@ unsafe extern "C" fn hook(handle: *mut c_void, ip: *mut c_void, op: *mut c_void)
             let sub_command = read_u32(ip, IP_SUB_CMD);
             {
                 let mut state = state.lock().unwrap();
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
                 state.aurora.control(sub_command, ip);
                 match sub_command {
                     CTL_SETPARAMS => state.header_mode = read_u32(ip, IP_DEC_MODE) == MODE_HEADER,
@@ -434,7 +448,7 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
             if width > 0 && height > 0 {
                 state.width = width;
                 state.height = height;
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
                 if aurora::installed() {
                     aurora::advertise_delay(op);
                 }
@@ -442,7 +456,7 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
         }
         return status;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if aurora::installed() {
         return aurora::decode(&mut state, handle, ip, op, data);
     }
@@ -694,6 +708,15 @@ unsafe fn try_install() -> Result<(), String> {
     let mut info: libc::Dl_info = std::mem::zeroed();
     if factory.is_null() || libc::dladdr(factory, &mut info) == 0 || info.dli_fbase.is_null() {
         return Err("cannot locate the component library in memory".into());
+    }
+    #[cfg(target_arch = "arm")]
+    if aurora::requested() {
+        let marker = libc::dlsym(library, c"pengudroid_avc_armv7_bridge_v1".as_ptr());
+        if marker.is_null() {
+            return Err("ARMv7 StreamCamera requires the source-built AVC bridge".into());
+        }
+        eprintln!("[avc-streamcamera] ARMv7 source bridge available");
+        return Ok(());
     }
     let base = info.dli_fbase as usize;
     let mut located = Located {

@@ -13,7 +13,8 @@ pub(crate) struct MemoryUsage {
 pub(crate) fn enabled() -> bool {
     cfg!(target_arch = "arm")
         && std::env::var("PENGUDROID_CODEC2_ARM32").as_deref() == Ok("1")
-        && std::env::var("PENGUDROID_CODEC2_AVC").as_deref() == Ok("1")
+        && (std::env::var("PENGUDROID_CODEC2_AVC").as_deref() == Ok("1")
+            || std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1"))
 }
 
 unsafe fn resolve(library: &std::ffi::CStr, name: &std::ffi::CStr) -> Option<usize> {

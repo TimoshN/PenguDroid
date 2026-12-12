@@ -45,6 +45,33 @@ def arm32_library(system, name):
     return path
 
 
+def prepare_avc_source(source, build_dir):
+    """Generate the ARMv7 call-site bridge without modifying upstream sources."""
+    text = source.read_text()
+    replacements = (
+        ('#include "C2SoftAvcDec.h"',
+         '#include "C2SoftAvcDec.h"\n#include "codec2-armv7-avc-bridge.h"'),
+        ('mDecHandle->pv_fxns = (void *)ivdec_api_function;',
+         'mDecHandle->pv_fxns = (void *)ih264d_api_function;'),
+        ('uint32_t workIndex = work->input.ordinal.frameIndex.peeku() & 0xFFFFFFFF;',
+         'uint32_t workIndex = work->input.ordinal.frameIndex.peeku() & 0xFFFFFFFF;\n'
+         '    const PengudroidAvcWork pdWork{work->input.ordinal.timestamp.peekll(), workIndex};'),
+        ('nsecs_t delay = mTimeStart - mTimeEnd;\n'
+         '            (void) ivdec_api_function(mDecHandle, &s_h264d_decode_ip, &s_h264d_decode_op);',
+         'nsecs_t delay = mTimeStart - mTimeEnd;\n'
+         '            (void) pengudroid_avc_call(mDecHandle, &s_h264d_decode_ip,\n'
+         '                                       &s_h264d_decode_op, &pdWork);'),
+    )
+    for before, after in replacements:
+        if text.count(before) != 1:
+            raise ValueError(f'Unsupported ARMv7 AVC source at: {before}')
+        text = text.replace(before, after)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    generated = build_dir / source.name
+    generated.write_text(text)
+    return generated
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ndk', type=Path, required=True)
@@ -157,14 +184,19 @@ def main():
         for path in [avc_source, mapper_source]:
             if not path.is_file():
                 parser.error(f'Missing AVC input: {path}')
-        test_sources.extend([avc_source, mapper_source])
+        try:
+            avc_generated = prepare_avc_source(avc_source, out / 'avc-source')
+        except ValueError as error:
+            parser.error(str(error))
+        test_sources.extend([avc_source, avc_generated, mapper_source,
+                             root / 'tools/diagnostics/codec2-armv7-avc-bridge.h'])
         avc_obj, mapper_obj = out / 'obj/avcdec.o', out / 'obj/Codec2Mapper.o'
-        avc_flags = [*flags, f'-I{codec2 / "components/base/include"}',
-                     f'-I{codec2 / "sfplugin/utils"}',
+        avc_flags = [*flags, f'-I{avc_source.parent}', f'-I{root / "tools/diagnostics"}',
+                     f'-I{codec2 / "components/base/include"}', f'-I{codec2 / "sfplugin/utils"}',
                      f'-I{libavc / "common"}', f'-I{libavc / "decoder"}']
         avc_library = out / 'libcodec2_soft_avcdec.so'
         commands.extend([
-            [str(compiler), *avc_flags, '-c', str(avc_source), '-o', str(avc_obj)],
+            [str(compiler), *avc_flags, '-c', str(avc_generated), '-o', str(avc_obj)],
             [str(compiler), *avc_flags, '-c', str(mapper_source), '-o', str(mapper_obj)],
             [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
              '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined',

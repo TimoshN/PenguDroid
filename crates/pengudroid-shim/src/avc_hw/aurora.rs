@@ -8,15 +8,23 @@ use std::time::Duration;
 
 // API 37 arm64 APEX, including the prepared Aurora copy in the RPM. The
 // offsets and ABI are only active for this exact Build ID and prologues.
+#[cfg(target_arch = "aarch64")]
 const BUILD: [u8; 16] = [
     0xf2, 0xa6, 0xee, 0xcb, 0xf4, 0x47, 0x75, 0x3f, 0x9d, 0xfc, 0x6e, 0xf1, 0xea, 0x71, 0x74, 0x38,
 ];
+#[cfg(target_arch = "aarch64")]
 const DECODER: usize = 0x48494;
+#[cfg(target_arch = "aarch64")]
 const PROCESS: usize = 0x31cfc;
+#[cfg(target_arch = "aarch64")]
 const CFI_SLOT: usize = 0x85ac8;
+#[cfg(target_arch = "aarch64")]
 const DECODER_PROLOGUE: [u32; 4] = [0xd503233f, 0xd10143ff, 0xa9027bfd, 0xa90357f6];
+#[cfg(target_arch = "aarch64")]
 const PROCESS_PROLOGUE: [u32; 4] = [0xd503233f, 0xfc180fea, 0x6d0123e9, 0xa9027bfd];
+#[cfg(target_arch = "aarch64")]
 const WORK_PTS: usize = 24;
+#[cfg(target_arch = "aarch64")]
 const WORK_INDEX: usize = 32;
 const CTL_STRIDE: usize = 16;
 // Keep vendor timestamps near zero without losing negative B-frame offsets
@@ -26,6 +34,7 @@ const VENDOR_PTS_ORIGIN: u64 = 10_000_000;
 // reordering depth. If Codec2 allocates only that many work slots it can stop
 // submitting input before StreamCamera produces the first picture.
 const MIN_OUTPUT_DELAY: u32 = 12;
+#[cfg(target_arch = "aarch64")]
 static PROCESS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static WORK: Cell<Option<(u32, i64)>> = const { Cell::new(None) };
@@ -42,10 +51,60 @@ pub(super) unsafe fn advertise_delay(op: *mut c_void) {
     }
 }
 
-pub(super) fn installed() -> bool {
-    ORIGINAL.load(Ordering::Acquire) != 0 && PROCESS_ORIGINAL.load(Ordering::Acquire) != 0
+pub(super) fn requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        #[cfg(target_arch = "arm")]
+        if !crate::codec2_arm32::enabled() {
+            return false;
+        }
+        std::env::var("PENGUDROID_STREAMCAMERA").as_deref() == Ok("1")
+    })
 }
 
+pub(super) fn installed() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    let source_ready = PROCESS_ORIGINAL.load(Ordering::Acquire) != 0;
+    #[cfg(target_arch = "arm")]
+    let source_ready = true;
+    ORIGINAL.load(Ordering::Acquire) != 0 && source_ready
+}
+
+/// The ARMv7 component hands us the real libavc entry point and the work
+/// ordinal it read through C++ headers. No instruction or work-offset patch.
+#[cfg(target_arch = "arm")]
+#[repr(C)]
+struct WorkOrdinal {
+    pts_us: i64,
+    index: u32,
+}
+
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+unsafe extern "C" fn __pengudroid_avc_armv7_call(
+    real: ApiFn,
+    handle: *mut c_void,
+    ip: *mut c_void,
+    op: *mut c_void,
+    ordinal: *const WorkOrdinal,
+) -> c_int {
+    if !requested() {
+        return real(handle, ip, op);
+    }
+    let addr = real as usize;
+    match ORIGINAL.compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => eprintln!("[avc-streamcamera] ARMv7 source bridge active"),
+        Err(existing) if existing == addr => {}
+        Err(_) => return real(handle, ip, op),
+    }
+    let ordinal = ordinal.as_ref().map(|work| (work.index, work.pts_us));
+    let saved = WORK.with(|value| value.replace(ordinal));
+    let result = hook(handle, ip, op);
+    WORK.with(|value| value.set(saved));
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" fn process(this: *mut c_void, work: *const *const u8, pool: *const c_void) {
     let original: unsafe extern "C" fn(*mut c_void, *const *const u8, *const c_void) =
         std::mem::transmute(PROCESS_ORIGINAL.load(Ordering::Acquire));
@@ -223,32 +282,41 @@ struct Frame {
 
 /// The stock component has already mapped its writable Y/U/V graphic view.
 /// Its decoder display stride comes from SETPARAMS, not the visible width.
-unsafe fn copy_frame(frame: &Frame, stride: usize, ip: *mut c_void) -> Result<(), String> {
-    let (width, height) = (frame.width, frame.height);
-    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let size = width * height + 2 * cw * ch;
+unsafe fn copy_frame(
+    frame: &Frame,
+    stride: usize,
+    height: usize,
+    ip: *mut c_void,
+) -> Result<(), String> {
+    let width = frame.width;
     if !(1..=8192).contains(&width)
-        || !(1..=8192).contains(&height)
+        || !(1..=8192).contains(&frame.height)
+        || height == 0
+        || height > frame.height
         || stride < width
         || stride > 32768
         || stride % 2 != 0
-        || frame.pixels.len() != size
         || read_u32(ip, 0) < (IP_MIN_SIZE0 + 12) as u32
         || read_u32(ip, IP_NUM_BUFS) < 3
     {
         return Err("invalid Codec2 AVC image layout".into());
     }
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let chroma_rows = frame.height.div_ceil(2);
+    if frame.pixels.len() != width * frame.height + 2 * cw * chroma_rows {
+        return Err("invalid StreamCamera I420 length".into());
+    }
     let mut offset = 0;
-    for (plane, (w, h, stride)) in [
-        (width, height, stride),
-        (cw, ch, stride / 2),
-        (cw, ch, stride / 2),
+    for (plane, (w, h, rows, stride)) in [
+        (width, height, frame.height, stride),
+        (cw, ch, chroma_rows, stride / 2),
+        (cw, ch, chroma_rows, stride / 2),
     ]
     .into_iter()
     .enumerate()
     {
         let ptr = (ip.cast::<u8>())
-            .add(IP_BUF0 + plane * 8)
+            .add(IP_BUF0 + plane * std::mem::size_of::<usize>())
             .cast::<*mut u8>()
             .read_unaligned();
         let capacity = read_u32(ip, IP_MIN_SIZE0 + plane * 4) as usize;
@@ -262,7 +330,7 @@ unsafe fn copy_frame(frame: &Frame, stride: usize, ip: *mut c_void) -> Result<()
                 w,
             );
         }
-        offset += w * h;
+        offset += w * rows;
     }
     Ok(())
 }
@@ -273,13 +341,17 @@ unsafe fn write_frame(
     ip: *mut c_void,
     op: *mut c_void,
 ) -> Result<(), String> {
-    if frame.width != state.width as usize || frame.height != state.height as usize {
+    let height = state.height as usize;
+    // The MTK decoder reports coded rows, e.g. 816 for a 810-line AVC picture.
+    // Clip only this trailing macroblock padding; never guess an arbitrary crop.
+    let padded = cfg!(target_arch = "arm") && frame.height == height.next_multiple_of(16);
+    if frame.width != state.width as usize || (frame.height != height && !padded) {
         return Err(format!(
             "unexpected StreamCamera frame size {}x{} for {}x{}",
             frame.width, frame.height, state.width, state.height
         ));
     }
-    copy_frame(&frame, state.aurora.stride, ip)?;
+    copy_frame(&frame, state.aurora.stride, height, ip)?;
     write_u32(op, OP_OUTPUT_PRESENT, 1);
     write_u32(op, OP_TS, frame.index);
     Ok(())
@@ -302,6 +374,15 @@ pub(super) unsafe fn decode(
 ) -> c_int {
     if data.is_empty() {
         if state.aurora.conn.is_none() {
+            return original(handle, ip, op);
+        }
+        // Some ARMv7 MTK sessions deliver every frame but never call the EOS
+        // listener. Once every submitted PTS has been returned, closing the
+        // connection is sufficient; do not make Codec2 wait for that callback.
+        #[cfg(target_arch = "arm")]
+        if state.aurora.pending.is_empty() {
+            state.aurora.reset();
+            state.sent = 0;
             return original(handle, ip, op);
         }
         let eos = !state.aurora.draining;
@@ -414,6 +495,7 @@ pub(super) unsafe fn decode(
 // Relocate four position-independent instructions; the originals sign LR
 // with the entry SP and keep the standard AArch64 call ABI. The decoder's
 // exact binary and both prologues are verified before any patching.
+#[cfg(target_arch = "aarch64")]
 pub(super) unsafe fn install(base: usize, build: Option<&[u8]>) -> Result<(), String> {
     if build != Some(&BUILD) {
         return Err(format!("unsupported ARM64 AVC build {build:02x?}"));
@@ -434,6 +516,7 @@ pub(super) unsafe fn install(base: usize, build: Option<&[u8]>) -> Result<(), St
     patch(decoder_entry, hook as *const () as usize, &ORIGINAL)
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe fn verify(entry: *mut u8, expected: &[u32; 4]) -> Result<(), String> {
     let words = std::slice::from_raw_parts(entry.cast::<u32>(), 4);
     if words != expected {
@@ -442,10 +525,12 @@ unsafe fn verify(entry: *mut u8, expected: &[u32; 4]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn __clear_cache(begin: *mut u8, end: *mut u8);
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe fn patch(entry: *mut u8, target: usize, original: &AtomicUsize) -> Result<(), String> {
     let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
     let trampoline = libc::mmap(
@@ -489,6 +574,7 @@ unsafe fn patch(entry: *mut u8, target: usize, original: &AtomicUsize) -> Result
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe fn jump(code: *mut u8, target: usize) {
     code.cast::<u32>().write_unaligned(0x58000050); // ldr x16, .+8
     code.add(4).cast::<u32>().write_unaligned(0xd61f0200); // br x16

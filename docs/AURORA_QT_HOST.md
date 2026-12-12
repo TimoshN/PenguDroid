@@ -929,6 +929,49 @@ throughput loss. Retain the zero-copy path; compare a lower-rate/resolution
 track or hardware AVC rather than trying to recover these frames with a
 faster SurfaceTexture upload.
 
+##### Release 79: StreamCamera AVC into the existing ARMv7 Codec2 component
+
+The ARMv7 build of `C2SoftAvcDec` is compiled with a source call-site bridge;
+no ARM64 entrypoint patch or AArch64 structure offsets are used. The C++
+component passes the exact `C2Work` ordinal and a callable original libavc
+entry to Rust. The generated source checks its upstream anchors, and the
+C++ header checks the ARM32 IVD layouts at compile time. The ordinary libavc
+component remains in control of header decode, controls, formats, graphic
+blocks, flush and output work. If opening the hardware backend fails before
+submission succeeds, decoding stays in software. Opt in with
+`PENGUDROID_CODEC2_ARM32=1 PENGUDROID_STREAMCAMERA=1
+PENGUDROID_NO_CODEC2_SERVICE=0 PENGUDROID_VIDEO_TEXTURES=1`.
+The normal profile remains unchanged. This first port uses the existing
+packed I420 transport from the host daemon and copies into the writable
+Codec2 block; `PENGUDROID_VIDEO_ZERO_COPY=1` can still avoid a CPU conversion
+or pixel upload from that block to GLES. It is not zero-copy from the ASIC.
+
+On `.50`, a separate hardware-only StreamCamera benchmark decoded two
+synthetic 1920×810 streams, 180/180 frames each: 66.9 frames/s without B
+frames and 52.2 frames/s with B frames, measured through the last callback.
+The MTK API exposed 816 coded rows; both first visible frames matched FFmpeg
+byte-for-byte after cropping the six trailing rows. The no-B test had one
+repeated vendor timestamp; the B-frame test matched all 180 timestamps.
+The EOS listener did not signal in either case. The bridge accepts only the
+known AVC macroblock-height padding and closes an ARMv7 decoder at drain
+once every submitted frame has returned. This benchmark excludes socket
+transport, guest rendering and Qt presentation; it is not MaxNext FPS.
+
+A QEMU check with the real ARMv7 Codec2 component and a replay server verified
+5/5 byte-exact frames and work timestamps, including an output delayed until
+drain. With the server refusing the decoder, and with acceleration disabled,
+the software test also returned 5/5. Physical hardware and QEMU replay
+results are separate. Signed RPM 79 SHA-256:
+`12c2ff7399a5b40de92317af42d6980854dcab5d3ddd7cef84ea648747afcf21`.
+The regular-profile validator passed; one serialized APM install on `.50`
+matched the local and installed AVC/shim hashes. A private signed check
+(`tools/diagnostics/run-streamcamera-armv7-phone.sh`, evidence
+`video-port/r79-signed-streamcamera-check.log`) used the real device broker
+and StreamCamera with the ARMv7 component: 5/5 byte-exact frames with correct
+PTS and EOS, no software fallback. The real MaxNext instance was then
+launched via RuntimeManager with the experimental flags; its on-disk normal
+profile was restored. Fullscreen player FPS is still to be measured.
+
 ### Self-test
 
 ```sh
@@ -1320,8 +1363,9 @@ The EGL shim snapshots hosted YUV buffers into RGBA textures and returns the
 app's intermediate EGL swaps to the destination Android BufferQueue. The real
 ViewRoot still presents through Qt. This is a CPU-copy path, not zero-copy
 video. `PENGUDROID_TRACE_CODEC2=1` traces discovery; `PENGUDROID_TRACE_VIDEO=1`
-traces decoded output and nested swaps. The flags remain off by default;
-there is no ARMv7 MediaCodec integration yet.
+traces decoded output and nested swaps. The flags remain off by default.
+The ARMv7 source-built MediaCodec/StreamCamera port is described in release 79
+above; the ARM64 binary patch is not shared with it.
 
 Verified on `.110` with signed MaxNext `0.3.0-47.aurora`: the Favorites clip
 played inline (426×180) and in MAX's full-screen viewer (1920×810), with
