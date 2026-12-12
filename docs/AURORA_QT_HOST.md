@@ -1142,8 +1142,20 @@ and EOS, and both channels correlated at >0.99999 with FFmpeg
 (`r84-aac/phone-run.log`). The RuntimeManager-launched MaxNext process mapped
 the installed shim and discovered both `audio/mp4a-latm` and `video/avc`
 with the AAC and StreamCamera test flags. The saved normal profile was
-restored byte-for-byte. The user's soundtrack retest and the PNG crash fix
-are still open.
+restored byte-for-byte.
+
+The first MaxNext playback test with AAC enabled displayed an error. Codec2
+created the AAC component, reconfigured it to 48 kHz stereo, and delivered
+MediaCodec outputs at ~21.33 ms PTS intervals. No MaxNext PulseAudio stream
+appeared; the exact player failure remains unknown
+(`r84-aac/user-playback.log`, `live-user-audio.log`). Kept RPM 84 installed
+and relaunched via RuntimeManager with the same StreamCamera profile but
+without AAC. The user confirmed video was back. The fresh 1920×810 capture
+recorded 190 successful surface queues and 188 matched distinct texture
+updates in 32.86 s, including ~9 s of initial non-render releases
+(`r84-aac/without-aac-summary.log`). The saved profile was restored. Leave
+AAC disabled for interactive playback pending an end-to-end fix; the PNG
+crash is separate and also remains open.
 
 ### Self-test
 
