@@ -573,6 +573,7 @@ mod hud;
 mod hybris_tls;
 mod video_texture;
 mod native_stat;
+mod video_gralloc;
 
 pub use dmabuf::{export_surface_dmabuf, DmabufExport};
 
@@ -4043,10 +4044,26 @@ struct AhbDesc {
 /// so that all contexts (a WebGL producer and the compositor that samples it)
 /// see the same storage. Each create returns the same EGLImage and takes a
 /// reference; the last destroy releases it.
+/// Which storage an image was made from. A guest `ANativeWindowBuffer` address
+/// is recycled as `GraphicBuffer` objects die, so an image is only reused for
+/// the buffer it was really made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    /// The shim's memfd identity (device, inode).
+    Hosted((u64, u64)),
+    /// The graphics shim's host gralloc allocation.
+    Gralloc(u64),
+    /// No hosted identity to compare; reused as before.
+    Plain,
+}
+
 struct NativeImage {
     image: usize,
     references: usize,
     video: Option<VideoImage>,
+    /// A YUV image over a host gralloc buffer; zero-copy, nothing to refresh.
+    yuv: Option<video_gralloc::YuvImage>,
+    storage: Storage,
 }
 struct VideoImage {
     source: video_texture::Source,
@@ -4144,6 +4161,37 @@ fn native_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImag
     IMAGES.get_or_init(Default::default)
 }
 
+/// Images whose buffer address a newer buffer took over. Keyed by the image
+/// itself: their own users still hold and destroy them by handle.
+fn retired_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImage>> {
+    static RETIRED: OnceLock<Mutex<std::collections::HashMap<usize, NativeImage>>> = OnceLock::new();
+    RETIRED.get_or_init(Default::default)
+}
+
+/// Client-buffer records of destroyed YUV images. The vendor driver may still
+/// call `dec_ref` on a record after `eglDestroyImageKHR`, so they are not
+/// freed at once; a bounded queue keeps the last few around.
+fn late_clients() -> &'static Mutex<std::collections::VecDeque<video_gralloc::ClientRecord>> {
+    static CLIENTS: OnceLock<Mutex<std::collections::VecDeque<video_gralloc::ClientRecord>>> =
+        OnceLock::new();
+    CLIENTS.get_or_init(Default::default)
+}
+
+/// Drop what a removed image owned. Textures go through the deferred GL
+/// delete of their share group; client-buffer records retire late.
+fn release_native_image(entry: NativeImage) {
+    if let Some(video) = entry.video {
+        defer_gl_deletes(video.group, PendingDeletes { textures: vec![video.texture], ..Default::default() });
+    }
+    if let Some(yuv) = entry.yuv {
+        let mut clients = late_clients().lock().unwrap_or_else(|e| e.into_inner());
+        while clients.len() >= 32 {
+            let _ = clients.pop_front();
+        }
+        clients.push_back(yuv.client);
+    }
+}
+
 /// GL internal format, format and type for an AHardwareBuffer format.
 fn gl_format_for_ahb(format: u32) -> Option<(c_int, u32, u32)> {
     const GL_RGB: u32 = 0x1907;
@@ -4172,21 +4220,75 @@ unsafe fn create_native_buffer_image(
     buffer: EGLClientBuffer,
 ) -> EGLImageKHR {
     let key = buffer as usize;
-    if let Some(entry) = native_images()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&key)
+    // Identify the storage first: a different buffer may live at this address now.
+    let video_source = if hosted_video_textures() {
+        video_texture::Source::open(buffer)
+    } else {
+        None
+    };
+    let gralloc = if video_gralloc::enabled() {
+        video_texture::gralloc(buffer)
+    } else {
+        None
+    };
+    let storage = if let Some(source) = video_source.as_ref() {
+        Storage::Hosted(source.identity())
+    } else if let Some(view) = gralloc.as_ref() {
+        Storage::Gralloc(view.cookie)
+    } else {
+        Storage::Plain
+    };
     {
-        entry.references += 1;
-        if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
-            eprintln!(
-                "[gleshim] AHardwareBuffer {buffer:p} reused EGLImage {:#x} (refs {}, tid {})",
-                entry.image,
-                entry.references,
-                libc::gettid()
-            );
+        let mut images = native_images().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = images.get_mut(&key) {
+            if entry.storage == storage {
+                entry.references += 1;
+                if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
+                    eprintln!(
+                        "[gleshim] AHardwareBuffer {buffer:p} reused EGLImage {:#x} (refs {}, tid {})",
+                        entry.image,
+                        entry.references,
+                        libc::gettid()
+                    );
+                }
+                return entry.image as EGLImageKHR;
+            }
+            if let Some(entry) = images.remove(&key) {
+                eprintln!(
+                    "[gleshim] AHardwareBuffer {buffer:p} now holds a different buffer; image {:#x} retired",
+                    entry.image
+                );
+                retired_images().lock().unwrap_or_else(|e| e.into_inner()).insert(entry.image, entry);
+            }
         }
-        return entry.image as EGLImageKHR;
+    }
+    if let Some(view) = gralloc.as_ref() {
+        // The real Android path: the vendor driver imports its own gralloc
+        // buffer and the GPU converts YUV while sampling.
+        match video_gralloc::create_yuv_image(dpy, view.cookie) {
+            Some(yuv) => {
+                let image = yuv.image;
+                native_images().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    key,
+                    NativeImage {
+                        image,
+                        references: 1,
+                        video: None,
+                        yuv: Some(yuv),
+                        storage,
+                    },
+                );
+                eprintln!(
+                    "[gleshim] zero-copy YUV image {image:#x} {}x{} stride {} format {:#x}",
+                    view.width, view.height, view.stride, view.format
+                );
+                return image as EGLImageKHR;
+            }
+            None => {
+                log_once(format_args!("gralloc YUV import failed; no EGLImage for this buffer"));
+                return std::ptr::null_mut();
+            }
+        }
     }
     type Describe = unsafe extern "C" fn(*const c_void, *mut AhbDesc);
     let describe = libc::dlsym(libc::RTLD_DEFAULT, c"AHardwareBuffer_describe".as_ptr());
@@ -4215,11 +4317,6 @@ unsafe fn create_native_buffer_image(
         return std::ptr::null_mut();
     };
     let mut desc = AhbDesc::default();
-    let video_source = if hosted_video_textures() {
-        video_texture::Source::open(buffer)
-    } else {
-        None
-    };
     if let Some(source) = video_source.as_ref() {
         desc.width = source.desc().width;
         desc.height = source.desc().height;
@@ -4304,6 +4401,8 @@ unsafe fn create_native_buffer_image(
                 image: image as usize,
                 references: 1,
                 video,
+                yuv: None,
+                storage,
             },
         );
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
@@ -4345,15 +4444,33 @@ pub unsafe extern "C" fn eglDestroyImageKHR(dpy: EGLDisplay, image: EGLImageKHR)
     let Ok(host) = host() else { return EGL_FALSE };
     let dpy = resolve_display(dpy);
     {
-        let mut images = native_images().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((&key, entry)) = images.iter_mut().find(|(_, e)| e.image == image as usize) {
-            entry.references -= 1;
-            if entry.references > 0 {
-                return EGL_TRUE;
+        let entry = {
+            let mut images = native_images().lock().unwrap_or_else(|e| e.into_inner());
+            let key = images
+                .iter()
+                .find(|(_, e)| e.image == image as usize)
+                .map(|(key, _)| *key);
+            if let Some(key) = key {
+                let entry = images.get_mut(&key).expect("just found");
+                entry.references -= 1;
+                if entry.references > 0 {
+                    return EGL_TRUE;
+                }
+                images.remove(&key)
+            } else {
+                let mut retired = retired_images().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = retired.get_mut(&(image as usize)) else {
+                    return EGL_TRUE;
+                };
+                entry.references -= 1;
+                if entry.references > 0 {
+                    return EGL_TRUE;
+                }
+                retired.remove(&(image as usize))
             }
-            if let Some(video) = images.remove(&key).and_then(|entry| entry.video) {
-                defer_gl_deletes(video.group, PendingDeletes { textures: vec![video.texture], ..Default::default() });
-            }
+        };
+        if let Some(entry) = entry {
+            release_native_image(entry);
         }
     }
     match host.destroy_image_khr {

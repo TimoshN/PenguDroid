@@ -1470,8 +1470,43 @@ struct ProbeNativeBase {
 
 extern "C" fn probe_noop_ref(_: *mut ProbeNativeBase) {}
 
+/// A client-buffer record for any host gralloc handle. The window targets
+/// above are BGRA; decoder output buffers are YUV and carry their own
+/// dimensions, stride, format and usage.
+pub(super) fn host_client_buffer(
+    handle: *mut c_void,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: i32,
+    usage: u64,
+) -> Box<ProbeNativeWindowBuffer> {
+    Box::new(ProbeNativeWindowBuffer {
+        common: ProbeNativeBase {
+            magic: i32::from_be_bytes(*b"_bfr"),
+            version: std::mem::size_of::<ProbeNativeWindowBuffer>() as i32,
+            reserved: [std::ptr::null_mut(); 4],
+            inc_ref: probe_noop_ref as *mut () as *mut c_void,
+            dec_ref: probe_noop_ref as *mut () as *mut c_void,
+        },
+        width: width as i32,
+        height: height as i32,
+        stride: stride as i32,
+        format,
+        usage_deprecated: usage as i32,
+        layer_count: 1,
+        reserved: std::ptr::null_mut(),
+        handle,
+        usage,
+        reserved_proc: [std::ptr::null_mut(); 7],
+    })
+}
+
+// A plain client-buffer record; its pointers name process-lifetime objects.
+unsafe impl Send for ProbeNativeWindowBuffer {}
+
 #[repr(C)]
-struct ProbeNativeWindowBuffer {
+pub(super) struct ProbeNativeWindowBuffer {
     common: ProbeNativeBase,
     width: i32,
     height: i32,
@@ -1494,13 +1529,13 @@ type GrallocLock =
     unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, *mut *mut c_void) -> i32;
 type GrallocUnlock = unsafe extern "C" fn(*mut c_void) -> i32;
 
-struct GrallocApi {
-    initialize: GrallocInitialize,
-    allocate: GrallocAllocate,
-    release: GrallocRelease,
-    deinitialize: GrallocDeinitialize,
-    lock: GrallocLock,
-    unlock: GrallocUnlock,
+pub(super) struct GrallocApi {
+    pub(super) initialize: GrallocInitialize,
+    pub(super) allocate: GrallocAllocate,
+    pub(super) release: GrallocRelease,
+    pub(super) deinitialize: GrallocDeinitialize,
+    pub(super) lock: GrallocLock,
+    pub(super) unlock: GrallocUnlock,
 }
 
 /// Check the actually loaded GL stack and the complete native-buffer API.
@@ -1580,6 +1615,14 @@ unsafe fn open_host_gralloc(host: &Host) -> *mut c_void {
 /// accessor: no offsets, no signatures.
 pub(super) unsafe fn log_hybris_ipc_state() {
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_none() {
+        return;
+    }
+    if cfg!(target_arch = "arm") {
+        // On the ARM32 MT6762 device this lookup, run from the first host EGL
+        // load on RenderThread, never returned (release 73: `nCreateProxy`
+        // blocked for minutes with not one frame drawn). The attribution was
+        // written for AArch64 binder TLS problems; it is not worth a hang.
+        eprintln!("[gleshim] hybris IPC state: skipped on ARM32");
         return;
     }
     let Ok(host) = host() else { return };
@@ -1744,7 +1787,7 @@ fn prepare_hybris_tls(host: &Host) {
     }
 }
 
-unsafe fn gralloc_api(host: &Host) -> Result<GrallocApi, String> {
+pub(super) unsafe fn gralloc_api(host: &Host) -> Result<GrallocApi, String> {
     // Only Linux+Hybris/gralloc enters this architecture-specific workaround.
     // Ordinary Linux and the dma-buf path never call it.
     prepare_hybris_tls(host);

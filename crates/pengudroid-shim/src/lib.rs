@@ -119,6 +119,7 @@ mod clipboard;
 mod codec2;
 #[cfg(any(target_arch = "arm", test))]
 mod codec2_arm32;
+mod gralloc_buffer;
 mod mediasession;
 mod netdb;
 mod pathshim;

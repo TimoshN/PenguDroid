@@ -728,6 +728,126 @@ The user's test of the same video in this instance is pending; visible frames,
 seek, audio and Back/reopen are not claimed. The restricted store still has no
 AAC codec, and the older normal-profile stack-canary abort is unaffected by
 this repair.
+##### Release 74: zero-copy video — decoder output in host gralloc buffers
+
+Why conversion was needed at all: the hosted `GraphicBufferAllocator` backed
+every decoder output buffer with a memfd, because the HIDL gralloc mappers of
+the guest do not exist on the host. The host GPU driver cannot import a memfd,
+so every frame was read back on the CPU, converted from YV12 to RGBA by scalar
+code and uploaded again. With a 1920×810 video that cost about 45–70 ms per
+frame on the renderer thread: decode ran at 29.3 frames/s while the UI showed
+about 12 (`r73c-player-session.log`, `r73c-host-logs.log`, thread CPU sample).
+
+What the device actually supports (`tools/diagnostics/probe-gralloc-yuv-egl.py`,
+runs from the shell through ctypes, no package needed; logs
+`video-port/r74-gralloc-yuv-{alloc-probe,egl-probe-run13}.log`):
+
+- `hybris_gralloc_allocate` gives a **linear YV12** (1920×810: luma stride
+  1920, chroma stride 960, exactly 1.5 bytes per pixel, no tiling) with two
+  descriptors (`gralloc_extra`, `dmabuf`) and 39 opaque words; `hybris_gralloc_lock`
+  maps it for the CPU.
+- `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` over that buffer and
+  `glEGLImageTargetTexture2DOES` (`GL_TEXTURE_EXTERNAL_OES`, also the 2D
+  target) give a texture the **PowerVR Rogue GE8320** converts from YV12 while
+  sampling: white/red/blue/green quadrants came out within 1/255 of BT.601
+  limited range, in Android's external-texture orientation. The record needs
+  non-null `inc_ref`/`dec_ref` (a null pair crashed the driver).
+- Rewrites through `hybris_gralloc_lock`/`unlock` after the image exists are
+  visible to the GPU; 30 alternating frames through a **copy** of the handle
+  matched every time.
+- A copy of the handle is *not* accepted for the import: the image is created
+  but sampling it fails. Only the allocating process's original will do.
+  `hybris_gralloc_retain` (registerBuffer) on a copy crashed the module.
+- `kcmp(KCMP_FILE)` (syscall 378 on ARM32) tells a copy's duplicated descriptor
+  from the original's; inode numbers cannot (`anon_inode:dmabuf` is shared).
+
+Design (commit after `d9a3fe9`):
+
+- `crates/pengudroid-gleshim/src/video_gralloc.rs`: `__pengudroid_gralloc_
+  {ready,allocate,lock,unlock,release}` for the shim and `create_yuv_image` for
+  EGL; one table of live host allocations keyed by the handle address (the
+  `cookie`). `libgralloc.so.1` is used exactly as the window targets already do.
+- `crates/pengudroid-shim/src/gralloc_buffer.rs`: with
+  `PENGUDROID_VIDEO_ZERO_COPY=1`, `GraphicBufferAllocator::allocate` asks for a
+  YV12 gralloc buffer for YV12 requests (the requested usage, then
+  `SW_WRITE_OFTEN|SW_READ_OFTEN|HW_TEXTURE`; any failure leaves the memfd path in
+  charge). Guest handles for such buffers are real `native_handle_t`s with the
+  duplicated descriptors and opaque words. Every handle is resolved to its
+  `cookie`: by address for the copies this module made, otherwise by `kcmp`
+  against the live allocations. `importBuffer*`, `lock*`/`lockYCbCr`,
+  `unlock*` and `freeBuffer` take the gralloc path for them; the host
+  allocation is released with the last copy. `__pengudroid_native_buffer_gralloc`
+  tells the graphics shim which allocation an `ANativeWindowBuffer` shows.
+- `lib.rs`: `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` now imports a gralloc
+  buffer as the vendor's own YUV image (no refresh, no conversion). Images are
+  keyed by buffer address as before, but an entry is only reused for the **same
+  storage** (memfd identity, gralloc cookie, or a plain buffer as before); when
+  a new `GraphicBuffer` lands on a freed address the old image is retired to a
+  second table and still destroyed by its own users. This closes the stale-image
+  hazard behind the "frames shuffled" report of release 73, where every decoded
+  frame produced a new buffer object. Client-buffer records of destroyed YUV
+  images are kept for 32 more releases because the driver may call `dec_ref`
+  late.
+- `PENGUDROID_TRACE_GLESHIM` no longer calls `log_hybris_ipc_state` on ARM32: on
+  the MT6762 device that attribution blocked RenderThread at the first host EGL
+  load (`nCreateProxy` never returned, no frame drawn; `r73b-player-sigquit.log`).
+- The frame capture of release 73 never started because the trigger file was
+  written to a directory the guest had not been told about (profile script
+  mistake); nothing is claimed from it.
+
+Validation before deployment: shim unit tests 215/215 (two new for the
+registry: copies resolve to their allocation, are matched by `kcmp`, and
+release the allocation in order), graphics shim 25/25 with the same Mesa
+export test excluded; ARMv7 release cross-build of both shims.
+
+`tools/diagnostics/check-zero-copy-video.c` runs the whole chain through the
+**packaged** shim and graphics shim in a private native process:
+allocator → `lockAsyncYCbCr` → a Binder-style copy → `importBufferNoValidate`
+→ `eglCreateImageKHR` → `samplerExternalOES` → `glReadPixels`, then a rewrite
+through the imported copy and 20 alternating frames. It ships through the new
+opt-in `--zero-copy-probe FILE` as an inert 0644 file under
+`runtime-bin/zero-copy-video-probe`.
+
+Releases 74 and 75 were installed first and each fixed a defect the private
+probe exposed; both were superseded before any user test:
+
+- 74 (`1d705b2e…f1af8`): the shim's `GrallocInfo` nested a `GrallocView`, which
+  ARM32 pads to 32 bytes, so `num_fds` was read where the graphics shim writes
+  `num_ints` (39) and the allocation panicked (`r74-zero-copy-phone.log`). The
+  structure is flat on both sides now, with compile-time size/offset asserts
+  (264 bytes, `num_fds` 28, `fds` 36, `ints` 68).
+- 75 (`17986edf…dc8d`): the probe itself mixed the graphics shim's forwarders
+  with `gl*` symbols found by `dlsym` elsewhere; through one `eglGetProcAddress`
+  the whole chain passed on `.50` in a private native process
+  (`video-port/r76-zero-copy-phone.log`): gralloc handle (2 fds, 39 ints),
+  `lockAsyncYCbCr` as linear YV12, the copy imported by `kcmp`, the vendor
+  YUV image created, GPU conversion to the four expected colours in the
+  Android orientation, a rewrite through the imported copy visible to the GPU,
+  20 alternating frames with 0 mismatches, image destroyed, both handles freed,
+  allocation released.
+
+  The host allocation is now released only after the guest freed every copy
+  **and** no EGLImage or retired client-buffer record refers to it: the driver
+  may still touch the record after `eglDestroyImageKHR`.
+
+  The probe prints `invalid handle (0x5b25ace3) or client (...)` from hybris'
+  `libgui.so` once, at process exit. The application log has never contained
+  that message, and leaving the texture undeleted in the ctypes probe does not
+  reproduce it; it is recorded as an exit-time artefact of the private probe,
+  not explained.
+
+RPM 76 was installed as one transaction after a Peer.Ping (active path
+`0.3.0-76.aurora`, `install76.log`); the installed shim and graphics shim match
+the cross-build (`9fbff613…1ef9` was 74/75's shim; 76 carries the flat layout),
+the packaged probe is the tested one. A fresh experimental launch followed with
+`PENGUDROID_VIDEO_ZERO_COPY=1` (guest 4626, host 4595), the on-disk profile
+restored at once and unchanged. The user's video test is pending: smoother
+playback is expected, not claimed. The AAC audio gap and the older
+normal-profile stack-canary abort are untouched by this work.
+
+Deployment and on-device evidence (RPM 76, SHA-256
+`aefa0f8852fb6ea84c6d4da56dd112b0c603266911a347b779129c5f4a12815b`):
+
 ### Self-test
 
 ```sh

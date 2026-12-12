@@ -18,7 +18,7 @@
 #                                 [--skip-build] [--skip-qt] [--pack-only]
 #                                 [--streamcamera-pool-guard] [--codec2-armv7-probe DIR]
 #                                 [--codec2-armv7-runtime DIR]
-#                                 [--graphic-buffer-probe FILE]
+#                                 [--graphic-buffer-probe FILE] [--zero-copy-probe FILE]
 #                                 [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
@@ -58,6 +58,7 @@ STREAMCAMERA_POOL_GUARD=0
 CODEC2_ARMV7_PROBE=
 CODEC2_ARMV7_RUNTIME=
 GRAPHIC_BUFFER_PROBE=
+ZERO_COPY_PROBE=
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -86,6 +87,7 @@ while [ $# -gt 0 ]; do
         --codec2-armv7-probe) shift; CODEC2_ARMV7_PROBE=${1:?--codec2-armv7-probe needs a directory} ;;
         --codec2-armv7-runtime) shift; CODEC2_ARMV7_RUNTIME=${1:?--codec2-armv7-runtime needs a directory} ;;
         --graphic-buffer-probe) shift; GRAPHIC_BUFFER_PROBE=${1:?--graphic-buffer-probe needs a file} ;;
+        --zero-copy-probe) shift; ZERO_COPY_PROBE=${1:?--zero-copy-probe needs a file} ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -323,6 +325,23 @@ if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') !
     raise SystemExit('Not ELF32 ARM')
 PY
     install -m 0644 tools/diagnostics/run-graphic-buffer-singleton-phone.sh "$BUFFER_PROBE_DST/run.sh"
+fi
+# Same rule for the zero-copy video check: a signed, inert ELF outside the
+# app's library search path. Inclusion alone runs nothing.
+ZERO_COPY_DST="$RUNTIME_BIN/zero-copy-video-probe"
+rm -rf "$ZERO_COPY_DST"
+if [ -n "$ZERO_COPY_PROBE" ]; then
+    [ "$ARCH" = armv7hl ] || { echo 'error: zero-copy probe requires armv7hl' >&2; exit 2; }
+    mkdir -p "$ZERO_COPY_DST"
+    install -m 0644 "$ZERO_COPY_PROBE" "$ZERO_COPY_DST/check-zero-copy-video"
+    python3 - "$ZERO_COPY_DST/check-zero-copy-video" <<'PY'
+from pathlib import Path
+import sys
+header = Path(sys.argv[1]).read_bytes()[:20]
+if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') != 40:
+    raise SystemExit('Not ELF32 ARM')
+PY
+    install -m 0644 tools/diagnostics/run-zero-copy-video-phone.sh "$ZERO_COPY_DST/run.sh"
 fi
 rm -f "$STAGE/usr/bin/$PACKAGE"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"

@@ -296,6 +296,8 @@ const FORMAT_RGBA_F16: u32 = 0x16;
 const FORMAT_YCRCB_420_SP: u32 = 0x21; // NV21
 const FORMAT_YCBCR_420_888: u32 = 0x23; // NV12
 const FORMAT_YV12: u32 = 0x3231_5659;
+/// GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_SW_READ_OFTEN.
+const CPU_READ_WRITE: u32 = 0x33;
 
 #[derive(Clone, Copy, Default)]
 struct PlaneLayout {
@@ -645,6 +647,16 @@ unsafe fn allocate_buffer(
     if out_handle.is_null() {
         return -22;
     }
+    // Decoder output: a host gralloc buffer the GPU can import directly.
+    if format as u32 == FORMAT_YV12 {
+        if let Some((handle, stride)) = crate::gralloc_buffer::allocate(width, height, format, usage) {
+            *out_handle = handle.cast();
+            if !out_stride.is_null() {
+                *out_stride = stride;
+            }
+            return 0;
+        }
+    }
     let stride = width.max(1);
     let layout = plane_layout(&HardwareBufferDesc {
         width,
@@ -780,6 +792,15 @@ unsafe fn import_handle_copy(handle: *const NativeHandle, out: *mut *const Nativ
     if handle.is_null() || out.is_null() {
         return -22;
     }
+    if crate::gralloc_buffer::owns(handle.cast()) || crate::gralloc_buffer::enabled() {
+        if let Some(copy) = crate::gralloc_buffer::import(handle.cast()) {
+            *out = copy.cast();
+            if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
+                eprintln!("[ahb] gralloc import {handle:p} -> {:p}", copy);
+            }
+            return 0;
+        }
+    }
     let src = &*handle;
     let mut copy = NativeHandle {
         version: src.version,
@@ -853,6 +874,19 @@ unsafe fn lock_body(
 ) -> i32 {
     if handle.is_null() || addr.is_null() {
         return -22;
+    }
+    if crate::gralloc_buffer::owns(handle.cast()) {
+        let Some(mapped) = crate::gralloc_buffer::lock(handle.cast(), CPU_READ_WRITE) else {
+            return -22;
+        };
+        *addr = mapped.y as *mut c_void;
+        if !bytes_per_pixel.is_null() {
+            *bytes_per_pixel = 1;
+        }
+        if !stride.is_null() {
+            *stride = mapped.stride as i32;
+        }
+        return 0;
     }
     let h = &*handle;
     if h.num_fds < 1 || h.data.is_empty() {
@@ -939,6 +973,10 @@ unsafe fn unlock_body(handle: *const NativeHandle) -> i32 {
     if handle.is_null() {
         return -22;
     }
+    if crate::gralloc_buffer::owns(handle.cast()) {
+        // The host gralloc ends the CPU mapping and flushes what was written.
+        return crate::gralloc_buffer::unlock(handle.cast()).unwrap_or(-22);
+    }
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
         eprintln!("[ahb] unlock {handle:p}");
     }
@@ -1006,6 +1044,13 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper10freeBufferEPK13native
 ) -> i32 {
     if handle.is_null() {
         return -22;
+    }
+    if crate::gralloc_buffer::owns(handle.cast()) {
+        return if crate::gralloc_buffer::free(handle.cast()) {
+            0
+        } else {
+            -22
+        };
     }
     unregister_handle(handle);
     release_cpu(handle as usize);
@@ -1187,6 +1232,20 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_h
 ) -> i32 {
     if handle.is_null() || out.is_null() {
         return -22;
+    }
+    if crate::gralloc_buffer::owns(handle.cast()) {
+        let Some(mapped) = crate::gralloc_buffer::lock(handle.cast(), CPU_READ_WRITE) else {
+            return -22;
+        };
+        *out = AndroidYcbcr {
+            y: mapped.y as *mut c_void,
+            cb: mapped.cb as *mut c_void,
+            cr: mapped.cr as *mut c_void,
+            ystride: mapped.ystride,
+            cstride: mapped.cstride,
+            chroma_step: mapped.chroma_step,
+        };
+        return 0;
     }
     let h = &*handle;
     if h.num_fds < 1 || h.data.is_empty() {

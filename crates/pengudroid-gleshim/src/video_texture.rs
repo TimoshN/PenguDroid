@@ -68,7 +68,9 @@ impl Source {
             _ => return None,
         };
         let mut stat: libc::stat = std::mem::zeroed();
-        if !super::native_stat::fstat(fd.as_raw_fd(), &mut stat) || stat.st_size < len as libc::off_t {
+        if !super::native_stat::fstat(fd.as_raw_fd(), &mut stat)
+            || stat.st_size < len as libc::off_t
+        {
             return None;
         }
         let addr = libc::mmap(
@@ -238,7 +240,8 @@ pub(super) unsafe fn is_texture_window(window: *mut c_void) -> bool {
         in("x0") surface, in("x8") &mut result, clobber_abi("C"));
     #[cfg(target_arch = "arm")]
     {
-        let get: unsafe extern "C" fn(*mut *const libc::c_char, *mut u8) = std::mem::transmute(name);
+        let get: unsafe extern "C" fn(*mut *const libc::c_char, *mut u8) =
+            std::mem::transmute(name);
         get(&mut result, surface);
     }
     let name = (!result.is_null())
@@ -349,13 +352,17 @@ pub(super) unsafe fn release_window(rec: &super::SurfaceRec) {
 
 pub(super) unsafe fn disconnect_window(rec: &mut super::SurfaceRec) {
     if gpu_post_enabled() {
-        slots().lock().unwrap_or_else(|e| e.into_inner())
+        slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, (window, _)| *window != rec.native_window);
     }
     if rec.texture_connected {
         if let Some(api) = window_api() {
             (api.disconnect)(
-                (rec.native_window as *mut u8).sub(2 * std::mem::size_of::<usize>()).cast(),
+                (rec.native_window as *mut u8)
+                    .sub(2 * std::mem::size_of::<usize>())
+                    .cast(),
                 NATIVE_WINDOW_API_CPU,
                 0,
             );
@@ -400,9 +407,15 @@ impl GpuSlot {
     /// Copy on HWUI's context into the texture backing its cached SkImage.
     /// Sharing the EGLImage directly left stale/black frames on Mali; this
     /// keeps writes and later Skia sampling ordered on the consumer context.
-    pub(super) unsafe fn copy_to(&self, host: &super::Host, dst: u32, desc: &AhbDesc) -> Result<(), i32> {
+    pub(super) unsafe fn copy_to(
+        &self,
+        host: &super::Host,
+        dst: u32,
+        desc: &AhbDesc,
+    ) -> Result<(), i32> {
         type CopyTex = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32);
-        let copy: CopyTex = host.get_proc_address
+        let copy: CopyTex = host
+            .get_proc_address
             .and_then(|get| super::cast_fn(get(c"glCopyTexSubImage2D".as_ptr())))
             .ok_or(-libc::ENOSYS)?;
         let gen = host.gl_gen_textures.ok_or(-libc::ENOSYS)?;
@@ -416,21 +429,40 @@ impl GpuSlot {
         let delete_fbo = host.gl_delete_framebuffers.ok_or(-libc::ENOSYS)?;
         const READ_FRAMEBUFFER: u32 = 0x8CA8;
         let display = super::eglGetCurrentDisplay();
-        if display as usize != self.display { return Err(-libc::EINVAL); }
+        if display as usize != self.display {
+            return Err(-libc::EINVAL);
+        }
         let previous = super::host_get_integer(host, 0x8069) as u32;
         let previous_read = super::host_get_integer(host, 0x8CAA) as u32;
         let mut tex = 0;
         let mut fbo = 0;
         gen(1, &mut tex);
         gen_fbo(1, &mut fbo);
-        let result = if tex == 0 || fbo == 0 { Err(-libc::ENOMEM) } else {
+        let result = if tex == 0 || fbo == 0 {
+            Err(-libc::ENOMEM)
+        } else {
             bind(super::GL_TEXTURE_2D, tex);
             attach(super::GL_TEXTURE_2D, self.image as _);
             bind_fbo(READ_FRAMEBUFFER, fbo);
-            attach_fbo(READ_FRAMEBUFFER, super::GL_COLOR_ATTACHMENT0, super::GL_TEXTURE_2D, tex, 0);
+            attach_fbo(
+                READ_FRAMEBUFFER,
+                super::GL_COLOR_ATTACHMENT0,
+                super::GL_TEXTURE_2D,
+                tex,
+                0,
+            );
             if check_fbo(READ_FRAMEBUFFER) == super::GL_FRAMEBUFFER_COMPLETE {
                 bind(super::GL_TEXTURE_2D, dst);
-                copy(super::GL_TEXTURE_2D, 0, 0, 0, 0, 0, desc.width as i32, desc.height as i32);
+                copy(
+                    super::GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    desc.width as i32,
+                    desc.height as i32,
+                );
                 Ok(())
             } else {
                 Err(-libc::EIO)
@@ -438,8 +470,12 @@ impl GpuSlot {
         };
         bind_fbo(READ_FRAMEBUFFER, previous_read);
         bind(super::GL_TEXTURE_2D, previous);
-        if fbo != 0 { delete_fbo(1, &fbo); }
-        if tex != 0 { delete(1, &tex); }
+        if fbo != 0 {
+            delete_fbo(1, &fbo);
+        }
+        if tex != 0 {
+            delete(1, &tex);
+        }
         result
     }
 }
@@ -448,25 +484,61 @@ impl Drop for GpuSlot {
     fn drop(&mut self) {
         if let Ok(host) = super::host() {
             if let Some(destroy) = host.destroy_image_khr {
-                unsafe { destroy(self.display as _, self.image as _); }
+                unsafe {
+                    destroy(self.display as _, self.image as _);
+                }
             }
         }
     }
 }
 
-pub(super) fn gpu_slot_for_source(source: &Source) -> Option<Arc<GpuSlot>> {
-    if !gpu_post_enabled() { return None; }
-    if !matches!(source.desc.format, 1 | 2) { return None; }
-    slots().lock().unwrap_or_else(|e| e.into_inner())
-        .get(&source.identity()).map(|(_, slot)| Arc::clone(slot))
+/// A host gralloc allocation behind an `ANativeWindowBuffer`, for zero-copy
+/// YUV: the shim resolves the buffer's handle to the allocation the graphics
+/// shim made (see `gralloc_buffer.rs` there). Same layout on both sides.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GrallocView {
+    pub cookie: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: i32,
+    pub usage: u32,
 }
 
-unsafe fn gpu_blit(
-    rec: &super::SurfaceRec,
-    host: &super::Host,
-    dst: &Source,
-) -> Result<(), i32> {
-    use super::{GL_TEXTURE_2D, GL_RGBA, GL_UNSIGNED_BYTE};
+pub(super) unsafe fn gralloc(buffer: *const c_void) -> Option<GrallocView> {
+    type Export = unsafe extern "C" fn(*const c_void, *mut GrallocView) -> i32;
+    static EXPORT: OnceLock<Option<Export>> = OnceLock::new();
+    // SAFETY: the shim exports the symbol from the default scope; a missing
+    // one leaves zero-copy unavailable.
+    let export: Option<Export> = *EXPORT.get_or_init(|| unsafe {
+        let ptr = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"__pengudroid_native_buffer_gralloc".as_ptr(),
+        );
+        (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, Export>(ptr))
+    });
+    let export = export?;
+    let mut view: GrallocView = std::mem::zeroed();
+    // SAFETY: `buffer` is the client buffer of the pending eglCreateImageKHR.
+    (unsafe { export(buffer, &mut view) } == 0).then_some(view)
+}
+
+pub(super) fn gpu_slot_for_source(source: &Source) -> Option<Arc<GpuSlot>> {
+    if !gpu_post_enabled() {
+        return None;
+    }
+    if !matches!(source.desc.format, 1 | 2) {
+        return None;
+    }
+    slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&source.identity())
+        .map(|(_, slot)| Arc::clone(slot))
+}
+
+unsafe fn gpu_blit(rec: &super::SurfaceRec, host: &super::Host, dst: &Source) -> Result<(), i32> {
+    use super::{GL_RGBA, GL_TEXTURE_2D, GL_UNSIGNED_BYTE};
     let gen = host.gl_gen_textures.ok_or(-libc::ENOSYS)?;
     let bind = host.gl_bind_texture.ok_or(-libc::ENOSYS)?;
     let delete = host.gl_delete_textures.ok_or(-libc::ENOSYS)?;
@@ -487,74 +559,141 @@ unsafe fn gpu_blit(
     let display = super::eglGetCurrentDisplay();
     let context = super::eglGetCurrentContext();
     if display.is_null() || context.is_null() {
-        super::log_once(format_args!("GPU SurfaceTexture missing EGL display/context: {display:p}/{context:p}"));
+        super::log_once(format_args!(
+            "GPU SurfaceTexture missing EGL display/context: {display:p}/{context:p}"
+        ));
         return Err(-libc::EINVAL);
     }
 
     const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
     let prev_tex = super::host_get_integer(host, 0x8069) as u32;
     let prev_draw = super::host_get_integer(host, 0x8CA6) as u32;
-    let existing = slots().lock().unwrap_or_else(|e| e.into_inner())
-        .get(&dst.identity()).map(|(_, slot)| Arc::clone(slot));
+    let existing = slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&dst.identity())
+        .map(|(_, slot)| Arc::clone(slot));
     let mut tex = 0;
     let mut fbo = 0;
     gen(1, &mut tex);
     gen_fbo(1, &mut fbo);
     let result = (|| {
-        if tex == 0 || fbo == 0 { return Err(-libc::ENOMEM); }
+        if tex == 0 || fbo == 0 {
+            return Err(-libc::ENOMEM);
+        }
         bind(GL_TEXTURE_2D, tex);
-        param(GL_TEXTURE_2D, super::GL_TEXTURE_MIN_FILTER, super::GL_LINEAR);
-        param(GL_TEXTURE_2D, super::GL_TEXTURE_MAG_FILTER, super::GL_LINEAR);
+        param(
+            GL_TEXTURE_2D,
+            super::GL_TEXTURE_MIN_FILTER,
+            super::GL_LINEAR,
+        );
+        param(
+            GL_TEXTURE_2D,
+            super::GL_TEXTURE_MAG_FILTER,
+            super::GL_LINEAR,
+        );
         let slot = if let Some(slot) = existing {
-            if slot.display != display as usize { return Err(-libc::EINVAL); }
+            if slot.display != display as usize {
+                return Err(-libc::EINVAL);
+            }
             attach_image(GL_TEXTURE_2D, slot.image as _);
             slot
         } else {
-            alloc(GL_TEXTURE_2D, 0, super::GL_RGBA8, dst.desc.width as i32,
-                dst.desc.height as i32, 0, GL_RGBA as u32, GL_UNSIGNED_BYTE, ptr::null());
+            alloc(
+                GL_TEXTURE_2D,
+                0,
+                super::GL_RGBA8,
+                dst.desc.width as i32,
+                dst.desc.height as i32,
+                0,
+                GL_RGBA as u32,
+                GL_UNSIGNED_BYTE,
+                ptr::null(),
+            );
             let attributes = [0x30D2, 1, super::EGL_NONE as i32]; // EGL_IMAGE_PRESERVED_KHR
-            let image = create(display, context, super::EGL_GL_TEXTURE_2D_KHR_TARGET,
-                tex as usize as _, attributes.as_ptr());
+            let image = create(
+                display,
+                context,
+                super::EGL_GL_TEXTURE_2D_KHR_TARGET,
+                tex as usize as _,
+                attributes.as_ptr(),
+            );
             if image.is_null() {
-                super::log_once(format_args!("GPU SurfaceTexture create image: {}", super::host_error(host)));
+                super::log_once(format_args!(
+                    "GPU SurfaceTexture create image: {}",
+                    super::host_error(host)
+                ));
                 return Err(-libc::EIO);
             }
             let slot = Arc::new(GpuSlot {
                 image: image as usize,
                 display: display as usize,
                 _fd: dst.fd.try_clone().map_err(|_| {
-                    if let Some(destroy) = host.destroy_image_khr { destroy(display, image); }
+                    if let Some(destroy) = host.destroy_image_khr {
+                        destroy(display, image);
+                    }
                     -libc::EMFILE
                 })?,
             });
             slot
         };
         bind_fbo(DRAW_FRAMEBUFFER, fbo);
-        attach_fbo(DRAW_FRAMEBUFFER, super::GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        attach_fbo(
+            DRAW_FRAMEBUFFER,
+            super::GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            tex,
+            0,
+        );
         let status = check_fbo(DRAW_FRAMEBUFFER);
         if status != super::GL_FRAMEBUFFER_COMPLETE {
-            super::log_once(format_args!("GPU SurfaceTexture incomplete draw framebuffer: {status:#x}"));
+            super::log_once(format_args!(
+                "GPU SurfaceTexture incomplete draw framebuffer: {status:#x}"
+            ));
             return Err(-libc::EIO);
         }
         let scissor = is_enabled(super::GL_SCISSOR_TEST) != 0;
-        if scissor { disable(super::GL_SCISSOR_TEST); }
-        blit(0, 0, rec.w as i32, rec.h as i32, 0, dst.desc.height as i32,
-            dst.desc.width as i32, 0, super::GL_COLOR_BUFFER_BIT, super::GL_NEAREST as u32);
-        if scissor { enable(super::GL_SCISSOR_TEST); }
+        if scissor {
+            disable(super::GL_SCISSOR_TEST);
+        }
+        blit(
+            0,
+            0,
+            rec.w as i32,
+            rec.h as i32,
+            0,
+            dst.desc.height as i32,
+            dst.desc.width as i32,
+            0,
+            super::GL_COLOR_BUFFER_BIT,
+            super::GL_NEAREST as u32,
+        );
+        if scissor {
+            enable(super::GL_SCISSOR_TEST);
+        }
         // Synchronous GPU completion until we can queue a native fence fd.
         finish();
         let mut map = slots().lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&dst.identity()) {
-            if map.len() >= 64 { return Err(-libc::ENOSPC); }
-            eprintln!("[gleshim] GPU SurfaceTexture slot {}x{}", dst.desc.width, dst.desc.height);
+            if map.len() >= 64 {
+                return Err(-libc::ENOSPC);
+            }
+            eprintln!(
+                "[gleshim] GPU SurfaceTexture slot {}x{}",
+                dst.desc.width, dst.desc.height
+            );
             map.insert(dst.identity(), (rec.native_window, slot));
         }
         Ok(())
     })();
     bind_fbo(DRAW_FRAMEBUFFER, prev_draw);
     bind(GL_TEXTURE_2D, prev_tex);
-    if fbo != 0 { delete_fbo(1, &fbo); }
-    if tex != 0 { delete(1, &tex); }
+    if fbo != 0 {
+        delete_fbo(1, &fbo);
+    }
+    if tex != 0 {
+        delete(1, &tex);
+    }
     result
 }
 
@@ -577,11 +716,25 @@ pub(super) unsafe fn present_window(
         } else {
             super::GL_RGBA as u32
         };
-        read(0, 0, w as i32, h as i32, format, super::GL_UNSIGNED_BYTE, rgba.as_mut_ptr().cast());
+        read(
+            0,
+            0,
+            w as i32,
+            h as i32,
+            format,
+            super::GL_UNSIGNED_BYTE,
+            rgba.as_mut_ptr().cast(),
+        );
     }
     let window = rec.native_window as *mut c_void;
     if !rec.texture_connected {
-        let status = (api.connect)(window.cast::<u8>().sub(2 * std::mem::size_of::<usize>()).cast(), NATIVE_WINDOW_API_CPU);
+        let status = (api.connect)(
+            window
+                .cast::<u8>()
+                .sub(2 * std::mem::size_of::<usize>())
+                .cast(),
+            NATIVE_WINDOW_API_CPU,
+        );
         if status != 0 {
             return Err(status);
         }
@@ -616,17 +769,24 @@ pub(super) unsafe fn present_window(
         libc::close(fence);
     }
     let copy = (|| {
-        let dst = if gpu_post { Source::open(buffer) } else {
+        let dst = if gpu_post {
+            Source::open(buffer)
+        } else {
             Source::map(buffer, libc::PROT_READ | libc::PROT_WRITE)
-        }.ok_or_else(|| {
-            if gpu_post { super::log_once(format_args!("GPU SurfaceTexture has no hosted buffer")); }
+        }
+        .ok_or_else(|| {
+            if gpu_post {
+                super::log_once(format_args!("GPU SurfaceTexture has no hosted buffer"));
+            }
             -libc::EINVAL
         })?;
         let desc = dst.desc();
         if !matches!(desc.format, 1 | 2) {
             return Err(-libc::EINVAL);
         }
-        if gpu_post { return gpu_blit(rec, host, &dst); }
+        if gpu_post {
+            return gpu_blit(rec, host, &dst);
+        }
         let (dw, dh, ds) = (
             desc.width as usize,
             desc.height as usize,
