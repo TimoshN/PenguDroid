@@ -2,10 +2,11 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s /path/to/libcodec2_hidl@1.0.so\n", argv[0]);
+    if (argc != 2 && argc != 4) {
+        fprintf(stderr, "usage: %s /path/to/libcodec2_hidl@1.0.so [create-probe.so component-name]\n", argv[0]);
         return 2;
     }
     void *handle = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
@@ -25,5 +26,25 @@ int main(int argc, char **argv) {
     }
     puts("Codec2 HIDL adapter loaded with RTLD_NOW; platform C++ exports found");
     // Leave the handle alive until process exit, as the real singleton does.
+    if (argc == 4) {
+        void *probe = dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL);
+        if (!probe) {
+            fprintf(stderr, "probe dlopen: %s\n", dlerror());
+            return 1;
+        }
+        int (*run)(const char *) = dlsym(probe, "pengudroid_check_codec2_create");
+        if (!run) {
+            fprintf(stderr, "probe dlsym: %s\n", dlerror());
+            return 1;
+        }
+        int result = run(argv[3]);
+        fprintf(stdout, "creation probe result=%d\n", result);
+        fflush(NULL);
+        // AOSP InputBufferManager owns a process-lifetime joinable thread;
+        // running its static std::thread destructor would terminate at exit.
+        // The probe explicitly releases component objects before returning.
+        // Do not mistake singleton teardown for component start/release.
+        _Exit(result);
+    }
     return 0;
 }

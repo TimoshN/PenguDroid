@@ -54,6 +54,8 @@ def main():
                         help='original multilib GSI system directory')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--include', type=Path, action='append', default=[])
+    parser.add_argument('--creation-smoke-test', action='store_true',
+                        help='also build the real RAW decoder and private creation probe')
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     codec2, system, out = (p.resolve() for p in (args.codec2, args.system, args.out))
@@ -68,6 +70,9 @@ def main():
             parser.error(f'Missing input: {path}')
     try:
         libraries = [arm32_library(system, name) for name in DEPENDENCIES]
+        test_libraries = ([arm32_library(system, 'libcodec2_soft_common'),
+                           arm32_library(system, 'libstagefright_foundation')]
+                          if args.creation_smoke_test else [])
     except ValueError as error:
         parser.error(str(error))
     out.mkdir(parents=True, exist_ok=True)
@@ -91,10 +96,36 @@ def main():
                      '-Wl,-soname,libcodec2_hidl@1.0.so',
                      *(str(p) for p in objects), *(str(p) for p in libraries),
                      '-o', str(library)])
+    test_sources = []
+    test_outputs = []
+    if args.creation_smoke_test:
+        raw_source = codec2 / 'components/raw/C2SoftRawDec.cpp'
+        probe_source = root / 'tools/diagnostics/check-codec2-create.cpp'
+        test_sources = [raw_source, probe_source]
+        for path in test_sources:
+            if not path.is_file():
+                parser.error(f'Missing smoke-test source: {path}')
+        raw_obj, probe_obj = out / 'obj/rawdec.o', out / 'obj/create-probe.o'
+        raw_library, probe_library = out / 'libcodec2_soft_rawdec.so', out / 'create-probe.so'
+        commands.extend([
+            [str(compiler), *flags, f'-I{codec2 / "components/base/include"}',
+             '-c', str(raw_source), '-o', str(raw_obj)],
+            [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
+             '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined',
+             '-Wl,-soname,libcodec2_soft_rawdec.so', str(raw_obj),
+             *(str(p) for p in test_libraries), *(str(p) for p in libraries),
+             '-o', str(raw_library)],
+            [str(compiler), *flags, '-c', str(probe_source), '-o', str(probe_obj)],
+            [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
+             '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined',
+             str(probe_obj), str(library), *(str(p) for p in libraries),
+             '-o', str(probe_library)],
+        ])
+        test_outputs = [raw_library, probe_library]
     manifest = {
         'experimental': True, 'variant': 'API-37 APEX ARM32',
-        'source_files': {str(p): digest(p) for p in sources},
-        'dependency_files': {str(p): digest(p) for p in libraries},
+        'source_files': {str(p): digest(p) for p in [*sources, *test_sources]},
+        'dependency_files': {str(p): digest(p) for p in [*libraries, *test_libraries]},
         'compiler': subprocess.check_output([str(compiler), '--version'], text=True),
         'include_directories': [str(p) for p in includes],
         'commands': commands,
@@ -103,6 +134,7 @@ def main():
         print('Building', command[-1], flush=True)
         subprocess.run(command, check=True)
     manifest['output_sha256'] = digest(library)
+    manifest['smoke_test_output_sha256'] = {str(p): digest(p) for p in test_outputs}
     (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'Experimental library: {library}')
 

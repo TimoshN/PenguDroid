@@ -266,6 +266,42 @@ video-texture output still need validation/implementation before enablement.
 Source-layout checks, QEMU loading, and the native decoder test are not Android
 playback evidence. `.50` remains on the regular release-68 profile.
 
+##### ARM32 component-creation check (QEMU only)
+
+`build-android17-codec2-hidl-armv7.py --creation-smoke-test` additionally builds
+AOSP's real `libcodec2_soft_rawdec.so` and `check-codec2-create.cpp`. The public
+stock platform store aborts when enumerating the absent ARM32 AAC plugin, so
+this test uses the guest VNDK's explicit `GetTestComponentStore` API with the
+single real RAW factory. Neither traits nor component replies are fabricated.
+It does not replace the default store in the user's app.
+
+Three independent `run-codec2-create-qemu.sh` processes passed:
+
+- create the actual VNDK test store and the source-built HIDL `ComponentStore`;
+- list exactly `c2.android.raw.decoder` (`audio/raw`);
+- request a nonexistent name and receive a null component;
+- create RAW successfully, then start, stop, release, and destroy its objects;
+- receive no listener error, with probe exit status 0.
+
+Evidence: `target/aurora/qthost-50/video-port/create-run{1,2,3}/run.log` and
+`run-command.txt`. A request for AVC in that RAW-only store correctly fails
+with probe status 13 (`create-no-avc/run.log`). This checks real C++ object
+creation/lifecycles and compiled callbacks, not Rust's manual callback ABI,
+Binder/HIDL transaction replay, decoding, Android playback, or on-phone use.
+
+Two diagnostic findings must not be hidden:
+
+- A non-null `IComponentListener` is required: `Component::initListener`
+  unconditionally calls `linkToDeath`. The probe supplies a real local listener.
+- The API-37 source adapter casts `C2_NOT_FOUND` (+2) directly to the frozen
+  HIDL status type, whose declared `NOT_FOUND` is -2. The probe records both
+  values and checks the implementation's null result; it does not claim that
+  negative status mapping is conformant. Also, the guest's process-global
+  `InputBufferManager` owns a joinable thread whose static destructor calls
+  `terminate` at normal process exit. The harness explicitly stops/releases
+  component objects and then uses `_Exit(probe_result)` to avoid that unrelated
+  singleton teardown. This is not a test of clean global-library unloading.
+
 ### Self-test
 
 ```sh
