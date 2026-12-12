@@ -870,6 +870,24 @@ was validated, installed and launched on `.50`. The normal profile was
 restored after the opt-in launch. This release adds measurements, not a
 playback speed fix.
 
+The fullscreen user run (`video-port/r77p-player-performance.log`, stable
+section at guest log lines 3070–3330) measured median rates of 17.45 YUV
+unlocks/s (1920×810), 7.25 GPU posts/s (720×303), and 7.50 root swaps/s.
+CPU mapping and unmapping averaged 0.19 and 0.71 ms per call in the median
+window. A nested post averaged 8.75 ms, including 1.99 ms for `glFinish`, and
+root swap averaged 4.86 ms. The consumer-copy rate (14.50/s) counts calls,
+not distinct frames; it is approximately two calls per nested post. These
+short stages do not explain the roughly 138 ms period between nested posts.
+The frame rate is already low before the root swap, with most of the time
+outside the measured nested post. During playback a thread dump caught the
+player in `MediaCodec.releaseOutputBuffer` while `OneVideoRenderThread` was
+polling for messages. Other samples caught input submission, idle polling,
+and `SurfaceTexture.nativeUpdateTexImage`. These identify the area to
+measure next (codec work completion, output release/queue and texture
+acquisition); they do not prove which call holds the frame or whether the
+player discarded a late frame. A YUV unlock is a decode-side mapping event,
+not a count of successfully completed codec work items.
+
 ### Self-test
 
 ```sh
