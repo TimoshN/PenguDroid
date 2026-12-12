@@ -6754,6 +6754,37 @@ unsafe fn dlsym_next<T: Copy>(name: &[u8]) -> Option<T> {
     }
 }
 
+// Bionic exports these 64-bit calendar functions by name on ARM32. Glibc
+// uses the same struct tm layout but exports its time64 entry points with an
+// underscore prefix (GLIBC_2.34). Do not bind to time_t's 32-bit variants.
+#[cfg(target_arch = "arm")]
+mod calendar_time64 {
+    use super::dlsym_next;
+
+    macro_rules! time64 {
+        ($name:ident($($arg:ident: $ty:ty),+) -> $ret:ty, $host:expr, $failure:expr) => {
+            #[no_mangle]
+            pub unsafe extern "C" fn $name($($arg: $ty),+) -> $ret {
+                type Host = unsafe extern "C" fn($($ty),+) -> $ret;
+                match unsafe { dlsym_next::<Host>($host) } {
+                    Some(host) => unsafe { host($($arg),+) },
+                    None => {
+                        unsafe { *libc::__errno_location() = libc::ENOSYS };
+                        $failure
+                    }
+                }
+            }
+        };
+    }
+
+    time64!(gmtime64_r(time: *const i64, out: *mut libc::tm) -> *mut libc::tm,
+            b"__gmtime64_r\0", std::ptr::null_mut());
+    time64!(localtime64_r(time: *const i64, out: *mut libc::tm) -> *mut libc::tm,
+            b"__localtime64_r\0", std::ptr::null_mut());
+    time64!(mktime64(time: *mut libc::tm) -> i64, b"__mktime64\0", -1);
+    time64!(timegm64(time: *mut libc::tm) -> i64, b"__timegm64\0", -1);
+}
+
 /// `setpriority(which, who, prio)` — a scheduling hint, not a contract.
 ///
 /// Android raises `RLIMIT_NICE` to 40 for app processes, so

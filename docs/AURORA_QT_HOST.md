@@ -127,6 +127,45 @@ dynamic loader on this path. A separate control socket keeps the qt-host
 daemon independent of any regular PenguDroid daemon already serving the
 same user.
 
+### MaxNext on ARMv7hl
+
+Some Aurora phones, including `.50`, have a 64-bit kernel but a 32-bit
+ARM hard-float userland. Use `rpm --showrc` (install arch) and
+`getconf LONG_BIT`, not `uname -m`, to choose the package. For Aurora 5.1:
+
+```sh
+sdk="$HOME/AuroraPlatformSDK-5.1.3.85/targets/AuroraOS-5.1.3.85-base-armv7hl"
+PENGUDROID_AURORA_SYSROOT="$sdk" PENGUDROID_QT_SYSROOT="$sdk" \
+  tools/build-aurora-qt-host.sh --arch armv7hl --release 64 --android-webview
+```
+
+This reuses the ARMv7 MaxNext payload builder (requires `~/max_app_armv7.apk`
+or `PENGUDROID_MAXNEXT_ARMV7_APK`, and a native `pengudroid` for `de-bionic`,
+e.g. `cargo +1.93 build --offline -p pengudroid-cli`).
+The signed WebView APK is not modified; its `armeabi-v7a` code and the 32-bit
+GSI platform glue are prepared and shipped as package libraries. The host
+and its children use `/lib/ld-linux-armhf.so.3`. The RPM is under
+`target/aurora/armv7hl/rpm/RPMS/armv7hl/`. If audb rejects the `arm` alias,
+see the [direct APM installation instructions](AURORA.md).
+
+On `.50` (Aurora 5.1.5.105), the older Hybris `retain` call takes a pointer
+to the handle; Qt must also retain its own copies of the frame FDs. The
+portrait host normalizes the physical output to 720×1440. Only the legacy
+`android_wlegl` path flips buffers in the guest; the Qt host flips texture
+coordinates itself. Release 63 proved gralloc import and Qt swaps and
+initialized the original WebView provider, but its legacy Y-flip left
+Chats upside down. Release 64 selects the non-flipped gralloc path for Qt
+without changing the legacy Wayland launcher. APM installed the signed RPM
+on `.50`; the normal RuntimeManager launch used `PENGUDROID_WLEGL_BUFFER=0`,
+initialized Chromium and resumed gralloc presentation at 720×1440. This
+checks the selected path, not the physical screen orientation.
+
+ARM32 Chromium imports the four Bionic calendar `time64` functions. The
+shim forwards to glibc's underscored `time64` entry points; do not redirect
+these to the 32-bit `time_t` functions. An ARM QEMU smoke test round-tripped
+a UTC timestamp in 2100 and verified that monotonic and realtime Bionic
+condition waits both honored a 25 ms deadline.
+
 ### Self-test
 
 ```sh
@@ -870,6 +909,6 @@ an end-to-end input latency estimate.
   attached to the unmapped surface.
 - Maliit/IME keeps running through the daemon's own input-context client;
   a follow-up could move it to Qt's input-method framework.
-- ARM32 is not wired up (`build-aurora-qt-host.sh` refuses non-aarch64);
-  the gralloc import path and the orientation assumptions would need the
-  same device verification first.
+- ARMv7hl packaging is available for MaxNext. The experimental Android
+  Codec2/StreamCamera player integration and native relay guard are still
+  AArch64-only.

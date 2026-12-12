@@ -5,8 +5,11 @@
  */
 #include "gralloc.h"
 
+#include <cstdlib>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <QDebug>
 
@@ -31,17 +34,31 @@ const int kFormatBgra8888 = 5;
 const quint32 kUsageLinearTexture = 0x303;
 
 /** Rebuild an Android native_handle_t from the wire parts. */
-int *buildNativeHandleWords(const QList<int> &fds, const QList<qint32> &ints)
+int *buildNativeHandleWords(const QList<int> &fds, const QList<qint32> &ints, bool retain)
 {
     // [version, numFds, numInts, fds..., ints...]; version 12 matches what
     // libhybris' native_handle_* and the daemon both write.
     const int total = 3 + fds.size() + ints.size();
-    int *words = new int[total];
+    int *words = static_cast<int *>(std::malloc(sizeof(int) * total));
+    if (!words)
+        return nullptr;
     words[0] = 12;
     words[1] = int(fds.size());
     words[2] = int(ints.size());
-    for (int i = 0; i < fds.size(); ++i)
-        words[3 + i] = fds.at(i);
+    for (int i = 0; i < fds.size(); ++i) {
+        // Unlike import_buffer, retain registers these exact descriptors.
+        // The frame queue closes its copies at the end of this call.
+        const int fd = retain ? ::fcntl(fds.at(i), F_DUPFD_CLOEXEC, 0) : fds.at(i);
+        if (fd < 0) {
+            if (retain) {
+                while (i > 0)
+                    ::close(words[3 + --i]);
+            }
+            std::free(words);
+            return nullptr;
+        }
+        words[3 + i] = fd;
+    }
     for (int i = 0; i < ints.size(); ++i)
         words[3 + fds.size() + i] = int(ints.at(i));
     return words;
@@ -156,12 +173,15 @@ unsigned GrallocImporter::importTexture(const GuestFrame &frame, unsigned reuseT
         return 0;
     }
 
-    // Register the handle with this process's gralloc module. The words
-    // allocation is intentionally never freed: on the tested Hybris/Mali
-    // stack `hybris_gralloc_import_buffer` consumes the source handle and
-    // frees it on its own schedule, exactly as the daemon's `ManuallyDrop`
-    // documents.
-    int *words = buildNativeHandleWords(frame.fds, frame.ints);
+    // Register the handle with this process's gralloc module. On the
+    // modern import path we leave the source allocation to Hybris (as in
+    // the daemon's ManuallyDrop). On the legacy retain path the handle and
+    // its duplicated FDs survive until hybris_gralloc_release.
+    int *words = buildNativeHandleWords(frame.fds, frame.ints, !m_importBuffer);
+    if (!words) {
+        m_lastError = QString::fromLatin1("cannot clone native handle");
+        return 0;
+    }
     void *grallocHandle = nullptr;
     if (m_importBuffer) {
         const int rc = m_importBuffer(words, &grallocHandle);
@@ -170,20 +190,29 @@ unsigned GrallocImporter::importTexture(const GuestFrame &frame, unsigned reuseT
             return 0;
         }
     } else if (m_retain) {
-        const int rc = m_retain(words);
-        grallocHandle = words; // The words array is the handle itself here.
+        grallocHandle = words;
+#if defined(Q_PROCESSOR_ARM_32)
+        // The older ARMv7 Hybris API (without import_buffer) dereferences
+        // its retain argument before passing the handle to registerBuffer.
+        const int rc = m_retain(&grallocHandle);
+#else
+        const int rc = m_retain(grallocHandle);
+#endif
         if (rc != 0) {
+            for (int i = 0; i < frame.fds.size(); ++i)
+                ::close(words[3 + i]);
+            std::free(words);
             m_lastError = QString::fromLatin1("hybris_gralloc_retain failed: rc=%1").arg(rc);
             return 0;
         }
     } else {
+        for (int i = 0; i < frame.fds.size(); ++i)
+            ::close(words[3 + i]);
+        std::free(words);
         m_lastError = QString::fromLatin1("no gralloc import/retain entry point");
         return 0;
     }
-    if (outGrallocHandle)
-        *outGrallocHandle = grallocHandle;
-
-    // The descriptor must outlive the import: Mali calls dec_ref (offset 48)
+    // The descriptor must outlive the import: Mali can call dec_ref
     // when the imported texture is released, possibly much later. Leaking it
     // for the process lifetime matches the daemon's Box::leak.
     NativeWindowBufferShim *native = new NativeWindowBufferShim(
@@ -194,8 +223,7 @@ unsigned GrallocImporter::importTexture(const GuestFrame &frame, unsigned reuseT
                                       native, nullptr);
     if (!image) {
         m_lastError = QString::fromLatin1("eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID) failed");
-        if (m_importBuffer)
-            m_release(grallocHandle, 0);
+        m_release(grallocHandle, 0);
         return 0;
     }
 
@@ -207,8 +235,7 @@ unsigned GrallocImporter::importTexture(const GuestFrame &frame, unsigned reuseT
         gl.glGenTextures(1, &texture);
         if (!texture) {
             m_eglDestroyImageKHR(display, image);
-            if (m_importBuffer)
-                m_release(grallocHandle, 0);
+            m_release(grallocHandle, 0);
             m_lastError = QString::fromLatin1("glGenTextures returned 0");
             return 0;
         }
@@ -224,12 +251,13 @@ unsigned GrallocImporter::importTexture(const GuestFrame &frame, unsigned reuseT
     if (glError != 0) {
         if (!reuseTexture)
             gl.glDeleteTextures(1, &texture);
-        if (m_importBuffer)
-            m_release(grallocHandle, 0);
+        m_release(grallocHandle, 0);
         m_lastError = QString::fromLatin1("glEGLImageTargetTexture2DOES failed: GL error 0x%1")
                           .arg(glError, 0, 16);
         return 0;
     }
+    if (outGrallocHandle)
+        *outGrallocHandle = grallocHandle;
     return texture;
 }
 

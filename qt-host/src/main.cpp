@@ -163,6 +163,15 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
     return options;
 }
 
+QString runtimeLoader()
+{
+#if defined(Q_PROCESSOR_ARM_32)
+    return QStringLiteral("/lib/ld-linux-armhf.so.3");
+#else
+    return QStringLiteral("/lib/ld-linux-aarch64.so.1");
+#endif
+}
+
 /** Runs a program that ships without the executable bit (the regular
  *  security profile only allows /usr/bin/<package> to be executable) through
  *  the dynamic loader, which maps it regardless of the file mode. Same
@@ -171,10 +180,7 @@ QStringList commandLine(const QString &program, const QStringList &args)
 {
     if (QFileInfo(program).isExecutable())
         return QStringList() << program << args;
-    QString loader = QStringLiteral("/lib/ld-linux-aarch64.so.1");
-    if (!QFileInfo::exists(loader))
-        loader = QStringLiteral("/lib/ld-linux-armhf.so.3");
-    return QStringList() << loader << program << args;
+    return QStringList() << runtimeLoader() << program << args;
 }
 
 /** Start the daemon with the Qt-host mode environment. The daemon is a
@@ -202,9 +208,7 @@ bool ensureDaemon(const Options &options)
     qputenv("PENGUDROID_SELF_EXE", options.binary.toLocal8Bit());
     qputenv("PENGUDROID_CLI", options.binary.toLocal8Bit());
     if (!QFileInfo(options.binary).isExecutable()) {
-        const QString loader = QStringLiteral("/lib/ld-linux-aarch64.so.1");
-        if (QFile::exists(loader))
-            qputenv("PENGUDROID_SPAWN_LOADER", loader.toLocal8Bit());
+        qputenv("PENGUDROID_SPAWN_LOADER", runtimeLoader().toLocal8Bit());
     }
 
     QStringList arguments;

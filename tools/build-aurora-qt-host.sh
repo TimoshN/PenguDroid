@@ -13,7 +13,7 @@
 # the development package, which can be installed side by side with MaxNext.
 #
 # Usage:
-#   tools/build-aurora-qt-host.sh [--arch aarch64] [--release N]
+#   tools/build-aurora-qt-host.sh [--arch aarch64|armv7hl] [--release N]
 #                                 [--package io.github.denizomer10.MaxNext]
 #                                 [--skip-build] [--skip-qt] [--pack-only]
 #                                 [--streamcamera-pool-guard] [--no-sign]
@@ -83,19 +83,50 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-[ "$ARCH" = aarch64 ] || {
-    echo "error: aurora-qt currently supports aarch64 (the gralloc import path)" >&2
-    exit 2
-}
-
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
-WORK="$TARGET/aurora"
+AURORA="$TARGET/aurora"
+case "$ARCH" in
+    aarch64)
+        WORK="$AURORA"
+        RUNTIME_DIR=android17-arm64
+        ;;
+    armv7hl)
+        [ "$PACKAGE" = io.github.denizomer10.MaxNext ] || {
+            echo 'error: ARMv7hl payload is currently staged for MaxNext only' >&2; exit 2;
+        }
+        [ "$STREAMCAMERA_POOL_GUARD" -eq 0 ] || {
+            echo 'error: the StreamCamera diagnostic guard requires AArch64' >&2; exit 2;
+        }
+        WORK="$AURORA/armv7hl"
+        RUNTIME_DIR=android17-arm
+        ;;
+    *) echo "error: unsupported architecture $ARCH" >&2; exit 2 ;;
+esac
 STAGE="$WORK/package/pengudroid-aurora"
+ARTIFACTS="$TARGET/aarch64-unknown-linux-gnu/release"
 
 if [ "$ANDROID_WEBVIEW" -eq 1 ]; then
     [ "$PACK_ONLY" -eq 0 ] || { echo 'error: --android-webview requires payload assembly (without --pack-only)' >&2; exit 2; }
-    WEBVIEW_APK=${PENGUDROID_WEBVIEW_APK:-$WORK/android17-arm64-full/android17-arm64/system/product/app/webview/webview.apk}
-    WEBVIEW_LIBS=${PENGUDROID_WEBVIEW_LIBS:-$WORK/webview-provider-arm64}
+    FULL_SYSTEM="$AURORA/android17-arm64-full/android17-arm64/system"
+    WEBVIEW_APK=${PENGUDROID_WEBVIEW_APK:-$FULL_SYSTEM/product/app/webview/webview.apk}
+    if [ "$ARCH" = armv7hl ]; then
+        WEBVIEW_LIBS=${PENGUDROID_WEBVIEW_LIBS:-$AURORA/webview-provider-arm}
+        if [ -z "${PENGUDROID_WEBVIEW_LIBS:-}" ]; then
+            HOST_BIN=${PENGUDROID_HOST_BIN:-$TARGET/debug/pengudroid}
+            SCRATCH=$(mktemp -d)
+            trap 'rm -rf "$SCRATCH"' EXIT
+            mkdir -p "$WEBVIEW_LIBS"
+            for library in libwebviewchromium.so libcrashpad_handler_trampoline.so; do
+                unzip -p "$WEBVIEW_APK" "lib/armeabi-v7a/$library" > "$SCRATCH/$library"
+                "$HOST_BIN" de-bionic "$SCRATCH/$library" "$WEBVIEW_LIBS/$library" >/dev/null
+            done
+            for library in libwebviewchromium_plat_support.so libwebviewchromium_loader.so; do
+                "$HOST_BIN" de-bionic "$FULL_SYSTEM/lib/$library" "$WEBVIEW_LIBS/$library" >/dev/null
+            done
+        fi
+    else
+        WEBVIEW_LIBS=${PENGUDROID_WEBVIEW_LIBS:-$AURORA/webview-provider-arm64}
+    fi
     for input in "$WEBVIEW_APK" "$WEBVIEW_LIBS/libwebviewchromium.so" \
         "$WEBVIEW_LIBS/libwebviewchromium_plat_support.so" "$WEBVIEW_LIBS/libwebviewchromium_loader.so" \
         "$WEBVIEW_LIBS/libcrashpad_handler_trampoline.so"; do
@@ -119,19 +150,19 @@ test -x "$STAGE/usr/bin/$PACKAGE" || {
 }
 
 # --- MaxNext payload (APK, library closure, runtime) ---------------------
-# The payload is taken from the development MaxNext build's staging tree so
-# that both packages ship byte-identical libraries, APK and runtime.
-PAYLOAD="$TARGET/aurora/maxnext-rpm/stage/pengudroid-aurora/usr/share/io.github.denizomer10.MaxNext"
-MIN_RUNTIME="$TARGET/aurora/android17-arm64-minimal/android17-arm64"
-ARTIFACTS="$TARGET/aarch64-unknown-linux-gnu/release"
-[ -f "$PAYLOAD/apps/MaxNext.apk" ] || {
-    echo "error: missing MaxNext payload; build the MaxNext dev package first ($PAYLOAD)" >&2
-    exit 1
-}
-
-if [ "$PACK_ONLY" -eq 0 ]; then
+DEST="$STAGE/usr/share/$PACKAGE"
+if [ "$PACK_ONLY" -eq 0 ] && [ "$ARCH" = armv7hl ]; then
+    tools/build-aurora-maxnext-armv7hl.sh --skip-build --stage-only
+    mv -f "$DEST/lib/libpengudroid_gleshim.so" "$DEST/lib/libEGL.so"
+elif [ "$PACK_ONLY" -eq 0 ]; then
+    # Reuse the AArch64 development payload and overlay our fresh shims.
+    PAYLOAD="$AURORA/maxnext-rpm/stage/pengudroid-aurora/usr/share/io.github.denizomer10.MaxNext"
+    MIN_RUNTIME="$AURORA/android17-arm64-minimal/android17-arm64"
+    [ -f "$PAYLOAD/apps/MaxNext.apk" ] || {
+        echo "error: missing MaxNext payload; build the MaxNext dev package first ($PAYLOAD)" >&2
+        exit 1
+    }
     echo "=== assemble the MaxNext payload under $PACKAGE ==="
-    DEST="$STAGE/usr/share/$PACKAGE"
     mkdir -p "$DEST/apps" "$DEST/runtime"
 
     # Library closure from the working MaxNext package (de-bionic'd ART and
@@ -153,12 +184,14 @@ if [ "$PACK_ONLY" -eq 0 ]; then
     install -m 0444 "$PAYLOAD/apps/MaxNext.apk" "$DEST/apps/MaxNext.apk"
     rm -rf "$DEST/runtime/android17-arm64"
     cp -a "$MIN_RUNTIME" "$DEST/runtime/android17-arm64"
+fi
 
+if [ "$PACK_ONLY" -eq 0 ]; then
     if [ "$ANDROID_WEBVIEW" -eq 1 ]; then
         # Keep the original signed APK intact. Sailjail cannot map executables
         # from the guest's data directory, so ship prepared native code in /opt/app.
         install -D -m 0444 "$WEBVIEW_APK" \
-            "$DEST/runtime/android17-arm64/system/product/app/webview/webview.apk"
+            "$DEST/runtime/$RUNTIME_DIR/system/product/app/webview/webview.apk"
         mkdir -p "$DEST/lib/ru.oneme.app"
         for library in libwebviewchromium.so libwebviewchromium_plat_support.so \
                        libwebviewchromium_loader.so libcrashpad_handler_trampoline.so; do
@@ -168,17 +201,19 @@ if [ "$PACK_ONLY" -eq 0 ]; then
 
     test -f "$DEST/lib/libart.so"
     test -f "$DEST/apps/MaxNext.apk"
-    test -f "$DEST/runtime/android17-arm64/system/framework/framework.jar"
+    test -f "$DEST/runtime/$RUNTIME_DIR/system/framework/framework.jar"
     du -sh "$DEST/lib" "$DEST/runtime" "$DEST/apps"
 fi
 
 # --- Silica application (qmake inside the Platform SDK target) -----------
-SYSROOT=""
-for candidate in "$HOME"/AuroraPlatformSDK-*/targets/*-"$ARCH"; do
-    if [ -f "$candidate/usr/lib/pkgconfig/fontconfig.pc" ]; then
-        SYSROOT=$candidate
-    fi
-done
+SYSROOT=${PENGUDROID_QT_SYSROOT:-}
+if [ -z "$SYSROOT" ]; then
+    for candidate in "$HOME"/AuroraPlatformSDK-*/targets/*-"$ARCH"; do
+        if [ -f "$candidate/usr/lib/pkgconfig/fontconfig.pc" ]; then
+            SYSROOT=$candidate
+        fi
+    done
+fi
 [ -n "$SYSROOT" ] || { echo "error: no Aurora $ARCH target found below ~/AuroraPlatformSDK-*" >&2; exit 1; }
 SB2_TARGET=$(basename "$SYSROOT")
 PSDK_ROOT=$(CDPATH= cd -- "$(dirname "$(dirname "$SYSROOT")")" && pwd)
@@ -186,12 +221,13 @@ SDK_CHROOT="$PSDK_ROOT/sdks/aurora_psdk/sdk-chroot"
 [ -x "$SDK_CHROOT" ] || { echo "error: missing $SDK_CHROOT" >&2; exit 1; }
 
 QT_BUILD="$TARGET/aurora-qt-host/qt"
+[ "$ARCH" != armv7hl ] || QT_BUILD="$TARGET/aurora-qt-host/armv7hl/qt"
 if [ "$SKIP_QT" -eq 0 ] && [ "$PACK_ONLY" -eq 0 ]; then
     echo "=== Silica application (qmake in $SB2_TARGET) ==="
     mkdir -p "$QT_BUILD"
     REL_BUILD=$(realpath --relative-to="$HOME" "$QT_BUILD")
     REL_PRO=$(realpath --relative-to="$HOME" "$ROOT/qt-host/pengudroid-qthost.pro")
-    QT_LOG="$TARGET/aurora-qt-host/qt-build.log"
+    QT_LOG="$(dirname "$QT_BUILD")/qt-build.log"
     if ! "$SDK_CHROOT" bash -c "cd \"\$HOME/$REL_BUILD\" && sb2 -t $SB2_TARGET -m sdk-build bash -c 'qmake \"\$HOME/$REL_PRO\" && make -j\$(nproc)'" \
             >"$QT_LOG" 2>&1; then
         echo "error: qmake/make failed; see $QT_LOG" >&2
@@ -243,14 +279,14 @@ mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/BUILD"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
     -C "$WORK/package" -czf "$WORK/rpm/SOURCES/pengudroid-aurora.tar.gz" \
     pengudroid-aurora
-rpmbuild -bb "$SPEC" --target aarch64-linux \
+rpmbuild -bb "$SPEC" --target "$ARCH-linux" \
     --define "_topdir $WORK/rpm" \
     --define "_builddir $WORK/rpm/BUILD" \
     --define "qthost_package $PACKAGE" \
     --define "qthost_version $VERSION" \
     --define "qthost_release $RELEASE" \
     --define "qthost_release_suffix $RELEASE_SUFFIX" >/dev/null
-RPM="$WORK/rpm/RPMS/aarch64/$PACKAGE-$VERSION-$RELEASE$RELEASE_SUFFIX.aarch64.rpm"
+RPM="$WORK/rpm/RPMS/$ARCH/$PACKAGE-$VERSION-$RELEASE$RELEASE_SUFFIX.$ARCH.rpm"
 [ -f "$RPM" ] || { echo "error: rpmbuild did not produce $RPM" >&2; exit 1; }
 
 if [ "$SIGN" -eq 1 ]; then

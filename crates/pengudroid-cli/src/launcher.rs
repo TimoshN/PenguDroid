@@ -1504,8 +1504,11 @@ fn apply_aurora_package_env(
             // PENGUDROID_WLEGL_CLIENT=1 selects the manual transport for
             // diagnostics; PENGUDROID_WLEGL_EGL=1 explicitly overrides it.
             cmd.env("PENGUDROID_GRALLOC_WLEGL", "1");
-            let manual = cfg!(target_arch = "arm")
-                || (flagged("PENGUDROID_WLEGL_CLIENT") && !flagged("PENGUDROID_WLEGL_EGL"));
+            // Qt samples the gralloc texture and corrects its orientation
+            // itself. Only a direct compositor buffer needs the guest flip.
+            let manual = std::env::var_os("PENGUDROID_QT_HOST").is_none()
+                && (cfg!(target_arch = "arm")
+                    || (flagged("PENGUDROID_WLEGL_CLIENT") && !flagged("PENGUDROID_WLEGL_EGL")));
             if !manual {
                 if !overridden("PENGUDROID_WLEGL_BUFFER") {
                     cmd.env("PENGUDROID_WLEGL_BUFFER", "0");

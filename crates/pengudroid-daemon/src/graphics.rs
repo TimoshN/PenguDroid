@@ -1427,7 +1427,14 @@ mod imp {
                 .values()
                 .filter_map(|output| {
                     let (mut w, mut h) = output.pixels;
-                    if output.rotated {
+                    if self.state.qt_host.is_some() {
+                        // Silica owns rotation in Qt mode and uses FullPortrait.
+                        // Some panels advertise a landscape-oriented wl_output
+                        // even though the Qt window is portrait.
+                        if w > h {
+                            std::mem::swap(&mut w, &mut h);
+                        }
+                    } else if output.rotated {
                         std::mem::swap(&mut w, &mut h);
                     }
                     (w > 0 && h > 0).then_some((w, h))
@@ -3152,6 +3159,8 @@ mod imp {
                 let pixels =
                     crate::software::snapshot(fd, width, height, stride, format, crop)?;
                 let (w, h) = source_size;
+                let len = libc::off_t::try_from(pixels.len())
+                    .map_err(|_| "Qt host CPU frame is too large for a memfd")?;
                 let memfd = unsafe {
                     libc::memfd_create(
                         b"pengudroid-qt-frame\0".as_ptr().cast(),
@@ -3164,7 +3173,7 @@ mod imp {
                         std::io::Error::last_os_error()
                     ));
                 }
-                let rc = unsafe { libc::ftruncate(memfd, pixels.len() as i64) };
+                let rc = unsafe { libc::ftruncate(memfd, len) };
                 if rc != 0 {
                     unsafe { libc::close(memfd) };
                     return Err("Qt host frame memfd: ftruncate failed".into());

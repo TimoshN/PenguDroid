@@ -14,7 +14,7 @@
 # output instead.
 #
 # Usage: tools/build-aurora-maxnext-armv7hl.sh [--release N] [--apk FILE]
-#                                             [--skip-build] [--no-sign]
+#                                             [--skip-build] [--stage-only] [--no-sign]
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -26,6 +26,7 @@ SPEC="$ROOT/rpm/aurora/pengudroid.spec"
 WORK="$ROOT/target/aurora/armv7hl/maxnext-armv7hl-rpm"
 RELEASE=""
 SKIP_BUILD=0
+STAGE_ONLY=0
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
         --release) shift; RELEASE=${1:?--release needs a number} ;;
         --apk) shift; APK=${1:?--apk needs a file} ;;
         --skip-build) SKIP_BUILD=1 ;;
+        --stage-only) STAGE_ONLY=1 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option $1" >&2; exit 2 ;;
     esac
@@ -206,6 +208,9 @@ echo "prepared libraries: $(find "$LIB" -maxdepth 1 -type f | wc -l)"
 sha256sum "$PAYLOAD/apps/MaxNext.apk"
 du -sh "$LIB" "$PAYLOAD/runtime" "$PAYLOAD/apps"
 [ "${PENGUDROID_AOT:-1}" = 0 ] || ls -la "$OAT"
+
+# The Qt host reuses the same payload without packing the legacy launcher.
+[ "$STAGE_ONLY" -eq 0 ] || exit 0
 
 # 5. Pack and sign. APM requires a strictly newer Release.
 echo "=== armv7hl: pack RPM ==="
