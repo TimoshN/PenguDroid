@@ -166,6 +166,17 @@ these to the 32-bit `time_t` functions. An ARM QEMU smoke test round-tripped
 a UTC timestamp in 2100 and verified that monotonic and realtime Bionic
 condition waits both honored a 25 ms deadline.
 
+On the 4.9 kernel on `.50`, release 65 crashed in `android::bitmap::createBitmap`
+with a null bitmap. The shared-bitmap allocation path maps a writer, then
+makes later mappings read-only. The installed shim returned `EINVAL` when
+asked to do that with `F_SEAL_FUTURE_WRITE`, which this kernel lacks. Release
+66 probes for the seal and falls back to the real `/dev/ashmem` device on old
+kernels. On `.50`, the installed release-66 shim passed the shared-bitmap
+memory sequence: an existing writer and a new reader shared contents, while
+a new writable mapping and widening protection were rejected. The hosted app
+then hit a different startup fault (PC zero in an `io-shared` worker, also
+with `-Xint`); the memory test is not a successful app-launch claim.
+
 ### Self-test
 
 ```sh

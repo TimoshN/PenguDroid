@@ -1889,7 +1889,22 @@ pub fn create_ashmem(name: &str, size: usize) -> std::io::Result<RawFd> {
     Ok(fd)
 }
 
-/// `ashmem_create_region(name, size)` — returns a memfd-backed region or `-1`.
+mod ashmem_legacy;
+
+fn ashmem_has_future_write_seal() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(fd) = create_ashmem("pengudroid-seal-probe", 4096) else {
+            return false;
+        };
+        let supported = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_FUTURE_WRITE) } == 0;
+        unsafe { libc::close(fd) };
+        supported
+    })
+}
+
+/// `ashmem_create_region(name, size)` — use real ashmem if memfd cannot
+/// preserve an existing writer while denying future writable mappings.
 #[no_mangle]
 pub unsafe extern "C" fn ashmem_create_region(name: *const c_char, size: usize) -> c_int {
     let name = if name.is_null() {
@@ -1897,9 +1912,23 @@ pub unsafe extern "C" fn ashmem_create_region(name: *const c_char, size: usize) 
     } else {
         cstr_lossy(name)
     };
-    match create_ashmem(&name, size) {
+    if size == 0 {
+        *libc::__errno_location() = libc::EINVAL;
+        return -1;
+    }
+    let region = if ashmem_has_future_write_seal() {
+        create_ashmem(&name, size)
+    } else {
+        // If neither backend can enforce read-only, keep unprotected memfd
+        // allocation working. set_prot will still report the seal failure.
+        ashmem_legacy::create(&name, size).or_else(|_| create_ashmem(&name, size))
+    };
+    match region {
         Ok(fd) => fd,
-        Err(_) => -1,
+        Err(err) => {
+            *libc::__errno_location() = err.raw_os_error().unwrap_or(libc::EINVAL);
+            -1
+        }
     }
 }
 
@@ -1910,6 +1939,11 @@ pub unsafe extern "C" fn ashmem_create_region(name: *const c_char, size: usize) 
 pub unsafe extern "C" fn ashmem_set_prot_region(fd: c_int, prot: c_int) -> c_int {
     let seals = libc::fcntl(fd, libc::F_GET_SEALS);
     if seals < 0 {
+        let err = *libc::__errno_location();
+        if ashmem_legacy::matches(fd) {
+            return ashmem_legacy::set_prot(fd, prot);
+        }
+        *libc::__errno_location() = err;
         return -1;
     }
     if prot & libc::PROT_WRITE != 0 {
@@ -1928,7 +1962,10 @@ pub unsafe extern "C" fn ashmem_set_prot_region(fd: c_int, prot: c_int) -> c_int
 /// sealing the memfd against resize (`F_SEAL_SHRINK | F_SEAL_GROW`). Returns
 /// `0` on success, `-1` if the seal could not be applied.
 #[no_mangle]
-pub unsafe extern "C" fn ashmem_pin_region(fd: c_int, _offset: usize, _len: usize) -> c_int {
+pub unsafe extern "C" fn ashmem_pin_region(fd: c_int, offset: usize, len: usize) -> c_int {
+    if ashmem_legacy::matches(fd) {
+        return ashmem_legacy::pin(fd, offset, len, true);
+    }
     let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
     if libc::fcntl(fd, libc::F_ADD_SEALS, seals) == 0 {
         0
@@ -1943,13 +1980,19 @@ pub unsafe extern "C" fn ashmem_pin_region(fd: c_int, _offset: usize, _len: usiz
 /// [`ashmem_pin_region`] cannot be removed. We report success (`0`) so callers
 /// that merely balance pin/unpin keep working.
 #[no_mangle]
-pub unsafe extern "C" fn ashmem_unpin_region(_fd: c_int, _offset: usize, _len: usize) -> c_int {
+pub unsafe extern "C" fn ashmem_unpin_region(fd: c_int, offset: usize, len: usize) -> c_int {
+    if ashmem_legacy::matches(fd) {
+        return ashmem_legacy::pin(fd, offset, len, false);
+    }
     0
 }
 
 /// `ashmem_get_size_region(fd)` — the region's current size, or `-1` on error.
 #[no_mangle]
 pub unsafe extern "C" fn ashmem_get_size_region(fd: c_int) -> c_int {
+    if ashmem_legacy::matches(fd) {
+        return ashmem_legacy::size(fd);
+    }
     let off = libc::lseek(fd, 0, libc::SEEK_END);
     if off < 0 {
         -1
@@ -1965,7 +2008,10 @@ pub unsafe extern "C" fn ashmem_get_size_region(fd: c_int) -> c_int {
 /// success (`0`) so callers that only check the return value keep working; the
 /// name supplied to [`ashmem_create_region`] remains in effect.
 #[no_mangle]
-pub unsafe extern "C" fn ashmem_set_name(_fd: c_int, _name: *const c_char) -> c_int {
+pub unsafe extern "C" fn ashmem_set_name(fd: c_int, name: *const c_char) -> c_int {
+    if ashmem_legacy::matches(fd) && !name.is_null() {
+        return ashmem_legacy::set_name(fd, CStr::from_ptr(name).to_bytes());
+    }
     0
 }
 
@@ -1977,6 +2023,9 @@ pub unsafe extern "C" fn ashmem_set_name(_fd: c_int, _name: *const c_char) -> c_
 pub unsafe extern "C" fn ashmem_set_size(fd: c_int, size: usize) -> c_int {
     if size == 0 {
         return -1;
+    }
+    if ashmem_legacy::matches(fd) {
+        return ashmem_legacy::set_size(fd, size);
     }
     if libc::ftruncate(fd, size as libc::off_t) == 0 {
         0
@@ -8707,7 +8756,9 @@ mod tests {
 
     #[test]
     fn ashmem_read_only_protection_seals_future_writers() {
-        let fd = create_ashmem("readonly-test", 4096).unwrap();
+        let fd = unsafe { ashmem_create_region(c"readonly-test".as_ptr(), 4096) };
+        assert!(fd >= 0);
+        let legacy = ashmem_legacy::matches(fd);
         let _file = unsafe { std::fs::File::from_raw_fd(fd) };
         unsafe {
             let writer = libc::mmap(
@@ -8720,10 +8771,10 @@ mod tests {
             );
             assert_ne!(writer, libc::MAP_FAILED);
             assert_eq!(ashmem_set_prot_region(fd, libc::PROT_READ), 0);
-            assert_ne!(
-                libc::fcntl(fd, libc::F_GET_SEALS) & libc::F_SEAL_FUTURE_WRITE,
-                0
-            );
+            if !legacy {
+                let seals = libc::fcntl(fd, libc::F_GET_SEALS);
+                assert!(seals >= 0 && seals & libc::F_SEAL_FUTURE_WRITE != 0);
+            }
             // A producer may retain its original writable mapping, while
             // consumers and duplicated descriptors cannot acquire a new one.
             *(writer as *mut u8) = 42;
@@ -8753,7 +8804,9 @@ mod tests {
                 ashmem_set_prot_region(duplicate, libc::PROT_READ | libc::PROT_WRITE),
                 -1
             );
-            assert_eq!(*libc::__errno_location(), libc::EINVAL);
+            if !legacy {
+                assert_eq!(*libc::__errno_location(), libc::EINVAL);
+            }
             libc::munmap(reader, 4096);
             libc::munmap(writer, 4096);
             libc::close(duplicate);
