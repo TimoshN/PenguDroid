@@ -9,6 +9,7 @@ Example inputs are documented in docs/AURORA_QT_HOST.md. --include can be
 repeated for generated HIDL and platform headers; the NDK alone lacks these.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -72,6 +73,45 @@ def prepare_avc_source(source, build_dir):
     return generated
 
 
+def aac_commands(compiler, flags, codec2, aac, out, libraries):
+    """Use AOSP FDK and its Codec2 client, never an ARM64 or NDK C++ DSO."""
+    cpp = aac / 'cpp'
+    components = [codec2 / 'components/aac' / name
+                  for name in ('C2SoftAacDec.cpp', 'DrcPresModeWrap.cpp')]
+    if not (cpp / 'libAACdec/include/aacdecoder_lib.h').is_file():
+        raise ValueError(f'Missing external/aac FDK headers: {cpp}')
+    for path in components:
+        if not path.is_file():
+            raise ValueError(f'Missing AAC component source: {path}')
+    sources = sorted(cpp.glob('*/src/*.cpp'))
+    includes = sorted(path for path in cpp.glob('*/include') if path.is_dir())
+    fdk_flags = [*flags, '-DSUPPRESS_BUILD_DATE_INFO', *(f'-I{path}' for path in includes)]
+    common_link = [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
+                   '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined']
+    fdk, plugin = out / 'libFraunhoferAAC.so', out / 'libcodec2_soft_aacdec.so'
+    fdk_objects = [out / 'obj' / f'fdk-{path.parent.parent.name}-{path.stem}.o' for path in sources]
+    comp_objects = [out / 'obj' / (path.stem + '.o') for path in components]
+    compile_commands = [[str(compiler), *fdk_flags, '-c', str(src), '-o', str(obj)]
+                        for src, obj in zip(sources, fdk_objects)]
+    compile_commands += [[str(compiler), *fdk_flags, f'-I{codec2 / "components/base/include"}',
+                          f'-I{codec2 / "sfplugin/utils"}', '-c', str(src), '-o', str(obj)]
+                         for src, obj in zip(components, comp_objects)]
+    links = [
+        [*common_link, f'-Wl,-soname,{fdk.name}', *(str(p) for p in fdk_objects),
+         *(str(p) for p in libraries if p.name in ('liblog.so', 'libc++.so')), '-o', str(fdk)],
+        [*common_link, f'-Wl,-soname,{plugin.name}', *(str(p) for p in comp_objects),
+         str(fdk), *(str(p) for p in libraries), '-o', str(plugin)],
+    ]
+    inputs = sorted(path for path in cpp.rglob('*') if path.is_file())
+    inputs += sorted(path for path in components[0].parent.iterdir() if path.is_file())
+    return compile_commands, links, inputs, [fdk, plugin]
+
+
+def run_command(command):
+    print('Building', command[-1], flush=True)
+    subprocess.run(command, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ndk', type=Path, required=True)
@@ -86,10 +126,12 @@ def main():
     parser.add_argument('--libavc', type=Path,
                         help='also build AVC from this external/libavc source tree; requires '
                              '--creation-smoke-test and media_plugin/openmax/stagefright includes')
+    parser.add_argument('--aac', type=Path, help='also build AAC from this AOSP external/aac tree; '
+                        'requires --creation-smoke-test')
     parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
-    if args.libavc and not args.creation_smoke_test:
-        parser.error('--libavc requires --creation-smoke-test')
+    if (args.libavc or args.aac) and not args.creation_smoke_test:
+        parser.error('--libavc/--aac require --creation-smoke-test')
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     root = Path(__file__).resolve().parent.parent
@@ -208,6 +250,13 @@ def main():
         test_outputs.append(avc_library)
         libavc_sources = sorted(p for p in libavc.rglob('*')
                                 if p.is_file() and '.git' not in p.parts)
+    aac_builds, aac_links, aac_sources, aac_outputs = [], [], [], []
+    if args.aac:
+        try:
+            aac_builds, aac_links, aac_sources, aac_outputs = aac_commands(
+                compiler, flags, codec2, args.aac.resolve(), out, [*test_libraries, *libraries])
+        except ValueError as error:
+            parser.error(str(error))
     manifest = {
         'experimental': True, 'variant': 'API-37 APEX ARM32',
         'source_files': {str(p): digest(p) for p in [*sources, *test_sources]},
@@ -215,11 +264,18 @@ def main():
         'libavc_source_files': {str(p): digest(p) for p in libavc_sources},
         'compiler': subprocess.check_output([str(compiler), '--version'], text=True),
         'include_directories': [str(p) for p in includes],
-        'commands': commands,
+        'commands': [*commands, *aac_builds, *aac_links],
     }
+    if aac_sources:
+        manifest['aac_source_files'] = {str(p): digest(p) for p in aac_sources}
     for command in commands:
-        print('Building', command[-1], flush=True)
-        subprocess.run(command, check=True)
+        run_command(command)
+    if aac_builds:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            list(pool.map(run_command, aac_builds))
+        for command in aac_links:
+            run_command(command)
+        manifest['aac_output_sha256'] = {str(p): digest(p) for p in aac_outputs}
     manifest['output_sha256'] = digest(library)
     manifest['smoke_test_output_sha256'] = {str(p): digest(p) for p in test_outputs}
     (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

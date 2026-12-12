@@ -1098,6 +1098,53 @@ original 852×360→1920×810 adaptive startup transition. Repeated same-size
 vendor drain/reopen cycles were visible; their trigger and impact on cadence
 are separate from the timestamp recovery.
 
+##### Chats/Settings abort and missing video audio on `.50`
+
+The tab-switch abort reproduced with the regular release-83 profile, with
+no experimental Codec2/StreamCamera flags. SIGABRT/status 134 followed
+`stack smashing detected`. A separate signed-binary developer launch under
+GDB stopped at `__stack_chk_fail` in thread `computation-sha…` before abort:
+`libhwui.so` return PC `+0x23f41a`, symbolized using its own `.gnu_debugdata`
+as `SkPngCodec::processData()`. The exact corrupting operation is not yet
+established. The second, read-watchpoint launch did not present a usable
+window to the user; stopped it and restored the normal RuntimeManager
+launch, without editing the saved profile. Log: `r83-canary-gdb.log`.
+
+The user confirmed the missing sound is the video's soundtrack (not a voice
+note). No PulseAudio sink-input for MaxNext appeared in the playback
+capture (`r83-live-crash-audio-watch.log`). The phone did route a separate
+native PCM test stream to `sink.deep_buffer` despite its reported null
+*default* sink. No output device or volume setting was changed. The capture
+alone does not establish the soundtrack's format or whether the app tried
+to select an audio decoder.
+
+The candidate ARMv7 AAC path is source-built with `--aac /path/to/external/aac`
+(pinned AOSP revision `41f344ffc0bacea87cac5bb1756bd40761265d1e`, alongside
+`--creation-smoke-test`). The manifest records source and DSO hashes. Stage
+de-Bionic copies of `libcodec2_soft_aacdec.so` and `libFraunhoferAAC.so` in
+the `--codec2-armv7-runtime` directory as a pair. Opt in with
+`PENGUDROID_CODEC2_ARM32=1`, `PENGUDROID_CODEC2_AAC=1`, and
+`PENGUDROID_NO_CODEC2_SERVICE=0`; neither video flag is required for AAC.
+The regular profile and ARM64 store policy remain unchanged.
+
+`check-codec2-aac.py --make` generates raw AAC-LC work units (including
+AudioSpecificConfig) and an FFmpeg reference. On ARMv7 QEMU, the actual
+HIDL service listed and created only AAC with the AAC-only flags. The native
+work probe returned 23 stereo 48 kHz PCM blocks, correct PTS and EOS, and
+both channels correlated at >0.99999 with FFmpeg. Mixed AAC/AVC discovery
+also returned both traits and the same PCM. The AVC-only control listed only
+AVC and decoded five FFmpeg-exact 426×180 frames.
+
+Signed regular-profile RPM 84 (`4a76feadaa67952e82a831dd96576b3d8f43264fc10992a5a0cf34ac8ec6e7b0`)
+was installed serially on `.50`. The signed native AAC probe passed on the
+phone: actual HIDL lookup and component lifecycle, 23 PCM blocks, correct PTS
+and EOS, and both channels correlated at >0.99999 with FFmpeg
+(`r84-aac/phone-run.log`). The RuntimeManager-launched MaxNext process mapped
+the installed shim and discovered both `audio/mp4a-latm` and `video/avc`
+with the AAC and StreamCamera test flags. The saved normal profile was
+restored byte-for-byte. The user's soundtrack retest and the PNG crash fix
+are still open.
+
 ### Self-test
 
 ```sh

@@ -7,19 +7,46 @@
 #include <cutils/native_handle.h>
 #include <dlfcn.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <unistd.h>
 
 extern "C" void* pengudroid_codec2_arm32_store() {
     using Store = android::hardware::media::c2::V1_0::utils::ComponentStore;
     static android::sp<Store> store = []() -> android::sp<Store> {
-        void* plugin = dlopen("libcodec2_soft_avcdec.so", RTLD_NOW | RTLD_GLOBAL);
-        if (!plugin) { std::fprintf(stderr, "[codec2-arm32] AVC load: %s\n", dlerror()); return nullptr; }
-        auto create = reinterpret_cast<C2ComponentFactory::CreateCodec2FactoryFunc>(
-            dlsym(plugin, "CreateCodec2Factory"));
-        auto destroy = reinterpret_cast<C2ComponentFactory::DestroyCodec2FactoryFunc>(
-            dlsym(plugin, "DestroyCodec2Factory"));
-        if (!create || !destroy) return nullptr;
-        auto platform = android::GetTestComponentStore({{"libcodec2_soft_avcdec.so", create, destroy}});
+        using Factory = std::tuple<C2String, C2ComponentFactory::CreateCodec2FactoryFunc,
+                                   C2ComponentFactory::DestroyCodec2FactoryFunc>;
+        std::vector<Factory> factories;
+        auto enabled = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value && std::strcmp(value, "1") == 0;
+        };
+        auto add = [&](const char* name) {
+            // Look up each plugin's own factory without publishing its generic
+            // CreateCodec2Factory/DestroyCodec2Factory into the global scope.
+            void* plugin = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+            if (!plugin) {
+                std::fprintf(stderr, "[codec2-arm32] %s load: %s\n", name, dlerror());
+                return;
+            }
+            auto create = reinterpret_cast<C2ComponentFactory::CreateCodec2FactoryFunc>(
+                dlsym(plugin, "CreateCodec2Factory"));
+            auto destroy = reinterpret_cast<C2ComponentFactory::DestroyCodec2FactoryFunc>(
+                dlsym(plugin, "DestroyCodec2Factory"));
+            if (!create || !destroy) {
+                std::fprintf(stderr, "[codec2-arm32] %s missing factory symbols\n", name);
+                dlclose(plugin);
+                return;
+            }
+            // Factory function pointers are kept for the life of this store.
+            factories.emplace_back(name, create, destroy);
+        };
+        if (enabled("PENGUDROID_STREAMCAMERA") || enabled("PENGUDROID_CODEC2_AVC")) {
+            add("libcodec2_soft_avcdec.so");
+        }
+        if (enabled("PENGUDROID_CODEC2_AAC")) add("libcodec2_soft_aacdec.so");
+        if (factories.empty()) return nullptr;
+        auto platform = android::GetTestComponentStore(std::move(factories));
         return platform ? new Store(platform) : nullptr;
     }();
     return store.get();

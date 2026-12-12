@@ -32,12 +32,17 @@ use crate::binder::push_buffer_object;
 fn qt_player_codec2() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        (cfg!(target_arch = "aarch64")
-            || (cfg!(target_arch = "arm")
-                && std::env::var("PENGUDROID_CODEC2_ARM32").as_deref() == Ok("1")))
-            && ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_AVC"]
-                .iter()
-                .any(|key| std::env::var(key).as_deref() == Ok("1"))
+        #[cfg(target_arch = "arm")]
+        {
+            crate::codec2_arm32::enabled()
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            cfg!(target_arch = "aarch64")
+                && ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_AVC"]
+                    .iter()
+                    .any(|key| std::env::var(key).as_deref() == Ok("1"))
+        }
     })
 }
 
@@ -605,7 +610,7 @@ unsafe fn build() -> Option<Api> {
     let arm32_player = cfg!(target_arch = "arm") && qt_player_codec2();
     let store = if arm32_player {
         // The default store enumerates absent ARM32 plugins and aborts.
-        // The source-compiled helper owns a real, restricted AVC factory store.
+        // The source-compiled helper owns a restricted store of real factories.
         type Create = unsafe extern "C" fn() -> *mut c_void;
         let create = sym(b"libcodec2_hidl@1.0.so\0", b"pengudroid_codec2_arm32_store\0")?;
         std::mem::transmute::<*mut c_void, Create>(create)()
@@ -1003,7 +1008,7 @@ mod abi_tests {
         }
         // ARMv7 is not opted into the ARM64-specific decoder patch/output
         // ABI by these foundational layout changes.
-        // ARM32 remains opt-in; enabling it also requires the AVC player flag.
+        // ARM32 remains opt-in even if a decoder flag is set.
         assert!(!cfg!(target_arch = "arm")
             || std::env::var("PENGUDROID_CODEC2_ARM32").as_deref() == Ok("1")
             || !qt_player_codec2());

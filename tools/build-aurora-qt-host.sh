@@ -274,13 +274,18 @@ fi
 # requires the explicit experimental profile flags; defaults remain unchanged.
 if [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
     [ "$ARCH" = armv7hl ] || { echo 'error: Codec2 ARM32 runtime requires armv7hl' >&2; exit 2; }
-    for input in libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so libcodec2_soft_common.so; do
+    codec2_inputs=(libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so libcodec2_soft_common.so)
+    if [ -e "$CODEC2_ARMV7_RUNTIME/libcodec2_soft_aacdec.so" ] ||
+            [ -e "$CODEC2_ARMV7_RUNTIME/libFraunhoferAAC.so" ]; then
+        codec2_inputs+=(libcodec2_soft_aacdec.so libFraunhoferAAC.so)
+    fi
+    for input in "${codec2_inputs[@]}"; do
         install -m 0644 "$CODEC2_ARMV7_RUNTIME/$input" "$DEST/lib/$input"
     done
-    python3 - "$DEST/lib" <<'PY'
+    python3 - "$DEST/lib" "${codec2_inputs[@]}" <<'PY'
 from pathlib import Path
 import sys
-for name in ('libcodec2_hidl@1.0.so', 'libcodec2_soft_avcdec.so', 'libcodec2_soft_common.so'):
+for name in sys.argv[2:]:
     path = Path(sys.argv[1]) / name
     header = path.read_bytes()[:20]
     if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') != 40:

@@ -11,6 +11,7 @@
 #include <cutils/native_handle.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -66,10 +67,12 @@ public:
     std::condition_variable changed;
     FILE* output;
     const unsigned width, height;
+    const bool audio;
     unsigned frames = 0, errors = 0, returned = 0;
     bool eos = false;
     std::vector<int64_t> timestamps;
-    DecodeListener(FILE* file, unsigned w, unsigned h) : output(file), width(w), height(h) {}
+    DecodeListener(FILE* file, unsigned w, unsigned h, bool a)
+        : output(file), width(w), height(h), audio(a) {}
     void onWorkDone_nb(std::weak_ptr<C2Component>,
                        std::list<std::unique_ptr<C2Work>> work) override {
         std::lock_guard<std::mutex> guard(mutex);
@@ -82,6 +85,23 @@ public:
             for (auto& worklet : item->worklets) {
                 if (worklet->output.flags & C2FrameData::FLAG_END_OF_STREAM) eos = true;
                 for (auto& buffer : worklet->output.buffers) {
+                    if (audio) {
+                        auto blocks = buffer->data().linearBlocks();
+                        if (blocks.size() != 1) { ++errors; continue; }
+                        auto pcm = blocks.front().map().get();
+                        if (pcm.error() != C2_OK || !pcm.data() || !pcm.capacity()
+                                || (pcm.capacity() & 1)
+                                || std::fwrite(pcm.data(), 1, pcm.capacity(), output) != pcm.capacity()) {
+                            ++errors;
+                            continue;
+                        }
+                        const int64_t pts = worklet->output.ordinal.timestamp.peekll();
+                        timestamps.push_back(pts);
+                        std::printf("decoded PCM block=%u pts=%lld bytes=%u\n", ++frames,
+                                    static_cast<long long>(pts), pcm.capacity());
+                        std::fflush(stdout);
+                        continue;
+                    }
                     for (auto& block : buffer->data().graphicBlocks()) {
                         auto view = block.map().get();
                         auto crop = view.crop();
@@ -151,12 +171,14 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
     const unsigned width = dimension("PENGUDROID_CODEC2_PROBE_WIDTH", 160);
     const unsigned height = dimension("PENGUDROID_CODEC2_PROBE_HEIGHT", 96);
     if (!width || !height) return 30;
-    auto listener = std::make_shared<DecodeListener>(out.get(), width, height);
+    const bool audio = std::strcmp(name, "c2.android.aac.decoder") == 0;
+    auto listener = std::make_shared<DecodeListener>(out.get(), width, height, audio);
     auto status = store->createComponent(name, &component);
     if (status != C2_OK || !component) return 31;
     if (component->setListener_vb(listener, C2_DONT_BLOCK) != C2_OK) return 32;
     std::list<std::unique_ptr<C2Work>> work;
     unsigned inputs = 0;
+    std::vector<int64_t> expected_pts;
     while (true) {
         uint8_t header[12];
         size_t got = std::fread(header, 1, sizeof(header), in.get());
@@ -174,7 +196,10 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
         auto block = _C2BlockFactory::CreateLinearBlock(allocation);
         if (!block) return 37;
         auto item = std::make_unique<C2Work>();
-        item->input.flags = C2FrameData::flags_t(0);
+        // AAC fixture starts with a raw MPEG-4 AudioSpecificConfig access unit.
+        const bool config = audio && inputs == 0;
+        item->input.flags = config ? C2FrameData::FLAG_CODEC_CONFIG : C2FrameData::flags_t(0);
+        if (!config) expected_pts.push_back(pts);
         item->input.ordinal.timestamp = pts;
         item->input.ordinal.frameIndex = inputs++;
         item->input.buffers.push_back(C2Buffer::CreateLinearBuffer(block->share(0, size, C2Fence())));
@@ -188,10 +213,11 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
         work.push_back(std::move(item));
     }
     in.reset();
+    if (expected_pts.empty()) return 34;
     auto end = std::make_unique<C2Work>();
     end->input.flags = C2FrameData::FLAG_END_OF_STREAM;
     end->input.ordinal.frameIndex = inputs;
-    end->input.ordinal.timestamp = inputs * 200000;
+    end->input.ordinal.timestamp = audio ? expected_pts.back() : int64_t(inputs) * 200000;
     end->worklets.emplace_back(new C2Worklet);
     work.push_back(std::move(end));
     if (component->start() != C2_OK) return 33;
@@ -207,16 +233,15 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
     auto released = component->release();
     component.reset();
     std::lock_guard<std::mutex> lock(listener->mutex);
-    bool pts_ok = listener->timestamps.size() == inputs;
-    for (unsigned i = 0; i < listener->timestamps.size(); ++i)
-        pts_ok = pts_ok && listener->timestamps[i] == int64_t(i) * 200000;
+    std::sort(expected_pts.begin(), expected_pts.end());
+    const bool pts_ok = listener->timestamps == expected_pts;
     bool file_ok = std::fclose(out.release()) == 0;
     std::printf("native decode: queued=%u frames=%u returned=%u eos=%d errors=%u pts_ok=%d "
                 "queue=%d stop=%d release=%d completed=%d\n", inputs, listener->frames,
                 listener->returned, listener->eos, listener->errors, pts_ok,
                 int(status), int(stopped), int(released), completed);
     std::fflush(stdout);
-    return inputs == 5 && listener->frames == inputs && listener->eos && !listener->errors
+    return listener->frames == expected_pts.size() && listener->eos && !listener->errors
         && pts_ok && file_ok && completed && status == C2_OK
         && stopped == C2_OK && released == C2_OK ? 0 : 38;
 }

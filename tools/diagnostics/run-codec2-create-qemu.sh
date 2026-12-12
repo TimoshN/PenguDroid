@@ -2,7 +2,7 @@
 # Private ARM32 QEMU test; never connects to or installs on a device.
 # Usage: bash run-codec2-create-qemu.sh SDK LIBDIR SHIM BUILD GSI_SYSTEM OUT [COMPONENT]
 # BUILD comes from build-android17-codec2-hidl-armv7.py --creation-smoke-test.
-# For AVC also pass --libavc to that builder.
+# For AVC/AAC also pass --libavc/--aac to that builder, respectively.
 set -euo pipefail
 if (( $# < 6 || $# > 7 )); then
     echo "usage: $0 SDK LIBDIR SHIM BUILD GSI_SYSTEM OUT [COMPONENT]" >&2
@@ -18,9 +18,14 @@ mkdir -p "$6"
 out=$(realpath "$6")
 component=${7:-c2.android.raw.decoder}
 factory=libcodec2_soft_rawdec.so
-if [[ $component == c2.android.avc.decoder ]]; then
-    factory=libcodec2_soft_avcdec.so
-fi
+extra=()
+case "$component" in
+    c2.android.avc.decoder) factory=libcodec2_soft_avcdec.so ;;
+    c2.android.aac.decoder)
+        factory=libcodec2_soft_aacdec.so
+        extra=(libFraunhoferAAC.so)
+        ;;
+esac
 stage="$out/stage"
 mkdir -p "$stage"
 host=${PENGUDROID_HOST_BIN:-}
@@ -30,7 +35,7 @@ if [[ -z $host ]]; then
     done
 fi
 [[ -n $host && -x $host && -f $shim ]]
-for name in 'libcodec2_hidl@1.0.so' create-probe.so "$factory"; do
+for name in 'libcodec2_hidl@1.0.so' create-probe.so "$factory" "${extra[@]}"; do
     "$host" de-bionic "$build/$name" "$stage/$name"
 done
 soft_common="$system/apex/com.android.media.swcodec/lib/libcodec2_soft_common.so"
