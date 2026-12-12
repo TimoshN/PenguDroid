@@ -639,6 +639,95 @@ profile. User verification of the **same video** is still pending; visible
 frames, seek and Back/reopen are not claimed. The older normal-profile
 stack-canary abort is not declared fixed by this targeted crash repair.
 
+##### Release-72 video-render crash: hosted constructors must return `this` (fixed in 73)
+
+The next attempt at the same video crashed again, in a different place:
+`video-port/r72-player-crash.log` shows `SIGSEGV` (SEGV_MAPERR, fault
+`0x80000000`) in thread `CodecLooper` at `android::GraphicBufferAllocator::free+36`
+of the packaged guest `libui.so` (build ID `81b7c65a6b4927920fd4a64cae04907a`),
+right after `CCodecBufferChannel` created the output block pool. This is
+neither the release-71 `fstat` defect nor the older normal-profile canary abort.
+
+The cause was established statically from that exact ELF (the dumped `lr` was
+not usable for unwinding, so no caller was assumed). `free(this, handle)`
+reads `[this]` (`mMapper`) and passes it to `GraphicBufferMapper::freeBuffer`.
+`Singleton<GraphicBufferAllocator>::getInstance` (`0x2705c`) does
+`p = operator new(8); p = p->GraphicBufferAllocator(); sInstance = p`: it stores
+the **constructor's return value**. The real constructors of this build return
+`this` in r0 (`Gralloc5Mapper::Gralloc5Mapper()` and `~GraphicBufferAllocator`
+end with `mov r0, r4; pop`); the shim's hosted `GraphicBufferAllocator()`
+returned nothing, so `sInstance` became whatever r0 held. `~GraphicBuffer` then
+loaded `sInstance` into r6 and called `free(r6, handle)` → `ldr r0, [r4]` with
+`r4 = 0x80000000`. The mapper singleton is written the same way inside
+`GraphicBuffer::GraphicBuffer()` (`0x21782`), and the same defect exists on
+ARM64, where the shipped libui happens to keep the `operator new` result
+instead of the return value, which is why `.110` never hit it.
+
+Every buffer allocated through `GraphicBuffer::initWithSize` keeps wrap byte 2
+in this build, so **each** normally allocated buffer is released through
+`GraphicBufferAllocator::free(sInstance, …)` on destruction; the first such
+destruction on the codec looper crashed.
+
+Fix (commit after `a44f202`):
+
+- all six hosted constructors (`GraphicBufferMapper`, `GraphicBufferAllocator`,
+  `Gralloc4Mapper`, C1/C2 each) and both hosted vtable destructors return
+  `this`;
+- the two singleton objects are zeroed over two pointers, their exact width in
+  both pinned libui builds (`operator new(8)` ARM32, `operator new(16)` ARM64,
+  verified in each); they are still not real mapper/allocator backends;
+- `GraphicBufferAllocator::free` is hosted as well and releases through the
+  hosted `freeBuffer`, so the singleton's contents cannot matter for handles
+  this shim allocated (the real function also does allocation bookkeeping the
+  shim's `allocate` never enters).
+
+Validation:
+
+- shim unit tests 213/213 (two new: constructors return `this`, define both
+  words and keep canaries; allocator `free` releases a hosted allocation with
+  an unusable `this` and ignores a null handle). The `signal_abi` integration
+  test fails to compile its fixture on this host before and after the change
+  (`RTLD_DEFAULT` undeclared), unrelated; it is not counted as passing.
+- ARMv7 release cross-build passes; `cargo check --target aarch64-unknown-linux-gnu`
+  passes.
+- `tools/diagnostics/check-graphic-buffer-singleton.c` drives the **real guest
+  libui.so** under the shim preload in QEMU: `GraphicBuffer()`, `initWithSize`,
+  `~GraphicBuffer`, `free_handle`, `initWithHandle(CLONE_HANDLE)`, singleton
+  contents and descriptor closure. With the release-72 shim it prints
+  `singletons: mapper=0x80000000 allocator=0x80000000` — the value from the
+  phone crash — and dies with SIGSEGV in `~GraphicBuffer`; with the fixed shim
+  three runs pass (`r73-singleton-qemu-before.log`, `r73-singleton-qemu-after-run{1,2,3}.log`).
+- A by-value `std::string` argument was the first probe bug, not a shim defect:
+  in this ABI `requestorName` is passed by invisible reference.
+
+RPM 73 (`4b1d71663ad5da33ad54e478c46498cd1b2e74398b4b09a2a85c39b5550255a7`)
+is signed and regular-profile validated (the known nonfatal RPATH warning only).
+It carries the unchanged release-72 graphics ELF
+(`c1d2e0fab9db5904ac1fd3183eb90fe9989423148668ea311ac5bc152cc0f4e1`), the fixed
+shim (`5ef9b979ca5b56403d8988fab8f1c9c853411c1ba067bac95e967fb163b6f7f6`) and,
+through the new opt-in `--graphic-buffer-probe FILE`, the native check as an
+inert 0644 file under `runtime-bin/graphic-buffer-probe` outside the library
+search path. Inclusion runs nothing.
+
+Deployment: with APM answering Peer.Ping and release 72 active with both app
+processes stopped, one serialized install completed; the transferred RPM hash
+matched and the active path became 73 (`install73.log`). The normal app was
+launched through RuntimeManager. The installed shim matches
+`5ef9b979…6f7f6` and the graphics ELF matches the packaged release-72 one. The
+signed native check then ran on `.50` from the package against the **installed**
+guest `libui.so` (`a07251f2…4a3f8`): 33/33 checks passed, both singletons are the
+hosted two-null-word objects (`video-port/r73-singleton-phone{,-run}.log`). It is
+a private native process, not an app launch or video presentation.
+
+A fresh experimental-player launch followed (guest 3505, host 3473; live ARM32
+player flags, mapped shim and `libEGL` from `0.3.0-73.aurora`, Codec2 `default`
+service and `video/avc` advertised, fresh root frames). The on-disk profile was
+restored immediately and its hash is unchanged; APM still answered afterwards.
+Evidence: `video-port/r73-player-{test-launch.log,active-environment.log,fresh.log,final-status.log}`.
+The user's test of the same video in this instance is pending; visible frames,
+seek, audio and Back/reopen are not claimed. The restricted store still has no
+AAC codec, and the older normal-profile stack-canary abort is unaffected by
+this repair.
 ### Self-test
 
 ```sh

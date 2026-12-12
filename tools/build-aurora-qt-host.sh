@@ -18,6 +18,7 @@
 #                                 [--skip-build] [--skip-qt] [--pack-only]
 #                                 [--streamcamera-pool-guard] [--codec2-armv7-probe DIR]
 #                                 [--codec2-armv7-runtime DIR]
+#                                 [--graphic-buffer-probe FILE]
 #                                 [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
@@ -56,6 +57,7 @@ ANDROID_WEBVIEW=0
 STREAMCAMERA_POOL_GUARD=0
 CODEC2_ARMV7_PROBE=
 CODEC2_ARMV7_RUNTIME=
+GRAPHIC_BUFFER_PROBE=
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -83,6 +85,7 @@ while [ $# -gt 0 ]; do
         --streamcamera-pool-guard) STREAMCAMERA_POOL_GUARD=1 ;;
         --codec2-armv7-probe) shift; CODEC2_ARMV7_PROBE=${1:?--codec2-armv7-probe needs a directory} ;;
         --codec2-armv7-runtime) shift; CODEC2_ARMV7_RUNTIME=${1:?--codec2-armv7-runtime needs a directory} ;;
+        --graphic-buffer-probe) shift; GRAPHIC_BUFFER_PROBE=${1:?--graphic-buffer-probe needs a file} ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -303,6 +306,23 @@ for path in [root / 'load', *root.glob('*.so')]:
         raise SystemExit(f'Not ELF32 ARM: {path}')
 PY
     install -m 0644 tools/diagnostics/run-codec2-create-phone.sh "$PROBE_DST/run.sh"
+fi
+# Same rule for the GraphicBuffer lifetime check: a signed, inert ELF outside
+# the app's library search path. Inclusion alone runs nothing.
+BUFFER_PROBE_DST="$RUNTIME_BIN/graphic-buffer-probe"
+rm -rf "$BUFFER_PROBE_DST"
+if [ -n "$GRAPHIC_BUFFER_PROBE" ]; then
+    [ "$ARCH" = armv7hl ] || { echo 'error: GraphicBuffer probe requires armv7hl' >&2; exit 2; }
+    mkdir -p "$BUFFER_PROBE_DST"
+    install -m 0644 "$GRAPHIC_BUFFER_PROBE" "$BUFFER_PROBE_DST/check-graphic-buffer-singleton"
+    python3 - "$BUFFER_PROBE_DST/check-graphic-buffer-singleton" <<'PY'
+from pathlib import Path
+import sys
+header = Path(sys.argv[1]).read_bytes()[:20]
+if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') != 40:
+    raise SystemExit('Not ELF32 ARM')
+PY
+    install -m 0644 tools/diagnostics/run-graphic-buffer-singleton-phone.sh "$BUFFER_PROBE_DST/run.sh"
 fi
 rm -f "$STAGE/usr/bin/$PACKAGE"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"

@@ -417,33 +417,75 @@ fn bytes_for(desc: &HardwareBufferDesc) -> usize {
 /// This hook is not a fully initialized mapper and must not be used to seed
 /// the singleton for code that accesses its backend directly.
 #[no_mangle]
-pub unsafe extern "C" fn _ZN7android19GraphicBufferMapperC1Ev(_this: *mut c_void) {
-    if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-        eprintln!("[ahb] GraphicBufferMapper constructed without a gralloc HAL");
-    }
+pub unsafe extern "C" fn _ZN7android19GraphicBufferMapperC1Ev(this: *mut c_void) -> *mut c_void {
+    constructed(this, "GraphicBufferMapper")
 }
 
 /// `android::GraphicBufferMapper::GraphicBufferMapper()` (complete-object alias).
 #[no_mangle]
-pub unsafe extern "C" fn _ZN7android19GraphicBufferMapperC2Ev(this: *mut c_void) {
+pub unsafe extern "C" fn _ZN7android19GraphicBufferMapperC2Ev(this: *mut c_void) -> *mut c_void {
     _ZN7android19GraphicBufferMapperC1Ev(this)
+}
+
+/// Hosted construction shared by both singleton objects.
+///
+/// Constructors on ARM return `this` in r0 (the real `Gralloc5Mapper()` in
+/// this `libui` ends with `mov r0, r4; pop`), and callers rely on it:
+/// `Singleton<GraphicBufferAllocator>::getInstance` in the ARM32 API-37
+/// `libui` (`0x27088`) stores the constructor's return value as `sInstance`.
+/// Returning nothing left whatever was in r0 as the "instance" (observed
+/// `0x80000000` on `.50`); the first `~GraphicBuffer` then faulted in
+/// `GraphicBufferAllocator::free` at `ldr r0, [r4]`.
+///
+/// Both objects are exactly two pointers wide: `operator new(8)` on ARM32 and
+/// `operator new(16)` on ARM64 for each of them in the pinned `libui` builds.
+/// Zeroing gives defined null backend members instead of fresh heap bytes.
+/// These are still not real mapper/allocator backends.
+unsafe fn constructed(this: *mut c_void, name: &str) -> *mut c_void {
+    if !this.is_null() {
+        std::ptr::write_bytes(this.cast::<usize>(), 0, 2);
+    }
+    if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
+        eprintln!("[ahb] {name} constructed without a gralloc HAL at {this:p}");
+    }
+    this
 }
 
 /// `android::GraphicBufferAllocator::GraphicBufferAllocator()`.
 ///
 /// Same story as the mapper: the real constructor looks up a gralloc allocator
-/// and aborts when it is missing.
+/// and aborts when it is missing. Unlike the mapper singleton, this object's
+/// address is taken from the constructor's **return value** (see `constructed`).
 #[no_mangle]
-pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocatorC1Ev(_this: *mut c_void) {
-    if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
-        eprintln!("[ahb] GraphicBufferAllocator constructed without a gralloc HAL");
-    }
+pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocatorC1Ev(this: *mut c_void) -> *mut c_void {
+    constructed(this, "GraphicBufferAllocator")
 }
 
 /// `android::GraphicBufferAllocator::GraphicBufferAllocator()` (alias).
 #[no_mangle]
-pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocatorC2Ev(this: *mut c_void) {
+pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocatorC2Ev(this: *mut c_void) -> *mut c_void {
     _ZN7android22GraphicBufferAllocatorC1Ev(this)
+}
+
+/// `android::GraphicBufferAllocator::free(buffer_handle_t)`.
+///
+/// The real one is `mMapper.freeBuffer(handle)` plus its own allocation
+/// bookkeeping. Every handle freed here was produced by this shim's
+/// `allocate`, which never enters that bookkeeping, and `mMapper` is a null
+/// reference of the hosted object. Release through the hosted `freeBuffer`
+/// directly so the singleton's state cannot matter.
+#[no_mangle]
+pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator4freeEPK13native_handle(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+) {
+    if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
+        eprintln!("[ahb] GraphicBufferAllocator::free handle={handle:p} this={_this:p}");
+    }
+    if handle.is_null() {
+        return;
+    }
+    _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(std::ptr::null_mut(), handle);
 }
 
 /// `native_handle_t` (system/core/libcutils/include/cutils/native_handle.h).
@@ -541,9 +583,16 @@ pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator14allocateHelperEjji
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator14allocateHelperEjjijyPPK13native_handlePjNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEEb(
-    _this: *mut c_void, width: u32, height: u32, format: i32,
-    layers: u32, usage: u64, handle: *mut *const NativeHandle,
-    stride: *mut u32, _requestor: *mut c_void, _flag: u8,
+    _this: *mut c_void,
+    width: u32,
+    height: u32,
+    format: i32,
+    layers: u32,
+    usage: u64,
+    handle: *mut *const NativeHandle,
+    stride: *mut u32,
+    _requestor: *mut c_void,
+    _flag: u8,
 ) -> i32 {
     allocate_buffer(width, height, format, layers, usage, handle, stride)
 }
@@ -551,9 +600,16 @@ pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator14allocateHelperEjji
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator8allocateEjjijyPPK13native_handlePjyNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE(
-    _this: *mut c_void, width: u32, height: u32, format: i32,
-    layers: u32, usage: u64, handle: *mut *const NativeHandle,
-    stride: *mut u32, _buffer_id: u64, _requestor: *mut c_void,
+    _this: *mut c_void,
+    width: u32,
+    height: u32,
+    format: i32,
+    layers: u32,
+    usage: u64,
+    handle: *mut *const NativeHandle,
+    stride: *mut u32,
+    _buffer_id: u64,
+    _requestor: *mut c_void,
 ) -> i32 {
     allocate_buffer(width, height, format, layers, usage, handle, stride)
 }
@@ -561,8 +617,14 @@ pub unsafe extern "C" fn _ZN7android22GraphicBufferAllocator8allocateEjjijyPPK13
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper12importBufferEPK13native_handlejjjiyjPS3_(
-    this: *mut c_void, handle: *const NativeHandle, width: u32, height: u32,
-    layers: u32, format: i32, usage: u64, stride: u32,
+    this: *mut c_void,
+    handle: *const NativeHandle,
+    width: u32,
+    height: u32,
+    layers: u32,
+    format: i32,
+    usage: u64,
+    stride: u32,
     output: *mut *const NativeHandle,
 ) -> i32 {
     _ZN7android19GraphicBufferMapper12importBufferEPK13native_handlejjjimjPS3_(
@@ -1221,7 +1283,7 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper9lockYCbCrEPK13native_h
 // native_handle const**)`, `validateBufferSize(...,jjijmj)`,
 // `lock(...,mRKNS_4RectEiPPvPiS9_)`, `lockYCbCr(...,P13android_ycbcr)`).
 
-type MapperDtor = unsafe extern "C" fn(*mut c_void);
+type MapperDtor = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type MapperIsLoaded = unsafe extern "C" fn(*mut c_void) -> bool;
 type MapperCreateDescriptor = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
 type MapperImportBuffer =
@@ -1252,13 +1314,18 @@ type MapperLockYcbcr = unsafe extern "C" fn(
 type MapperUnlock = unsafe extern "C" fn(*mut c_void, *const NativeHandle) -> i32;
 type MapperDumpDebugInfo = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
-unsafe extern "C" fn mapper_dtor_complete(_this: *mut c_void) {}
+/// ARM destructors return `this` as well (`~GraphicBufferAllocator` in this
+/// `libui` ends with `mov r0, r4; pop`), so both slots keep that contract.
+unsafe extern "C" fn mapper_dtor_complete(this: *mut c_void) -> *mut c_void {
+    this
+}
 
 /// The deleting destructor. The object came from `operator new`; libc++'s
 /// `operator delete` bottoms out in `free`, so releasing it the same way is
 /// what the allocation expects.
-unsafe extern "C" fn mapper_dtor_deleting(this: *mut c_void) {
+unsafe extern "C" fn mapper_dtor_deleting(this: *mut c_void) -> *mut c_void {
     libc::free(this);
+    this
 }
 
 /// The single bit the inlined selection chain checks. This shim owns every
@@ -1435,19 +1502,20 @@ static GRALLOC_MAPPER_VTABLE: GrallocMapperVtable = GrallocMapperVtable {
 /// through the PLT. Installing the hosted mapper table here is what keeps that
 /// chain from reaching `LOG_ALWAYS_FATAL("gralloc-mapper is missing")`.
 #[no_mangle]
-pub unsafe extern "C" fn _ZN7android14Gralloc4MapperC1Ev(this: *mut c_void) {
+pub unsafe extern "C" fn _ZN7android14Gralloc4MapperC1Ev(this: *mut c_void) -> *mut c_void {
     if this.is_null() {
-        return;
+        return this;
     }
     *(this as *mut *const GrallocMapperVtable) = &GRALLOC_MAPPER_VTABLE;
     if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
         eprintln!("[ahb] Gralloc4Mapper constructed: hosted mapper installed");
     }
+    this
 }
 
 /// `android::Gralloc4Mapper::Gralloc4Mapper()` (complete-object alias).
 #[no_mangle]
-pub unsafe extern "C" fn _ZN7android14Gralloc4MapperC2Ev(this: *mut c_void) {
+pub unsafe extern "C" fn _ZN7android14Gralloc4MapperC2Ev(this: *mut c_void) -> *mut c_void {
     _ZN7android14Gralloc4MapperC1Ev(this)
 }
 
@@ -2271,6 +2339,104 @@ mod plane_layout_tests {
                 -1
             );
             assert_eq!(mapper_free_buffer(std::ptr::null_mut(), handle), 0);
+        }
+    }
+
+    #[test]
+    fn hosted_constructors_return_this_and_define_the_singleton_words() {
+        #[repr(C)]
+        struct Guarded {
+            words: [usize; 2],
+            canary: usize,
+        }
+        type Ctor = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+        let poison = [0xdead_beef_usize; 2];
+        let mut object = Guarded {
+            words: poison,
+            canary: 0x9dab_31e7,
+        };
+        unsafe {
+            let singletons: [Ctor; 4] = [
+                _ZN7android19GraphicBufferMapperC1Ev,
+                _ZN7android19GraphicBufferMapperC2Ev,
+                _ZN7android22GraphicBufferAllocatorC1Ev,
+                _ZN7android22GraphicBufferAllocatorC2Ev,
+            ];
+            for construct in singletons {
+                object.words = poison;
+                let this = object.words.as_mut_ptr().cast();
+                assert_eq!(construct(this), this);
+                assert_eq!(object.words, [0, 0]);
+                assert_eq!(object.canary, 0x9dab_31e7);
+            }
+            assert!(_ZN7android22GraphicBufferAllocatorC1Ev(std::ptr::null_mut()).is_null());
+            let vtable = std::ptr::from_ref(&GRALLOC_MAPPER_VTABLE).cast::<c_void>();
+            for construct in [
+                _ZN7android14Gralloc4MapperC1Ev as Ctor,
+                _ZN7android14Gralloc4MapperC2Ev,
+            ] {
+                object.words = poison;
+                let this = object.words.as_mut_ptr().cast();
+                assert_eq!(construct(this), this);
+                // Only the virtual pointer is this class' business.
+                assert_eq!(object.words, [vtable as usize, poison[1]]);
+                assert_eq!(object.canary, 0x9dab_31e7);
+            }
+            let deleted = libc::calloc(1, 8);
+            assert_eq!(
+                (GRALLOC_MAPPER_VTABLE.dtor_deleting)(deleted),
+                deleted as *mut c_void
+            );
+            let complete = 0x1234_5678 as *mut c_void;
+            // The complete destructor must hand back exactly what it was given.
+            assert_eq!((GRALLOC_MAPPER_VTABLE.dtor_complete)(complete), complete);
+        }
+    }
+
+    #[test]
+    fn allocator_free_releases_a_hosted_allocation_without_an_instance() {
+        let mut handle: *const NativeHandle = std::ptr::null();
+        unsafe {
+            assert_eq!(
+                allocate_buffer(
+                    8,
+                    4,
+                    FORMAT_RGBA_8888 as i32,
+                    1,
+                    0,
+                    &mut handle,
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            let key = handle as usize;
+            let fd = (*handle).data[0];
+            assert!(owned_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&key));
+            assert_eq!(libc::fcntl(fd, libc::F_GETFD) >= 0, true);
+            // The dying-clone path passes whatever `sInstance` holds; it must
+            // not be dereferenced, and a null handle must stay a no-op.
+            _ZN7android22GraphicBufferAllocator4freeEPK13native_handle(
+                usize::MAX as *mut c_void,
+                std::ptr::null(),
+            );
+            assert!(libc::fcntl(fd, libc::F_GETFD) >= 0);
+            _ZN7android22GraphicBufferAllocator4freeEPK13native_handle(
+                0x8000_0000 as *mut c_void,
+                handle,
+            );
+            assert_eq!(libc::fcntl(fd, libc::F_GETFD), -1);
+            assert_eq!(libc::__errno_location().read(), libc::EBADF);
+            assert!(!owned_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&key));
+            assert!(!mappings()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key));
         }
     }
 
