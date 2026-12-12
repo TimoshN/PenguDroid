@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Build an experimental ARM32 Codec2 HIDL adapter from supplied AOSP sources.
+
+This builds the API-37 APEX variant, not the vendor/plugin variant. It does not
+fetch sources, transform libraries, package an RPM, enable Codec2, or install
+anything on a device. Native-load and C++ ABI checks remain necessary.
+
+Example inputs are documented in docs/AURORA_QT_HOST.md. --include can be
+repeated for generated HIDL and platform headers; the NDK alone lacks these.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+SOURCES = ('Component.cpp', 'ComponentInterface.cpp', 'ComponentStore.cpp',
+           'Configurable.cpp', 'InputBufferManager.cpp', 'types.cpp')
+# frameworks/av/media/codec2/hal/hidl/1.0/utils/Android.bp, APEX variant.
+DEPENDENCIES = (
+    'android.hardware.graphics.bufferqueue@1.0',
+    'android.hardware.graphics.bufferqueue@2.0',
+    'android.hardware.graphics.common@1.0', 'android.hardware.media@1.0',
+    'android.hardware.media.bufferpool@2.0', 'android.hardware.media.c2@1.0',
+    'android.hardware.media.omx@1.0', 'libbase', 'libcodec2',
+    'libcodec2_hal_common', 'libcodec2_vndk', 'libcutils', 'libhidlbase',
+    'liblog', 'libstagefright_bufferpool@2.0.1', 'libui', 'libutils', 'libc++',
+)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def arm32_library(system, name):
+    candidates = [system / 'apex/com.android.media.swcodec/lib' / (name + '.so'),
+                  system / 'lib' / (name + '.so')]
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        raise ValueError(f'Missing ARM32 library: {name}')
+    header = path.read_bytes()[:20]
+    if (header[:6] != b'\x7fELF\x01\x01'
+            or int.from_bytes(header[18:20], 'little') != 40):
+        raise ValueError(f'Not a little-endian ELF32 ARM library: {path}')
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ndk', type=Path, required=True)
+    parser.add_argument('--codec2', type=Path, required=True,
+                        help='frameworks/av/media/codec2 directory')
+    parser.add_argument('--system', type=Path, required=True,
+                        help='original multilib GSI system directory')
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--include', type=Path, action='append', default=[])
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    codec2, system, out = (p.resolve() for p in (args.codec2, args.system, args.out))
+    compiler = args.ndk.resolve() / 'toolchains/llvm/prebuilt/linux-x86_64/bin/clang++'
+    source_dir = codec2 / 'hal/hidl/1.0/utils'
+    includes = [source_dir / 'include', codec2 / 'hal/common/include',
+                codec2 / 'core/include', codec2 / 'vndk/include',
+                codec2 / 'vndk/internal', *(p.resolve() for p in args.include)]
+    sources = [source_dir / name for name in SOURCES]
+    for path in [compiler, *sources, *includes]:
+        if not path.exists():
+            parser.error(f'Missing input: {path}')
+    try:
+        libraries = [arm32_library(system, name) for name in DEPENDENCIES]
+    except ValueError as error:
+        parser.error(str(error))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'obj').mkdir(exist_ok=True)
+    flags = ['--target=armv7a-linux-androideabi29', '-std=c++17',
+             '-fno-rtti', '-fno-exceptions', '-D__ANDROID_APEX__',
+             '-include', str(root / 'tools/diagnostics/codec2-platform-libcxx.h'),
+             '-O2', '-fPIC', *(f'-I{path}' for path in includes)]
+    commands = []
+    objects = []
+    for source in sources:
+        obj = out / 'obj' / (source.stem + '.o')
+        commands.append([str(compiler), *flags, '-c', str(source), '-o', str(obj)])
+        objects.append(obj)
+    library = out / 'libcodec2_hidl@1.0.so'
+    commands.append([str(compiler), '--target=armv7a-linux-androideabi29',
+                     '-shared', '-nostdlib++', '-Wl,--no-undefined',
+                     # Our objects must resolve; transitive GSI DSOs are
+                     # checked by RTLD_NOW against the prepared runtime.
+                     '-Wl,--allow-shlib-undefined',
+                     '-Wl,-soname,libcodec2_hidl@1.0.so',
+                     *(str(p) for p in objects), *(str(p) for p in libraries),
+                     '-o', str(library)])
+    manifest = {
+        'experimental': True, 'variant': 'API-37 APEX ARM32',
+        'source_files': {str(p): digest(p) for p in sources},
+        'dependency_files': {str(p): digest(p) for p in libraries},
+        'compiler': subprocess.check_output([str(compiler), '--version'], text=True),
+        'include_directories': [str(p) for p in includes],
+        'commands': commands,
+    }
+    for command in commands:
+        print('Building', command[-1], flush=True)
+        subprocess.run(command, check=True)
+    manifest['output_sha256'] = digest(library)
+    (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(f'Experimental library: {library}')
+
+
+if __name__ == '__main__':
+    main()

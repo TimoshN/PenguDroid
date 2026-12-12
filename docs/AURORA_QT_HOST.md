@@ -198,6 +198,74 @@ is not displayed. The regular ARMv7 process still has
 video-texture path are gated to AArch64. Removing the routing loop does not
 port those components or establish working ARMv7 video playback.
 
+#### ARMv7 video port groundwork (not deployed)
+
+The initial Codec2 ABI port keeps service discovery disabled in the normal
+ARMv7 profile. Native HIDL Parcel fields use pointer-sized words, while Binder
+v8 offsets and HIDL pointer slots stay 64-bit. The shim now uses native-word
+Parcel offsets, `j` rather than `m` in ARM32 size_t symbol names, and a two-native-
+pointer `shared_ptr` for the platform store. These changes do not port the
+ARM64 decoder entrypoint patch or the hosted video-texture output path.
+
+Device evidence in `target/aurora/qthost-50/video-port/`:
+
+- `native-decode.log`: a fresh private StreamCamera decode on `.50` produced
+  25/25 packed I420 frames, SHA-256
+  `71451e1333f87f50774d976c3f5e5bd3259818054e3e513170223323a035136e`.
+- `parcel-abi.log`: `check-armv7-codec2-abi.py`, using the installed signed
+  libraries and a preloaded shim, constructed/wrote/rewound/destroyed a real
+  HIDL Parcel. Its getters confirmed data/size/position/objects/count offsets
+  `0x14/0x18/0x20/0x24/0x28`; outer storage canaries survived.
+- `shim-tests.log`: 210 host tests passed; `shim-arm-build.log`: successful
+  ARMv7 release cross-build. The full ARM Rust test harness still has the
+  separate target-width fixture issues described above.
+
+Public Android 17 Codec2 source was retrieved from `frameworks/av` revision
+`475269ec44acec82792be6b01fb8e16357d4d2c8` (`android17-release`) into
+`target/aurora/codec2-armv7-src/codec2`. This is an API-37 source baseline, not a
+claim that it exactly reproduces the pinned GSI's binaries. Compile-only
+`probe-codec2-layout.{sh,cpp}` with NDK r27c confirms these source layouts:
+
+| Field | ARMv7 | AArch64 |
+| --- | ---: | ---: |
+| `sizeof(C2Work)` | 104 | 152 |
+| input timestamp offset | 16 | 24 |
+| input frame-index offset | 24 | 32 |
+| `sizeof(shared_ptr)` | 8 | 16 |
+| `sizeof(std::function<void(void*)>)` | 24 | 48 |
+
+The existing decoder hook's 24/32 offsets and AArch64 instruction patch cannot
+be reused on ARMv7. `hidl-build-dependencies.json` inventories the real 32-bit
+GSI dependency libraries for a source build of `libcodec2_hidl@1.0`; its
+platform-only plugin stub is absent (the APEX variant excludes that stub).
+An experimental ARM32 APEX-variant `libcodec2_hidl@1.0.so` has now been built
+from all six Android-17 source files with NDK r27c, RTTI/exceptions disabled,
+and the platform libc++ namespace. All of its own undefined references resolve
+against the original 32-bit GSI libraries. `tools/build-android17-codec2-hidl-armv7.py`
+reproduces this with explicit NDK, Codec2 source, GSI system, output, and
+`--include` header directories; it writes source/dependency hashes and commands
+to `build-manifest.json`. The experimental source/build tree is under
+`target/aurora/codec2-armv7-src/` (output `repro-build/`). Additional includes
+currently come from the generated frozen HIDL interfaces, existing local AOSP
+base/hwbinder/utils/fmq headers, and Android-17 `media/module` bufferpool,
+bqhelper, and foundation sources. This mixed header environment needs binary
+ABI verification, not just successful compilation.
+
+After `de-bionic`, `check-codec2-hidl-load.c` under ARM QEMU (`-cpu max`, which
+supports the guest's ARMv8 A32 instructions) successfully loads this candidate
+with `RTLD_NOW` and resolves the expected platform constructor/listComponents
+exports (`hidl-load-qemu.log`). The NDK's `__config_site` unconditionally sets
+`__ndk1`; merely passing `-D_LIBCPP_ABI_NAMESPACE=__1` does not override it.
+`codec2-platform-libcxx.h` explicitly includes that configuration first and
+then selects the platform namespace. This only selects symbol names, not ABI
+compatibility. Never bring a separate NDK C++ runtime into the ART process.
+
+The candidate is not in the RPM and has not run on the phone. Store/callback
+lifetimes, component discovery/creation, the missing ARM32 AVC component, and
+video-texture output still need validation/implementation before enablement.
+Source-layout checks, QEMU loading, and the native decoder test are not Android
+playback evidence. `.50` remains on the regular release-68 profile.
+
 ### Self-test
 
 ```sh

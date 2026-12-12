@@ -77,13 +77,40 @@ pub unsafe extern "C" fn ApexCodec_GetComponentStore() -> *mut c_void {
 /// `readObject<T>` reads `mDataPos` at `0x40`, the offsets array at `0x48` and
 /// its length at `0x50`; `ipcObjectsCount` reads `0x50`. The constructor zeroes
 /// everything up to `0x78`.
-const PARCEL_DATA: usize = 0x28;
-const PARCEL_DATA_SIZE: usize = 0x30;
-const PARCEL_DATA_POS: usize = 0x40;
-const PARCEL_OBJECTS: usize = 0x48;
-const PARCEL_OBJECTS_SIZE: usize = 0x50;
-const PARCEL_OBJECTS_CAPACITY: usize = 0x58;
-const PARCEL_NEXT_OBJECT_HINT: usize = 0x60;
+// API-37 uses native pointers/size_t for these fields, even though its
+// Binder v8 object offsets and HIDL wire pointers remain 64-bit. ARM32
+// data/size/position/objects/count were also checked against public getters
+// on .50 by tools/diagnostics/check-armv7-codec2-abi.py.
+const NATIVE_WORD: usize = std::mem::size_of::<usize>();
+const PARCEL_DATA: usize = 5 * NATIVE_WORD;
+const PARCEL_DATA_SIZE: usize = 6 * NATIVE_WORD;
+const PARCEL_DATA_POS: usize = 8 * NATIVE_WORD;
+const PARCEL_OBJECTS: usize = 9 * NATIVE_WORD;
+const PARCEL_OBJECTS_SIZE: usize = 10 * NATIVE_WORD;
+const PARCEL_OBJECTS_CAPACITY: usize = 11 * NATIVE_WORD;
+const PARCEL_NEXT_OBJECT_HINT: usize = 12 * NATIVE_WORD;
+
+// Itanium mangling encodes size_t as unsigned int on ARM32 and unsigned
+// long on LP64. The HIDL wire types are unrelated to this C++ symbol choice.
+const PARCEL_SET_DATA: &[u8] = if cfg!(target_pointer_width = "32") {
+    b"_ZN7android8hardware6Parcel7setDataEPKhj\0"
+} else {
+    b"_ZN7android8hardware6Parcel7setDataEPKhm\0"
+};
+const PARCEL_WRITE: &[u8] = if cfg!(target_pointer_width = "32") {
+    b"_ZN7android8hardware6Parcel5writeEPKvj\0"
+} else {
+    b"_ZN7android8hardware6Parcel5writeEPKvm\0"
+};
+const PARCEL_SET_POSITION: &[u8] = if cfg!(target_pointer_width = "32") {
+    b"_ZNK7android8hardware6Parcel15setDataPositionEj\0"
+} else {
+    b"_ZNK7android8hardware6Parcel15setDataPositionEm\0"
+};
+
+// shared_ptr is two *native* pointers, not two HIDL wire pointers. With
+// [u64; 2] on ARM32 the object and control block were combined in element 0.
+type PlatformStorePtr = [usize; 2];
 /// Generous upper bound: the constructor writes up to `0x78`.
 const PARCEL_BYTES: usize = 0x100;
 
@@ -364,7 +391,7 @@ unsafe fn func_obj() -> *const FuncObj {
 
 /// Build a `__func` object whose `operator()` is `operator`.
 unsafe fn make_func(operator: usize) -> *const FuncObj {
-    let vtable = libc::malloc(7 * 8) as *mut usize;
+    let vtable = libc::malloc(7 * NATIVE_WORD) as *mut usize;
     if vtable.is_null() {
         return std::ptr::null();
     }
@@ -404,11 +431,11 @@ type OnTransact = unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_v
 type Transact =
     unsafe extern "C" fn(*mut c_void, u32, *const c_void, *mut c_void, u32, *const u8) -> i32;
 /// libc++ returns the nontrivial shared_ptr indirectly, in x8 on AArch64.
-unsafe fn call_platform_store(f: *mut c_void, out: &mut [u64; 2]) {
+unsafe fn call_platform_store(f: *mut c_void, out: &mut PlatformStorePtr) {
     #[cfg(target_arch = "aarch64")]
     std::arch::asm!("blr {f}", f = in(reg) f, in("x8") out.as_mut_ptr(), clobber_abi("C"));
     #[cfg(not(target_arch = "aarch64"))]
-    std::mem::transmute::<_, unsafe extern "C" fn(*mut [u64; 2])>(f)(out);
+    std::mem::transmute::<_, unsafe extern "C" fn(*mut PlatformStorePtr)>(f)(out);
 }
 
 unsafe fn call_list_components(f: *mut c_void, out: *mut u8, store: *mut c_void, cb: &StdFunction) {
@@ -419,7 +446,7 @@ unsafe fn call_list_components(f: *mut c_void, out: *mut u8, store: *mut c_void,
         out, store, cb,
     );
 }
-type StoreCtor = unsafe extern "C" fn(*mut c_void, *const [u64; 2]);
+type StoreCtor = unsafe extern "C" fn(*mut c_void, *const PlatformStorePtr);
 type BnCtor = unsafe extern "C" fn(*mut c_void, *const *mut c_void);
 
 /// Pointer-aligned backing store for a HIDL `Parcel`.
@@ -543,18 +570,9 @@ unsafe fn build() -> Option<Api> {
     // API 37 removed `Parcel::setData`; `Parcel::write` is the exported method
     // that fills a fresh parcel with bytes. Keep `setData` as an optional
     // alternative so this stays correct if a runtime exports both.
-    let set_data = sym_optional(
-        b"libhidlbase.so\0",
-        b"_ZN7android8hardware6Parcel7setDataEPKhm\0",
-    );
-    let write_bytes = sym(
-        b"libhidlbase.so\0",
-        b"_ZN7android8hardware6Parcel5writeEPKvm\0",
-    )?;
-    let set_data_position = sym(
-        b"libhidlbase.so\0",
-        b"_ZNK7android8hardware6Parcel15setDataPositionEm\0",
-    )?;
+    let set_data = sym_optional(b"libhidlbase.so\0", PARCEL_SET_DATA);
+    let write_bytes = sym(b"libhidlbase.so\0", PARCEL_WRITE)?;
+    let set_data_position = sym(b"libhidlbase.so\0", PARCEL_SET_POSITION)?;
     let get_platform_store = sym(
         b"libcodec2_vndk.so\0",
         b"_ZN7android31GetCodec2PlatformComponentStoreEv\0",
@@ -579,7 +597,7 @@ unsafe fn build() -> Option<Api> {
 
     // `GetCodec2PlatformComponentStore()` returns a `shared_ptr<C2ComponentStore>`
     // by value (sret), so the control block is a real one and the refcounts work.
-    let mut platform: [u64; 2] = [0, 0];
+    let mut platform: PlatformStorePtr = [0, 0];
     call_platform_store(get_platform_store, &mut platform);
     if platform[0] == 0 {
         if trace_enabled() {
@@ -917,4 +935,50 @@ pub(crate) unsafe fn dispatch(
         diag(&hex);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    #[test]
+    fn parcel_native_fields_match_api37_pointer_width() {
+        let actual = [PARCEL_DATA, PARCEL_DATA_SIZE, PARCEL_DATA_POS,
+            PARCEL_OBJECTS, PARCEL_OBJECTS_SIZE, PARCEL_OBJECTS_CAPACITY,
+            PARCEL_NEXT_OBJECT_HINT];
+        let expected = if NATIVE_WORD == 4 {
+            [0x14, 0x18, 0x20, 0x24, 0x28, 0x2c, 0x30]
+        } else {
+            [0x28, 0x30, 0x40, 0x48, 0x50, 0x58, 0x60]
+        };
+        assert_eq!(actual, expected);
+        assert!(PARCEL_NEXT_OBJECT_HINT + NATIVE_WORD <= PARCEL_BYTES);
+    }
+
+    #[test]
+    fn platform_store_shared_ptr_is_two_native_pointers() {
+        assert_eq!(std::mem::size_of::<PlatformStorePtr>(), 2 * NATIVE_WORD);
+        let shared: PlatformStorePtr = [0x1234, 0x5678];
+        let raw = unsafe {
+            std::slice::from_raw_parts(shared.as_ptr().cast::<u8>(), 2 * NATIVE_WORD)
+        };
+        assert_eq!(&raw[..NATIVE_WORD], &0x1234usize.to_ne_bytes());
+        assert_eq!(&raw[NATIVE_WORD..], &0x5678usize.to_ne_bytes());
+    }
+
+    #[test]
+    fn parcel_symbols_follow_cpp_size_t_not_binder_wire_width() {
+        if NATIVE_WORD == 4 {
+            assert_eq!(PARCEL_WRITE, b"_ZN7android8hardware6Parcel5writeEPKvj\0");
+            assert_eq!(PARCEL_SET_POSITION, b"_ZNK7android8hardware6Parcel15setDataPositionEj\0");
+            assert_eq!(PARCEL_SET_DATA, b"_ZN7android8hardware6Parcel7setDataEPKhj\0");
+        } else {
+            assert_eq!(PARCEL_WRITE, b"_ZN7android8hardware6Parcel5writeEPKvm\0");
+            assert_eq!(PARCEL_SET_POSITION, b"_ZNK7android8hardware6Parcel15setDataPositionEm\0");
+            assert_eq!(PARCEL_SET_DATA, b"_ZN7android8hardware6Parcel7setDataEPKhm\0");
+        }
+        // ARMv7 is not opted into the ARM64-specific decoder patch/output
+        // ABI by these foundational layout changes.
+        assert!(!cfg!(target_arch = "arm") || !qt_player_codec2());
+    }
 }
