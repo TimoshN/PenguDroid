@@ -1227,8 +1227,12 @@ On the physical `.50`, release 88 passed three independent checks:
 Evidence is in `r88-audio/{isolated-sink-test,phone-run,isolated-aac-playback}.log`.
 MaxNext was subsequently launched via RuntimeManager with AAC, StreamCamera
 and a process-local 40 ms Pulse latency request; the saved environment was
-restored and the live version-88 mapping verified. The user's soundtrack is
-not claimed verified by the private synthetic probes.
+restored and the live version-88 mapping verified. The user then confirmed
+sound in the actual MaxNext video. The same run logged `c2.android.aac.decoder`,
+48 kHz stereo `AudioTrack`, left/right gain 1.0, and a live, unmuted
+PulseAudio `PenguDroid` stream at 48 kHz stereo on the phone's hardware sink
+(`r88-audio/live-user-audio.log`). The experimental mode remains scoped to
+that running process; no default profile or app data was changed.
 
 ### Self-test
 
