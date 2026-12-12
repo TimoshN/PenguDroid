@@ -297,6 +297,15 @@ Maliit, dismissing the menu by either its close button or an outside tap
 keeps it hidden, and tapping the message field reopens it. Swiping Maliit
 away and tapping the editor still works.
 
+On `.50`, release 64 reapplied the window's `STATE_ALWAYS_HIDDEN` on each
+`EditText.restartInput()` after typing. Release 65 preserves IME visibility
+when only the input connection is restarted and does not apply window-entry
+hide to a view-only focus check on a text editor. Window focus changes and
+explicit `InsetsController` requests still drive visibility. On `.50` the
+signed release accepted successive characters, logged `reason=4` without a
+visibility update, and kept the keyboard inset. Visibility parcels use the
+same 28-byte Binder v8 object layout on both ARMv7 and ARM64.
+
 Release `0.1.0-20.qt` fixes the keyboard staying open over popups and the
 host file picker. The IME poller selects a `ViewRootImpl` and asks its
 `findFocus()` whether a text editor is focused; a popup such as MAX's

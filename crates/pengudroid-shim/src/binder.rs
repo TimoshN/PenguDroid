@@ -2150,6 +2150,24 @@ pub unsafe extern "C" fn __pengudroid_binder_take_ime_event_v2(out: *mut i32) ->
     0
 }
 
+// This broker uses the Binder protocol v8 wire layout on both ARM64 and
+// ARMv7 (32-bit userland on a 64-bit kernel), not the Rust pointer width.
+const BINDER_OBJECT_WITH_STABILITY_SIZE: usize = 28;
+
+fn start_input_requests_ime_policy(reason: i32, input_type: i32, soft_input_mode: i32) -> bool {
+    // StartInputReason.APP_CALLED_RESTART_INPUT_API only recreates the
+    // connection. EditText can call this after the first character, including
+    // while the window advertises STATE_ALWAYS_HIDDEN for its initial focus.
+    if reason == 4 {
+        return false;
+    }
+    let window_asks_to_hide = matches!(soft_input_mode & 0x0f, 2 | 3);
+    // SCHEDULED_CHECK_FOCUS and CHECK_FOCUS are view checks in the current
+    // window. Its focus-entry mode must not hide an already served editor.
+    // Losing the editor and actual window transitions still run the policy.
+    !(matches!(reason, 3 | 5) && input_type > 0 && window_asks_to_hide)
+}
+
 /// Answer a `com.android.internal.view.IInputMethodManager` transaction.
 ///
 /// Transaction codes are those of the Android 17 `Stub$Proxy`, read from the
@@ -2198,17 +2216,18 @@ fn input_method_transaction(tr: &TransactionData, parcel: &mut Vec<u8>, objects:
             // ints before it are fixed-size, so the `inputType` can be read
             // at a known offset once the interface token and the first
             // arguments are accounted for.
-            let (input_type, soft_input_mode) = parse_start_input(data);
-            note_ime_event(ImeEvent::Focus {
-                input_type,
-                soft_input_mode,
-            });
-            if trace_enabled() {
-                unsafe {
-                    diag(&format!(
-                        "[binder] input_method startInputOrWindowGainedFocus input_type={input_type} soft_input_mode={soft_input_mode:#x}\n"
-                    ))
-                };
+            if let Some((reason, input_type, soft_input_mode)) = parse_start_input(data) {
+                let update = start_input_requests_ime_policy(reason, input_type, soft_input_mode);
+                if update {
+                    note_ime_event(ImeEvent::Focus { input_type, soft_input_mode });
+                }
+                if trace_enabled() || matches!(soft_input_mode & 0x0f, 2 | 3) {
+                    unsafe {
+                        diag(&format!(
+                            "[binder] input_method startInputOrWindowGainedFocus reason={reason} input_type={input_type} soft_input_mode={soft_input_mode:#x} update_visibility={update}\n"
+                        ))
+                    };
+                }
             }
             parcel.clear();
             parcel.extend_from_slice(&0u32.to_ne_bytes());
@@ -2253,7 +2272,7 @@ fn input_method_transaction(tr: &TransactionData, parcel: &mut Vec<u8>, objects:
     }
 }
 
-/// Read `(EditorInfo.inputType, softInputMode)` from a
+/// Read `(startInputReason, EditorInfo.inputType, softInputMode)` from a
 /// `startInputOrWindowGainedFocus` request parcel.
 ///
 /// Layout after the 12-byte libbinder header and the String16 interface token:
@@ -2262,34 +2281,26 @@ fn input_method_transaction(tr: &TransactionData, parcel: &mut Vec<u8>, objects:
 /// typed parcelable (presence word + `EditorInfo` fields: inputType,
 /// imeOptions, packageName String16, ...). The binder objects are 24 bytes
 /// plus the 4-byte stability word each.
-fn parse_start_input(data: &[u8]) -> (i32, i32) {
+fn parse_start_input(data: &[u8]) -> Option<(i32, i32, i32)> {
     let word = |at: usize| -> Option<i32> {
         Some(i32::from_ne_bytes(data.get(at..at + 4)?.try_into().ok()?))
     };
     // Skip the token.
-    let Some(token_len) = word(12).map(|len| len as usize) else {
-        return (-1, 0);
-    };
+    let token_len = usize::try_from(word(12)?).ok()?;
     if token_len > 512 {
-        return (-1, 0);
+        return None;
     }
-    let mut at = 12 + 4 + token_len * 2 + 2; // len + utf16 + NUL
-    while at % 4 != 0 {
-        at += 1;
-    }
-    let Some(_reason) = word(at) else { return (-1, 0) };
-    at += 4;
-    // Two binder objects (28 bytes each on 64-bit: 24 + stability).
-    at += 28 * 2;
-    let Some(soft_input_mode) = word(at) else { return (-1, 0) };
-    at += 4;
-    // windowFlags, windowState.
-    at += 8;
-    // EditorInfo presence, then inputType.
-    match word(at) {
-        Some(1) => (word(at + 4).unwrap_or(-1), soft_input_mode),
-        _ => (-1, soft_input_mode),
-    }
+    let at = (16 + 2 * (token_len + 1)).next_multiple_of(4);
+    let reason = word(at)?;
+    let at = at + 4 + 2 * BINDER_OBJECT_WITH_STABILITY_SIZE;
+    let soft_input_mode = word(at)?;
+    // softInputMode, windowFlags, windowState, then typed EditorInfo.
+    let input_type = match word(at + 12)? {
+        0 => -1,
+        1 => word(at + 16)?,
+        _ => return None,
+    };
+    Some((reason, input_type, soft_input_mode))
 }
 
 /// `IWindowSession.updateRequestedVisibleTypes(IWindow, int, ImeTracker.Token)`.
@@ -2301,7 +2312,7 @@ fn parse_requested_ime_visibility(data: &[u8]) -> Option<bool> {
     if u32::from_ne_bytes(data.get(binder..binder + 4)?.try_into().ok()?) != BINDER_TYPE_BINDER {
         return None;
     }
-    let types_at = binder + 2 * std::mem::size_of::<usize>() + 12; // flat binder + stability
+    let types_at = binder + BINDER_OBJECT_WITH_STABILITY_SIZE;
     let types = u32::from_ne_bytes(data.get(types_at..types_at + 4)?.try_into().ok()?);
     Some(types & IME != 0)
 }
@@ -7285,13 +7296,38 @@ mod tests {
     fn requested_ime_visibility_reads_the_mask_after_the_window_binder() {
         let mut data = aidl_interface_token("android.view.IWindowSession");
         data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
-        data.resize(data.len() + 2 * std::mem::size_of::<usize>() + 8, 0);
+        data.resize(data.len() + 24, 0); // remainder of the 28-byte v8 object
         assert_eq!(parse_requested_ime_visibility(&data), None);
         let mask_at = data.len();
         data.extend_from_slice(&0b1011u32.to_ne_bytes());
         assert_eq!(parse_requested_ime_visibility(&data), Some(true));
         data[mask_at..].copy_from_slice(&0b0011u32.to_ne_bytes());
         assert_eq!(parse_requested_ime_visibility(&data), Some(false));
+    }
+
+    #[test]
+    fn restarting_an_editor_does_not_apply_its_window_entry_ime_policy() {
+        let mut data = aidl_interface_token("com.android.internal.view.IInputMethodManager");
+        let reason_at = data.len();
+        data.extend_from_slice(&4i32.to_ne_bytes()); // restartInput
+        data.resize(data.len() + 56, 0); // two v8 objects with stability
+        for word in [3i32, 0, 0, 1, 2_097_155] {
+            data.extend_from_slice(&word.to_ne_bytes());
+        }
+        let (reason, input_type, mode) = parse_start_input(&data).unwrap();
+        assert_eq!((reason, input_type, mode), (4, 2_097_155, 3));
+        assert!(!start_input_requests_ime_policy(reason, input_type, mode));
+        for reason in [3i32, 5] {
+            assert!(!start_input_requests_ime_policy(reason, input_type, mode));
+            assert!(start_input_requests_ime_policy(reason, -1, mode));
+            assert!(start_input_requests_ime_policy(reason, input_type, 7));
+        }
+        for reason in [1i32, 2] {
+            data[reason_at..reason_at + 4].copy_from_slice(&reason.to_ne_bytes());
+            let (reason, input_type, mode) = parse_start_input(&data).unwrap();
+            assert!(start_input_requests_ime_policy(reason, input_type, mode));
+        }
+        assert_eq!(parse_start_input(&data[..data.len() - 1]), None);
     }
 
     fn assert_required_transaction_table<const N: usize>(
