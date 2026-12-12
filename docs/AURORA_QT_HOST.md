@@ -1050,6 +1050,42 @@ Diagnostic RPM 82 (`2170bb6dfc1d06b95f69e56d5ee61620dce0cd8bd7b6b142bf14b7492509
 was signed and validated with the regular profile; it was not installed
 while the release-81 playback session was under investigation.
 
+##### Release 83: recover a stale ARMv7 vendor timestamp after seek
+
+Seeking in the same MaxNext session restored 1920×810 playback. The final
+error was distinct from the initial stall: the vendor returned `10050000`
+after `10350000`, although that earlier PTS had already been handed off and
+was no longer in the 16-entry history. The pending display successor was
+`10366667` (work 1521, not the head of the decode queue). The adapter treated
+the unexpected value as fatal and `MediaCodec` stopped with `UNKNOWN_ERROR`
+(`video-port/r81sc-postseek-errors.log`).
+
+Retain 64 completed work timestamps on ARMv7. Outside the existing recent
+match window, use only an exact already-emitted timestamp from this decoder
+session, within 500 ms of the last output; advance only to the earliest
+pending display timestamp within the existing 100 ms limit. No change to
+ARM64 or legitimate pending matches. This is bounded recovery from bad
+vendor metadata, not a reconstruction of any lost pixels. The raw ARMv7
+StreamCamera test observed one stale PTS whose pixels matched the *next*
+FFmpeg frame, not the earlier frame named by the stale PTS. A separate
+packed broker test compared all 180 visible frames to FFmpeg on both of the
+60 fps synthetic clips (`check-streamcamera-pixel-socket.py --framehash`).
+
+The native ARMv7 Codec2 QEMU test injected the live stale PTS at output 22
+(zero-based), with unchanged in-order pixels. The old shim stopped after
+22 outputs; the new shim returned all 32 frames with exact FFmpeg pixels,
+PTS and EOS (`video-port/r83-timestamp/{before,after}-summary.log`). The
+host suite covers the non-FIFO work index, exact and rounded pending matches,
+and rejection of unknown timestamps and discontinuities.
+
+Signed regular-profile RPM 83 (`a6e6369c8cebb309bccd28b929fc57aabdfec444a3137bf70d7fadd18f654c40`)
+was installed on `.50`. The same injected case passed on the physical phone
+using its packaged native Codec2 fixture: 32/32 exact visible frames and
+PTS, plus EOS (`video-port/r83-timestamp/phone-after.log`). A separate real
+StreamCamera run passed the packaged 426×180 fixture with 5/5 FFmpeg-exact
+frames and EOS. MaxNext was launched experimentally and the on-disk profile
+restored. The adaptive startup stall and the live seek retest remain open.
+
 ### Self-test
 
 ```sh

@@ -1,7 +1,7 @@
 //! Feed Aurora's daemon decoder from Android's stock AVC Codec2 component.
 //! Copy I420 into the component's real graphic block (not a Wayland frame
 //! tag), so the Android buffer queue and Qt presentation retain ownership.
-use super::*;
+use super::{streamcamera_pts, *};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -214,14 +214,16 @@ impl State {
             Message::StreamCameraFrame { frame, drained } => {
                 let frame = frame
                     .map(|(pts, width, height, pixels)| {
-                        let pos = output_position(&self.pending, pts, &self.emitted_pts).ok_or_else(|| {
-                            format!("unexpected StreamCamera output timestamp {pts} (previous: {:?}, pending: {:?})", self.emitted_pts, self.pending)
-                        })?;
+                        let armv7 = cfg!(target_arch = "arm");
+                        let pos = streamcamera_pts::output_position(&self.pending, pts, &self.emitted_pts, armv7)
+                            .ok_or_else(|| {
+                                format!("unexpected StreamCamera output timestamp {pts} (previous: {:?}, pending: {:?})", self.emitted_pts, self.pending)
+                            })?;
                         let (expected, index) = self.pending.remove(pos).unwrap();
                         if trace() && expected != pts {
                             eprintln!("[avc-streamcamera] mapped vendor timestamp {pts} to {expected}");
                         }
-                        if self.emitted_pts.len() == 16 {
+                        if self.emitted_pts.len() == streamcamera_pts::history_limit(armv7) {
                             self.emitted_pts.pop_front();
                         }
                         self.emitted_pts.push_back(expected);
@@ -241,36 +243,6 @@ impl State {
             )),
         }
     }
-}
-
-fn output_position(
-    pending: &VecDeque<(u64, u32)>,
-    pts: u64,
-    emitted: &VecDeque<u64>,
-) -> Option<usize> {
-    if let Some(pos) = pending.iter().position(|(time, _)| *time == pts) {
-        return Some(pos);
-    }
-    let (pos, _) = pending
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (time, _))| time.abs_diff(pts))?;
-    if pending[pos].0.abs_diff(pts) <= 1_000 {
-        return Some(pos);
-    }
-    // Some vendor decoders repeat a recently emitted presentation timestamp
-    // on reordered output. Recover only the next near-term display ordinal;
-    // an unrelated timestamp or discontinuity must still fail closed.
-    let last = *emitted.back()?;
-    if !emitted.iter().any(|time| time.abs_diff(pts) <= 1_000) {
-        return None;
-    }
-    pending
-        .iter()
-        .enumerate()
-        .filter(|(_, (time, _))| *time > last && *time - last <= 100_000)
-        .min_by_key(|(_, (time, _))| *time)
-        .map(|(pos, _)| pos)
 }
 
 struct Frame {

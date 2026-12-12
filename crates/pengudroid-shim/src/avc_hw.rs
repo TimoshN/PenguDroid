@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod aurora;
+#[cfg(any(test, target_arch = "aarch64", target_arch = "arm"))]
+mod streamcamera_pts;
 
 /// `libcodec2_soft_avcdec.so` from the API-37 `com.android.media.swcodec` APEX.
 const BUILD_ID: [u8; 16] = [
