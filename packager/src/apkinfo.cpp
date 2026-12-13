@@ -180,6 +180,8 @@ QStringList suggestedPermissions(const QStringList &androidPermissions)
             out.insert(QStringLiteral("Microphone"));
         if (has("camera"))
             out.insert(QStringLiteral("Camera"));
+        if (name == QLatin1String("android.permission.nfc"))
+            out.insert(QStringLiteral("NFC"));
         if (has("location"))
             out.insert(QStringLiteral("Location"));
         if (has("contacts"))

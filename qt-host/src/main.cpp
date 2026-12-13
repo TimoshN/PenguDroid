@@ -369,6 +369,8 @@ void launchGuest(const Options &options, CameraGrant *grant = nullptr)
 void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
 {
     surface->setLink(link);
+    QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, surface,
+                     [surface](Qt::ApplicationState) { surface->sendWindowVisibility(surface->isVisible()); });
     QObject::connect(link, &HostLink::frameReceived, [link, surface]() {
         GuestFrame frame;
         if (link->takePendingFrame(&frame))

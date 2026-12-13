@@ -113,6 +113,7 @@ pub struct AppSpec<'a> {
     pub native_abi: &'a str,
     pub target_sdk: i32,
     pub min_sdk: i32,
+    pub declares_nfc: bool,
     /// `android:name` of the `<application>` element, if the manifest has one.
     ///
     /// `LoadedApk.makeApplicationInner` reads it from
@@ -1020,7 +1021,7 @@ fn require_android17(env: &JniEnv) -> Option<()> {
     Some(())
 }
 
-fn install_system_features_cache(env: &JniEnv) -> Option<()> {
+fn install_system_features_cache(env: &JniEnv, nfc: bool, wifi: bool) -> Option<()> {
     let _frame = env.local_frame(32)?;
     require_android17(env)?;
     let class = env.find_class("android/content/pm/SystemFeaturesCache")?;
@@ -1040,7 +1041,13 @@ fn install_system_features_cache(env: &JniEnv) -> Option<()> {
         ("android.hardware.vulkan.level", 1),
         ("android.hardware.vulkan.version", 0x0040_1000),
         ("android.hardware.vulkan.compute", 0),
-    ] {
+    ]
+    .into_iter()
+    .chain(nfc.then_some(("android.hardware.nfc", 0)))
+    // WifiFrameworkInitializer returns no WifiManager without this feature.
+    // Advertise the compatibility manager only once its WifiInfo reply exists.
+    .chain(wifi.then_some(("android.hardware.wifi", 0)))
+    {
         let (feature_class, feature) = new_instance(env, "android/content/pm/FeatureInfo")?;
         let name_field = env.field_id(feature_class, "name", "Ljava/lang/String;")?;
         env.set_object_field(feature, name_field, env.new_string(name));
@@ -1096,7 +1103,7 @@ fn install_system_features_cache(env: &JniEnv) -> Option<()> {
 pub fn probe_platform_state(env: &JniEnv) -> bool {
     let run = || -> Option<()> {
         let _frame = env.local_frame(32)?;
-        install_system_features_cache(env)?;
+        install_system_features_cache(env, false, false)?;
         install_media_transactions(env)?;
         install_media_session_transactions(env)?;
         install_user_thermal_transactions(env)?;
@@ -1249,7 +1256,13 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         env.exception_check();
         eprintln!("apphost: warning: could not install the virtual Xbox 360 gamepad");
     }
-    if install_system_features_cache(env).is_none() {
+    let nfc = crate::nfc::install(env, spec.package, spec.declares_nfc);
+    let (connected, wifi) = install_connectivity(env).unwrap_or_default();
+    if !connected {
+        env.exception_check();
+        eprintln!("apphost: no active network published; apps will report no connectivity");
+    }
+    if install_system_features_cache(env, nfc, wifi).is_none() {
         eprintln!("apphost: cannot initialize the framework system feature cache");
         return false;
     }
@@ -1268,10 +1281,6 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     if install_storage_volumes(env, spec).is_none() {
         env.exception_check();
         eprintln!("apphost: no primary storage volume; getExternalFilesDir() will be null");
-    }
-    if install_connectivity(env).is_none() {
-        env.exception_check();
-        eprintln!("apphost: no active network published; apps will report no connectivity");
     }
     // `RobloxApplication.onCreate` reads `Settings.Global` (through
     // `Settings.NameValueCache`), which resolves the `settings` provider via
@@ -7250,6 +7259,10 @@ fn spawn_input_pump(env: &JniEnv) {
                 let surface = u32::from_le_bytes(buf[0..4].try_into().unwrap());
                 println!("input: received surface={surface} tag={tag} a={a} b={b}");
             }
+            if tag == 12 {
+                crate::nfc::set_host_active(a != 0.0);
+                continue;
+            }
             if tag == 8 || tag == 10 || tag == 11 {
                 if tag == 10 {
                     // imInitiatedHide/activationLost/window leave closes the
@@ -10877,6 +10890,76 @@ static HOSTED_ACTIVITY: std::sync::Mutex<Option<HostedActivityState>> = std::syn
 static INITIAL_ACTIVITY_STAGE_REPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Deliver a foreground NFC intent to the existing top activity on the
+/// framework main thread. Never launch a new activity or a foreign component.
+pub(super) fn deliver_nfc_intent(env: &JniEnv, intent: JObject, target: &str) -> Option<()> {
+    let _frame = env.local_frame(32)?;
+    let (thread, thread_class, record) = {
+        let host = HOSTED_ACTIVITY.lock().ok()?;
+        let state = host.as_ref()?;
+        (
+            state.thread as JObject,
+            state.thread_class as JClass,
+            state.stack.last()?.record as JObject,
+        )
+    };
+    let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord")?;
+    let activity_field = env.field_id(record_class, "activity", "Landroid/app/Activity;")?;
+    let activity = env.object_field(record, activity_field);
+    if activity.is_null() || intent.is_null() {
+        return None;
+    }
+    let activity_class = env.find_class("android/app/Activity")?;
+    let resumed = env.method_id(activity_class, "isResumed", "()Z")?;
+    if !env.call_boolean(activity, resumed, &[])? {
+        return None;
+    }
+    let component = env.method_id(
+        activity_class,
+        "getComponentName",
+        "()Landroid/content/ComponentName;",
+    )?;
+    let component = env.call_object(activity, component, &[])?;
+    let component_class = env.find_class("android/content/ComponentName")?;
+    let class_name = env.method_id(component_class, "getClassName", "()Ljava/lang/String;")?;
+    let class_name = env.call_object(component, class_name, &[])?;
+    if env.get_string(class_name)? != target {
+        return None;
+    }
+
+    let referrer = env.find_class("com/android/internal/content/ReferrerIntent")?;
+    let new_referrer = env.method_id(
+        referrer,
+        "<init>",
+        "(Landroid/content/Intent;Ljava/lang/String;)V",
+    )?;
+    let wrapped = env.new_object(
+        referrer,
+        new_referrer,
+        &[JValue { l: intent }, JValue { l: env.new_string("android") }],
+    )?;
+    let collections = env.find_class("java/util/Collections")?;
+    let list = env.static_method_id(
+        collections,
+        "singletonList",
+        "(Ljava/lang/Object;)Ljava/util/List;",
+    )?;
+    let intents = env.call_static_object(collections, list, &[JValue { l: wrapped }])?;
+    let deliver = env.method_id(
+        thread_class,
+        "handleNewIntent",
+        "(Landroid/app/ActivityThread$ActivityClientRecord;Ljava/util/List;)V",
+    )?;
+    // Android delivers a singleTop launch between onPause and onResume. Apps
+    // can save the NFC intent in onNewIntent and process it only on resume.
+    if !pause_activity(env, thread, thread_class, record, false) {
+        return None;
+    }
+    let delivered = env.call_void(thread, deliver, &[JValue { l: record }, JValue { l: intents }]);
+    let resumed = resume_activity(env, thread_class, thread, record);
+    (delivered && resumed).then_some(())
+}
+
 fn loaded_apk_application_info(env: &JniEnv, loaded_apk: JObject) -> JObject {
     let Some(apk_class) = env.find_class("android/app/LoadedApk") else {
         return std::ptr::null_mut();
@@ -13013,14 +13096,14 @@ fn start_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: J
 /// `handleLaunchActivity` only runs `onCreate`; on a device `TransactionExecutor`
 /// follows it with `handleResumeActivity`, which calls `onResume` and then
 /// `WindowManager.addView` — the first step into the window/SurfaceFlinger path.
-fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: JObject) {
+fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: JObject) -> bool {
     let Some(handle) = env.method_id(
         thread_class,
         "handleResumeActivity",
         "(Landroid/app/ActivityThread$ActivityClientRecord;ZZZLjava/lang/String;)V",
     ) else {
         eprintln!("apphost: ActivityThread.handleResumeActivity not found");
-        return;
+        return false;
     };
     let reason = env.new_string("pengudroid");
     println!("apphost: calling handleResumeActivity");
@@ -13040,6 +13123,7 @@ fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: 
     } else {
         eprintln!("apphost: handleResumeActivity threw");
     }
+    ok
 }
 
 /// Point the app's `LoadedApk` at a class loader that actually has the APK.
@@ -14981,8 +15065,9 @@ fn install_storage_volumes(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
 /// games refuse to connect even though sockets work (Genshin Impact: "No
 /// network access, Code -9905" right after a successful login). The objects
 /// are the framework's own, marshalled by its own Parcel code: one connected,
-/// validated, unmetered Wi-Fi network.
-fn install_connectivity(env: &JniEnv) -> Option<()> {
+/// validated, unmetered Wi-Fi network. Returns whether the active network and
+/// the separate `WifiInfo` compatibility reply were installed, respectively.
+fn install_connectivity(env: &JniEnv) -> Option<(bool, bool)> {
     let _frame = env.local_frame(64)?;
     let stub = env.find_class("android/net/IConnectivityManager$Stub")?;
     let code = |name: &str| -> Option<u32> {
@@ -15250,6 +15335,23 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
     let setter = shim_symbol("__pengudroid_binder_set_reply")?;
     let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
         unsafe { std::mem::transmute(setter) };
+    // A disconnected WifiInfo is legal even when the guest has Internet via
+    // its host. Return the framework default rather than null; do not expose
+    // the host's network identifiers, addresses, or control over its radio.
+    let wifi_info = (|| {
+        let stub = env.find_class("android/net/wifi/IWifiManager$Stub")?;
+        let field = env.static_field_id(stub, "TRANSACTION_getConnectionInfo", "I")?;
+        let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+        let (_, info) = new_instance(env, "android/net/wifi/WifiInfo")?;
+        let reply = typed(info)?;
+        let service = b"wifi";
+        unsafe { setter(service.as_ptr(), service.len(), code, reply.as_ptr(), reply.len()) }
+            .then_some(())
+    })();
+    if wifi_info.is_some() {
+        println!("apphost: default WifiInfo reply installed");
+    }
+
     let mut installed = Vec::new();
     for (name, body) in [
         ("getActiveNetworkInfo", &info_bytes),
@@ -15286,7 +15388,7 @@ fn install_connectivity(env: &JniEnv) -> Option<()> {
         "apphost: active network published (Wi-Fi, validated): {}",
         installed.join(", ")
     );
-    (!installed.is_empty()).then_some(())
+    Some((!installed.is_empty(), wifi_info.is_some()))
 }
 
 /// Deliver the initial sticky CONNECTIVITY_CHANGE to registered receivers that
@@ -15875,9 +15977,9 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
 /// `MediaSession` cannot be constructed (NewPipe's `PlayerService.onCreate`
 /// dies), `TelephonyManager.getITelephony` NPEs (ExoPlayer's
 /// `DefaultBandwidthMeter` dies in `onStartCommand`), and NfcAdapter cannot
-/// even query ServiceManager. Installing NfcServiceManager does not create an
-/// NFC service: with no published `nfc` binder, getDefaultAdapter() returns
-/// null, which is the normal API result on a device without NFC.
+/// even query ServiceManager. The initializer does not create an NFC service:
+/// if the Aurora bridge could not publish an adapter, getDefaultAdapter()
+/// returns null as on an Android device without NFC.
 fn install_platform_service_managers(env: &JniEnv) {
     install_platform_singleton(
         env,

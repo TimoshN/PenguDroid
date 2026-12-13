@@ -35,6 +35,7 @@ mod launcher;
 mod main_thread_probe;
 mod native;
 mod nativelib;
+mod nfc;
 mod process_identity;
 mod psb_compat;
 mod requirements;

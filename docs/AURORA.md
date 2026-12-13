@@ -2227,6 +2227,11 @@ now reaches the card/login form and the process remains alive; see
 `target/aurora/psbmobile-nfc-absent.log`. No credentials or authenticated
 banking operation have been tested.
 
+The newer [Qt-host NFC reader bridge](../runtime/nfc/README.md) publishes an
+adapter only to an APK declaring NFC when the Aurora sandbox also grants NFC
+and a real `nfcd` adapter is available. The no-adapter behavior above remains
+in effect for other launches.
+
 ## Runtime work still required
 
 1. Run a native ARM64 `NativeActivity` fixture on the device as well; verify

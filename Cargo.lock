@@ -2994,6 +2994,8 @@ dependencies = [
 name = "pengudroid-cli"
 version = "0.2.1"
 dependencies = [
+ "async-io",
+ "async-trait",
  "libc",
  "miniz_oxide 0.8.9",
  "pengudroid-audio",
@@ -3009,6 +3011,7 @@ dependencies = [
  "wayland-client",
  "wayland-egl",
  "wayland-scanner",
+ "zbus",
 ]
 
 [[package]]

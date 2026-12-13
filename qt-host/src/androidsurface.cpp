@@ -142,6 +142,7 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
         if (layer.parent == 0) {
             m_surface = frame.surface;
             sendGeometryNow();
+            sendWindowVisibility(isVisible());
         }
     }
     if (m_profileFrames && frame.surface == m_surface) {
@@ -182,6 +183,7 @@ void AndroidSurfaceItem::applyStatus(quint32 surface, bool isError, const QStrin
     if (surface != 0 && m_surface == 0) {
         m_surface = surface;
         sendGeometryNow();
+        sendWindowVisibility(isVisible());
     }
     if (m_status == text)
         return;
@@ -223,7 +225,7 @@ void AndroidSurfaceItem::requestClose()
 void AndroidSurfaceItem::sendWindowVisibility(bool visible)
 {
     if (m_link && m_surface != 0)
-        m_link->sendVisibility(m_surface, visible);
+        m_link->sendVisibility(m_surface, visible && QGuiApplication::applicationState() == Qt::ApplicationActive);
 }
 
 void AndroidSurfaceItem::requestFilePick(const QString &mime)

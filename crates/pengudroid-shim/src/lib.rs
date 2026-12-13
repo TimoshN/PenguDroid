@@ -186,7 +186,10 @@ fn log_priority_enabled(prio: i32, debug_enabled: bool) -> bool {
 }
 
 fn log_tag_priority_enabled(prio: i32, tag: &str, debug_enabled: bool) -> bool {
-    log_priority_enabled(prio, debug_enabled)
+    // The Troika SDK logs full card sectors under this tag at INFO. Do not
+    // forward those records, even with verbose guest logging enabled.
+    tag != "MfcReadWriterImpl"
+        && log_priority_enabled(prio, debug_enabled)
         && (debug_enabled || prio >= ANDROID_LOG_ERROR || tag != "VelocityTracker")
 }
 
@@ -8640,6 +8643,12 @@ mod tests {
             "VelocityTracker",
             true
         ));
+    }
+
+    #[test]
+    fn troika_card_payload_logger_is_never_forwarded() {
+        assert!(!log_tag_priority_enabled(ANDROID_LOG_INFO, "MfcReadWriterImpl", false));
+        assert!(!log_tag_priority_enabled(ANDROID_LOG_ERROR, "MfcReadWriterImpl", true));
     }
 
     #[test]
