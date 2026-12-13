@@ -322,6 +322,7 @@ fn offer_runtime_install() -> Option<PathBuf> {
 
 /// `pengudroid launch <app.apk> [options]`
 pub fn launch(args: &[String]) -> i32 {
+    let preview_grant = crate::camera_discovery::take_inherited_grant();
     let mut apk_path: Option<String> = None;
     let mut prefix_arg: Option<String> = None;
     let mut sysroot_arg: Option<String> = None;
@@ -877,7 +878,8 @@ pub fn launch(args: &[String]) -> i32 {
                 cmd.current_dir(dir);
             }
             inherit_launch_timings(&mut cmd);
-            let status = crate::broker::supervise(cmd);
+            crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
+            let status = crate::broker::supervise(cmd, preview_grant);
             finish_art_application(status, &_loading_surface);
             // Join the broker thread so the process cannot exit while the
             // compositor still holds buffers published by it.

@@ -36,6 +36,20 @@ pub const JNI_VERSION_1_6: i32 = 0x0001_0006;
 pub const JNI_OK: i32 = 0;
 pub const JNI_ERR: i32 = -1;
 
+#[repr(C)]
+pub struct JNativeMethod {
+    name: *const c_char,
+    signature: *const c_char,
+    function: *mut c_void,
+}
+
+impl JNativeMethod {
+    /// The caller must pass a native function with the specified JNI ABI.
+    pub fn new(name: &std::ffi::CStr, signature: &std::ffi::CStr, function: *mut c_void) -> Self {
+        Self { name: name.as_ptr(), signature: signature.as_ptr(), function }
+    }
+}
+
 /// Slot numbers inside `JNINativeInterface` (see the JNI specification).
 mod slot {
     pub const GET_VERSION: usize = 4;
@@ -74,6 +88,7 @@ mod slot {
     pub const SET_STATIC_OBJECT_FIELD: usize = 154;
     pub const GET_ARRAY_LENGTH: usize = 171;
     pub const GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+    pub const GET_DIRECT_BUFFER_CAPACITY: usize = 231;
     pub const GET_OBJECT_ARRAY_ELEMENT: usize = 173;
     pub const NEW_LONG_ARRAY: usize = 180;
     pub const NEW_FLOAT_ARRAY: usize = 181;
@@ -98,6 +113,7 @@ mod slot {
     pub const GET_BYTE_ARRAY_ELEMENTS: usize = 184;
     pub const RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
     pub const SET_OBJECT_ARRAY_ELEMENT: usize = 174;
+    pub const REGISTER_NATIVES: usize = 215;
     pub const MONITOR_ENTER: usize = 217;
     pub const MONITOR_EXIT: usize = 218;
     pub const GET_JAVA_VM: usize = 219;
@@ -130,6 +146,12 @@ impl Drop for Monitor {
 }
 
 impl JniEnv {
+    pub fn register_natives(&self, class: JClass, methods: &[JNativeMethod]) -> bool {
+        let register: unsafe extern "C" fn(*mut c_void, JClass, *const JNativeMethod, i32) -> i32 =
+            unsafe { self.func(slot::REGISTER_NATIVES) };
+        unsafe { register(self.0, class, methods.as_ptr(), methods.len() as i32) == JNI_OK }
+    }
+
     pub fn monitor(&self, object: JObject) -> Option<Monitor> {
         if object.is_null() {
             return None;
@@ -614,6 +636,16 @@ impl JniEnv {
         }
         let f: unsafe extern "C" fn(*mut c_void, JObject) -> *mut u8 =
             unsafe { self.func(slot::GET_DIRECT_BUFFER_ADDRESS) };
+        unsafe { f(self.0, buffer) }
+    }
+
+    /// `GetDirectBufferCapacity(buffer)`; -1 is not a direct buffer.
+    pub fn direct_buffer_capacity(&self, buffer: JObject) -> i64 {
+        if buffer.is_null() {
+            return -1;
+        }
+        let f: unsafe extern "C" fn(*mut c_void, JObject) -> i64 =
+            unsafe { self.func(slot::GET_DIRECT_BUFFER_CAPACITY) };
         unsafe { f(self.0, buffer) }
     }
 

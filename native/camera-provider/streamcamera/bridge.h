@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+namespace pengudroid::camera::bridge {
+
+enum class Facing : uint32_t { Rear, Front };
+
+struct Mode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps;
+    Facing facing;
+    uint32_t orientation;
+
+    bool operator==(const Mode& other) const;
+};
+
+bool validMode(const Mode& mode);
+std::size_t frameBytes(const Mode& mode);
+
+struct Frame {
+    int64_t timestampNs = 0;
+    std::vector<uint8_t> i420;
+};
+
+// Both ends take ownership of an inherited, connected Unix socketpair fd.
+// The fd is the grant: never hand it to an APK or publish a camera listener.
+class Client {
+public:
+    explicit Client(int fd);
+    ~Client();
+    std::optional<std::vector<Mode>> list();
+    bool start(const Mode& mode);
+    std::optional<Frame> nextFrame(const Mode& mode, std::chrono::milliseconds timeout);
+    void stop(const Mode& mode);
+
+private:
+    void disconnect();
+
+    int fd_;
+    std::timed_mutex mutex_;
+    std::optional<Mode> active_;
+};
+
+enum class Read { Ready, Timeout, Error };
+
+class Backend {
+public:
+    virtual ~Backend() = default;
+    virtual std::vector<Mode> modes() const = 0;
+    virtual bool start(const Mode& mode) = 0;
+    virtual Read read(Frame& frame, std::chrono::milliseconds timeout) = 0;
+    virtual void stop() = 0;
+};
+
+// One authorized transport, at most one running camera. EOF, bad framing,
+// failed writes and inactivity always stop physical acquisition.
+bool serve(int fd, Backend& camera);
+
+// Host (Aurora/Linux) only. No camera is opened by discovery.
+std::unique_ptr<Backend> createStreamCameraBackend();
+
+}  // namespace pengudroid::camera::bridge

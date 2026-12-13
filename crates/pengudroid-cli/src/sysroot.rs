@@ -1137,6 +1137,7 @@ fn resolve_launch_geometry(
 
 /// `pengudroid art-test --sysroot <dir>`
 pub fn art_test(args: &[String]) -> i32 {
+    let preview_grant = crate::camera_discovery::take_inherited_grant();
     let mut root: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut native_bridge: Option<String> = None;
@@ -1567,7 +1568,20 @@ pub fn art_test(args: &[String]) -> i32 {
         art_libs.display()
     );
     crate::launcher::inherit_launch_timings(&mut cmd);
-    let helper_status = cmd.status();
+    // Only the final ART process holds the grant. Avoid passing it through
+    // a user-supplied diagnostic wrapper or retaining it while waiting.
+    if std::env::var_os("PENGUDROID_DEBUG_WRAP").is_none() {
+        crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
+        if preview_grant.is_some() {
+            // Camera2 paints a CPU-written BufferQueue. Without the hosted
+            // TextureView import, EGL creates a texture with no pixel data.
+            // Scope the import path to this authorized ART launch only.
+            cmd.env("PENGUDROID_VIDEO_TEXTURES", "1");
+        }
+    }
+    let child = cmd.spawn();
+    drop(preview_grant);
+    let helper_status = child.and_then(|mut child| child.wait());
     eprintln!("art: helper status result = {helper_status:?}");
     match helper_status {
         Ok(s) if s.success() => 0,
@@ -1644,6 +1658,7 @@ fn java_library_path(layout: &Layout) -> String {
 
 /// `pengudroid __art --sysroot <dir>` — load libart and try to start a VM.
 pub fn art_main(args: &[String]) -> i32 {
+    crate::camera_discovery::init_art_grant();
     let mut root: Option<PathBuf> = None;
     let mut libs: Option<PathBuf> = None;
     let mut main_class: Option<String> = None;

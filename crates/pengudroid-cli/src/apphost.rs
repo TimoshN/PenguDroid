@@ -17,6 +17,8 @@
 
 use std::ffi::c_void;
 
+use crate::camera_discovery;
+
 #[path = "webview.rs"]
 mod webview;
 #[path = "attachment_provider.rs"]
@@ -1197,6 +1199,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot resolve framework ServiceManager ABI");
         return false;
     }
+    let camera_discovery_active = camera_discovery::install(env);
     if install_application_transactions(env).is_none() {
         eprintln!("apphost: cannot resolve application service transactions");
         return false;
@@ -1277,7 +1280,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     install_provider_replies(env, app_info, spec.package);
     // `RobloxApplication.onCreate` also asks `DisplayManager` for the default
     // display's size, which goes through `IDisplayManager.getDisplayInfo`.
-    install_display_replies(env);
+    install_display_replies(env, camera_discovery_active);
     if std::env::var_os("PENGUDROID_DUMP_IME_AIDL").is_some() {
         dump_ime_aidl(env);
     }
@@ -15938,7 +15941,7 @@ fn install_platform_singleton(
 /// empty, `getDisplayInfo` returns null and `Activity.setContentView` NPEs on
 /// `Display.getDisplayId()`. The `DisplayInfo` is marshalled by the framework
 /// itself so the layout matches this build.
-fn install_display_replies(env: &JniEnv) {
+fn install_display_replies(env: &JniEnv, enumerate_display: bool) {
     let Some(info_class) = env.find_class("android/view/DisplayInfo") else {
         eprintln!("apphost: DisplayInfo not found");
         return;
@@ -15986,10 +15989,12 @@ fn install_display_replies(env: &JniEnv) {
     // `ThreadedRenderer.setLightCenter`'s `zRatio` into Infinity and aborts the
     // first traversal with "lightZ must be a finite positive".
     set_int("logicalDensityDpi", density_dpi());
-    // Display.STATE_ON = 2, Display.TYPE_INTERNAL = 1, Surface.ROTATION_0 = 0.
+    // Display.STATE_ON = 2, Surface.ROTATION_0 = 0. For the Camera2 probe,
+    // report the hosted display as virtual so HWUI uses Android's local SDR
+    // overlay properties instead of asking for a physical HWC overlay table.
     set_int("state", 2);
     set_int("committedState", 2);
-    set_int("type", 1);
+    set_int("type", if enumerate_display { 5 } else { 1 });
     set_int("rotation", 0);
     set_int("modeId", 1);
     // `DisplayInfo.getDefaultMode()` resolves `defaultModeId`, *not* `modeId`.
@@ -16050,7 +16055,31 @@ fn install_display_replies(env: &JniEnv) {
 
     if let Some(data) = marshal_object(env, info, "android/view/DisplayInfo") {
         install_reply(&data, "__pengudroid_binder_set_display_info");
+        if enumerate_display && install_display_ids(env).is_none() {
+            env.exception_clear();
+            eprintln!("apphost: could not install IDisplayManager.getDisplayIds reply");
+        }
     }
+}
+
+/// The probe enumerates the same enabled default display as getDisplayInfo.
+fn install_display_ids(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(8)?;
+    let stub = env.find_class("android/hardware/display/IDisplayManager$Stub")?;
+    let field = env.static_field_id(stub, "TRANSACTION_getDisplayIds", "I")?;
+    let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+    let setter = shim_symbol("__pengudroid_binder_set_reply")?;
+    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    // Java AIDL int[]: element count followed by DEFAULT_DISPLAY (0).
+    // The shim supplies the no-exception status word before this body.
+    let body = [1i32.to_le_bytes(), 0i32.to_le_bytes()].concat();
+    let service = b"display";
+    if !unsafe { setter(service.as_ptr(), service.len(), code, body.as_ptr(), body.len()) } {
+        return None;
+    }
+    println!("apphost: IDisplayManager.getDisplayIds exposes display 0 (transaction {code})");
+    Some(())
 }
 
 /// Install what the window session needs.

@@ -7,6 +7,7 @@
  */
 #include "androidsurface.h"
 #include "hostlink.h"
+#include "../../native/camera-provider/streamcamera/bridge.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -23,6 +24,11 @@
 #include <QtQml>
 
 #include <auroraapp.h>
+
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <thread>
 
 namespace {
 /** The Sailjail sandbox names the per-application data and cache
@@ -86,6 +92,9 @@ void logMessage(QtMsgType type, const QMessageLogContext &, const QString &messa
 struct Options
 {
     bool selfTest = false;
+    bool cameraDiscovery = false;
+    bool cameraPreview = false;
+    bool cameraPhoto = false;
     bool startDaemon = true;
     bool launchGuest = true;
     QString socketPath;
@@ -108,6 +117,13 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
             options.selfTest = true;
             options.startDaemon = false;
             options.launchGuest = false;
+        } else if (argument == QStringLiteral("--camera2-discovery")) {
+            options.cameraDiscovery = true;
+        } else if (argument == QStringLiteral("--camera2-preview")
+                   || argument == QStringLiteral("--camera2-photo")) {
+            options.cameraDiscovery = true;
+            options.cameraPreview = true;
+            options.cameraPhoto = argument == QStringLiteral("--camera2-photo");
         } else if (argument == QStringLiteral("--no-daemon")) {
             options.startDaemon = false;
         } else if (argument == QStringLiteral("--no-launch")) {
@@ -230,8 +246,83 @@ bool ensureDaemon(const Options &options)
     return process->waitForStarted(3000);
 }
 
-/** Launch the guest (detached) once the link is up. */
-void launchGuest(const Options &options)
+/** Opt-in census of StreamCamera modes; never opens or streams a camera. */
+void prepareCameraDiscovery(const Options &options)
+{
+    qunsetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES");
+    if (!options.cameraDiscovery)
+        return;
+
+    namespace bridge = pengudroid::camera::bridge;
+    const auto camera = bridge::createStreamCameraBackend();
+    QStringList modes;
+    if (camera) {
+        for (const auto &mode : camera->modes()) {
+            modes.append(QStringLiteral("%1,%2,%3,%4,%5")
+                         .arg(mode.facing == bridge::Facing::Front ? 1 : 0)
+                         .arg(mode.width).arg(mode.height).arg(mode.fps).arg(mode.orientation));
+        }
+    }
+    if (modes.isEmpty()) {
+        qWarning("camera2-discovery: StreamCamera has no physical modes");
+        return;
+    }
+    qputenv("PENGUDROID_CAMERA2_DISCOVERY_MODES", modes.join(QLatin1Char(';')).toLatin1());
+    qInfo("camera2-discovery: found %d physical StreamCamera modes", modes.size());
+}
+
+namespace bridge = pengudroid::camera::bridge;
+
+// The Qt process retains the power to shut down the peer socket, even if the
+// guest is stuck in a graphics call or has duplicated its end of the socket.
+class CameraGrant final : public QObject {
+public:
+    ~CameraGrant() { revoke(); if (worker.joinable()) worker.join(); }
+
+    int open() {
+        auto backend = bridge::createStreamCameraBackend();
+        int pair[2];
+        if (!backend || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+            return -1;
+        control = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
+        if (control < 0) {
+            close(pair[0]);
+            close(pair[1]);
+            return -1;
+        }
+        worker = std::thread([fd = pair[0], camera = std::move(backend)] {
+            bridge::serve(fd, *camera);
+        });
+        return pair[1];
+    }
+
+    void revoke() {
+        if (control < 0) return;
+        shutdown(control, SHUT_RDWR);
+        close(control);
+        control = -1;
+        qInfo("camera2-preview: host grant revoked");
+    }
+private:
+    int control = -1;
+    std::thread worker;
+};
+
+// Qt 5 closes its own child plumbing before exec, but our camera fd must be
+// inherited only by this child, not by any concurrent host subprocess.
+class CameraGuest final : public QProcess {
+public:
+    explicit CameraGuest(int fd) : QProcess(qApp), fd(fd) {}
+protected:
+    void setupChildProcess() override {
+        if (fcntl(fd, F_SETFD, 0) < 0) _exit(126);
+    }
+private:
+    int fd;
+};
+
+/** Launch the guest once the link is up. Only preview has a supervised child. */
+void launchGuest(const Options &options, CameraGrant *grant = nullptr)
 {
     if (options.binary.isEmpty() || options.guestArgs.isEmpty())
         return;
@@ -241,6 +332,36 @@ void launchGuest(const Options &options)
     const QStringList command = commandLine(options.binary, arguments);
     qWarning("qthost: launching guest: %s",
              qPrintable(command.join(QLatin1Char(' '))));
+    if (grant && qGuiApp->applicationState() == Qt::ApplicationActive
+            && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty()) {
+        const int fd = grant->open();
+        if (fd >= 0) {
+            auto *guest = new CameraGuest(fd);
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("PENGUDROID_CAMERA2_PREVIEW_FD"), QString::number(fd));
+            if (options.cameraPhoto)
+                env.insert(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"), QStringLiteral("1"));
+            guest->setProcessEnvironment(env);
+            guest->setProcessChannelMode(QProcess::ForwardedChannels);
+            guest->start(command.first(), command.mid(1));
+            const bool started = guest->waitForStarted(3000);
+            close(fd);
+            if (started) {
+                const auto finished = static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(
+                    &QProcess::finished);
+                QObject::connect(guest, finished, grant, [grant, guest](int, QProcess::ExitStatus) {
+                    grant->revoke();
+                    guest->deleteLater();
+                });
+                if (guest->state() == QProcess::NotRunning) grant->revoke();
+                qInfo("camera2-preview: passed foreground preview grant to runtime launcher");
+                return;
+            }
+            grant->revoke();
+            guest->deleteLater();
+        }
+        qWarning("camera2-preview: preview unavailable; falling back to discovery");
+    }
     QProcess::startDetached(command.first(), command.mid(1));
 }
 
@@ -307,11 +428,27 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     qmlRegisterType<AndroidSurfaceItem>("PenguDroid.QtHost", 1, 0, "AndroidSurface");
 
+    CameraGrant grant;
     HostLink link;
     AndroidSurfaceItem *surface = nullptr;
 
+    qunsetenv("PENGUDROID_CAMERA2_PREVIEW_FD");
+    qunsetenv("PENGUDROID_CAMERA2_PHOTO");
+    QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, &link,
+                     [&grant](Qt::ApplicationState state) {
+                         if (state != Qt::ApplicationActive) grant.revoke();
+                     });
+    QObject::connect(&link, &HostLink::linkBroken, &link, [&grant] { grant.revoke(); });
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, &link, [&grant] { grant.revoke(); });
+
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
+    view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), applicationName());
+    if (!options.selfTest) prepareCameraDiscovery(options);
+    const bool askPreview = options.cameraPreview && options.launchGuest && !options.selfTest
+            && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
+    view->rootContext()->setContextProperty(QStringLiteral("askCameraPreview"), askPreview);
+    view->rootContext()->setContextProperty(QStringLiteral("askCameraPhoto"), options.cameraPhoto);
     view->setSource(QUrl(QStringLiteral("qrc:/qml/qthost.qml")));
 
     // The item is created by QML; the context property for the link is set
@@ -326,7 +463,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     } else {
         if (options.startDaemon)
             ensureDaemon(options);
-        QTimer::singleShot(0, [&link, &options, &view, &surface]() {
+        QTimer::singleShot(0, [&link, &options, &view, &surface, &grant, askPreview]() {
             if (!link.connectToDaemon(options.socketPath, 15000)) {
                 qWarning("qthost: cannot connect to %s",
                          qPrintable(options.socketPath));
@@ -339,8 +476,21 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                     surface->startFrameProfile();
                 wireSurface(&link, surface);
             }
-            if (options.launchGuest)
+            if (askPreview) {
+                QObject::connect(&link, &HostLink::cameraPreviewDecision, &link,
+                                 [&options, &grant, surface, decided = false](bool allowed) mutable {
+                    if (decided) return;
+                    decided = true;
+                    launchGuest(options, allowed && surface && surface->isVisible() ? &grant : nullptr);
+                });
+                if (surface) {
+                    QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
+                        if (!surface->isVisible()) grant.revoke();
+                    });
+                }
+            } else if (options.launchGuest) {
                 launchGuest(options);
+            }
         });
     }
 

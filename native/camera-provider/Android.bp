@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+
+cc_library_static {
+    name: "libpengudroid_camera_provider",
+    host_supported: true,
+    srcs: ["camera_provider.cpp"],
+    export_include_dirs: ["."],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V3-ndk",
+        "android.hardware.camera.provider-V3-ndk",
+        "libbinder_ndk",
+    ],
+    export_shared_lib_headers: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V3-ndk",
+        "android.hardware.camera.provider-V3-ndk",
+        "libbinder_ndk",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+}
+
+cc_test {
+    name: "pengudroid_camera_provider_test",
+    host_supported: true,
+    srcs: ["camera_provider_test.cpp"],
+    static_libs: ["libpengudroid_camera_provider"],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V3-ndk",
+        "android.hardware.camera.provider-V3-ndk",
+        "libbinder_ndk",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    test_suites: ["device-tests"],
+}
+
+cc_library_static {
+    name: "libpengudroid_camera_device",
+    srcs: [
+        "camera_buffer.cpp",
+        "camera_device.cpp",
+        "camera_jpeg.cpp",
+        "camera_metadata.cpp",
+    ],
+    export_include_dirs: ["."],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V3-ndk",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libjpeg",
+        "libui",
+    ],
+    export_shared_lib_headers: [
+        "android.hardware.camera.device-V3-ndk",
+        "libbinder_ndk",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+}
+
+cc_library_static {
+    name: "libpengudroid_camera_streamcamera",
+    srcs: [
+        "camera_streamcamera.cpp",
+        "streamcamera/bridge.cpp",
+    ],
+    export_include_dirs: ["."],
+    whole_static_libs: [
+        "libpengudroid_camera_device",
+        "libpengudroid_camera_provider",
+    ],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V3-ndk",
+        "android.hardware.camera.provider-V3-ndk",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libjpeg",
+        "libui",
+    ],
+    export_shared_lib_headers: [
+        "android.hardware.camera.provider-V3-ndk",
+        "libbinder_ndk",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+}
+
+cc_test {
+    name: "pengudroid_camera_device_test",
+    srcs: ["camera_device_test.cpp"],
+    static_libs: ["libpengudroid_camera_streamcamera"],
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V3-ndk",
+        "android.hardware.camera.provider-V3-ndk",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libjpeg",
+        "libnativewindow",
+        "libui",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror"],
+    test_suites: ["device-tests"],
+}

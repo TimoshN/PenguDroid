@@ -19,7 +19,8 @@
 #                                 [--streamcamera-pool-guard] [--codec2-armv7-probe DIR]
 #                                 [--codec2-armv7-runtime DIR]
 #                                 [--graphic-buffer-probe FILE] [--zero-copy-probe FILE]
-#                                 [--armv7-jump-probe FILE] [--no-sign]
+#                                 [--armv7-jump-probe FILE]
+#                                 [--camera2-discovery|--camera2-preview|--camera2-photo] [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
 # (--no-rpm) under the package name; this script then adds the MaxNext
@@ -60,6 +61,7 @@ CODEC2_ARMV7_RUNTIME=
 GRAPHIC_BUFFER_PROBE=
 ZERO_COPY_PROBE=
 ARMV7_JUMP_PROBE=
+CAMERA2_MODE=
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -90,6 +92,7 @@ while [ $# -gt 0 ]; do
         --graphic-buffer-probe) shift; GRAPHIC_BUFFER_PROBE=${1:?--graphic-buffer-probe needs a file} ;;
         --zero-copy-probe) shift; ZERO_COPY_PROBE=${1:?--zero-copy-probe needs a file} ;;
         --armv7-jump-probe) shift; ARMV7_JUMP_PROBE=${1:?--armv7-jump-probe needs a file} ;;
+        --camera2-discovery|--camera2-preview|--camera2-photo) CAMERA2_MODE=$1 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -373,7 +376,16 @@ PY
 fi
 rm -f "$STAGE/usr/bin/$PACKAGE"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"
-install -m 0644 "$DESKTOP" "$STAGE/usr/share/applications/$PACKAGE.desktop"
+DESKTOP_DEST="$STAGE/usr/share/applications/$PACKAGE.desktop"
+install -m 0644 "$DESKTOP" "$DESKTOP_DEST"
+if [ -n "$CAMERA2_MODE" ]; then
+    # Sailjail only admits arguments present in the signed desktop Exec.
+    # This applies to this test RPM only, not the normal desktop entry.
+    sed -i "/^Exec=/s/$/ $CAMERA2_MODE/" "$DESKTOP_DEST"
+    if ! grep -Eq '^Permissions=([^;]*;)*Camera(;|$)' "$DESKTOP_DEST"; then
+        sed -i '/^Permissions=/s/$/;Camera/' "$DESKTOP_DEST"
+    fi
+fi
 install -m 0644 "$ICON_SOURCE" "$STAGE/usr/share/icons/hicolor/256x256/apps/$PACKAGE.png"
 # Aurora's launcher uses these sizes.
 if command -v ffmpeg >/dev/null 2>&1; then

@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "bridge.h"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+using namespace pengudroid::camera::bridge;
+using namespace std::chrono_literals;
+
+void verifyFrame(const Mode& mode, const Frame& frame) {
+    assert(frame.i420.size() == frameBytes(mode));
+    const auto area = mode.width * mode.height;
+    for (size_t row = 0; row < mode.height; ++row) {
+        for (size_t col = 0; col < mode.width; ++col) {
+            assert(frame.i420[row * mode.width + col] == 16 + row % 64 + col % 32);
+        }
+    }
+    for (size_t row = 0; row < mode.height / 2; ++row) {
+        for (size_t col = 0; col < mode.width / 2; ++col) {
+            const size_t index = row * (mode.width / 2) + col;
+            assert(frame.i420[area + index] == 90 + row % 13);
+            assert(frame.i420[area + area / 4 + index] == 240 - col % 15);
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    auto backend = createStreamCameraBackend();
+    assert(backend);
+    void* driver = dlopen("libstreamcamera-compat.so.0", RTLD_NOW | RTLD_NOLOAD);
+    assert(driver);
+    const auto resources = reinterpret_cast<int (*)()>(dlsym(driver, "pengudroid_fixture_camera_resources"));
+    assert(resources && resources() == 0);
+
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+    // Force frames to traverse many reads/writes; no packet may assume that a
+    // syscall consumed the full frame.
+    const int buffer = 4096;
+    assert(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer)) == 0);
+    bool clean = false;
+    std::thread worker([&] { clean = serve(sockets[0], *backend); });
+    {
+        Client client(sockets[1]);
+        const auto modes = client.list();
+        assert(modes && modes->size() == 2 && resources() == 0);
+        const Mode rear{640, 480, 30, Facing::Rear, 90};
+        const Mode front{320, 240, 24, Facing::Front, 270};
+        assert(modes->at(0) == rear && modes->at(1) == front);
+        assert(!client.start({640, 480, 60, Facing::Rear, 90}));
+        assert(resources() == 0);
+        assert(client.start(rear));
+        assert(!client.start(front));
+        int64_t previous = 0;
+        for (int i = 0; i < 3; ++i) {
+            const auto frame = client.nextFrame(rear, 300ms);
+            assert(frame && frame->timestampNs > previous);
+            verifyFrame(rear, *frame);
+            previous = frame->timestampNs;
+        }
+        client.stop(rear);
+        assert(resources() == 0 && !client.nextFrame(rear, 300ms));
+        assert(client.start(front));
+        const auto frame = client.nextFrame(front, 300ms);
+        assert(frame);
+        verifyFrame(front, *frame);
+        // Discovery traffic must not extend an existing capture grant's idle window.
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (resources() && std::chrono::steady_clock::now() < deadline) {
+            assert(client.list());
+            std::this_thread::sleep_for(100ms);
+        }
+        assert(resources() == 0 && !client.nextFrame(front, 300ms));
+        assert(client.start(front));
+        // Closing the guest endpoint without sending Stop must stop acquisition.
+    }
+    worker.join();
+    assert(clean && resources() == 0);
+
+    // Foreground grant revocation must stop the sensor even if the guest
+    // keeps its camera device and a duplicate socket open indefinitely.
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+    const int revoker = dup(sockets[0]);
+    const int guestDup = dup(sockets[1]);
+    assert(revoker >= 0 && guestDup >= 0);
+    std::thread revoked([&] { clean = serve(sockets[0], *backend); });
+    {
+        Client client(sockets[1]);
+        const auto modes = client.list();
+        assert(modes && client.start(modes->at(0)) && resources() > 0);
+        assert(shutdown(revoker, SHUT_RDWR) == 0);
+        close(revoker);
+        revoked.join();
+        assert(resources() == 0 && !client.nextFrame(modes->at(0), 300ms));
+    }
+    close(guestDup);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+    std::thread malformed([&] { clean = serve(sockets[0], *backend); });
+    // Wrong magic; a public or malformed peer cannot start a camera.
+    const char garbage[12] = {};
+    assert(write(sockets[1], garbage, sizeof(garbage)) == sizeof(garbage));
+    close(sockets[1]);
+    malformed.join();
+    assert(!clean && resources() == 0);
+    dlclose(driver);
+    std::puts("StreamCamera bridge: discovery, I420 bytes, teardown (stop/idle/EOF/revoke), malformed packet passed");
+}

@@ -284,8 +284,11 @@ impl Broker {
 /// Identical exit semantics to `run_child`, plus: when a stop signal arrives,
 /// the handler has already stopped the broker (which kills the registered
 /// `__art` guest); the direct child is escalated only if it survives that.
-pub fn supervise(mut cmd: std::process::Command) -> i32 {
-    let mut child = match cmd.spawn() {
+pub fn supervise(mut cmd: std::process::Command, inherited_grant: Option<crate::camera_discovery::Grant>) -> i32 {
+    let started = cmd.spawn();
+    // The launcher must not keep the transport alive after the ART child exits.
+    drop(inherited_grant);
+    let mut child = match started {
         Ok(child) => child,
         Err(e) => {
             eprintln!("pengudroid launch: cannot start the guest: {e}");

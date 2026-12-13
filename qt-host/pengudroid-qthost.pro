@@ -1,4 +1,4 @@
-# PenguDroid Qt host — a Silica (Qt 5.6 / C++14 / QML) application that owns
+# PenguDroid Qt host — a Silica (Qt 5.6 / C++17 / QML) application that owns
 # the visible window for an Android guest and presents its frames as
 # EGL-image textures through the daemon's Qt-host link.
 #
@@ -11,7 +11,7 @@ TARGET = pengudroid-qthost
 TEMPLATE = app
 VERSION = 0.1.0
 
-CONFIG += auroraapp auroraapp_no_deploy_qml c++14
+CONFIG += auroraapp auroraapp_no_deploy_qml c++17
 CONFIG -= app_bundle
 
 QT += core gui
@@ -20,13 +20,15 @@ QMAKE_LFLAGS += -Wl,--as-needed
 
 # The frame path dlopen()s libgralloc.so.1 and resolves EGL extensions at
 # runtime; no direct hybris linkage is needed.
-LIBS += -lEGL -lGLESv2
+LIBS += -lEGL -lGLESv2 -ldl
 
 SOURCES += \
     src/main.cpp \
     src/androidsurface.cpp \
     src/gralloc.cpp \
-    src/hostlink.cpp
+    src/hostlink.cpp \
+    ../native/camera-provider/streamcamera/streamcamera_backend.cpp \
+    ../native/camera-provider/streamcamera/bridge.cpp
 
 HEADERS += \
     src/androidsurface.h \

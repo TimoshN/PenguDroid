@@ -1549,6 +1549,45 @@ loaded states were captured on the device as
 `target/aurora/qthost-110/loading-release7.png` and
 `loaded-release7.png`.
 
+## Experimental Camera2 on Aurora
+
+The [AIDL camera HAL and StreamCamera bridge](../native/camera-provider/README.md)
+are separate from the MAX photo flow. The standalone HAL broker can relay I420
+frames from Aurora over an inherited Unix socket. The HAL provider itself is not
+registered with the guest camera service.
+
+The separate [`--camera2-discovery` probe](../runtime/camera/README.md) exposes
+the host's real mode inventory through an in-process `media.camera` in the
+guest. It does not open or stream a camera. The switch is for test launches
+only; regular MAX launches are unchanged. On phone `.108` (MaxNext r107), opening the attachment picker
+made MAX's CameraX enumerate IDs `0` and `1`, read both sets of
+characteristics, and request camera `0`. The probe returned `CAMERA_DISABLED`
+as designed.
+
+`--camera2-preview` adds an explicit one-launch foreground grant in the Qt
+host. It uses the same StreamCamera wire protocol, but connects Camera2
+`connectDevice` directly to a preview-only session in the guest rather than
+starting a HAL or `cameraserver`. On `.108` (MaxNext r111), opening the
+attachment picker queued physical rear-camera frames to MAX's PRIVATE preview
+surface. Closing and reopening the picker stopped and restarted the stream;
+backgrounding revoked the grant. MAX also configured a JPEG ImageReader, but
+it received no frames: still capture is not available in preview-only mode.
+
+`--camera2-photo` is a separate test build and consent choice. It accepts a
+single Camera2 still request, encodes the physical frame as JPEG, and delivers
+it to the app's ImageReader (not the MAX-specific attachment adapter). It
+never sends a chat message or writes an attachment on the app's behalf.
+
+On `.108`, r113 reproduced a static dark finder even though the camera
+service queued frames. The authorized launcher now enables hosted TextureView
+import so EGL samples the guest buffer contents. r115 uses native conversion
+directly into the preview ImageWriter, tags frames with Camera2's native
+window rotation/mirror flags, and lets the sensor pace the producer. With the
+rear camera open, steady Qt swaps rose from about 3.3/s (r114) to 14.3/s
+(r115); the front camera queued about 11 frames/s. Qt swap rate is not
+physical scanout. Both cameras produced preview frames; visual orientation
+still depends on the phone and app's display transform.
+
 ## Experimental Android System WebView
 
 Build with `tools/build-aurora-qt-host.sh --release N --android-webview`.

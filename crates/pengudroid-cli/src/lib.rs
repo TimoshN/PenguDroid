@@ -16,6 +16,8 @@ mod audio;
 mod bind_trace;
 mod broker;
 mod bundle;
+mod camera_discovery;
+mod camera_pixels;
 mod client;
 mod compat;
 mod deps;

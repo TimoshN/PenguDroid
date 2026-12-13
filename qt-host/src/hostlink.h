@@ -43,6 +43,7 @@ public:
     void sendFilePicked(quint32 surface, const QString &path);
 
 signals:
+    void cameraPreviewDecision(bool allowed);
     void daemonHello(int protocolVersion);
     void statusReceived(quint32 surface, bool isError, const QString &text);
     void frameReceived();
