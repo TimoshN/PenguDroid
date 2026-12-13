@@ -52,6 +52,7 @@ bool PackagerBackend::signingAvailable() const
 bool PackagerBackend::templateReady() const
 {
     return m_templateInfo.value(QStringLiteral("pengudroidBinaryPresent")).toBool()
+           && m_templateInfo.value(QStringLiteral("qtHostPresent")).toBool()
            && m_templateInfo.value(QStringLiteral("libDirPresent")).toBool()
            && m_templateInfo.value(QStringLiteral("runtimePresent")).toBool();
 }

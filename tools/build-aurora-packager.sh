@@ -4,12 +4,13 @@
 #
 # One RPM bundles:
 #   - the cross-compiled Silica application (`/usr/bin/<package>`),
-#   - `template/pengudroid`, the generic PenguDroid multi-call binary that is
-#     installed as `/usr/bin/<app>` in every generated package and doubles as
-#     the `de-bionic` tool on the device,
+#   - `template/qt-host`, the Silica launcher for a generated application,
+#   - `template/pengudroid`, the generic PenguDroid runtime and on-device
+#     `de-bionic` tool (used as the launcher only in legacy standalone mode),
 #   - `template/lib`, the shims plus the prepared (de-bionic'd) Android library
 #     set, exactly what `build-aurora-psb.sh` puts into a standalone package,
-#   - `template/runtime/android17-*`, the minimized data-only Android runtime,
+#   - `template/runtime/android17-*`, the minimized Android runtime plus the
+#     original signed WebView APK, and `template/webview/lib` for provider ELF,
 #   - `bin/rpmsign-external` from the Platform SDK target and the public
 #     regular developer test key for signing on the device.
 #
@@ -133,6 +134,7 @@ if [ -z "$QT_BUILD" ]; then
         QT_BUILD="$WORK_ROOT/qt"
     fi
 fi
+QT_HOST_BUILD="$WORK_ROOT/$ARCH/qthost-$(basename "$PSDK_ROOT")"
 echo "=== $ARCH: Platform SDK $PSDK_ROOT, target $TARGET ==="
 
 # Host binary used for the architecture-independent de-bionic transform.
@@ -201,21 +203,31 @@ fi
 test -f "$MIN_RUNTIME/system/framework/framework.jar" || {
     echo "error: missing minimized runtime $MIN_RUNTIME" >&2; exit 1; }
 
-echo "=== $ARCH: Silica application (qmake in $TARGET) ==="
-if [ "$SKIP_QT" -eq 0 ]; then
-    mkdir -p "$QT_BUILD"
-    REL_BUILD=$(realpath --relative-to="$HOME" "$QT_BUILD")
-    REL_PRO=$(realpath --relative-to="$HOME" "$ROOT/packager/$PKG.pro")
-    QT_LOG="$WORK_ROOT/qt-build-$ARCH.log"
+build_qt() {
+    project=$1
+    output=$2
+    log=$3
+    mkdir -p "$output"
+    REL_BUILD=$(realpath --relative-to="$HOME" "$output")
+    REL_PRO=$(realpath --relative-to="$HOME" "$project")
     if ! "$SDK_CHROOT" bash -c "cd \"\$HOME/$REL_BUILD\" && sb2 -t $TARGET -m sdk-build bash -c 'qmake \"\$HOME/$REL_PRO\" && make -j\$(nproc)'" \
-            >"$QT_LOG" 2>&1; then
-        echo "error: qmake/make failed; see $QT_LOG" >&2
-        grep -E 'error|Error' -A 3 "$QT_LOG" | head -40
+            >"$log" 2>&1; then
+        echo "error: qmake/make failed; see $log" >&2
+        grep -Ei 'error' -A 3 "$log" | head -40
         exit 1
     fi
+}
+
+echo "=== $ARCH: Packager and Qt host (qmake in $TARGET) ==="
+if [ "$SKIP_QT" -eq 0 ]; then
+    build_qt "$ROOT/packager/$PKG.pro" "$QT_BUILD" "$WORK_ROOT/qt-build-$ARCH.log"
+    build_qt "$ROOT/qt-host/pengudroid-qthost.pro" "$QT_HOST_BUILD" "$WORK_ROOT/qt-host-build-$ARCH.log"
 fi
 APP_BIN="$QT_BUILD/bin/$PKG"
-[ -x "$APP_BIN" ] || { echo "error: missing $APP_BIN" >&2; exit 1; }
+QT_HOST_BIN="$QT_HOST_BUILD/bin/pengudroid-qthost"
+for bin in "$APP_BIN" "$QT_HOST_BIN"; do
+    [ -x "$bin" ] || { echo "error: missing $bin" >&2; exit 1; }
+done
 
 echo "=== $ARCH: stage $STAGE ==="
 PAYLOAD="$STAGE/usr/share/$PKG"
@@ -234,9 +246,9 @@ for dir in "$ROOT"/rpm/aurora/icons/*/apps; do
 done
 install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/LICENSE"
 install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/template/LICENSE"
-# The multi-call binary is what generated packages install as /usr/bin/<app>.
-# It ships as a plain file: the regular security profile rejects executables
-# outside /usr/bin/<package>, so the packager runs it through the dynamic loader.
+# In the Packager RPM both are data files. In generated RPMs the Qt host is
+# the sole executable and calls PenguDroid through the dynamic loader.
+install -m 0644 "$QT_HOST_BIN" "$PAYLOAD/template/qt-host"
 install -m 0644 "$ARTIFACTS/pengudroid-gui" "$PAYLOAD/template/pengudroid"
 
 # Prepared library set: the freshly built shims plus their stand-ins, then the
@@ -274,6 +286,26 @@ echo "prepared libraries: $(find "$PAYLOAD/template/lib" -maxdepth 1 -type f | w
 rm -rf "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 cp -a "$MIN_RUNTIME" "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 chmod -R u+rwX,go+rX "$PAYLOAD/template/runtime"
+
+# Ship the original signed provider plus its matching executable libraries
+# from the pinned GSI. Native libraries must live inside the installed RPM;
+# extracting them into the guest's data directory would put them on noexec.
+WEBVIEW_APK="$GSI_ROOT/system/product/app/webview/webview.apk"
+WEBVIEW_DIR="$PAYLOAD/template/webview/lib"
+install -D -m 0444 "$WEBVIEW_APK" \
+    "$PAYLOAD/template/runtime/$RUNTIME_NAME/system/product/app/webview/webview.apk"
+mkdir -p "$WEBVIEW_DIR"
+SCRATCH=$(mktemp -d)
+trap 'rm -rf -- "$SCRATCH"' EXIT
+for library in libwebviewchromium.so libcrashpad_handler_trampoline.so; do
+    unzip -p "$WEBVIEW_APK" "lib/$ABI/$library" > "$SCRATCH/$library"
+    "$HOST_BIN" de-bionic "$SCRATCH/$library" "$WEBVIEW_DIR/$library" >/dev/null
+    chmod 0644 "$WEBVIEW_DIR/$library"
+done
+for library in libwebviewchromium_plat_support.so libwebviewchromium_loader.so; do
+    "$HOST_BIN" de-bionic "$GSI_ROOT/system/$GSI_LIBDIR/$library" "$WEBVIEW_DIR/$library" >/dev/null
+    chmod 0644 "$WEBVIEW_DIR/$library"
+done
 
 # Signing tool from the Platform SDK target and the public regular test key.
 install -m 0644 "$SYSROOT/usr/bin/rpmsign-external" "$PAYLOAD/bin/rpmsign-external"
@@ -313,8 +345,7 @@ RPM="$WORK/rpm/RPMS/$RPM_ARCH/$PKG-0.3.0-$RELEASE.$RPM_ARCH.rpm"
 if [ "$SIGN" -eq 1 ]; then
     "$SDK_CHROOT" rpmsign-external sign --force \
         --key="$HOME/.aurora-cli/keys/regular_key.pem" \
-        --cert="$HOME/.aurora-cli/keys/regular_cert.pem" "$RPM" 2>&1 \
-        | grep -v -E '^(Mounting|Last login)' || true
+        --cert="$HOME/.aurora-cli/keys/regular_cert.pem" "$RPM"
 fi
 ls -lh "$RPM"
 sha256sum "$RPM"

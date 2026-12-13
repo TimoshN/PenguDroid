@@ -2,14 +2,27 @@
 
 `io.github.denizomer10.PenguDroidPackager` is a standalone Aurora OS application
 (Qt 5.6 + QML + Silica, written in C++ only — no Rust and no Python) that builds
-an installable, signed RPM from an Android APK. The generated package is a
-normal standalone PenguDroid application as described in
-[the packaging flow of AURORA.md](AURORA.md#package-an-existing-apk-as-an-aurora-application):
-the APK is included unchanged, its native libraries are de-bionic'd, the
-PenguDroid multi-call binary, shims, the prepared Android library set and the
-minimized Android 17 runtime are added, and a desktop entry plus launcher icons
-are generated. The whole flow runs on the phone; no build host, `rpmbuild` or
-developer mode tooling is needed except for installing the result.
+an installable, signed RPM from an Android APK. By default the generated package
+uses the [Qt presentation host](AURORA_QT_HOST.md). The APK is included
+unchanged, its native libraries are de-bionic'd, and the package carries
+PenguDroid, the minimized Android 17 runtime, and its own launcher entry and
+icon. The whole flow runs on the phone; no build host or `rpmbuild` is needed.
+
+- The Qt host provides the PenguDroid loading screen, Android window and input
+  integration, and the Aurora file picker. An AArch64 template with the required
+  codecs enables the software HIDL Codec2 path (AVC, AAC and Opus); ARMv7 keeps
+  its existing media path.
+- System WebView is on by default and can be turned off in the form. It uses
+  the original signed provider APK, separate prepared native libraries, and an
+  **in-process renderer** (not an isolated Android renderer). ARMv7 can still
+  show blank system-font text in WebView.
+- Packager adds microphone and Camera2 launch options only if the Android APK
+  requests those permissions and the corresponding Sailjail checkboxes are
+  selected. Camera2 photo/preview uses a foreground grant; video additionally
+  needs AArch64 Codec2 and microphone access. This is not a full Android camera
+  HAL or MediaRecorder implementation. NFC remains limited to the supported
+  read-only bridge and requires the APK and Sailjail permissions.
+- APK DEX is not compiled ahead of time on the phone.
 
 ## What the application RPM contains
 
@@ -18,10 +31,12 @@ developer mode tooling is needed except for installing the result.
 /usr/share/applications/<packager>.desktop
 /usr/share/icons/hicolor/{86x86,108x108,128x128,172x172,256x256}/apps/<packager>.png
 /usr/share/<packager>/LICENSE
+/usr/share/<packager>/template/qt-host                    Qt launcher for generated apps
 /usr/share/<packager>/template/pengudroid                 generic PenguDroid multi-call binary
 /usr/share/<packager>/template/LICENSE
 /usr/share/<packager>/template/lib/*.so                   shims, stand-ins and the de-bionic'd GSI libraries
-/usr/share/<packager>/template/runtime/android17-arm64/   minimized data-only runtime (android17-arm on ARMv7)
+/usr/share/<packager>/template/runtime/android17-arm64/   minimal runtime + WebView APK (android17-arm on ARMv7)
+/usr/share/<packager>/template/webview/lib/*.so           matching prepared WebView libraries
 /usr/share/<packager>/bin/rpmsign-external                 signing tool from the Platform SDK target
 /usr/share/<packager>/keys/regular_key.pem, regular_cert.pem
 ```
@@ -30,10 +45,11 @@ Everything below `template/` and `bin/` is a plain `0644` file. Aurora's regular
 security profile only allows `/usr/bin/<package>` to be executable, so the
 packager runs the two ELF files through the dynamic loader
 (`/lib/ld-linux-aarch64.so.1 <file> …`), which maps them regardless of the file
-mode. The template binary serves two purposes: it is installed as
-`/usr/bin/<app>` in every generated package, and the packager uses its
-`de-bionic` command to strip Android symbol versioning from the APK's native
-libraries.
+mode. The generated app installs the Qt host as `/usr/bin/<app>` and runs
+`/usr/share/<app>/runtime-bin/pengudroid` through the dynamic loader. The
+packager also uses that binary's `de-bionic` command for the APK's native
+libraries. `--tool build --standalone` explicitly selects the legacy launcher;
+`--no-webview` leaves the Qt launcher in place but omits WebView.
 
 ## Building the application
 
@@ -42,7 +58,7 @@ tools/build-aurora-packager.sh --arch aarch64
 # --arch armv7hl        build for the 32-bit target instead
 # --release N           RPM release (APM rejects downgrades)
 # --skip-cargo          reuse the cross-compiled PenguDroid template
-# --skip-qt             reuse the qmake build of the application
+# --skip-qt             reuse the qmake builds of Packager and the Qt host
 # --skip-runtime        reuse the minimized runtime tree
 # --no-embed-key        do not bundle the regular test key and certificate
 # --no-sign             leave the application RPM unsigned
@@ -54,7 +70,7 @@ PENGUDROID_AURORA_SDK=~/AuroraPlatformSDK-5.1.3.85 tools/build-aurora-packager.s
 ```
 
 The result of the armv7hl build is written to
-`target/aurora-packager/armv7hl/rpm/RPMS/armv7hl/` (path in
+`target/aurora-packager/armv7hl/rpm/rpm/RPMS/armv7hl/` (path in
 `target/aurora-packager/last-rpm-armv7hl`); its template carries the 32-bit
 view of the pinned multilib GSI (`system/lib`, ART apex `lib/`) and the
 `android17-arm` runtime. armv7hl Aurora images also run on 64-bit kernels,
@@ -71,19 +87,21 @@ The script:
    and no package-specific paths; the runtime derives `/usr/share/<package>/lib`
    from the executable name), into `target/aurora-packager/cargo`;
 2. materializes the minimized runtime with `tools/prepare-aurora-minimal-runtime.sh`;
-3. builds the application with the Platform SDK's qmake inside
+3. builds the application and Qt host with the Platform SDK's qmake inside
    `sb2 -t <target> -m sdk-build`;
-4. stages the tree shown above, taking `rpmsign-external` from
+4. adds the unmodified WebView APK from the pinned GSI and prepares its
+   architecture-specific libraries. It stages the tree shown above, taking
+   `rpmsign-external` from
    `~/AuroraPlatformSDK-*/targets/*/usr/bin/` and the keys from
    `~/.aurora-cli/keys/`;
 5. packs `rpm/aurora/packager.spec` with `rpmbuild` and signs the result with
    `rpmsign-external`.
 
 The aarch64 output is written to
-`target/aurora-packager/rpm/RPMS/aarch64/io.github.denizomer10.PenguDroidPackager-0.3.0-<release>.aarch64.rpm`
-(the path is also stored in `target/aurora-packager/last-rpm-aarch64`). It
-passes the Platform SDK `rpm-validator -p regular` without errors and is
-accepted by APM on Aurora 5.2.
+`target/aurora-packager/rpm/rpm/RPMS/aarch64/io.github.denizomer10.PenguDroidPackager-0.3.0-<release>.aarch64.rpm`
+(the path is also stored in `target/aurora-packager/last-rpm-aarch64`). Check
+both the Packager RPM and representative generated RPMs with the Platform
+SDK's `rpm-validator -p regular`.
 
 The binary links `libauroraapp` directly instead of through pkg-config and uses
 `-Wl,--as-needed`: the pkg-config chain would otherwise add

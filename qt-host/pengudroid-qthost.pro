@@ -9,7 +9,11 @@
 
 TARGET = pengudroid-qthost
 TEMPLATE = app
-VERSION = 0.1.0
+VERSION = 0.3.0
+
+PENGUDROID_VERSION = $$system(awk -f $$shell_quote($$PWD/workspace-version.awk) $$shell_quote($$PWD/../Cargo.toml), lines)
+isEmpty(PENGUDROID_VERSION): error(Cannot read the PenguDroid workspace version)
+DEFINES += PENGUDROID_VERSION=\\\"$$PENGUDROID_VERSION\\\"
 
 CONFIG += auroraapp auroraapp_no_deploy_qml c++17
 CONFIG -= app_bundle

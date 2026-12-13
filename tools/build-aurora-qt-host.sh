@@ -112,6 +112,9 @@ case "$ARCH" in
         [ "$PACKAGE" = io.github.denizomer10.MaxNext ] || {
             echo 'error: ARMv7hl payload is currently staged for MaxNext only' >&2; exit 2;
         }
+        [ "$CAMERA2_MODE" != --camera2-video ] || {
+            echo 'error: Camera2 video requires AArch64' >&2; exit 2;
+        }
         [ "$STREAMCAMERA_POOL_GUARD" -eq 0 ] || {
             echo 'error: the StreamCamera diagnostic guard requires AArch64' >&2; exit 2;
         }
@@ -317,15 +320,15 @@ fi
 # requires the explicit experimental profile flags; defaults remain unchanged.
 if [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
     [ "$ARCH" = armv7hl ] || { echo 'error: Codec2 ARM32 runtime requires armv7hl' >&2; exit 2; }
-    codec2_inputs=(libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so libcodec2_soft_common.so)
+    set -- libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so libcodec2_soft_common.so
     if [ -e "$CODEC2_ARMV7_RUNTIME/libcodec2_soft_aacdec.so" ] ||
             [ -e "$CODEC2_ARMV7_RUNTIME/libFraunhoferAAC.so" ]; then
-        codec2_inputs+=(libcodec2_soft_aacdec.so libFraunhoferAAC.so)
+        set -- "$@" libcodec2_soft_aacdec.so libFraunhoferAAC.so
     fi
-    for input in "${codec2_inputs[@]}"; do
+    for input do
         install -m 0644 "$CODEC2_ARMV7_RUNTIME/$input" "$DEST/lib/$input"
     done
-    python3 - "$DEST/lib" "${codec2_inputs[@]}" <<'PY'
+    python3 - "$DEST/lib" "$@" <<'PY'
 from pathlib import Path
 import sys
 for name in sys.argv[2:]:
@@ -417,12 +420,16 @@ if [ -n "$CAMERA2_MODE" ]; then
         sed -i '/^Permissions=/s/$/;Camera/' "$DESKTOP_DEST"
     fi
     if [ "$CAMERA2_MODE" = --camera2-video ]; then
-        sed -i '/^Exec=/s/$/ --microphone/' "$DESKTOP_DEST"
+        if ! grep -Eq '^Exec=.* --microphone( |$)' "$DESKTOP_DEST"; then
+            sed -i '/^Exec=/s/$/ --microphone/' "$DESKTOP_DEST"
+        fi
         if ! grep -Eq '^Permissions=([^;]*;)*Microphone(;|$)' "$DESKTOP_DEST"; then
             sed -i '/^Permissions=/s/$/;Microphone/' "$DESKTOP_DEST"
         fi
     fi
 fi
+# Drop the obsolete RPM-version marker when repacking older staging trees.
+rm -f -- "$DEST/pengudroid-version"
 install -m 0644 "$ICON_SOURCE" "$STAGE/usr/share/icons/hicolor/256x256/apps/$PACKAGE.png"
 # Aurora's launcher uses these sizes.
 if command -v ffmpeg >/dev/null 2>&1; then

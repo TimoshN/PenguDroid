@@ -129,6 +129,7 @@ struct Options
     bool cameraPhoto = false;
     bool cameraVideo = false;
     bool microphone = false;
+    bool mediaCodec2 = false;
     bool startDaemon = true;
     bool launchGuest = true;
     QString socketPath;
@@ -172,6 +173,10 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
             options.cameraPhoto = options.cameraVideo || argument == QStringLiteral("--camera2-photo");
         } else if (argument == QStringLiteral("--microphone")) {
             options.microphone = true;
+        } else if (argument == QStringLiteral("--media-codec2")) {
+#if defined(Q_PROCESSOR_ARM_64)
+            options.mediaCodec2 = true;
+#endif
         } else if (argument == QStringLiteral("--no-daemon")) {
             options.startDaemon = false;
         } else if (argument == QStringLiteral("--no-launch")) {
@@ -490,6 +495,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     application->setOrganizationName(organizationName());
     application->setApplicationName(applicationName());
     application->setApplicationDisplayName(applicationLabel());
+    application->setApplicationVersion(QStringLiteral(PENGUDROID_VERSION));
     qInfo("startup qt: application ready at %lld ms", static_cast<long long>(startup.elapsed()));
 
     qmlRegisterType<AndroidSurfaceItem>("PenguDroid.QtHost", 1, 0, "AndroidSurface");
@@ -504,6 +510,11 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     // permission enables guest capture. Open the source on AudioRecord.start.
     qunsetenv("PENGUDROID_MICROPHONE");
     qunsetenv("PENGUDROID_MICROPHONE_SOURCE");
+    // Generated ARM64 packages ship the stock software Codec2 store; do not
+    // assume a device-specific StreamCamera hardware decoder is available.
+    if (options.mediaCodec2 && options.launchGuest && !options.selfTest
+            && !qEnvironmentVariableIsSet("PENGUDROID_CODEC2_AVC"))
+        qputenv("PENGUDROID_CODEC2_AVC", "1");
     if (options.microphone && options.launchGuest && !options.selfTest) {
         qputenv("PENGUDROID_MICROPHONE", "1");
         // Aurora's Pulse default is source.null when no recording is routed.
@@ -520,6 +531,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
     view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), application->applicationDisplayName());
     view->rootContext()->setContextProperty(QStringLiteral("hostIconSource"), applicationIcon());
+    view->rootContext()->setContextProperty(QStringLiteral("hostVersion"), application->applicationVersion());
     if (!options.selfTest) prepareCameraDiscovery(options);
     // Only the explicit preview, photo and video profiles can grant Camera2
     // access. Regular launches do not wait for a camera decision.

@@ -58,6 +58,7 @@ Page {
             "categories": [categoryValues[categoryCombo.currentIndex]],
             "permissions": permissions,
             "customIconPath": page.customIcon,
+            "webView": webViewSwitch.checked,
             "sign": packager.signingAvailable
         }
     }
@@ -252,6 +253,20 @@ Page {
                         MenuItem { text: modelData }
                     }
                 }
+            }
+
+            SectionHeader {
+                text: qsTr("Среда Android")
+            }
+            TextSwitch {
+                id: webViewSwitch
+                width: parent.width
+                text: qsTr("Системный WebView")
+                checked: packager.templateInfo.webViewPresent === true
+                enabled: packager.templateInfo.webViewPresent === true
+                description: packager.templateInfo.arch === "armv7hl"
+                             ? qsTr("Web-страницы внутри приложения. На ARMv7 некоторые страницы могут отображаться без текста.")
+                             : qsTr("Web-страницы внутри приложения. Увеличивает размер RPM.")
             }
 
             SectionHeader {

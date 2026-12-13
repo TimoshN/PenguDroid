@@ -36,6 +36,8 @@ typedef std::function<void(const QString &message)> LogCallback;
 struct Template {
     QString root;
     QString pengudroidBinary;
+    QString qtHostBinary;
+    QString webViewLibDir;
     QString licenseFile;
     QString libDir;
     QString runtimeDir;
@@ -46,6 +48,8 @@ struct Template {
 
     static Template discover(const QString &root);
     bool validate(QString *error) const;
+    bool webViewPresent() const;
+    bool codec2Available() const;
     QJsonObject toJson() const;
 };
 
@@ -96,6 +100,8 @@ struct BuildConfig {
     QString templateRoot;
     QString workDir;
     int gzipLevel = 6;
+    bool standalone = false;
+    bool webView = true;
     bool sign = true;
     bool verify = true;
     QString keyFile;
@@ -168,7 +174,9 @@ QString sanitizeRelease(const QString &release);
 QString orientationFromAndroid(qint32 screenOrientation);
 
 /** The `.desktop` file of a generated package. */
-QString desktopFile(const BuildConfig &config);
+QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStringList &auroraPermissions,
+                              bool codec2);
+QString desktopFile(const BuildConfig &config, const QStringList &qtArguments = {});
 
 /** Image formats this build can decode for icons (PNG, JPEG, WebP, ...). */
 QStringList imageReaderFormats();

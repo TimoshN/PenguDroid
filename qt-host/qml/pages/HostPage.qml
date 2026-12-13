@@ -118,11 +118,25 @@ Page {
                 asynchronous: true
             }
 
-            Label {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: hostDisplayName
-                font.pixelSize: Theme.fontSizeLarge
-                color: "#f2f5f7"
+            Column {
+                width: parent.width
+                spacing: Theme.paddingSmall
+
+                Label {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: hostDisplayName
+                    font.pixelSize: Theme.fontSizeLarge
+                    color: "#f2f5f7"
+                }
+
+                Label {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    text: qsTr("PenguDroid %1").arg(hostVersion)
+                    textFormat: Text.PlainText
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: "#bac6cf"
+                }
             }
 
             BusyIndicator {

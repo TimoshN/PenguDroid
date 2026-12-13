@@ -149,6 +149,8 @@ int build(const QCommandLineParser &parser)
         }
         if (parser.isSet(QStringLiteral("level")))
             config.gzipLevel = parser.value(QStringLiteral("level")).toInt();
+        config.standalone = parser.isSet(QStringLiteral("standalone"));
+        config.webView = !parser.isSet(QStringLiteral("no-webview"));
         config.sign = !parser.isSet(QStringLiteral("no-sign"));
         config.verify = !parser.isSet(QStringLiteral("no-verify"));
     }
@@ -309,8 +311,23 @@ int selftest()
             out.insert(QStringLiteral("bytes"), QString::fromLatin1(bytes.toHex()));
         }
     }
+    const QStringList requested{QStringLiteral("android.permission.CAMERA"),
+                                QStringLiteral("android.permission.RECORD_AUDIO")};
+    const QStringList allowed{QStringLiteral("Camera"), QStringLiteral("Microphone")};
+    using Packager::qtLaunchArguments;
+    const bool profilesOk = qtLaunchArguments(requested, allowed, true)
+                             == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--microphone"),
+                                             QStringLiteral("--camera2-video")})
+                         && qtLaunchArguments(requested, allowed, false)
+                             == QStringList({QStringLiteral("--microphone"), QStringLiteral("--camera2-photo")})
+                         && qtLaunchArguments(requested, {QStringLiteral("Camera")}, true)
+                             == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--camera2-photo")})
+                         && qtLaunchArguments({}, allowed, false).isEmpty()
+                         && qtLaunchArguments(requested, {}, false).isEmpty();
+    out.insert(QStringLiteral("qtProfilesOk"), profilesOk);
+    const bool headerOk = !out.contains(QStringLiteral("encodeError")) && !out.contains(QStringLiteral("parseError"));
     emitJson(out);
-    return 0;
+    return profilesOk && headerOk ? 0 : 1;
 }
 
 int inspect(const QCommandLineParser &parser)
@@ -368,7 +385,10 @@ int run(int argc, char *argv[])
     parser.addOptions({apkOption, workOption, configOption, packageOption, nameOption, versionOption, releaseOption,
                        summaryOption, licenseOption, urlOption, orientationOption, iconModeOption, iconOption,
                        outputOption, templateOption, keyOption, certOption, permissionOption, categoryOption,
-                       levelOption, entryOption, idOption, rpmOption, noVerifyOption, QCommandLineOption(QStringLiteral("no-sign"), QStringLiteral("leave the RPM unsigned"))});
+                       levelOption, entryOption, idOption, rpmOption, noVerifyOption,
+                       QCommandLineOption(QStringLiteral("standalone"), QStringLiteral("use the legacy launcher without Qt host or WebView")),
+                       QCommandLineOption(QStringLiteral("no-webview"), QStringLiteral("omit the system WebView provider")),
+                       QCommandLineOption(QStringLiteral("no-sign"), QStringLiteral("leave the RPM unsigned"))});
     parser.addPositionalArgument(QStringLiteral("command"),
                                  QStringLiteral("info | analyze | build | sign | inspect"), QStringLiteral("command"));
     parser.process(app.arguments());

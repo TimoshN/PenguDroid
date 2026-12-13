@@ -25,6 +25,8 @@
 #include <QSysInfo>
 #include <QVector>
 
+#include <algorithm>
+
 namespace Packager {
 
 using namespace Apk;
@@ -38,6 +40,17 @@ namespace {
 const int kChunk = 256 * 1024;
 const int kIconSizes[] = {86, 108, 128, 172};
 const int kIconPreviewSize = 256;
+const char *const kWebViewApk = "system/product/app/webview/webview.apk";
+const char *const kWebViewLibraries[] = {
+    "libwebviewchromium.so", "libwebviewchromium_plat_support.so",
+    "libwebviewchromium_loader.so", "libcrashpad_handler_trampoline.so"
+};
+
+bool hasFile(const QString &path)
+{
+    const QFileInfo file(path);
+    return file.isFile() && file.size() > 0;
+}
 
 /** Forwards writes to a sink while hashing them. */
 class HashingSink : public QIODevice
@@ -355,6 +368,8 @@ Template Template::discover(const QString &root)
     t.runtimeName = deviceArch() == QLatin1String("armv7hl") ? QStringLiteral("android17-arm")
                                                               : QStringLiteral("android17-arm64");
     t.pengudroidBinary = root + QStringLiteral("/template/pengudroid");
+    t.qtHostBinary = root + QStringLiteral("/template/qt-host");
+    t.webViewLibDir = root + QStringLiteral("/template/webview/lib");
     t.licenseFile = root + QStringLiteral("/template/LICENSE");
     t.libDir = root + QStringLiteral("/template/lib");
     t.runtimeDir = root + QStringLiteral("/template/runtime/") + t.runtimeName;
@@ -385,12 +400,40 @@ bool Template::validate(QString *error) const
     return true;
 }
 
+bool Template::webViewPresent() const
+{
+    if (!hasFile(runtimeDir + QLatin1Char('/') + QLatin1String(kWebViewApk)))
+        return false;
+    for (const char *library : kWebViewLibraries) {
+        if (!hasFile(webViewLibDir + QLatin1Char('/') + QLatin1String(library)))
+            return false;
+    }
+    return true;
+}
+
+bool Template::codec2Available() const
+{
+    if (deviceArch() != QLatin1String("aarch64"))
+        return false;
+    for (const char *library : {"libcodec2_hidl@1.0.so", "libcodec2_soft_common.so",
+                                "libcodec2_soft_avcdec.so", "libcodec2_soft_avcenc.so",
+                                "libcodec2_soft_aacdec.so", "libcodec2_soft_aacenc.so",
+                                "libcodec2_soft_opusdec.so"}) {
+        if (!hasFile(libDir + QLatin1Char('/') + QLatin1String(library)))
+            return false;
+    }
+    return true;
+}
+
 QJsonObject Template::toJson() const
 {
     QJsonObject out;
     out.insert(QStringLiteral("root"), root);
     out.insert(QStringLiteral("pengudroidBinary"), pengudroidBinary);
     out.insert(QStringLiteral("pengudroidBinaryPresent"), QFileInfo::exists(pengudroidBinary));
+    out.insert(QStringLiteral("qtHostPresent"), hasFile(qtHostBinary));
+    out.insert(QStringLiteral("webViewPresent"), webViewPresent());
+    out.insert(QStringLiteral("codec2Available"), codec2Available());
     out.insert(QStringLiteral("libDir"), libDir);
     out.insert(QStringLiteral("libDirPresent"), QFileInfo::exists(libDir));
     out.insert(QStringLiteral("runtimeDir"), runtimeDir);
@@ -555,6 +598,8 @@ BuildConfig BuildConfig::fromJson(const QJsonObject &json)
     c.templateRoot = s("templateRoot");
     c.workDir = s("workDir");
     c.gzipLevel = json.value(QStringLiteral("gzipLevel")).toInt(c.gzipLevel);
+    c.standalone = json.value(QStringLiteral("standalone")).toBool(false);
+    c.webView = json.value(QStringLiteral("webView")).toBool(true);
     c.sign = json.value(QStringLiteral("sign")).toBool(true);
     c.verify = json.value(QStringLiteral("verify")).toBool(true);
     c.keyFile = s("keyFile");
@@ -607,6 +652,13 @@ bool BuildConfig::validate(QString *error) const
         *error = QStringLiteral("orientation must be Portrait, Landscape or All");
         return false;
     }
+    static const QRegularExpression permissionName(QStringLiteral("^[A-Za-z][A-Za-z0-9]*$"));
+    for (const QString &permission : permissions) {
+        if (!permissionName.match(permission.trimmed()).hasMatch()) {
+            *error = QStringLiteral("invalid Aurora permission: %1").arg(permission);
+            return false;
+        }
+    }
     if (iconMode != QLatin1String("Scale") && iconMode != QLatin1String("Crop")) {
         *error = QStringLiteral("icon mode must be Scale or Crop");
         return false;
@@ -626,7 +678,24 @@ QString desktopValue(const QString &value)
     return out;
 }
 
-QString desktopFile(const BuildConfig &config)
+QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStringList &auroraPermissions,
+                              bool codec2)
+{
+    const bool microphone = androidPermissions.contains(QStringLiteral("android.permission.RECORD_AUDIO"))
+                         && auroraPermissions.contains(QStringLiteral("Microphone"));
+    const bool camera = androidPermissions.contains(QStringLiteral("android.permission.CAMERA"))
+                     && auroraPermissions.contains(QStringLiteral("Camera"));
+    QStringList flags;
+    if (codec2)
+        flags.append(QStringLiteral("--media-codec2"));
+    if (microphone)
+        flags.append(QStringLiteral("--microphone"));
+    if (camera)
+        flags.append(codec2 && microphone ? QStringLiteral("--camera2-video") : QStringLiteral("--camera2-photo"));
+    return flags;
+}
+
+QString desktopFile(const BuildConfig &config, const QStringList &qtArguments)
 {
     QStringList permissions;
     for (const QString &permission : config.permissions)
@@ -647,8 +716,14 @@ QString desktopFile(const BuildConfig &config)
     text += QStringLiteral("Name=%1\n").arg(desktopValue(config.displayName.trimmed()));
     text += QStringLiteral("GenericName=Android application\n");
     text += QStringLiteral("Comment=%1 through PenguDroid\n").arg(desktopValue(summary));
-    text += QStringLiteral("Exec=%1 --cli launch %2 --backend art --log %3.launch.log\n")
-                .arg(config.package, config.apkFileName(), config.applicationName());
+    if (config.standalone) {
+        text += QStringLiteral("Exec=%1 --cli launch %2 --backend art --log %3.launch.log\n")
+                    .arg(config.package, config.apkFileName(), config.applicationName());
+    } else {
+        QStringList command{config.package};
+        command.append(qtArguments);
+        text += QStringLiteral("Exec=%1\n").arg(command.join(QLatin1Char(' ')));
+    }
     text += QStringLiteral("Icon=%1\n").arg(config.package);
     text += QStringLiteral("Terminal=false\n");
     text += QStringLiteral("Categories=%1\n").arg(categoryLine);
@@ -873,7 +948,20 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         *error = innerError;
         return false;
     }
+    const bool qtHost = !config.standalone;
+    const bool includeWebView = qtHost && config.webView;
+    if (qtHost && (!hasFile(tpl.qtHostBinary) || !hasFile(tpl.libDir + QStringLiteral("/libEGL.so")))) {
+        *error = QStringLiteral("Qt host template is incomplete; reinstall this Packager or use --standalone");
+        return false;
+    }
+    if (includeWebView && !tpl.webViewPresent()) {
+        *error = QStringLiteral("WebView template is incomplete; reinstall this Packager or disable WebView");
+        return false;
+    }
     BuildConfig cfg = config;
+    for (QString &permission : cfg.permissions)
+        permission = permission.trimmed();
+    cfg.permissions.removeDuplicates();
     cfg.release = sanitizeRelease(cfg.release);
     cfg.orientation = cfg.orientation.isEmpty() ? QStringLiteral("All") : cfg.orientation;
     if (cfg.outputDir.isEmpty())
@@ -903,6 +991,13 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     ResourceTable table;
     table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
     log(QStringLiteral("APK %1 %2 (%3)").arg(manifest.package, manifest.versionName, cfg.apkPath));
+    const bool codec2 = qtHost && tpl.codec2Available();
+    const QStringList qtArgs = qtHost ? qtLaunchArguments(manifest.permissions, cfg.permissions, codec2) : QStringList();
+    if (qtHost)
+        log(QStringLiteral("Qt host: %1; WebView: %2").arg(qtArgs.join(QLatin1Char(' ')),
+                                                           includeWebView ? QStringLiteral("on") : QStringLiteral("off")));
+    if (includeWebView && arch == QLatin1String("armv7hl"))
+        r.warnings.append(QStringLiteral("ARMv7 WebView may render some pages without system font text"));
 
     // 1. Icons.
     progress(QStringLiteral("icons"), QStringLiteral("Rendering icons"), 0, 4);
@@ -968,16 +1063,27 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
 
     // 3. Payload: cpio inside gzip inside a hashing sink.
     QString walkError;
-    const QVector<TreeEntry> libTree = walkTree(tpl.libDir, &walkError);
+    QVector<TreeEntry> libTree = walkTree(tpl.libDir, &walkError);
     if (!walkError.isEmpty()) {
         *error = walkError;
         return false;
     }
     walkError.clear();
-    const QVector<TreeEntry> runtimeTree = walkTree(tpl.runtimeDir, &walkError);
+    QVector<TreeEntry> runtimeTree = walkTree(tpl.runtimeDir, &walkError);
     if (!walkError.isEmpty()) {
         *error = walkError;
         return false;
+    }
+    if (qtHost) {
+        // Do not load separate copies of the EGL shim under different names.
+        libTree.erase(std::remove_if(libTree.begin(), libTree.end(), [](const TreeEntry &entry) {
+            return entry.relativePath == QLatin1String("libpengudroid_gleshim.so");
+        }), libTree.end());
+    }
+    if (!includeWebView) {
+        runtimeTree.erase(std::remove_if(runtimeTree.begin(), runtimeTree.end(), [](const TreeEntry &entry) {
+            return entry.relativePath == QLatin1String(kWebViewApk);
+        }), runtimeTree.end());
     }
     const QString dataDir = QStringLiteral("usr/share/") + cfg.package;
     const QString payloadPath = workDir + QStringLiteral("/payload.gz");
@@ -999,6 +1105,12 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
                                 + cfg.package + QStringLiteral(".desktop");
     qint64 total = QFileInfo(cfg.apkPath).size() + QFileInfo(tpl.pengudroidBinary).size()
                    + QFileInfo(tpl.licenseFile).size() + treeSize(libTree) + treeSize(runtimeTree);
+    if (qtHost)
+        total += QFileInfo(tpl.qtHostBinary).size();
+    if (includeWebView) {
+        for (const char *library : kWebViewLibraries)
+            total += QFileInfo(tpl.webViewLibDir + QLatin1Char('/') + QLatin1String(library)).size();
+    }
     for (const StagedLibrary &lib : staged)
         total += QFileInfo(lib.path).size();
     qint64 done = 0;
@@ -1021,9 +1133,11 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     const quint32 dirMode = 0000755;
     const quint32 fileMode = 0000644;
 
+    const QByteArray desktop = desktopFile(cfg, qtArgs).toUtf8();
     bool ok = true;
-    ok = ok && addFile(QStringLiteral("usr/bin/") + cfg.package, 0000755, tpl.pengudroidBinary);
-    ok = ok && addBytes(desktopPath, fileMode, desktopFile(cfg).toUtf8());
+    ok = ok && addFile(QStringLiteral("usr/bin/") + cfg.package, 0000755,
+                       qtHost ? tpl.qtHostBinary : tpl.pengudroidBinary);
+    ok = ok && addBytes(desktopPath, fileMode, desktop);
     for (int size : kIconSizes) {
         const QString target = QStringLiteral("usr/share/icons/hicolor/%1x%2/apps/%3.png")
                                    .arg(size)
@@ -1032,6 +1146,13 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         ok = ok && addBytes(target, fileMode, icons.value(size));
     }
     ok = ok && cpio.addDirectory(dataDir, dirMode, error);
+    if (qtHost) {
+        // The launcher needs private copies when Sailjail hides the shell's desktop files.
+        ok = ok && addBytes(dataDir + QStringLiteral("/qt-host.desktop"), fileMode, desktop);
+        ok = ok && addBytes(dataDir + QStringLiteral("/qt-host.png"), fileMode, icons.value(172));
+        ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/runtime-bin"), dirMode, error);
+        ok = ok && addFile(dataDir + QStringLiteral("/runtime-bin/pengudroid"), fileMode, tpl.pengudroidBinary);
+    }
     ok = ok && addFile(dataDir + QStringLiteral("/LICENSE"), fileMode, tpl.licenseFile);
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/apps"), dirMode, error);
     ok = ok && addFile(apkTarget, 0000444, cfg.apkPath);
@@ -1052,6 +1173,15 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
                 break;
             ok = ok && addFile(dataDir + QStringLiteral("/lib/") + manifest.package + QLatin1Char('/') + lib.name,
                                fileMode, lib.path);
+        }
+    }
+    if (includeWebView) {
+        // Never allow APK libraries with provider sonames to replace this signed provider's code.
+        const QString providerDir = dataDir + QStringLiteral("/lib/webview-provider");
+        ok = ok && cpio.addDirectory(providerDir, dirMode, error);
+        for (const char *library : kWebViewLibraries) {
+            const QString name = QStringLiteral("/") + QLatin1String(library);
+            ok = ok && addFile(providerDir + name, fileMode, tpl.webViewLibDir + name);
         }
     }
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/runtime"), dirMode, error);

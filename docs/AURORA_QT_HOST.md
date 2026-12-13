@@ -107,8 +107,13 @@ entry keeps `ApplicationName=MaxNext`, so Sailjail continues to use
 The optional `io.github.denizomer10.PenguDroidQtHost` (`.qt` suffix) has
 separate guest data. Both packages install the Silica app at
 `/usr/bin/<package>` and the non-executable multi-call runtime at
-`/usr/share/<package>/runtime-bin/pengudroid`. The desktop entry runs the Qt
-host, which:
+`/usr/share/<package>/runtime-bin/pengudroid`. The loading screen shows the
+PenguDroid runtime version from the Cargo workspace, not the RPM version or
+the version of the Android APK. To include MaxNext's video-message recording
+in an AArch64 release, pass `--camera2-video`. Diagnostic and experimental
+profiles are not implied by that flag.
+
+The desktop entry runs the Qt host, which:
 
 1. sets `PENGUDROID_QT_HOST=1` and package-specific control and Qt link
    sockets (MaxNext retains its original socket names for diagnostics);
@@ -128,8 +133,9 @@ same user.
 
 ### Qt-host RPM for a different APK
 
-Give the APK its own Aurora package ID using [PenguDroid Packager](PACKAGER.md).
-On the build host, convert that base RPM to a Qt-host release with:
+[PenguDroid Packager](PACKAGER.md) now builds Qt-host RPMs directly on the
+phone. Give the app its own Aurora package ID. To convert a legacy standalone
+RPM instead, use the following on the build host:
 
 ```sh
 tools/build-aurora-apk-qt-host.sh BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS

@@ -2,8 +2,10 @@
 
 A standalone Silica application (Qt 5.6 / C++14 / QML, no Rust, no Python) for
 Aurora OS that does one thing: it turns an Android APK into a signed Aurora OS
-RPM that carries the PenguDroid runtime, so the APK can be installed and
-launched as an ordinary Aurora application.
+RPM that carries the PenguDroid Qt host and Android runtime, so the APK can be
+installed and launched as an ordinary Aurora application. System WebView is
+included by default; permission-dependent bridges are enabled per APK. No AOT
+compiler is bundled.
 
 Everything happens on the device:
 

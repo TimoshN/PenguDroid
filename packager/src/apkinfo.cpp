@@ -176,9 +176,9 @@ QStringList suggestedPermissions(const QStringList &androidPermissions)
             out.insert(QStringLiteral("Internet"));
         if (has("audio_settings") || has("media") || has("audio"))
             out.insert(QStringLiteral("Audio"));
-        if (has("record_audio") || has("microphone"))
+        if (name == QLatin1String("android.permission.record_audio"))
             out.insert(QStringLiteral("Microphone"));
-        if (has("camera"))
+        if (name == QLatin1String("android.permission.camera"))
             out.insert(QStringLiteral("Camera"));
         if (name == QLatin1String("android.permission.nfc"))
             out.insert(QStringLiteral("NFC"));
