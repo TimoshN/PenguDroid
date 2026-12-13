@@ -878,17 +878,26 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
 /// `fopen(path, mode)`.
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
-    match next::<FopenFn>(b"fopen\0") {
-        Some(f) => with_path(path, |p| f(p, mode)),
-        None => std::ptr::null_mut(),
-    }
+    fopen_traced(path, mode, b"fopen\0")
 }
 
 /// `fopen64(path, mode)`.
 #[no_mangle]
 pub unsafe extern "C" fn fopen64(path: *const c_char, mode: *const c_char) -> *mut c_void {
-    match next::<FopenFn>(b"fopen64\0") {
-        Some(f) => with_path(path, |p| f(p, mode)),
+    fopen_traced(path, mode, b"fopen64\0")
+}
+
+unsafe fn fopen_traced(
+    path: *const c_char,
+    mode: *const c_char,
+    symbol: &'static [u8],
+) -> *mut c_void {
+    match next::<FopenFn>(symbol) {
+        Some(f) => with_path(path, |mapped| {
+            let stream = f(mapped, mode);
+            super::font_io_trace::fopen(path, mapped, stream);
+            stream
+        }),
         None => std::ptr::null_mut(),
     }
 }

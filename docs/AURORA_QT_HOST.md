@@ -1678,6 +1678,47 @@ showed the actual Digital ID transfer prompt with no profile override and
 returned to Chats. Opening Digital ID does not authorize migration: stop if
 MAX offers to remove an existing ID from another device.
 
+On `.50` (ARMv7, r102) the same screen opens but the WebView body and button
+label are blank; the native title, illustration and button shape are visible.
+The offline `PENGUDROID_PROBE_WEBVIEW_HTML` test isolated this from the site:
+`sans-serif`, `serif`, `monospace` and `local('Roboto')` produce zero measured
+advance and zero painted pixels, while an embedded TTF displays both Latin
+and Cyrillic in DOM text and the same software canvas (213.7 px advance,
+1463 non-transparent pixels). Roboto is installed and the Android app still
+draws ordinary native text; the trace shows the Chromium startup path
+consulting `fonts.xml` and system font paths. Investigate how ARM32 Chromium
+opens or registers those fonts; neither missing translations nor a wholly
+broken software WebView accounts for the result. The failed lower-level font
+operation is not yet isolated. Artifacts: `target/aurora/qthost-50/webview-text/`.
+
+The offline probe on `.50` r120 also embedded the exact packaged
+`NotoSerif-Regular.ttf` (matching SHA-256). Chromium drew it and measured
+203.1 px / 1467 non-transparent pixels, but all system CSS families still
+measured zero. Forcing Chromium 145's `UseAndroidNDKFontAPI` feature reached
+the NDK font path (the trace shows native font configuration and `/system/fonts`
+lookups) and did not restore text. `UseAndroidNDKFontAPI` is not a
+workaround. Local trace: `target/aurora/qthost-50/webview-text/r120/ndk.log`.
+The same test reproduced after reboot with the phone's `/tmp` empty. A live
+relocation check confirmed that WebView binds `fopen`, `fstat`, and `mmap`
+to the PenguDroid shim and `ASystemFontIterator_*` to Android `libandroid`.
+A separate ARM QEMU program using the r120 shim opened and mapped the same
+font files with correct sizes and bytes.
+
+On `.50`, the signed `120.1.aurora` diagnostic package added an alternate shim
+without replacing the original shim or APK. With `PENGUDROID_TRACE_FONT_IO=1`
+and `PENGUDROID_SHIM` pointing at that library, the offline probe ran without
+GDB. Chromium successfully mapped 24 packaged fonts in each run, with the
+NDK font API forced off and on. Roboto Regular, Noto Serif Regular and Droid
+Sans Mono had the expected ARM32 `fstat` sizes, a successful read-only `mmap`,
+and a valid SFNT header sampled from the fd with `pread64`. The legacy path
+also tried absent optional files listed in `fonts.xml`; the NDK run still
+returned `0.0/0` for all three generic families despite opening the packaged
+fonts. The embedded Noto Serif control remained `203.1/1467`. These traces
+rule out open/stat/map failure for the three observed fonts, not a failure
+later in typeface creation or selection. The profile was restored and MAX
+relaunched on its original shim with tracing disabled. Local diagnostic
+artifacts: `target/aurora/qthost-50/webview-text/font-io/`.
+
 ### WebView CPU after first use
 
 Chromium sets `CLOCK_MONOTONIC` on its pthread condition variables and

@@ -26,6 +26,9 @@ typedef unsigned int __pd_mode_t;
 extern char *__pengudroid_map_path(const char *path);
 extern void __pengudroid_free_path(char *p);
 extern void __pengudroid_note_open(const char *path, int err);
+extern void __pengudroid_trace_font_open(const char *path, const char *mapped, int fd);
+extern void __pengudroid_trace_font_mmap(const void *caller, const void *mapping,
+    __SIZE_TYPE__ len, int prot, int flags, int fd, long long offset);
 extern int *__errno_location(void);
 extern int __pengudroid_binder_open(const char *path);
 extern long __pengudroid_binder_ioctl(int fd, unsigned long request, void *arg);
@@ -93,6 +96,7 @@ static int pd_openat(int dirfd, const char *path, int flags, __pd_mode_t mode) {
     char *mapped = __pengudroid_map_path(path);
     const char *p = mapped != 0 ? mapped : path;
     long r = syscall(PD_SYS_OPENAT, dirfd, p, flags, mode);
+    __pengudroid_trace_font_open(path, p, (int)r);
     if (r < 0) {
         __pengudroid_note_open(p, *__errno_location());
     }
@@ -182,20 +186,24 @@ static void *pd_mmap(void *addr, __SIZE_TYPE__ len, int prot, int flags, int fd,
     if (fd >= 0) {
         prot = __pengudroid_binder_mmap_prot(fd, prot);
     }
+    long kernel_off = (long)off;
 #if defined(__arm__)
     /* ARM syscall 192 is mmap2: its offset is in 4096-byte pages, not bytes. */
     if ((off & 4095) != 0) {
         *__errno_location() = 22; /* EINVAL */
+        if (fd >= 0)
+            __pengudroid_trace_font_mmap(caller, (void *)-1, len, prot, flags, fd, off);
         return (void *)-1;
     }
-    off = (unsigned long long)off >> 12;
+    kernel_off = (long)((unsigned long long)off >> 12);
 #endif
-    long r = syscall(PD_SYS_MMAP, addr, len, prot, flags, fd, (long)off);
+    long r = syscall(PD_SYS_MMAP, addr, len, prot, flags, fd, kernel_off);
     if (fd >= 0) {
+        __pengudroid_trace_font_mmap(caller, (void *)r, len, prot, flags, fd, off);
         __pengudroid_binder_mapping(fd, (void *)r, (unsigned long)len);
     }
     if (r != -1) {
-        __pengudroid_trace_memory_mapping(caller, (void *)r, len, prot, flags, fd, off);
+        __pengudroid_trace_memory_mapping(caller, (void *)r, len, prot, flags, fd, kernel_off);
     }
     return (void *)r;
 }

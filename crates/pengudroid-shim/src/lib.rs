@@ -121,6 +121,7 @@ mod codec2;
 mod codec2_arm32;
 #[cfg(target_arch = "arm")]
 mod video_handoff;
+mod font_io_trace;
 mod gralloc_buffer;
 mod mediasession;
 mod netdb;

@@ -134,6 +134,14 @@ pub unsafe extern "C" fn fstat(fd: c_int, guest: *mut BionicStat) -> c_int {
     if result == 0 {
         convert(&host, guest);
     }
+    if super::font_io_trace::enabled() {
+        let fields = if result == 0 && !guest.is_null() {
+            Some(((*guest).st_mode, (*guest).st_size))
+        } else {
+            None
+        };
+        super::font_io_trace::fstat(fd, result, fields);
+    }
     result
 }
 
