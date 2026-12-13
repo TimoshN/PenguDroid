@@ -701,9 +701,21 @@ Release 410 queues those frames for visibility and recognizes the HWUI/BLAST
 alias two pointers apart (+8 on ARM32 rather than LP64's +16), after which
 `target/aurora/tls50-psb410.log` records real `android_wlegl` buffer creation
 and presentation with layer routing enabled; the interface was then visually
-confirmed on `.50`. The preload remains opt-in and
-the legacy rekey remains the default fallback: two devices do not establish
-universal coverage across vendor linkers.
+confirmed on `.50`. Legacy rekey remains enabled: these results do not
+establish universal coverage across vendor linkers.
+
+The AArch64 MAX launcher also enables the shared pthread allocator. On the
+TrustPhone T1 (`.108`), a call teardown faulted at address `0x10` in
+`android::IPCThreadState::flushCommands` on `VoipGLRendererT`. Disassembly
+shows a null `mProcess` read from the object passed to the Binder TLS
+destructor, consistent with the earlier EGL/Binder TLS collision. The
+launcher puts the canonical package directory after the vendor `lib64`
+directories in `HYBRIS_LD_LIBRARY_PATH` before EGL initializes. Audio
+capture and camera settings are unchanged. Release 123 was tested with real
+`.110 → .108` audio calls and hang-up from both ends. The same guest process
+on `.108` survived and released its PulseAudio capture stream after each
+call. See `target/aurora/call-test/108-r123-caller-hangup.log` and
+`target/aurora/call-test/108-r123-present-trace.log`.
 
 Launch the package normally:
 

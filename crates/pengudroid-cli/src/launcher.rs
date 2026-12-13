@@ -1374,6 +1374,16 @@ fn ensure_hybris_static_tls_surplus() {
     unsafe { std::env::set_var("GLIBC_TUNABLES", merged) };
 }
 
+/// Use the shared allocator on ARMv7 and on AArch64 MAX, where the VoIP
+/// EGL thread has crashed in Android Binder's TLS destructor.
+fn aurora_hybris_pthread_libdir(arch: &str, package: &str) -> Option<&'static str> {
+    match (arch, package) {
+        ("arm", _) => Some("lib"),
+        ("aarch64", "ru.oneme.app") => Some("lib64"),
+        _ => None,
+    }
+}
+
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
     package: &str,
@@ -1451,22 +1461,20 @@ fn apply_aurora_package_env(
             let enabled = if package == "ru.oneme.app" { "0" } else { "1" };
             cmd.env("PENGUDROID_CLEAR_FOCUS_ON_OUTSIDE", enabled);
         }
-        if cfg!(target_arch = "arm") {
-            // Bionic's ARM32 pthread key functions read their TLS through the
-            // thread pointer, which is meaningless on a glibc thread: the
-            // async presenter's first EGL call died in egl_tls_t::getError.
-            // The Bionic pthread preload routes every pthread key operation
-            // in Hybris' namespace to the base glibc. It is only loaded when
-            // the package library directory is on HYBRIS_LD_LIBRARY_PATH
-            // (crates/pengudroid-hybris-pthread/README.md), after the
-            // droid-hybris system directories that name the vendor driver.
+        if let Some(libdir) = aurora_hybris_pthread_libdir(std::env::consts::ARCH, package) {
+            // Route Hybris' pthread relocations to the same glibc key allocator
+            // as Android Binder. The internal linker needs the canonical RPM
+            // payload directory on its path before loading EGL.
             if !overridden("PENGUDROID_HYBRIS_BIONIC_PRELOAD") {
                 cmd.env("PENGUDROID_HYBRIS_BIONIC_PRELOAD", "1");
             }
             if !overridden("HYBRIS_LD_LIBRARY_PATH") {
+                let preload = lib.join("libpengudroid_hybris_pthread_bionic.so");
+                let payload = preload.canonicalize().ok();
+                let package_lib = payload.as_deref().and_then(Path::parent).unwrap_or(&lib);
                 let paths = format!(
-                    "/usr/libexec/droid-hybris/system/lib:/system/lib:/odm/lib:/vendor/lib:{}",
-                    lib.display()
+                    "/usr/libexec/droid-hybris/system/{libdir}:/system/{libdir}:/odm/{libdir}:/vendor/{libdir}:{}",
+                    package_lib.display()
                 );
                 println!("pengudroid launch: HYBRIS_LD_LIBRARY_PATH={paths}");
                 cmd.env("HYBRIS_LD_LIBRARY_PATH", paths);
@@ -2198,6 +2206,17 @@ mod tests {
         let p = default_prefix("com.example.game");
         assert!(p.ends_with("com.example.game"));
         assert!(p.to_string_lossy().contains("pengudroid/prefixes"));
+    }
+
+    #[test]
+    fn hybris_pthread_preload_defaults_are_scoped_by_architecture_and_app() {
+        assert_eq!(aurora_hybris_pthread_libdir("arm", "com.example"), Some("lib"));
+        assert_eq!(
+            aurora_hybris_pthread_libdir("aarch64", "ru.oneme.app"),
+            Some("lib64")
+        );
+        assert_eq!(aurora_hybris_pthread_libdir("aarch64", "com.example"), None);
+        assert_eq!(aurora_hybris_pthread_libdir("x86_64", "ru.oneme.app"), None);
     }
 
     #[test]

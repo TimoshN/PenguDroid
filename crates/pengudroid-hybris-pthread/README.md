@@ -39,7 +39,9 @@ set counters measure actual relocated calls.
 
 ## Experimental integration
 
-The Bionic preload is opt-in with `PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`.
+The Aurora launcher defaults to the Bionic preload on ARMv7 and for AArch64
+MAX (`ru.oneme.app`) on Hybris. Other AArch64 guests can opt in with
+`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`; `0` restores the plain bridge.
 `PENGUDROID_HYBRIS_TLS_BRIDGE=1` enables bridge diagnostics and bypasses the
 HIDL rekey. `PENGUDROID_HYBRIS_DISABLE_REKEY=1` is a separate test-only switch
 which disables every legacy Binder/EGL/HIDL rekey.
@@ -151,5 +153,4 @@ confirmed on `.50`.
 Evidence: `target/aurora/tls50-psb406.log`,
 `target/aurora/tls108-psb406.log` and `target/aurora/tls50-psb410.log`. These
 are positive results for two specific vendor stacks, not proof of universal
-Hybris coverage. The preload remains opt-in and legacy rekey remains the
-production fallback.
+Hybris coverage. The scoped launcher defaults leave legacy rekey enabled.

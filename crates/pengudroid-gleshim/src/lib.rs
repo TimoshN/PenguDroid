@@ -587,10 +587,9 @@ pub use dmabuf::{export_surface_dmabuf, DmabufExport};
 /// rekey fallback are unaffected when the switch is absent.
 /// Whether the Bionic pthread preload is loaded into Hybris' namespace.
 ///
-/// Opt-in on AArch64 (`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`); on ARM32 it is
-/// the default, because Bionic's `pthread_getspecific` on a glibc thread
-/// reads its TLS slot through the thread pointer, which is garbage there: the
-/// asynchronous presenter died in `egl_tls_t::getError` at its first EGL
+/// The launcher opts AArch64 MAX in with `PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`.
+/// ARM32 defaults to the preload because Bionic's `pthread_getspecific` can
+/// misread a glibc thread's TLS at the asynchronous presenter's first EGL
 /// call. `PENGUDROID_HYBRIS_BIONIC_PRELOAD=0` restores the plain bridge.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 fn bionic_preload_enabled() -> bool {
