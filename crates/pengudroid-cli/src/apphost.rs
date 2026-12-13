@@ -12515,13 +12515,49 @@ fn apply_full_frame_gravity(
     );
 }
 
-/// When the emulated window session returned its full-display placeholder,
-/// preserve a TOP|LEFT (or LTR START) subwindow's requested anchor. Keep the
-/// actual buffer dimensions: HWUI drew the small decor at its buffer origin.
-fn fallback_popup_frame(env: &JniEnv, params: JObject, view: JObject, frame: [i32; 4]) -> Option<[i32; 4]> {
+/// Resolve TOP with an edge anchor. Android measures LayoutParams.x inward
+/// from the resolved edge, so on the right it offsets the decor's right side.
+fn anchored_popup_frame(
+    [display_width, display_height]: [i32; 2],
+    [width, height]: [i32; 2],
+    [x, y]: [i32; 2],
+    gravity: i32,
+    rtl: bool,
+) -> Option<[i32; 4]> {
+    if gravity & 0x70 != 0x30 { // Gravity.TOP
+        return None;
+    }
+    let relative_rtl = gravity & 0x0080_0000 != 0 && rtl;
+    let from_right = match gravity & 0x7 {
+        0x3 => relative_rtl,  // LEFT or START
+        0x5 => !relative_rtl, // RIGHT or END
+        _ => return None,
+    };
+    if from_right && width <= 0 {
+        return None; // Wait for WRAP_CONTENT to be measured.
+    }
+    let max_x = (display_width - width).max(0);
+    let x = x.clamp(0, max_x);
+    let x = if from_right { max_x - x } else { x };
+    let y = y.clamp(0, (display_height - height).max(0));
+    // Keep the full-size buffer rectangle: HWUI paints the small decor at
+    // its buffer origin. Only the layer's position changes.
+    Some([x, y, x + display_width, y + display_height])
+}
+
+/// Recover a subwindow's anchor when the emulated session returned a
+/// full-display placeholder. Use the same origin for composition and input.
+fn fallback_popup_frame(
+    env: &JniEnv,
+    params: JObject,
+    view: JObject,
+    frame: [i32; 4],
+) -> Option<[i32; 4]> {
+    let display = [surface_w(), surface_h()];
     if std::env::var_os("PENGUDROID_QT_HOST").is_none()
-        || frame != [0, 0, surface_w(), surface_h()]
-        || params.is_null() || view.is_null()
+        || frame != [0, 0, display[0], display[1]]
+        || params.is_null()
+        || view.is_null()
     {
         return None;
     }
@@ -12531,22 +12567,15 @@ fn fallback_popup_frame(env: &JniEnv, params: JObject, view: JObject, frame: [i3
         return None;
     }
     let gravity = attr("gravity")?;
-    if gravity & 0x77 != 0x33 {
-        return None;
-    }
-    let [x, y] = [attr("x")?, attr("y")?];
-    if x == 0 && y == 0 {
-        return None;
-    }
+    let offset = [attr("x")?, attr("y")?];
     let class = env.find_class("android/view/View")?;
     let query = |name| env.call_int(view, env.method_id(class, name, "()I")?, &[]);
-    if gravity & 0x0080_0000 != 0 && query("getLayoutDirection")? != 0 {
-        return None;
-    }
-    let fit = |offset: i32, content: i32, display: i32| offset.clamp(0, (display - content).max(0));
-    let x = fit(x, query("getWidth")?.max(attr("width")?), surface_w());
-    let y = fit(y, query("getHeight")?.max(attr("height")?), surface_h());
-    Some([x, y, x + surface_w(), y + surface_h()])
+    let rtl = gravity & 0x0080_0000 != 0 && query("getLayoutDirection")? == 1;
+    let size = [
+        query("getWidth")?.max(attr("width")?),
+        query("getHeight")?.max(attr("height")?),
+    ];
+    anchored_popup_frame(display, size, offset, gravity, rtl)
 }
 
 /// Publish real ViewRoot/Surface identities for gleshim. This observer runs on
@@ -17425,6 +17454,37 @@ mod tests {
         assert!(digital_id_uses_stub(max, true, Some(OsStr::new("0"))));
         assert!(!digital_id_uses_stub(max, false, Some(OsStr::new("1"))));
         assert!(!digital_id_uses_stub("org.example.other", false, None));
+    }
+
+    #[test]
+    fn popup_offsets_follow_the_resolved_gravity_edge() {
+        const TOP_LEFT: i32 = 0x33;
+        const TOP_RIGHT: i32 = 0x35;
+        const TOP_START: i32 = 0x0080_0033;
+        const TOP_END: i32 = 0x0080_0035;
+        let frame = |gravity, rtl| {
+            anchored_popup_frame([1080, 2460], [656, 650], [33, 803], gravity, rtl)
+        };
+        let left = Some([33, 803, 1113, 3263]);
+        let right = Some([391, 803, 1471, 3263]);
+        assert_eq!(frame(TOP_END, false), right); // MAX profile → More
+        assert_eq!(frame(TOP_END, true), left);
+        assert_eq!(frame(TOP_START, false), left);
+        assert_eq!(frame(TOP_START, true), right);
+        assert_eq!(frame(TOP_LEFT, true), left);
+        assert_eq!(frame(TOP_RIGHT, true), right);
+        assert_eq!(frame(0x11, false), None); // CENTER is not an edge anchor.
+    }
+
+    #[test]
+    fn popup_right_edge_handles_zero_and_out_of_bounds_offsets() {
+        const TOP_END: i32 = 0x0080_0035;
+        let frame = |size, offset| anchored_popup_frame([800, 600], size, offset, TOP_END, false);
+        assert_eq!(frame([300, 240], [0, 0]), Some([500, 0, 1300, 600]));
+        assert_eq!(frame([300, 240], [600, 900]), Some([0, 360, 800, 960]));
+        assert_eq!(frame([300, 240], [-10, -5]), Some([500, 0, 1300, 600]));
+        assert_eq!(frame([0, 0], [20, 200]), None);
+        assert_eq!(frame([800, 600], [0, 0]), Some([0, 0, 800, 600]));
     }
 
     #[test]
