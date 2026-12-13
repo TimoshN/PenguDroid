@@ -104,8 +104,8 @@ BOOT_IMAGE=${PENGUDROID_AOT_BOOT_IMAGE:-/apex/com.android.art/javalib/$ANDROID_I
 
 [ -f "${1:-}" ] || { echo "usage: $0 [--arch arm64|arm] APK OUTDIR" >&2; exit 2; }
 APK=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
-OUT=$(CDPATH= cd -- "$(dirname -- "$2")" && pwd)/$(basename -- "$2")
-mkdir -p "$OUT"
+mkdir -p -- "$2"
+OUT=$(CDPATH= cd -- "$2" && pwd)
 # A world-writable directory: the compile runs as root inside a user namespace.
 WORK=$(mktemp -d -t pengudroid-aot.XXXXXX)
 # PENGUDROID_AOT_KEEP=1 keeps the scratch directory (unpacked DEX, ART log).
