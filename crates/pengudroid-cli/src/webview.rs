@@ -323,28 +323,16 @@ pub(super) fn probe_tick(env: &JniEnv, thread: JObject) {
     *probe = None;
 }
 
-pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
-    let _frame = env.local_frame(64)?;
-    let root = std::env::var_os("ANDROID_ROOT")?;
-    let root = std::path::PathBuf::from(root);
-    let apk = root.join("product/app/webview/webview.apk");
-    if !apk.is_file() {
-        return None;
-    }
-    let globals = env.find_class("android/app/AppGlobals")?;
-    let get_app = env.static_method_id(
-        globals,
-        "getInitialApplication",
-        "()Landroid/app/Application;",
-    )?;
-    let app = env.call_static_object(globals, get_app, &[])?;
-    let context = env.find_class("android/content/Context")?;
-    let get_pm = env.method_id(
-        context,
-        "getPackageManager",
-        "()Landroid/content/pm/PackageManager;",
-    )?;
-    let pm = env.call_object(app, get_pm, &[])?;
+fn archive_package_manager(env: &JniEnv, context: JObject) -> Option<JObject> {
+    if context.is_null() { return None; }
+    let class = env.find_class("android/content/Context")?;
+    let get = env.method_id(class, "getPackageManager", "()Landroid/content/pm/PackageManager;")?;
+    let pm = env.call_object(context, get, &[])?;
+    (!pm.is_null()).then_some(pm)
+}
+
+fn verify_archive(env: &JniEnv, pm: JObject, apk: &Path) -> Option<JObject> {
+    let _span = crate::launcher::launch_span("webview.verify_provider_archive");
     let pm_class = env.find_class("android/content/pm/PackageManager")?;
     let parse = env.method_id(
         pm_class,
@@ -363,10 +351,92 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
             JValue { i: 0xc0 },
         ],
     )?;
-    if info.is_null() {
-        eprintln!("webview: framework rejected provider APK");
-        return None;
+    (!info.is_null()).then_some(info)
+}
+
+/// Opt-in: use the same Android archive parser via the system context while
+/// handleBindApplication runs. Publish services and LoadedApk only on the main
+/// thread, in their original order, before creating the first Activity.
+pub(super) struct ArchiveJob<'a> {
+    env: &'a JniEnv,
+    pm: JObject,
+    joined: JObject,
+    task: Option<std::thread::JoinHandle<Option<usize>>>,
+}
+
+impl<'a> ArchiveJob<'a> {
+    pub(super) fn start(env: &'a JniEnv, thread: JObject) -> Option<Self> {
+        if std::env::var_os("PENGUDROID_WEBVIEW_PARALLEL").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return None;
+        }
+        let _frame = env.local_frame(16)?;
+        let apk = std::path::PathBuf::from(std::env::var_os("ANDROID_ROOT")?)
+            .join("product/app/webview/webview.apk");
+        if !apk.is_file() { return None; }
+        let class = env.find_class("android/app/ActivityThread")?;
+        let get = env.method_id(class, "getSystemContext", "()Landroid/app/ContextImpl;")?;
+        let context = env.call_object(thread, get, &[])?;
+        let vm = env.get_java_vm()? as usize;
+        let pm = env.new_global_ref(archive_package_manager(env, context)?)?;
+        let pm_addr = pm as usize;
+        let task = std::thread::Builder::new().name("pengudroid-webview-verify".into()).spawn(move || {
+            let vm = vm as *mut c_void;
+            let env = attach_current_thread(vm)?;
+            let result = verify_archive(&env, pm_addr as JObject, &apk)
+                .and_then(|info| env.new_global_ref(info)).map(|info| info as usize);
+            // SAFETY: this worker attached itself above. It returns only a
+            // global reference, released on the ART main thread after join.
+            unsafe {
+                let table = *(vm as *const *const *const c_void);
+                let detach: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(*table.add(5));
+                detach(vm);
+            }
+            result
+        });
+        match task {
+            Ok(task) => Some(Self { env, pm, joined: std::ptr::null_mut(), task: Some(task) }),
+            Err(_) => { env.delete_global_ref(pm); None }
+        }
     }
+
+    fn result(&mut self) -> Option<JObject> {
+        if let Some(task) = self.task.take() {
+            self.joined = task.join().ok().flatten().map_or(std::ptr::null_mut(), |r| r as JObject);
+        }
+        (!self.joined.is_null()).then_some(self.joined)
+    }
+}
+
+impl Drop for ArchiveJob<'_> {
+    fn drop(&mut self) {
+        if let Some(info) = self.result() {
+            self.env.delete_global_ref(info);
+        }
+        self.env.delete_global_ref(self.pm);
+    }
+}
+
+pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut ArchiveJob<'_>>) -> Option<()> {
+    let _frame = env.local_frame(64)?;
+    let root = std::path::PathBuf::from(std::env::var_os("ANDROID_ROOT")?);
+    let apk = root.join("product/app/webview/webview.apk");
+    if !apk.is_file() { return None; }
+    let info = {
+        let _span = crate::launcher::launch_span("webview.await_verified_archive");
+        if let Some(info) = job.and_then(ArchiveJob::result) {
+            info
+        } else {
+            let globals = env.find_class("android/app/AppGlobals")?;
+            let get = env.static_method_id(globals, "getInitialApplication", "()Landroid/app/Application;")?;
+            let app = env.call_static_object(globals, get, &[])?;
+            match verify_archive(env, archive_package_manager(env, app)?, &apk) {
+                Some(info) => info,
+                None => { eprintln!("webview: framework rejected provider APK"); return None; }
+            }
+        }
+    };
+    let _publish_span = crate::launcher::launch_span("webview.publish_provider");
+    let pm_class = env.find_class("android/content/pm/PackageManager")?;
     let class = env.find_class("android/content/pm/PackageInfo")?;
     let name = env.get_string(env.object_field(
         info,
@@ -470,7 +540,10 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
     );
     env.set_int_field(application, env.field_id(ai, "uid", "I")?, spec.uid);
     env.set_boolean_field(application, env.field_id(ai, "enabled", "Z")?, true);
-    let manifest = crate::apk::read_apk(&apk.display().to_string()).ok()?;
+    let manifest = {
+        let _span = crate::launcher::launch_span("webview.read_service_metadata");
+        crate::apk::read_apk(&apk.display().to_string()).ok()?
+    };
     let provider_spec = AppSpec {
         package: &name,
         services: &manifest.services,

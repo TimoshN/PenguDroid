@@ -6,17 +6,21 @@
  * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
  */
 #include "androidsurface.h"
+#include "guestcamera.h"
 #include "hostlink.h"
 #include "../../native/camera-provider/streamcamera/bridge.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QQuickView>
 #include <QScopedPointer>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QTimer>
@@ -36,24 +40,52 @@ namespace {
  *  <name>). The same name is used for the Qt application name, so the logs
  *  and the guest data land where the platform already expects them for this
  *  package. */
+QString packageName()
+{
+    // Also available before QCoreApplication, when early Qt messages can arrive.
+    static const QString name = QFileInfo(
+        QFile::symLinkTarget(QStringLiteral("/proc/self/exe"))).fileName();
+    return name;
+}
+
+QString organizationName()
+{
+    const QString name = packageName();
+    const int dot = name.lastIndexOf(QLatin1Char('.'));
+    return dot > 0 ? name.left(dot) : QStringLiteral("io.github.denizomer10");
+}
+
 QString applicationName()
 {
-    // Resolved before QCoreApplication exists: Qt warnings are logged during
-    // startup too. /proc/self/exe is the /usr/bin/<package> path even when the
-    // process was started through a loader or a wrapper.
-    static const QString name = [] {
-        const QFileInfo self(QFile::symLinkTarget(QStringLiteral("/proc/self/exe")));
-        QString own = self.fileName();
-        // The Sailjail ApplicationName is the last dot-separated section of
-        // the package name (io.github.denizomer10.MaxNext -> MaxNext): the
-        // whitelisted data/cache directories are named after exactly that.
-        const int dot = own.lastIndexOf(QLatin1Char('.'));
-        if (dot >= 0)
-            own = own.mid(dot + 1);
-        return own.isEmpty() || own == QStringLiteral("exe")
-            ? QStringLiteral("PenguDroidQtHost") : own;
-    }();
-    return name;
+    const QString name = packageName();
+    const QString app = name.section(QLatin1Char('.'), -1);
+    return app.isEmpty() || app == QStringLiteral("exe") ? QStringLiteral("PenguDroidQtHost") : app;
+}
+
+QString packagedDataPath()
+{
+    return QStringLiteral("/opt/app/") + packageName() + QStringLiteral("/current/data");
+}
+
+QString applicationLabel()
+{
+    const QString packaged = packagedDataPath() + QStringLiteral("/qt-host.desktop");
+    const QString installed = QStringLiteral("/usr/share/applications/") + packageName()
+                              + QStringLiteral(".desktop");
+    QSettings desktop(QFileInfo::exists(packaged) ? packaged : installed, QSettings::IniFormat);
+    desktop.setIniCodec("UTF-8");
+    return desktop.value(QStringLiteral("Desktop Entry/Name"), applicationName()).toString();
+}
+
+QUrl applicationIcon()
+{
+    const QString packaged = packagedDataPath() + QStringLiteral("/qt-host.png");
+    if (QFileInfo::exists(packaged))
+        return QUrl::fromLocalFile(packaged);
+    const QString path = QStringLiteral("/usr/share/icons/hicolor/172x172/apps/")
+                         + packageName() + QStringLiteral(".png");
+    return QFileInfo::exists(path) ? QUrl::fromLocalFile(path)
+                                  : QUrl(QStringLiteral("qrc:/qml/images/pengudroid.png"));
 }
 
 QString hostCachePath()
@@ -61,8 +93,8 @@ QString hostCachePath()
     const QString cache = QString::fromLocal8Bit(qgetenv("XDG_CACHE_HOME"));
     if (!cache.isEmpty())
         return cache;
-    return QDir::homePath() + QStringLiteral("/.cache/io.github.denizomer10/")
-           + applicationName() + QStringLiteral("/cache");
+    return QDir::homePath() + QStringLiteral("/.cache/") + organizationName()
+           + QLatin1Char('/') + applicationName() + QStringLiteral("/cache");
 }
 
 void logMessage(QtMsgType type, const QMessageLogContext &, const QString &message)
@@ -108,8 +140,18 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
 {
     Options options;
     const QString runtime = QString::fromLocal8Bit(qgetenv("XDG_RUNTIME_DIR"));
-    options.socketPath = runtime + QStringLiteral("/pengudroid-qt-host.sock");
-    options.daemonSocketPath = runtime + QStringLiteral("/pengudroid/qt-host-daemon.sock");
+    // Keep MaxNext's original endpoints for existing diagnostics. Other APK
+    // packages must never connect to its daemon or replace each other's sockets.
+    if (packageName() == QStringLiteral("io.github.denizomer10.MaxNext")) {
+        options.socketPath = runtime + QStringLiteral("/pengudroid-qt-host.sock");
+        options.daemonSocketPath = runtime + QStringLiteral("/pengudroid/qt-host-daemon.sock");
+    } else {
+        // Bound the path length for sockaddr_un even with a long package ID.
+        const QString key = QString::fromLatin1(QCryptographicHash::hash(
+            packageName().toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
+        options.socketPath = runtime + QStringLiteral("/pdqt-") + key + QStringLiteral(".sock");
+        options.daemonSocketPath = runtime + QStringLiteral("/pengudroid/qt-") + key + QStringLiteral(".sock");
+    }
 
     int index = 0;
     while (index < arguments.size()) {
@@ -159,7 +201,10 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         const QString ownName = QFileInfo(QString::fromLocal8Bit(argv0)).fileName();
         const QString shareRuntime = QStringLiteral("/usr/share/") + ownName
                                      + QStringLiteral("/runtime-bin/pengudroid");
-        if (QFile::exists(shareRuntime)) {
+        const QString packagedRuntime = packagedDataPath() + QStringLiteral("/runtime-bin/pengudroid");
+        if (QFile::exists(packagedRuntime)) {
+            options.binary = packagedRuntime;
+        } else if (QFile::exists(shareRuntime)) {
             options.binary = shareRuntime;
         } else {
             const QString sibling = QCoreApplication::applicationDirPath()
@@ -168,16 +213,21 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
                 options.binary = sibling;
         }
     }
-    if (options.guestArgs.isEmpty() && !options.selfTest) {
-        // Keep the installed desktop Exec a bare package name. Apart from
-        // being the normal Silica launcher form, this avoids Sailjail's
-        // command-template matcher having to interpret a second executable
-        // path as an application argument. Callers can still pass explicit
-        // guest arguments after the options.
-        options.guestArgs = QStringList()
-            << QStringLiteral("MaxNext.apk")
-            << QStringLiteral("--backend") << QStringLiteral("art")
-            << QStringLiteral("--log") << applicationName() + QStringLiteral(".launch.log");
+    if (options.guestArgs.isEmpty() && options.launchGuest && !options.binary.isEmpty()) {
+        // Keep desktop Exec as the bare Silica executable: a dedicated package
+        // carries exactly one APK next to runtime-bin, not a hardcoded guest.
+        const QDir runtimeBin = QFileInfo(options.binary).absoluteDir();
+        QDir apps(runtimeBin.absoluteFilePath(QStringLiteral("../apps")));
+        const QFileInfoList apks = apps.entryInfoList({QStringLiteral("*.apk")}, QDir::Files);
+        if (apks.size() == 1) {
+            options.guestArgs = QStringList()
+                << apks.first().absoluteFilePath()
+                << QStringLiteral("--backend") << QStringLiteral("art")
+                << QStringLiteral("--log") << applicationName() + QStringLiteral(".launch.log");
+        } else {
+            qWarning("Expected exactly one packaged APK in %s, found %d",
+                     qPrintable(apps.absolutePath()), apks.size());
+        }
     }
     return options;
 }
@@ -404,8 +454,8 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                          surface->setKeyboardVisible(visible);
                      });
     QObject::connect(link, &HostLink::filePickRequested, surface,
-                     [surface](quint32, const QString &, const QString &mime) {
-                         surface->requestFilePick(mime);
+                     [surface](quint32 id, const QString &action, const QString &mime) {
+                         surface->requestFilePick(id, action, mime);
                      });
     QObject::connect(link, &HostLink::linkBroken, surface, [surface]() {
         surface->applyStatus(0, true, QStringLiteral("DAEMON LINK LOST"));
@@ -420,6 +470,8 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
 
 Q_DECL_EXPORT int main(int argc, char *argv[])
 {
+    QElapsedTimer startup;
+    startup.start();
     qInstallMessageHandler(logMessage);
     QStringList rawArguments;
     for (int index = 1; index < argc; ++index)
@@ -428,15 +480,17 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     QScopedPointer<QGuiApplication> application(
         Aurora::Application::application(argc, argv));
-    application->setOrganizationName(QStringLiteral("io.github.denizomer10"));
+    application->setOrganizationName(organizationName());
     application->setApplicationName(applicationName());
+    application->setApplicationDisplayName(applicationLabel());
+    qInfo("startup qt: application ready at %lld ms", static_cast<long long>(startup.elapsed()));
 
     qmlRegisterType<AndroidSurfaceItem>("PenguDroid.QtHost", 1, 0, "AndroidSurface");
+    qmlRegisterType<GuestCamera>("PenguDroid.QtHost", 1, 0, "GuestCamera");
 
     CameraGrant grant;
     HostLink link;
     AndroidSurfaceItem *surface = nullptr;
-
     qunsetenv("PENGUDROID_CAMERA2_PREVIEW_FD");
     qunsetenv("PENGUDROID_CAMERA2_PHOTO");
     // Only the signed launch profile which requests Aurora's Microphone
@@ -457,12 +511,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
+    view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), application->applicationDisplayName());
+    view->rootContext()->setContextProperty(QStringLiteral("hostIconSource"), applicationIcon());
     if (!options.selfTest) prepareCameraDiscovery(options);
     // Only the explicit preview/photo launch profiles can grant Camera2
     // access. Regular launches do not wait for a camera decision.
     const bool previewConfigured = options.cameraPreview
             && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
     view->setSource(QUrl(QStringLiteral("qrc:/qml/qthost.qml")));
+    qInfo("startup qt: QML loaded at %lld ms", static_cast<long long>(startup.elapsed()));
 
     // The item is created by QML; the context property for the link is set
     // before the component loads, so the item picks it up at construction.
@@ -476,15 +533,17 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     } else {
         if (options.startDaemon)
             ensureDaemon(options);
-        QTimer::singleShot(0, [&link, &options, &view, &surface, &grant, previewConfigured]() {
+        QTimer::singleShot(0, [&link, &options, &view, &surface, &startup, &grant, previewConfigured]() {
             if (!link.connectToDaemon(options.socketPath, 15000)) {
                 qWarning("qthost: cannot connect to %s",
                          qPrintable(options.socketPath));
                 return;
             }
+            qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
             surface = qobject_cast<AndroidSurfaceItem *>(
                 view->rootObject()->findChild<QQuickItem *>(QStringLiteral("androidSurface")));
             if (surface) {
+                surface->startStartupTiming();
                 if (QFile::exists(hostCachePath() + QStringLiteral("/guest-frame-profile")))
                     surface->startFrameProfile();
                 wireSurface(&link, surface);

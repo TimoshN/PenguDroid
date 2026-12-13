@@ -19,7 +19,7 @@
 #                                 [--streamcamera-pool-guard] [--codec2-armv7-probe DIR]
 #                                 [--codec2-armv7-runtime DIR]
 #                                 [--graphic-buffer-probe FILE] [--zero-copy-probe FILE]
-#                                 [--armv7-jump-probe FILE]
+#                                 [--armv7-jump-probe FILE] [--armv7-boot-image-from SYSROOT]
 #                                 [--camera2-discovery|--camera2-preview|--camera2-photo] [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
@@ -61,6 +61,7 @@ CODEC2_ARMV7_RUNTIME=
 GRAPHIC_BUFFER_PROBE=
 ZERO_COPY_PROBE=
 ARMV7_JUMP_PROBE=
+ARMV7_BOOT_IMAGE_FROM=
 CAMERA2_MODE=
 SIGN=1
 
@@ -92,6 +93,7 @@ while [ $# -gt 0 ]; do
         --graphic-buffer-probe) shift; GRAPHIC_BUFFER_PROBE=${1:?--graphic-buffer-probe needs a file} ;;
         --zero-copy-probe) shift; ZERO_COPY_PROBE=${1:?--zero-copy-probe needs a file} ;;
         --armv7-jump-probe) shift; ARMV7_JUMP_PROBE=${1:?--armv7-jump-probe needs a file} ;;
+        --armv7-boot-image-from) shift; ARMV7_BOOT_IMAGE_FROM=${1:?--armv7-boot-image-from needs a full Android 17 ARM32 sysroot} ;;
         --camera2-discovery|--camera2-preview|--camera2-photo) CAMERA2_MODE=$1 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
@@ -120,6 +122,15 @@ case "$ARCH" in
 esac
 STAGE="$WORK/package/pengudroid-aurora"
 ARTIFACTS="$TARGET/aarch64-unknown-linux-gnu/release"
+
+if [ -n "$ARMV7_BOOT_IMAGE_FROM" ]; then
+    [ "$ARCH" = armv7hl ] && [ "$PACK_ONLY" -eq 0 ] || {
+        echo 'error: --armv7-boot-image-from requires ARMv7 payload assembly' >&2; exit 2;
+    }
+    [ -s "$ARMV7_BOOT_IMAGE_FROM/system/framework/arm/boot.art" ] || {
+        echo 'error: missing ARM32 boot.art in the full sysroot' >&2; exit 2;
+    }
+fi
 
 if [ "$ANDROID_WEBVIEW" -eq 1 ]; then
     [ "$PACK_ONLY" -eq 0 ] || { echo 'error: --android-webview requires payload assembly (without --pack-only)' >&2; exit 2; }
@@ -203,6 +214,26 @@ elif [ "$PACK_ONLY" -eq 0 ]; then
 fi
 
 if [ "$PACK_ONLY" -eq 0 ]; then
+    if [ -n "$ARMV7_BOOT_IMAGE_FROM" ]; then
+        system="$DEST/runtime/$RUNTIME_DIR/system"
+        source="$ARMV7_BOOT_IMAGE_FROM/system"
+        for jar in framework/framework.jar apex/com.android.art/javalib/core-oj.jar \
+            apex/com.android.art/javalib/core-libart.jar; do
+            cmp -s "$system/$jar" "$source/$jar" || {
+                echo "error: experimental boot image and packaged runtime differ: $jar" >&2; exit 1;
+            }
+        done
+        images="$system/framework/pengudroid-boot/arm"
+        mkdir -p "$images"
+        for art in "$source/framework/arm/"boot*.art; do
+            base=${art%.art}
+            # Some ART extensions deliberately carry an empty vdex.
+            for ext in art oat vdex; do
+                install -m 0444 "$base.$ext" "$images/"
+            done
+        done
+        echo "=== staged experimental ARM32 boot image (off unless PENGUDROID_ART_BOOT_IMAGE=1) ==="
+    fi
     if [ "$ANDROID_WEBVIEW" -eq 1 ]; then
         # Keep the original signed APK intact. Sailjail cannot map executables
         # from the guest's data directory, so ship prepared native code in /opt/app.

@@ -17,12 +17,13 @@
 
 use std::ffi::c_void;
 
-use crate::camera_discovery;
-
 #[path = "webview.rs"]
 mod webview;
 #[path = "attachment_provider.rs"]
 mod attachment_provider;
+use crate::camera_discovery;
+#[path = "max_camera.rs"]
+mod max_camera;
 
 /// The PenguDroid surface geometry, in pixels.
 ///
@@ -347,16 +348,6 @@ fn new_configuration(env: &JniEnv) -> Option<JObject> {
         if let Some(id) = env.field_id(class, "userSetLocale", "Z") {
             env.set_boolean_field(config, id, true);
         }
-        // `Resources` builds its own `Configuration` from the process default,
-        // and `ConfigurationCompat.getLocales(...)` NPEs when that one's locale
-        // list is null (NewPipe's `Localization.getAppLocale`).
-        if let Some(list_class) = env.find_class("android/os/LocaleList") {
-            if let Some(m) =
-                env.static_method_id(list_class, "setDefault", "(Landroid/os/LocaleList;)V")
-            {
-                env.call_static_void(list_class, m, &[JValue { l: loc }]);
-            }
-        }
     }
     // `setToDefaults()` leaves `densityDpi` at DPI_UNDEFINED (0), which makes
     // `DisplayMetrics.scaledDensity` zero -- and then every `sp` dimension
@@ -421,24 +412,11 @@ fn new_configuration(env: &JniEnv) -> Option<JObject> {
     Some(config)
 }
 
-/// `new LocaleList(new Locale("en", "US"))`
+/// Use the same locale as Java's default, initialized with ART's user.locale.
 fn locale_list(env: &JniEnv) -> Option<JObject> {
-    let (locale_class, locale) = new_instance(env, "java/util/Locale")?;
-    let ctor = env.method_id(
-        locale_class,
-        "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;)V",
-    )?;
-    let en = env.new_string("en");
-    let us = env.new_string("US");
-    let locale = env.new_object(locale_class, ctor, &[JValue { l: en }, JValue { l: us }])?;
-    let _ = locale;
-    let list_class = env.find_class("android/os/LocaleList")?;
-    let list_ctor = env.method_id(list_class, "<init>", "([Ljava/util/Locale;)V")?;
-    let arr_class = env.find_class("java/util/Locale")?;
-    let array = env.new_object_array(1, arr_class, std::ptr::null_mut())?;
-    env.set_object_array_element(array, 0, locale);
-    env.new_object(list_class, list_ctor, &[JValue { l: array }])
+    let class = env.find_class("android/os/LocaleList")?;
+    let get_default = env.static_method_id(class, "getDefault", "()Landroid/os/LocaleList;")?;
+    env.call_static_object(class, get_default, &[])
 }
 
 /// Give the app's `Resources` a usable `Configuration`.
@@ -1207,6 +1185,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         return false;
     }
     let camera_discovery_active = camera_discovery::install(env);
+    if !camera_discovery_active {
+        max_camera::configure(spec.package, spec.version_code);
+    }
     if install_application_transactions(env).is_none() {
         eprintln!("apphost: cannot resolve application service transactions");
         return false;
@@ -1281,6 +1262,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     if install_storage_volumes(env, spec).is_none() {
         env.exception_check();
         eprintln!("apphost: no primary storage volume; getExternalFilesDir() will be null");
+    }
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        crate::battery::refresh(env);
     }
     // `RobloxApplication.onCreate` reads `Settings.Global` (through
     // `Settings.NameValueCache`), which resolves the `settings` provider via
@@ -1398,6 +1382,8 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     // the app's own class has to be reachable by then. `getPackageInfoNoCheck`
     // caches the instance in `ActivityThread.mPackages`, and the bind reuses it
     // (the app uid is in user 0, so the cache is not skipped).
+    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+    let mut attachments_installed = false;
     if let Some(compat) = compat {
         if let Some(get_info) = env.method_id(
             thread_class,
@@ -1416,6 +1402,13 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
                         crate::apk::runtime_dex_class_path(),
                     ) {
                         return false;
+                    }
+                    if qt_host {
+                        // Apps can prefetch and cache MediaStore results from
+                        // Application.onCreate, before the first activity.
+                        attachments_installed = attachment_provider::install(
+                            env, thread, Some(apk), app_info, spec.package, spec.data_dir,
+                        );
                     }
                 }
                 Some(_) => eprintln!("apphost: getPackageInfoNoCheck returned null"),
@@ -1453,9 +1446,14 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         spec.app_class.unwrap_or("android.app.Application"),
         spec.providers.len()
     );
+    let wants_webview = std::env::var_os("PENGUDROID_WEBVIEW").is_some_and(|value| value != "0");
+    let mut webview_job = wants_webview.then(|| webview::ArchiveJob::start(env, thread)).flatten();
     let bind_started = std::time::Instant::now();
     let bind_trace = crate::bind_trace::BindTrace::start(env, bind_started, spec.providers);
-    let ok = env.call_void(thread, handle, &[JValue { l: data }]);
+    let ok = {
+        let _span = crate::launcher::launch_span("android.handle_bind_application");
+        env.call_void(thread, handle, &[JValue { l: data }])
+    };
     if let Some(trace) = bind_trace {
         trace.finish();
     }
@@ -1464,8 +1462,11 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             "apphost: handleBindApplication returned normally in {} ms",
             bind_started.elapsed().as_millis()
         );
-        if std::env::var_os("PENGUDROID_WEBVIEW").is_some() {
-            let ready = webview::prepare(env, spec).is_some();
+        if qt_host && !attachments_installed {
+            attachment_provider::install(env, thread, None, app_info, spec.package, spec.data_dir);
+        }
+        if wants_webview {
+            let ready = webview::prepare(env, spec, webview_job.as_mut()).is_some();
             WEBVIEW_PROVIDER_READY.store(ready, std::sync::atomic::Ordering::Release);
             if !ready {
                 eprintln!("webview: experimental provider setup failed");
@@ -1492,9 +1493,6 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         }
         if std::env::var_os("PENGUDROID_TEXTURE_VIEW").is_some() {
             enable_texture_view(env, thread, spec.package);
-        }
-        if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
-            attachment_provider::install(env, thread, app_info, spec.package, spec.data_dir);
         }
         if let Ok(name) = std::env::var("PENGUDROID_LAUNCH_ACTIVITY") {
             launch_activity(env, thread, data, spec, &name);
@@ -5062,15 +5060,24 @@ fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
     {
         return;
     }
+    if max_camera::tick(env) {
+        return;
+    }
     let Some((caller, action, mime)) = take_file_pick_request() else {
         return;
     };
+    if let Some(client) = request_host_file_pick(&action, &mime) {
+        *FILE_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some(FilePickState { client, caller });
+    }
+}
+
+fn request_host_file_pick(action: &str, mime: &str) -> Option<crate::client::Client> {
     let Some(surface_id) = ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
         .iter()
         .find_map(|key| std::env::var(key).ok().and_then(|v| v.parse::<u32>().ok()))
     else {
         eprintln!("apphost: file pick request has no surface to show the picker on");
-        return;
+        return None;
     };
     // The daemon routes the result to the connection that asked, so the
     // request and the result share one connection. Its request/reply phase is
@@ -5081,22 +5088,20 @@ fn drain_file_picks(env: &JniEnv, scratch: &mut [u8]) {
         Ok(client) => client,
         Err(error) => {
             eprintln!("apphost: file pick request cannot reach the daemon: {error}");
-            return;
+            return None;
         }
     };
     println!("apphost: file pick request action={action} mime={mime} surface={surface_id}");
     match client.request(&pengudroid_proto::Message::FilePickRequest {
         surface_id,
-        action: action.clone(),
-        mime: mime.clone(),
+        action: action.to_owned(),
+        mime: mime.to_owned(),
     }) {
-        Ok((pengudroid_proto::Message::Ack, _)) => {
-            *FILE_PICK.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(FilePickState { client, caller });
-        }
+        Ok((pengudroid_proto::Message::Ack, _)) => return Some(client),
         Ok((other, _)) => eprintln!("apphost: file pick request rejected: {:?}", other.kind()),
         Err(error) => eprintln!("apphost: file pick request failed: {error}"),
     }
+    None
 }
 
 /// `PENGUDROID_PROBE_FILE_PICK=1`: once the first activity is resumed, call
@@ -5181,27 +5186,37 @@ fn probe_file_pick_once(env: &JniEnv) {
 /// while the picker is still open.
 fn poll_file_pick_result() -> Option<(FilePickCaller, Result<String, ()>)> {
     let mut guard = FILE_PICK.lock().unwrap_or_else(|e| e.into_inner());
-    let state = guard.as_mut()?;
-    let message: pengudroid_proto::Message = match state.client.poll_message() {
+    let result = poll_host_file_pick(&guard.as_ref()?.client)?;
+    Some((guard.take()?.caller, result))
+}
+
+fn poll_host_file_pick(client: &crate::client::Client) -> Option<Result<String, ()>> {
+    let message = match client.poll_message() {
         Ok(message) => message,
         Err(error) => {
             if error.contains("temporarily unavailable") || error.contains("WouldBlock") {
                 return None;
             }
             eprintln!("apphost: file pick result connection failed: {error}");
-            return Some((guard.take()?.caller, Err(())));
+            return Some(Err(()));
         }
     };
-    let caller = guard.take()?.caller;
-    let result = match message {
+    Some(match message {
         pengudroid_proto::Message::FilePickResult { path, .. } if !path.is_empty() => Ok(path),
         pengudroid_proto::Message::FilePickResult { .. } => Err(()),
         other => {
             eprintln!("apphost: unexpected file pick reply: {:?}", other.kind());
             Err(())
         }
-    };
-    Some((caller, result))
+    })
+}
+
+/// Allocate a batch understood by the Java AttachmentProvider: <pid>-<tick>.
+fn create_picked_batch(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let batch = dir.join(format!("{}-{}", std::process::id(), monotonic_ms()));
+    std::fs::create_dir(&batch).map_err(|e| format!("cannot create {}: {e}", batch.display()))?;
+    Ok(batch)
 }
 
 /// Retain the original filename without overwriting an earlier selection.
@@ -5211,9 +5226,7 @@ fn copy_picked_file(source: &str, dir: &std::path::Path) -> Result<String, Strin
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("{source} has no file name"))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let batch = dir.join(format!("{}-{}", std::process::id(), monotonic_ms()));
-    std::fs::create_dir(&batch).map_err(|e| format!("cannot create {}: {e}", batch.display()))?;
+    let batch = create_picked_batch(dir)?;
     let destination = batch.join(name);
     if let Err(e) = std::fs::copy(source_path, &destination) {
         let _ = std::fs::remove_file(&destination);
@@ -6731,36 +6744,28 @@ fn spawn_input_pump(env: &JniEnv) {
                     if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                         println!("input: focused editor hit={hit:?}");
                     }
-                    match hit {
-                        Some(false) => {
-                            // A focused editor does not generate a new focus
-                            // transition when the user taps it again. Explicitly
-                            // request show only when the View allows soft input:
-                            // PSB's PIN editor has its own numeric keypad and
-                            // sets showSoftInputOnFocus=false.
-                            let show = focused_soft_input_allowed(&env).unwrap_or(false);
-                            if let Some(set_ime) = set_ime {
-                                if unsafe { set_ime(i32::from(show)) } == 1 {
-                                    ime_visible.set(show);
-                                    IME_PANEL_VISIBLE
-                                        .store(show, std::sync::atomic::Ordering::Release);
-                                    IME_INSET_PENDING
-                                        .store(true, std::sync::atomic::Ordering::Release);
-                                    println!("apphost: focused editor tap soft-input show={show}");
+                    // Arm on DOWN using the focused editor's original bounds,
+                    // but only clear focus after UP so the click stays intact.
+                    // MAX disables this compatibility hide in the launcher.
+                    outside_focus_armed.set(hit == Some(true) && outside_focus_enabled());
+                    if hit != Some(true) {
+                        match text_editor_at_point(&env, x, y) {
+                            Some(EditorTouchHit::Focused(show)) => {
+                                // Retapping an editor does not change framework
+                                // focus. Respect showSoftInputOnFocus (e.g. PSB's
+                                // PIN editor has its own numeric keypad).
+                                if let Some(set_ime) = set_ime {
+                                    if unsafe { set_ime(i32::from(show)) } == 1 {
+                                        ime_visible.set(show);
+                                        IME_PANEL_VISIBLE
+                                            .store(show, std::sync::atomic::Ordering::Release);
+                                        IME_INSET_PENDING
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        println!("apphost: focused editor tap soft-input show={show}");
+                                    }
                                 }
                             }
-                            outside_focus_armed.set(false);
-                        }
-                        Some(true) => {
-                            // Arm on DOWN using the editor's original bounds,
-                            // but mutate focus only after UP so the click itself
-                            // remains intact. MAX disables this compatibility
-                            // hide through its package-specific launcher default.
-                            outside_focus_armed.set(outside_focus_enabled());
-                        }
-                        None => {
-                            outside_focus_armed.set(false);
-                            if let Some(editor) = text_editor_at_point(&env, x, y) {
+                            Some(EditorTouchHit::Unfocused(editor)) => {
                                 if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                                     println!("input: queued editor requestFocus after hit-test");
                                 }
@@ -6771,6 +6776,7 @@ fn spawn_input_pump(env: &JniEnv) {
                                     env.delete_global_ref(old as JObject);
                                 }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -7171,8 +7177,14 @@ fn spawn_input_pump(env: &JniEnv) {
         let trace_input = std::env::var_os("PENGUDROID_TRACE_INPUT").is_some();
         let mut input_heartbeat = std::time::Instant::now();
         let mut last_geometry = std::time::Instant::now();
+        let battery_enabled = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+        let mut last_battery = std::time::Instant::now();
         let mut root_sizes = None;
         loop {
+            if battery_enabled && last_battery.elapsed() >= std::time::Duration::from_secs(2) {
+                last_battery = std::time::Instant::now();
+                crate::battery::refresh(&env);
+            }
             if last_geometry.elapsed() >= std::time::Duration::from_millis(500) {
                 last_geometry = std::time::Instant::now();
                 if let Some(_frame) = env.local_frame(64) {
@@ -7922,25 +7934,6 @@ fn soft_input_allowed(env: &JniEnv, view_class: JClass, view: JObject) -> Option
     }
 }
 
-fn focused_soft_input_allowed(env: &JniEnv) -> Option<bool> {
-    let root = current_keyboard_root(env)?;
-    let root_class = env.find_class("android/view/ViewRootImpl")?;
-    let view_class = env.find_class("android/view/View")?;
-    let view = env.object_field(
-        root,
-        env.field_id(root_class, "mView", "Landroid/view/View;")?,
-    );
-    if view.is_null() {
-        return Some(false);
-    }
-    let focused = env.call_object(
-        view,
-        env.method_id(view_class, "findFocus", "()Landroid/view/View;")?,
-        &[],
-    )?;
-    soft_input_allowed(env, view_class, focused)
-}
-
 /// Select the top focusable app window and deliver the window-manager focus
 /// callback. LayoutParams types preserve app/dialog ordering even when a dialog
 /// was added during onCreate, before its activity's base window was attached.
@@ -8165,6 +8158,14 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) ->
     )?;
     let build = env.method_id(builder_class, "build", "()Landroid/view/WindowInsets;")?;
     let window_insets = env.call_object(builder, build, &[])?;
+    // Update the live root as well as future relayout replies. Dispatching a
+    // WindowInsets object directly to the View does not update the root's
+    // cached WindowInsets or AttachInfo.mVisibleInsets. Attachment sheets
+    // asking for the visible display frame can otherwise still reserve the
+    // old keyboard height after the host has already dispatched ime=0.
+    if let Some(state) = update_window_relayout_result(env, false) {
+        let _ = sync_live_window_insets(env, root, state);
+    }
     let remaining = env.call_object(view, dispatch, &[JValue { l: window_insets }])?;
     // An edge-to-edge Compose screen pads the keyboard area itself and reports
     // the IME inset as consumed. The layout fallback must then leave the
@@ -8173,14 +8174,32 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) ->
     let ime_consumed = ime_height > 0 && ime_inset_consumed(env, remaining, ime)?;
     IME_INSET_CONSUMED_BY_APP.store(ime_consumed, std::sync::atomic::Ordering::Release);
     trace_insets_hierarchy(env, root, "dispatched");
-    // Keep the window-manager reply in sync with the live dispatch. Future
-    // relayouts and replacement DecorViews then inherit the same persistent
-    // InsetsState instead of starting again with an empty one.
-    update_window_relayout_result(env, false);
 
     println!(
         "apphost: applied safe-area insets top={height}px ime={ime_height}px ime-consumed-by-app={ime_consumed}"
     );
+    Some(())
+}
+
+/// Deliver the simulated WM state to the active ViewRootImpl. Force a cache
+/// refresh before invoking any app insets listener; it can call back into
+/// getRootWindowInsets() or getWindowVisibleDisplayFrame() immediately.
+fn sync_live_window_insets(env: &JniEnv, root: JObject, state: JObject) -> Option<()> {
+    let root_class = env.find_class("android/view/ViewRootImpl")?;
+    let controller_class = env.find_class("android/view/InsetsController")?;
+    let get_controller = env.method_id(
+        root_class,
+        "getInsetsController",
+        "()Landroid/view/InsetsController;",
+    )?;
+    let controller = env.call_object(root, get_controller, &[])?;
+    if controller.is_null() {
+        return None;
+    }
+    let state_changed = env.method_id(controller_class, "onStateChanged", "(Landroid/view/InsetsState;)Z")?;
+    env.call_boolean(controller, state_changed, &[JValue { l: state }])?;
+    let get_insets = env.method_id(root_class, "getWindowInsets", "(Z)Landroid/view/WindowInsets;")?;
+    env.call_object(root, get_insets, &[JValue { z: 1 }])?;
     Some(())
 }
 
@@ -9229,63 +9248,112 @@ static OUTSIDE_FOCUS_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static EDITOR_FOCUS_REQUEST: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
-/// Return true for a DOWN outside the focused editor, false inside it, and
-/// None when there is no focused text editor. This only reads geometry; focus
-/// mutation remains deferred to the main Looper.
 fn outside_focus_enabled() -> bool {
     std::env::var("PENGUDROID_CLEAR_FOCUS_ON_OUTSIDE")
         .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
         .unwrap_or(false)
 }
 
-fn text_editor_at_point(env: &JniEnv, x: f32, y: f32) -> Option<JObject> {
-    fn visit(env: &JniEnv, view: JObject, x: i32, y: i32) -> Option<JObject> {
-        let view_class = env.find_class("android/view/View")?;
-        let visible = env.method_id(view_class, "getVisibility", "()I")?;
-        if env.call_int(view, visible, &[])? != 0 {
-            return None;
-        }
-        let (_, rect) = new_instance(env, "android/graphics/Rect")?;
-        let get_rect = env.method_id(
-            view_class,
-            "getGlobalVisibleRect",
-            "(Landroid/graphics/Rect;)Z",
-        )?;
-        if !env.call_boolean(view, get_rect, &[JValue { l: rect }])? {
-            return None;
-        }
-        let rect_class = env.find_class("android/graphics/Rect")?;
-        let contains = env.method_id(rect_class, "contains", "(II)Z")?;
-        if !env.call_boolean(rect, contains, &[JValue { i: x }, JValue { i: y }])? {
-            return None;
-        }
-        let is_editor = env.method_id(view_class, "onCheckIsTextEditor", "()Z")?;
-        if env.call_boolean(view, is_editor, &[])? {
-            return Some(view);
-        }
+enum EditorTouchHit {
+    Miss,
+    Blocked,
+    Focused(bool), // whether the editor permits soft input
+    Unfocused(JObject), // owned global reference; handed to the main Looper
+}
 
-        let group_class = env.find_class("android/view/ViewGroup")?;
-        let class_class = env.find_class("java/lang/Class")?;
-        let is_instance = env.method_id(class_class, "isInstance", "(Ljava/lang/Object;)Z")?;
-        if !env.call_boolean(group_class, is_instance, &[JValue { l: view }])? {
-            return None;
-        }
-        let count = env.method_id(group_class, "getChildCount", "()I")?;
-        let child_at = env.method_id(group_class, "getChildAt", "(I)Landroid/view/View;")?;
-        let count = env.call_int(view, count, &[])?;
-        for index in (0..count).rev() {
-            let child = env.call_object(view, child_at, &[JValue { i: index }])?;
-            if child.is_null() {
-                continue;
+/// The IME fallback must not walk through a touchable overlay to an editor
+/// behind it. Follow the front-to-back child order used by ViewGroup, stopping
+/// on the first editor or other touchable view. Normal event dispatch is left
+/// to Android; this only decides whether to force focus / show the keyboard.
+fn text_editor_at_point(env: &JniEnv, x: f32, y: f32) -> Option<EditorTouchHit> {
+    struct Probe<'a> {
+        env: &'a JniEnv,
+        rect: JObject,
+        contains: JMethodId,
+        view_class: JClass,
+        group_class: JClass,
+    }
+    impl Probe<'_> {
+        fn visit(&self, view: JObject, x: i32, y: i32) -> Option<EditorTouchHit> {
+            let env = self.env;
+            let _frame = env.local_frame(32)?;
+            let view_class = self.view_class;
+            let visible = env.method_id(view_class, "getVisibility", "()I")?;
+            let get_rect = env.method_id(
+                view_class, "getGlobalVisibleRect", "(Landroid/graphics/Rect;)Z",
+            )?;
+            if env.call_int(view, visible, &[])? != 0
+                || !env.call_boolean(view, get_rect, &[JValue { l: self.rect }])?
+                || !env.call_boolean(self.rect, self.contains, &[JValue { i: x }, JValue { i: y }])?
+            {
+                return Some(EditorTouchHit::Miss);
             }
-            if let Some(editor) = visit(env, child, x, y) {
-                return Some(editor);
+            let is_editor = env.method_id(view_class, "onCheckIsTextEditor", "()Z")?;
+            if env.call_boolean(view, is_editor, &[])? {
+                let enabled = env.method_id(view_class, "isEnabled", "()Z")?;
+                if !env.call_boolean(view, enabled, &[])? {
+                    return Some(EditorTouchHit::Blocked);
+                }
+                let focused = env.method_id(view_class, "isFocused", "()Z")?;
+                return if env.call_boolean(view, focused, &[])? {
+                    Some(EditorTouchHit::Focused(soft_input_allowed(env, view_class, view)?))
+                } else {
+                    Some(EditorTouchHit::Unfocused(env.new_global_ref(view)?))
+                };
             }
+
+            let group = self.group_class;
+            let class = env.find_class("java/lang/Class")?;
+            let is_instance = env.method_id(class, "isInstance", "(Ljava/lang/Object;)Z")?;
+            if env.call_boolean(group, is_instance, &[JValue { l: view }])? {
+                let count = env.method_id(group, "getChildCount", "()I")?;
+                let child_at = env.method_id(group, "getChildAt", "(I)Landroid/view/View;")?;
+                let order_enabled = env.method_id(group, "isChildrenDrawingOrderEnabled", "()Z")?;
+                let order = env.call_boolean(view, order_enabled, &[])?
+                    .then(|| env.method_id(group, "getChildDrawingOrder", "(I)I"))
+                    .flatten();
+                let get_z = env.method_id(view_class, "getZ", "()F")?;
+                let mut children = Vec::new();
+                for position in (0..env.call_int(view, count, &[])?).rev() {
+                    let index = match order {
+                        Some(order) => env.call_int(view, order, &[JValue { i: position }])?,
+                        None => position,
+                    };
+                    let child = env.call_object(view, child_at, &[JValue { i: index }])?;
+                    if !child.is_null() {
+                        children.push((child, env.call_float(child, get_z, &[])?));
+                    }
+                }
+                // Stable sort preserves reverse drawing order for siblings at equal Z.
+                children.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (child, _) in children {
+                    match self.visit(child, x, y)? {
+                        EditorTouchHit::Miss => continue,
+                        hit => return Some(hit),
+                    }
+                }
+            }
+            for name in ["isClickable", "isLongClickable", "isContextClickable"] {
+                let method = env.method_id(view_class, name, "()Z")?;
+                if env.call_boolean(view, method, &[])? {
+                    return Some(EditorTouchHit::Blocked);
+                }
+            }
+            // setOnTouchListener does not set the clickable flag.
+            let listener_info = env.field_id(view_class, "mListenerInfo", "Landroid/view/View$ListenerInfo;")?;
+            let info = env.object_field(view, listener_info);
+            if !info.is_null() {
+                let info_class = env.find_class("android/view/View$ListenerInfo")?;
+                let listener = env.field_id(info_class, "mOnTouchListener", "Landroid/view/View$OnTouchListener;")?;
+                if !env.object_field(info, listener).is_null() {
+                    return Some(EditorTouchHit::Blocked);
+                }
+            }
+            Some(EditorTouchHit::Miss)
         }
-        None
     }
 
-    let _frame = env.local_frame(256)?;
+    let _frame = env.local_frame(32)?;
     let root = current_keyboard_root(env)?;
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
@@ -9293,8 +9361,16 @@ fn text_editor_at_point(env: &JniEnv, x: f32, y: f32) -> Option<JObject> {
     if view.is_null() {
         return None;
     }
-    let editor = visit(env, view, x.round() as i32, y.round() as i32)?;
-    env.new_global_ref(editor)
+    let (left, top) = window_origin(env, root_class, root);
+    let (rect_class, rect) = new_instance(env, "android/graphics/Rect")?;
+    Probe {
+        env,
+        rect,
+        contains: env.method_id(rect_class, "contains", "(II)Z")?,
+        view_class: env.find_class("android/view/View")?,
+        group_class: env.find_class("android/view/ViewGroup")?,
+    }
+    .visit(view, (x - left).round() as i32, (y - top).round() as i32)
 }
 
 fn request_editor_focus_on_main(env: &JniEnv) {
@@ -9326,7 +9402,9 @@ fn request_editor_focus_on_main(env: &JniEnv) {
     let _ = result;
 }
 
+/// Return true outside the focused editor, false inside, or None without one.
 fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
+    let _frame = env.local_frame(32)?;
     let root = current_keyboard_root(env)?;
     let (root_class, view_class, rect_class) = (
         env.find_class("android/view/ViewRootImpl")?,
@@ -9359,16 +9437,13 @@ fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
     if env.call_boolean(focused, get_rect, &[JValue { l: rect }]) != Some(true) {
         return None;
     }
+    let (left, top) = window_origin(env, root_class, root);
     env.call_boolean(
         rect,
         contains,
         &[
-            JValue {
-                i: x.round() as i32,
-            },
-            JValue {
-                i: y.round() as i32,
-            },
+            JValue { i: (x - left).round() as i32 },
+            JValue { i: (y - top).round() as i32 },
         ],
     )
     .map(|contains| !contains)
@@ -11564,16 +11639,22 @@ fn launch_hosted_activity(
             // The device's TransactionExecutor steps ON_CREATE -> ON_START ->
             // ON_RESUME; deliver the missing START step so activities that gate
             // behavior on `onStart` (SDLActivity's native thread) work.
-            start_activity(env, thread_class, thread, record);
-            resume_activity(env, thread_class, thread, record);
-            // Registration commonly happens in Activity.onResume. Deliver the
-            // current sticky connectivity state only to matching monitor
-            // receivers after that registration has actually run.
-            let _ = deliver_connectivity_receivers(env, loaded_apk);
-            // `handleResumeActivity` calls `makeVisible()` only when it decides the
-            // activity will be visible; drive it explicitly so the decor view is
-            // attached and the first traversal reaches `performDraw`.
-            force_visible(env, record);
+            {
+                let _span = initial_launch.then(|| crate::launcher::launch_span("activity.on_start"));
+                start_activity(env, thread_class, thread, record);
+            }
+            {
+                let _span = initial_launch.then(|| crate::launcher::launch_span("activity.on_resume"));
+                resume_activity(env, thread_class, thread, record);
+                // Receivers are often registered in Activity.onResume.
+                let _ = deliver_connectivity_receivers(env, loaded_apk);
+            }
+            // The framework calls makeVisible only when it decides the window
+            // will be visible; explicitly attach the decor for the first draw.
+            {
+                let _span = initial_launch.then(|| crate::launcher::launch_span("activity.make_visible_and_attach"));
+                force_visible(env, record);
+            }
             if initial_launch {
                 crate::launcher::report_launch_complete();
             }
@@ -12990,17 +13071,20 @@ fn surface_window(env: &JniEnv, root_class: JClass, root: JObject, index: usize)
     } else {
         eprintln!("apphost: scheduleTraversals threw for root {index}");
     }
-    if std::env::var_os("PENGUDROID_FORCE_TRAVERSAL").is_some() {
-        if let Some(vm) = env.get_java_vm() {
-            let vm = vm as usize;
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                if let Some(env) = attach_current_thread(vm as *mut c_void) {
-                    dump_main_java_stack(&env);
-                }
-            });
+    if std::env::var_os("PENGUDROID_FORCE_TRAVERSAL").is_some_and(|value| value != "0") {
+        if std::env::var_os("PENGUDROID_TRACE_DRAW").is_some() {
+            if let Some(vm) = env.get_java_vm() {
+                let vm = vm as usize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    if let Some(env) = attach_current_thread(vm as *mut c_void) {
+                        dump_main_java_stack(&env);
+                    }
+                });
+            }
         }
         if let Some(do_traversal) = env.method_id(root_class, "doTraversal", "(J)V") {
+            let _span = crate::launcher::startup_span("window.forced_traversal");
             println!("apphost: calling doTraversal for root {index}");
             if env.call_void(root, do_traversal, &[JValue { j: 0 }]) {
                 println!("apphost: doTraversal returned for root {index}");
@@ -14971,6 +15055,43 @@ fn marshal_object(env: &JniEnv, obj: JObject, class_name: &str) -> Option<Vec<u8
     env.byte_array_copy(bytes)
 }
 
+/// Publish or remove the current snapshot returned for the requested sticky action.
+pub(super) fn publish_sticky_broadcast(
+    env: &JniEnv,
+    action: &str,
+    intent: Option<JObject>,
+) -> Option<()> {
+    let _frame = env.local_frame(16)?;
+    let manager = env.find_class("android/app/IActivityManager$Stub")?;
+    let code = |field: &str| {
+        let id = env.static_field_id(manager, field, "I")?;
+        u32::try_from(env.static_int_field(manager, id)).ok()
+    };
+    let legacy = code("TRANSACTION_registerReceiver")?;
+    let with_feature = code("TRANSACTION_registerReceiverWithFeature")?;
+    let body = if let Some(intent) = intent {
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend(marshal_object(env, intent, "android/content/Intent")?);
+        body
+    } else {
+        Vec::new()
+    };
+    let setter = shim_symbol("__pengudroid_binder_set_sticky_broadcast")?;
+    let setter: unsafe extern "C" fn(u32, u32, *const u8, usize, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    unsafe {
+        setter(
+            legacy,
+            with_feature,
+            action.as_ptr(),
+            action.len(),
+            body.as_ptr(),
+            body.len(),
+        )
+    }
+    .then_some(())
+}
+
 /// Publish one primary, emulated storage volume for `IStorageManager.getVolumeList`.
 ///
 /// Its directory is a real host directory under the app's data directory, so
@@ -15270,56 +15391,17 @@ fn install_connectivity(env: &JniEnv) -> Option<(bool, bool)> {
         }
     }
 
-    // The legacy receiver path is independent of NetworkCallback. Supply the
-    // current sticky Intent from both registerReceiver AIDL variants. Matching
-    // monitor receivers are dispatched from LoadedApk after onResume.
-    let connectivity_broadcast = (|| -> Option<([u32; 2], Vec<u8>)> {
-        let intent_class = env.find_class("android/content/Intent")?;
-        let (_, intent) = new_instance(env, "android/content/Intent")?;
-        env.call_object(
-            intent,
-            env.method_id(
-                intent_class,
-                "setAction",
-                "(Ljava/lang/String;)Landroid/content/Intent;",
-            )?,
-            &[JValue {
-                l: env.new_string("android.net.conn.CONNECTIVITY_CHANGE"),
-            }],
-        )?;
-        // Receivers query ConnectivityManager for the current state; no
-        // deprecated NetworkInfo extra is needed.
-        let intent_bytes = typed(intent)?;
-        let manager = env.find_class("android/app/IActivityManager$Stub")?;
-        let mut codes = [0u32; 2];
-        for (out, field) in codes.iter_mut().zip([
-            "TRANSACTION_registerReceiver",
-            "TRANSACTION_registerReceiverWithFeature",
-        ]) {
-            *out = u32::try_from(
-                env.static_int_field(manager, env.static_field_id(manager, field, "I")?),
-            )
-            .ok()?;
-        }
-        Some((codes, intent_bytes))
+    // The legacy receiver path is independent of NetworkCallback. Only
+    // filters requesting this action receive the connectivity snapshot.
+    let connectivity_broadcast = (|| {
+        let action = "android.net.conn.CONNECTIVITY_CHANGE";
+        let class = env.find_class("android/content/Intent")?;
+        let ctor = env.method_id(class, "<init>", "(Ljava/lang/String;)V")?;
+        let intent = env.new_object(class, ctor, &[JValue { l: env.new_string(action) }])?;
+        publish_sticky_broadcast(env, action, Some(intent))
     })();
-    if let Some((codes, reply)) = connectivity_broadcast {
-        let install = shim_symbol("__pengudroid_binder_set_reply")?;
-        let install: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
-            unsafe { std::mem::transmute(install) };
-        let service = b"activity";
-        for code in codes {
-            unsafe {
-                install(
-                    service.as_ptr(),
-                    service.len(),
-                    code,
-                    reply.as_ptr(),
-                    reply.len(),
-                )
-            };
-        }
-        println!("apphost: sticky CONNECTIVITY_CHANGE reply installed for {codes:?}");
+    if connectivity_broadcast.is_some() {
+        println!("apphost: sticky CONNECTIVITY_CHANGE reply installed");
     }
 
     let info_bytes = typed(info)?;
@@ -15802,11 +15884,13 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     let signing_apk = std::env::var_os("PENGUDROID_SIGNATURE_APK")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| spec.apk.to_path_buf());
-    let (real_signing_info, real_signatures) =
+    let (real_signing_info, real_signatures) = {
+        let _span = crate::launcher::launch_span("android.verify_app_signature");
         match parse_apk_signing(env, &signing_apk, spec.target_sdk) {
             Some((info, signatures)) => (Some(info), Some(signatures)),
             None => (None, None),
-        };
+        }
+    };
     // NewPipe's `PackageValidator` (the media3 `MediaBrowserServiceCompat`
     // caller check) reads `PackageInfo.signatures` for the `"android"` package
     // while its `PlayerService` is being created and throws "Platform signature
@@ -16370,12 +16454,11 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
     Some(state)
 }
 
-fn build_window_relayout_result(env: &JniEnv) -> Option<JObject> {
+fn build_window_relayout_result(env: &JniEnv, insets: JObject) -> Option<JObject> {
     let (class, result) = new_instance(env, "android/view/WindowRelayoutResult")?;
     let frames = build_client_window_frames(env)?;
     let field = env.field_id(class, "frames", "Landroid/window/ClientWindowFrames;")?;
     env.set_object_field(result, field, frames);
-    let insets = build_window_insets_state(env)?;
     let field = env.field_id(class, "insetsState", "Landroid/view/InsetsState;")?;
     env.set_object_field(result, field, insets);
     // Keep constructor-owned configuration and nullable controls. Both
@@ -16384,17 +16467,18 @@ fn build_window_relayout_result(env: &JniEnv) -> Option<JObject> {
 }
 
 fn install_window_relayout_result(env: &JniEnv) {
-    update_window_relayout_result(env, true);
+    let _ = update_window_relayout_result(env, true);
 }
 
-fn update_window_relayout_result(env: &JniEnv, verbose: bool) {
-    let Some(result) = build_window_relayout_result(env) else {
+fn update_window_relayout_result(env: &JniEnv, verbose: bool) -> Option<JObject> {
+    let insets = build_window_insets_state(env)?;
+    let Some(result) = build_window_relayout_result(env, insets) else {
         eprintln!("apphost: required Android 17 WindowRelayoutResult contract missing");
-        return;
+        return Some(insets);
     };
     let Some(bytes) = marshal_object(env, result, "android/view/WindowRelayoutResult") else {
         eprintln!("apphost: WindowRelayoutResult.marshall failed");
-        return;
+        return Some(insets);
     };
     if verbose {
         println!(
@@ -16405,6 +16489,7 @@ fn update_window_relayout_result(env: &JniEnv, verbose: bool) {
         );
     }
     install_reply(&bytes, "__pengudroid_binder_set_window_relayout_result");
+    Some(insets)
 }
 
 /// Build the `ClientWindowFrames` the window manager reports for a window.
@@ -16439,7 +16524,7 @@ fn build_client_window_frames(env: &JniEnv) -> Option<JObject> {
 /// forceLayout, displayId, syncWithBuffers, dragResizing). The framework owns
 /// serialization of every nested parcelable; no earlier callback layout exists.
 fn window_resized_payload(env: &JniEnv) -> Option<Vec<u8>> {
-    let result = build_window_relayout_result(env)?;
+    let result = build_window_relayout_result(env, build_window_insets_state(env)?)?;
     let class = env.find_class("android/os/Parcel")?;
     let obtain = env.static_method_id(class, "obtain", "()Landroid/os/Parcel;")?;
     let parcel = env.call_static_object(class, obtain, &[])?;

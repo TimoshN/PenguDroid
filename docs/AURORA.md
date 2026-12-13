@@ -2116,6 +2116,16 @@ the synthetic connectivity reply. The diagnostic also exposed and fixed Bionic
 `inet_ntop` formatting instead of an unnecessary reverse-DNS lookup. Result log:
 `target/aurora/maxnext-network-final.log`.
 
+## Android battery status under Qt-host
+
+Qt-host reads the host battery level, charge status, and online power supply
+from Linux `power_supply` sysfs. The guest exposes that snapshot through a
+sticky `android.intent.action.BATTERY_CHANGED` reply to matching Android
+receiver registrations, including queries with a null receiver. If there is no
+readable system battery, no snapshot is invented. New queries can see changes
+within two seconds; live broadcasts to existing receivers and the separate
+`BatteryManager` property service are not implemented.
+
 ## Sberbank Online device probe
 
 The user APK is `~/SberbankOnline.apk` (there is no `~/SberOnline.apk`), package

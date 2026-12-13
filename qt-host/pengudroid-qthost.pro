@@ -26,6 +26,7 @@ SOURCES += \
     src/main.cpp \
     src/androidsurface.cpp \
     src/gralloc.cpp \
+    src/guestcamera.cpp \
     src/hostlink.cpp \
     ../native/camera-provider/streamcamera/streamcamera_backend.cpp \
     ../native/camera-provider/streamcamera/bridge.cpp
@@ -33,6 +34,7 @@ SOURCES += \
 HEADERS += \
     src/androidsurface.h \
     src/gralloc.h \
+    src/guestcamera.h \
     src/hostlink.h \
     src/qthostprotocol.h
 

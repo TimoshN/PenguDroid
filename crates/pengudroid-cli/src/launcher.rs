@@ -961,7 +961,7 @@ fn finish_art_application(status: i32, loading_surface: &Option<(crate::Client, 
 /// Current APM package's data directory, derived from the resolved executable
 /// (/opt/app/<package>/<version>/bin/<executable>). This supports standalone
 /// Android application packages instead of assuming the MaxNext package.
-fn aurora_package_data_dir() -> Option<PathBuf> {
+pub(crate) fn aurora_package_data_dir() -> Option<PathBuf> {
     // A multi-call binary may sit anywhere in its package (the aurora-qt
     // layout stages it under /usr/share/<package>/runtime-bin so the Silica
     // application can be /usr/bin/<package>). The package name baked at
@@ -972,6 +972,15 @@ fn aurora_package_data_dir() -> Option<PathBuf> {
         let data = PathBuf::from("/opt/app").join(package).join("current/data");
         if data.is_dir() {
             return Some(data);
+        }
+    }
+    // Qt packages run their sidecar through ld-linux, so current_exe is the
+    // loader. Only accept the sidecar's resolved path in the APM layout.
+    if let Some(sidecar) = std::env::var_os("PENGUDROID_SELF_EXE")
+        .and_then(|path| std::fs::canonicalize(path).ok())
+    {
+        if let Some(data) = aurora_qt_runtime_data_dir(&sidecar) {
+            return Some(data.to_owned());
         }
     }
     let executable = std::env::current_exe().ok()?;
@@ -990,6 +999,17 @@ fn aurora_package_data_dir() -> Option<PathBuf> {
     }
     let data = bin.parent()?.parent()?.join("data");
     data.is_dir().then_some(data)
+}
+
+fn aurora_qt_runtime_data_dir(sidecar: &Path) -> Option<&Path> {
+    let runtime_bin = sidecar.parent()?;
+    let data = runtime_bin.parent()?;
+    let package = data.parent()?.parent()?;
+    (sidecar.file_name()? == "pengudroid"
+        && runtime_bin.file_name()? == "runtime-bin"
+        && data.file_name()? == "data"
+        && package.parent()? == Path::new("/opt/app"))
+        .then_some(data)
 }
 
 fn aurora_package_name() -> Option<String> {
@@ -1536,7 +1556,7 @@ fn apply_aurora_package_env(
         // Preserve the verified fallback on other package hosts.
         cmd.env("PENGUDROID_FORCE_SHM", "1");
     }
-    if std::env::var_os("PENGUDROID_FORCE_TRAVERSAL").is_none() {
+    if !overridden("PENGUDROID_FORCE_TRAVERSAL") {
         cmd.env("PENGUDROID_FORCE_TRAVERSAL", "1");
     }
     if std::env::var_os("PENGUDROID_SUPPRESS_DESTRUCTORS").is_none() {
@@ -1997,8 +2017,37 @@ fn record_launch_stage(stage: &str) {
     println!("pengudroid launch stage: {stage} (at {elapsed} ms)");
 }
 
+/// Timed substage within the existing numbered progress stages. Unlike a
+/// progress update, this never changes the splash or opens a broker connection.
+pub struct LaunchSpan {
+    name: &'static str,
+    started_ms: u128,
+}
+
+pub fn launch_span(name: &'static str) -> LaunchSpan {
+    LaunchSpan { name, started_ms: launch_monotonic_ms() }
+}
+
+/// Like `launch_span`, but do not instrument later popup/root creation.
+pub fn startup_span(name: &'static str) -> Option<LaunchSpan> {
+    let state = launch_timing_state().lock().unwrap_or_else(|e| e.into_inner());
+    (!state.stages.is_empty() && !state.completed).then(|| launch_span(name))
+}
+
+impl Drop for LaunchSpan {
+    fn drop(&mut self) {
+        let state = launch_timing_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state.stages.is_empty() {
+            return;
+        }
+        let now = launch_monotonic_ms();
+        println!("pengudroid startup detail: {} took {} ms (at {} ms, mono_ms={})",
+            self.name, now.saturating_sub(self.started_ms), now.saturating_sub(state.origin_ms), now);
+    }
+}
+
 /// Print the final per-stage timing table when the initial Activity has been
-/// created, started, resumed and made visible.
+/// created, started, resumed and made visible. This is not a buffer swap.
 pub fn report_launch_complete() {
     let (stages, elapsed) = {
         let mut state = launch_timing_state()
@@ -2200,6 +2249,17 @@ mod data_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qt_runtime_uses_its_own_apm_payload() {
+        let data = Path::new("/opt/app/io.github.denizomer10.Troika/3.16.50-2.qt/data");
+        let binary = data.join("runtime-bin/pengudroid");
+        assert_eq!(aurora_qt_runtime_data_dir(&binary), Some(data));
+        let other = Path::new("/tmp/Troika/3.16.50-2.qt/data/runtime-bin/pengudroid");
+        assert_eq!(aurora_qt_runtime_data_dir(other), None);
+        let probe = data.join("runtime-bin/diagnostic");
+        assert_eq!(aurora_qt_runtime_data_dir(&probe), None);
+    }
 
     #[test]
     fn default_prefix_is_per_package() {

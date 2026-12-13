@@ -1442,6 +1442,70 @@ mod imp {
                 .max_by_key(|(w, h)| *w as u64 * *h as u64)
         }
 
+        /// In Qt mode the daemon only needs a surface id and bookkeeping.
+        /// The uncommitted Wayland objects satisfy Surface's storage contract;
+        /// neither an activity nor its popup needs a compositor-assigned role.
+        fn create_qt_surface(
+            &mut self,
+            width: u32,
+            height: u32,
+            title: &str,
+            region: AshmemRegion,
+            parent: Option<(u32, i32, i32)>,
+        ) -> Option<u32> {
+            let link = self.state.qt_host.clone()?;
+            let compositor = self.state.compositor.clone()?;
+            let shm = self.state.shm.clone()?;
+            let tiny = AshmemRegion::create("pengudroid-qt-host", 4)
+                .map_err(|e| crate::warn!("cannot allocate Qt host surface memory: {e}"))
+                .ok()?;
+            let dup = tiny
+                .try_clone_fd()
+                .map_err(|e| crate::warn!("cannot dup Qt host buffer fd: {e}"))
+                .ok()?;
+            let qh = self.queue.handle();
+            let id = self.state.alloc_id();
+            let pool = shm.create_pool(dup.as_fd(), 4, &qh, ());
+            let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
+            pool.destroy();
+            self.state.surfaces.insert(
+                id,
+                Surface {
+                    wl_surface: compositor.create_surface(&qh, ()),
+                    xdg_surface: None,
+                    xdg_toplevel: None,
+                    shell_surface: None,
+                    subsurface: None,
+                    parent_id: parent.map(|(id, _, _)| id),
+                    buffer,
+                    region,
+                    dmabuf_fd: None,
+                    pending_frames: Vec::new(),
+                    width,
+                    height,
+                    configured: true,
+                    closed: false,
+                    loading: parent.is_none(),
+                    fps_meter: false,
+                    title: title.to_owned(),
+                    display_width: width,
+                    display_height: height,
+                    viewport: None,
+                    position: parent.map_or((0, 0), |(_, x, y)| (x, y)),
+                    window_state: WindowState::empty(),
+                    desktop_configured: true,
+                },
+            );
+            if let Some((parent, x, y)) = parent {
+                link.send_surface_layout(id, parent, x, y, width, height);
+                crate::info!("created Qt-host subsurface {id} of {parent} at {x},{y} size={width}x{height}");
+            } else {
+                link.send_status(id, false, &self.state.loading_status);
+                crate::info!("created Qt-host surface {id} '{title}' {width}x{height} (window owned by the Silica host)");
+            }
+            Some(id)
+        }
+
         pub fn create_toplevel(
             &mut self,
             width: u32,
@@ -1460,78 +1524,8 @@ mod imp {
                 }
             };
 
-            // Qt-host mode: the Silica application owns the visible window.
-            // Create the surface bookkeeping (ashmem region, bare wl_surface,
-            // id) but never give the wl_surface a role or commit a buffer, so
-            // Lipstick shows no second window. Frames and status go to the
-            // host; input arrives through `apply_qt_host_event`.
             if self.state.qt_host.is_some() {
-                let compositor = self.state.compositor.clone()?;
-                let shm = self.state.shm.clone()?;
-                let qh = self.queue.handle();
-                let id = self.state.alloc_id();
-                let wl_surface = compositor.create_surface(&qh, ());
-                // A Surface needs a wl_buffer; a 1x1 transparent one keeps the
-                // object valid while the surface itself stays unmapped.
-                let tiny = match AshmemRegion::create("pengudroid-qt-host", 4) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        crate::warn!("cannot allocate Qt host surface memory: {e}");
-                        return None;
-                    }
-                };
-                let dup = match tiny.try_clone_fd() {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        crate::warn!("cannot dup Qt host buffer fd: {e}");
-                        return None;
-                    }
-                };
-                let pool = shm.create_pool(dup.as_fd(), 4, &qh, ());
-                let buffer = pool.create_buffer(
-                    0,
-                    1,
-                    1,
-                    4,
-                    wl_shm::Format::Argb8888,
-                    &qh,
-                    (),
-                );
-                pool.destroy();
-                self.state.surfaces.insert(
-                    id,
-                    Surface {
-                        wl_surface: wl_surface.clone(),
-                        xdg_surface: None,
-                        xdg_toplevel: None,
-                        shell_surface: None,
-                        subsurface: None,
-                        parent_id: None,
-                        buffer,
-                        region,
-                        dmabuf_fd: None,
-                        pending_frames: Vec::new(),
-                        width,
-                        height,
-                        configured: true,
-                        closed: false,
-                        loading: true,
-                        fps_meter: false,
-                        title: title.to_owned(),
-                        display_width: width,
-                        display_height: height,
-                        viewport: None,
-                        position: (0, 0),
-                        window_state: WindowState::empty(),
-                        desktop_configured: true,
-                    },
-                );
-                if let Some(link) = self.state.qt_host.clone() {
-                    link.send_status(id, false, &self.state.loading_status.clone());
-                }
-                crate::info!(
-                    "created Qt-host surface {id} '{title}' {width}x{height} (window owned by the Silica host)"
-                );
+                let id = self.create_qt_surface(width, height, title, region, None)?;
                 return Some(SurfaceInfo {
                     id,
                     shm_name: name,
@@ -1896,19 +1890,27 @@ mod imp {
             // import, so retire the hidden pair and create a fresh popup.
             self.drain_wayland();
             let retired = self.state.surfaces.iter().find_map(|(id, surface)| {
-                (surface.parent_id == Some(parent)
-                    && surface.subsurface.is_some()
-                    && surface.closed)
-                    .then_some(*id)
+                (surface.parent_id == Some(parent) && surface.closed).then_some(*id)
             });
             if let Some(id) = retired {
                 crate::info!("destroying hidden Android popup subsurface {id} before replacement");
                 self.destroy_surface(id);
             }
+            let parent_surface = self.state.surfaces.get(&parent)?.wl_surface.clone();
+            if self.state.qt_host.is_some() {
+                // Lipstick does not always advertise wl_subcompositor (e.g.
+                // Aurora 5.1 on ARMv7). Qt Quick composites these frames
+                // itself, so no wl_subsurface is needed on any Qt host.
+                let region = AshmemRegion::create("pengudroid-qt-popup", 4)
+                    .map_err(|e| crate::warn!("cannot allocate Qt host popup memory: {e}"))
+                    .ok()?;
+                return self.create_qt_surface(
+                    width.max(1), height.max(1), "", region, Some((parent, x, y)),
+                );
+            }
             let subcompositor = self.state.subcompositor.clone()?;
             let compositor = self.state.compositor.clone()?;
             let shm = self.state.shm.clone()?;
-            let parent_surface = self.state.surfaces.get(&parent)?.wl_surface.clone();
             let qh = self.queue.handle();
 
             let id = self.state.alloc_id();
@@ -1978,36 +1980,28 @@ mod imp {
             self.state.surfaces.get(&parent)?.wl_surface.commit();
             let _ = self.conn.flush();
             crate::info!("created subsurface {id} of {parent} at {x},{y} size={width}x{height} (input transparent)");
-            // The Qt host needs the popup's rectangle to composite it over
-            // the base window; a frame alone only carries the buffer size.
-            if let Some(link) = self.state.qt_host.clone() {
-                link.send_surface_layout(id, parent, x, y, width, height);
-            }
             Some(id)
         }
 
-        /// Hide a popup without destroying its EGL/Wayland driver objects.
-        /// The next `create_subsurface` for this parent reuses it. Actual
-        /// application teardown still calls `destroy_surface` recursively.
+        /// Hide a popup without recycling its id. In-flight frames must not
+        /// make it visible again; replacement or parent teardown removes it.
         pub fn hide_subsurface(&mut self, id: u32) -> bool {
             let Some(surface) = self.state.surfaces.get_mut(&id) else {
                 return false;
             };
-            if surface.subsurface.is_none() {
+            if surface.parent_id.is_none() {
                 return false;
             }
             if !surface.closed {
                 surface.closed = true;
-                surface.wl_surface.attach(None, 0, 0);
-                surface.wl_surface.commit();
-                let _ = self.conn.flush();
-                crate::info!("hid Android popup subsurface {id}");
-                // The Qt host composites the popup as its own layer: hiding
-                // the subsurface must drop that layer too, or the menu stays
-                // on screen forever.
                 if let Some(link) = self.state.qt_host.clone() {
                     link.send_surface_closed(id);
+                } else {
+                    surface.wl_surface.attach(None, 0, 0);
+                    surface.wl_surface.commit();
+                    let _ = self.conn.flush();
                 }
+                crate::info!("hid Android popup subsurface {id}");
             }
             true
         }
@@ -2017,29 +2011,19 @@ mod imp {
             let Some(s) = self.state.surfaces.get_mut(&id) else {
                 return false;
             };
-            if s.subsurface.is_none() {
-                return false;
-            }
-            s.position = (x, y);
             let Some(parent) = s.parent_id else {
                 return false;
             };
-            self.state.scale_children(parent);
-            if let Some(link) = self.state.qt_host.clone() {
-                let (width, height) = self
-                    .state
-                    .surfaces
-                    .get(&id)
-                    .map(|surface| (surface.width, surface.height))
-                    .unwrap_or((0, 0));
-                link.send_surface_layout(id, parent, x, y, width, height);
+            if s.closed {
+                return false;
             }
-            self.state
-                .surfaces
-                .get(&parent)
-                .unwrap()
-                .wl_surface
-                .commit();
+            s.position = (x, y);
+            if let Some(link) = self.state.qt_host.clone() {
+                link.send_surface_layout(id, parent, x, y, s.width, s.height);
+                return true;
+            }
+            self.state.scale_children(parent);
+            self.state.surfaces[&parent].wl_surface.commit();
             let _ = self.conn.flush();
             true
         }
@@ -2505,7 +2489,7 @@ mod imp {
             self.state
                 .surfaces
                 .get(&id)
-                .is_some_and(|s| s.subsurface.is_some())
+                .is_some_and(|s| s.parent_id.is_some())
         }
 
         /// Destroy a surface and its Wayland objects (the compositor closed the
@@ -2547,9 +2531,13 @@ mod imp {
             for child in children {
                 self.destroy_surface(child);
             }
-            if let Some(link) = self.state.qt_host.clone() {
-                link.send_surface_closed(id);
+            let qt_popup = self.state.qt_host.is_some() && self.is_subsurface(id);
+            if let Some(link) = &self.state.qt_host {
+                if self.state.surfaces.get(&id).is_some_and(|s| !qt_popup || !s.closed) {
+                    link.send_surface_closed(id);
+                }
             }
+            self.state.vsync.remove(&id);
             if self.state.keyboard_focus == Some(id) {
                 self.state.release_keyboard();
             }
@@ -2582,8 +2570,11 @@ mod imp {
             }
             // Extended surface belongs to this wl_surface; drop it first.
             self.state.extended_surfaces.remove(&id);
-            if let Some(ime) = self.state.ime.as_mut() {
-                let _ = ime.set_visible(false);
+            // Replacing a buried Qt popup must not hide the activity's IME.
+            if !qt_popup || self.state.ime_surface == Some(id) {
+                if let Some(ime) = self.state.ime.as_mut() {
+                    let _ = ime.set_visible(false);
+                }
             }
             if self.state.ime_surface == Some(id) {
                 self.state.ime_surface = None;
@@ -2923,6 +2914,11 @@ mod imp {
             // application, which imports it as an EGLImage texture. The
             // daemon never touches EGL or the compositor for this frame.
             if let Some(link) = self.state.qt_host.clone() {
+                // A late frame from a destroyed popup must not re-create a
+                // layer in the host (without its layout, it would be a root).
+                if !self.state.surfaces.contains_key(&id) {
+                    return Ok(());
+                }
                 let raw: Vec<i32> = fds.iter().map(|fd| fd.as_raw_fd() as i32).collect();
                 let result = link.send_frame(&crate::qthost::HostFrame {
                     surface_id: id,
@@ -3156,6 +3152,9 @@ mod imp {
             // pixels to the host as a memfd. The host mmaps it and uploads a
             // texture; video keeps working without wl_shm buffers.
             if let Some(link) = self.state.qt_host.clone() {
+                if !self.state.surfaces.get(&id).is_some_and(|s| !s.closed) {
+                    return Ok(());
+                }
                 let pixels =
                     crate::software::snapshot(fd, width, height, stride, format, crop)?;
                 let (w, h) = source_size;
@@ -4497,6 +4496,56 @@ mod imp {
             assert_eq!(fit_window((720, 1280), (1000, 700)), (393, 700));
             assert_eq!(fit_window((1280, 720), (700, 1000)), (700, 393));
             assert_eq!(fit_window((320, 240), (1000, 700)), (320, 240));
+        }
+
+        #[test]
+        fn qt_popup_lifecycle_without_wayland_subcompositor() {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return;
+            }
+            let mut gfx = Graphics::connect().expect("Wayland compositor");
+            // Mirror Lipstick on Aurora 5.1, even if the test compositor
+            // (e.g. headless Weston) advertises wl_subcompositor.
+            gfx.state.subcompositor = None;
+            let (link, host) = crate::qthost::QtHostLink::test_pair();
+            gfx.set_qt_host(link);
+            let receive = || {
+                let (body, fds) = host.recv_frame().unwrap();
+                assert!(fds.is_empty());
+                body
+            };
+            let packet = |tag, values: &[u32]| {
+                let mut body = vec![tag];
+                body.extend(values.iter().flat_map(|x| x.to_le_bytes()));
+                body
+            };
+            let base = gfx.create_toplevel(720, 1440, "Activity").unwrap().id;
+            assert!(receive().starts_with(&packet(0x02, &[base]))); // STATUS
+            let popup = gfx.create_subsurface(base, 440, 36, 280, 164).unwrap();
+            assert!(gfx.is_toplevel(base) && gfx.is_subsurface(popup));
+            assert!(gfx.state.surfaces[&popup].subsurface.is_none());
+            assert_eq!(receive(), packet(0x09, &[popup, base, 440, 36, 280, 164])); // LAYOUT
+            assert!(gfx.set_subsurface_position(popup, -8, 24));
+            assert_eq!(receive(), packet(0x09, &[popup, base, (-8_i32) as u32, 24, 280, 164]));
+
+            gfx.present_wlegl(popup, vec![], vec![], 280, 164, 1120, 1, 0, 1).unwrap();
+            assert!(receive().starts_with(&packet(0x03, &[popup, 280, 164]))); // FRAME
+            assert!(gfx.hide_subsurface(popup));
+            assert_eq!(receive(), packet(0x04, &[popup])); // CLOSED
+            assert!(gfx.is_toplevel(base));
+            assert!(!gfx.set_subsurface_position(popup, 0, 0));
+            gfx.present_wlegl(popup, vec![], vec![], 280, 164, 1120, 1, 0, 2).unwrap();
+
+            let next = gfx.create_subsurface(base, 20, 200, 300, 240).unwrap();
+            assert_ne!(next, popup);
+            assert!(!gfx.contains_surface(popup));
+            // No frame from the hidden popup, nor duplicate CLOSED messages.
+            assert_eq!(receive(), packet(0x09, &[next, base, 20, 200, 300, 240]));
+            gfx.present_wlegl(popup, vec![], vec![], 280, 164, 1120, 1, 0, 3).unwrap();
+            assert!(gfx.destroy_surface(base));
+            assert_eq!(receive(), packet(0x04, &[next]));
+            assert_eq!(receive(), packet(0x04, &[base]));
+            assert!(!gfx.contains_surface(next));
         }
 
         #[test]

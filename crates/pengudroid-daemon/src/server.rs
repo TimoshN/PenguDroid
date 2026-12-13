@@ -20,7 +20,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pengudroid_proto::{Message, ProcInfo, PROTO_VERSION};
@@ -52,6 +52,81 @@ const GUEST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// socket. Short enough to keep nested calls responsive, and free on an idle
 /// daemon.
 const INBOX_POLL: Duration = Duration::from_millis(5);
+
+/// Wake an input subscriber without waiting for its socket read timeout.
+/// The eventfd is private to the serving thread and its input sinks; only
+/// that thread writes to the client socket, preserving reply/frame ordering.
+struct InputWake(OwnedFd);
+
+impl InputWake {
+    fn new() -> Option<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        (fd >= 0).then(|| Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn signal(&self) {
+        let one = 1u64.to_ne_bytes();
+        while unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) } < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                // A full eventfd already signals readiness.
+                break;
+            }
+        }
+    }
+
+    fn clear(&self) {
+        let mut count = 0u64.to_ne_bytes();
+        while unsafe { libc::read(self.0.as_raw_fd(), count.as_mut_ptr().cast(), count.len()) } < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+
+    fn socket_ready(&self, socket: RawFd, timeout: Duration) -> io::Result<bool> {
+        let mut fds = [
+            libc::pollfd {
+                fd: socket,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout.as_millis() as _) };
+        if n < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        // HUP/ERR also go through recv_message to handle disconnects. If only
+        // the eventfd is ready, go back to drain the inbox immediately.
+        Ok(fds[0].revents != 0)
+    }
+}
+
+struct InputSink {
+    pid: i32,
+    connection_id: u64,
+    inbox: Sender<Message>,
+    wake: Option<Arc<InputWake>>,
+}
+
+impl InputSink {
+    fn send_event(&self, surface_id: u32, event: pengudroid_proto::InputKind) {
+        if self.inbox.send(Message::InputEvent { surface_id, event }).is_ok() {
+            if let Some(wake) = &self.wake {
+                wake.signal();
+            }
+        }
+    }
+}
 
 /// The dedicated packed StreamCamera connection can send megabytes per reply.
 /// Do not apply the 5 ms inbox poll budget to a decoder waiting to be scheduled.
@@ -115,7 +190,7 @@ pub struct Daemon {
     /// Connections that asked for input on a surface, keyed by surface id.
     /// The sender is the peer's inbox. Process id supports process-wide teardown; the
     /// connection id keeps a sibling connection from removing this subscription.
-    input_sinks: Mutex<std::collections::HashMap<u32, (i32, u64, Sender<Message>)>>,
+    input_sinks: Mutex<std::collections::HashMap<u32, InputSink>>,
     /// Which process created each surface, so a guest can ask for a child layer
     /// of "its" window without knowing the surface id (the GL shim owns that).
     surface_owner: Mutex<std::collections::HashMap<u32, i32>>,
@@ -266,6 +341,9 @@ impl Daemon {
     /// is received from a client.
     pub fn run(self: Arc<Self>, listener: Listener) -> io::Result<()> {
         listener.set_nonblocking(true)?;
+        if let Some(link) = &self.qt_host {
+            link.wake_current_thread_on_input();
+        }
         crate::info!(
             "daemon ready on {} ({} ms startup)",
             self.socket_path.display(),
@@ -282,12 +360,10 @@ impl Daemon {
                     // queue the compositor path feeds before `pump_input`
                     // drains it into the guest subscriptions.
                     self.drain_qt_host_events();
-                    // This loop is also what reads the compositor's events, so the
-                    // sleep is the input latency: 50 ms was noticeable when
-                    // dragging. 8 ms keeps a click feeling immediate without
-                    // burning CPU.
                     self.pump_input();
-                    std::thread::sleep(Duration::from_millis(8));
+                    // Still service Wayland and the listener every 8 ms, but
+                    // don't make Qt touch/key events wait for that polling tick.
+                    std::thread::park_timeout(Duration::from_millis(8));
                 }
                 Err(e) => {
                     crate::warn!("accept failed: {e}");
@@ -376,38 +452,48 @@ impl Daemon {
         self.surface_owner.lock().unwrap().insert(surface, pid);
     }
 
-    /// Reject only frames from a retired/invisible ViewRoot, never merely an
-    /// older frame of the current root. A newer visible application root owns
-    /// the shared base surface; an old async fence must not bring it back.
     fn native_window_alias_delta() -> u64 {
-        // Surface::mNativeObject can point two host pointers past the BLAST
-        // surface: +16 on LP64, +8 on ARM32/ILP32.
+        // HWUI passes the ANativeWindow base two pointers into the BLAST
+        // Surface registered by apphost: +8 on ARMv7, +16 on AArch64.
         (2 * std::mem::size_of::<usize>()) as u64
     }
 
+    fn window_layer_key(
+        layers: &std::collections::HashMap<u64, WindowLayerState>,
+        native_window: u64,
+        pid: i32,
+    ) -> u64 {
+        let placeholder = |layer: &WindowLayerState| {
+            layer.root_id == 0 && layer.window_type == 0 && !layer.visible
+        };
+        // Prefer an exact registration (even if retired) over a nearby
+        // address. Only look through a missing entry or our own placeholder.
+        if layers
+            .get(&native_window)
+            .is_some_and(|layer| layer.pid != pid || !placeholder(layer))
+        {
+            return native_window;
+        }
+        native_window
+            .checked_sub(Self::native_window_alias_delta())
+            .filter(|alias| {
+                layers
+                    .get(alias)
+                    .is_some_and(|layer| layer.pid == pid && !placeholder(layer))
+            })
+            .unwrap_or(native_window)
+    }
+
+    /// Reject only frames from a retired/invisible ViewRoot, never merely an
+    /// older frame of the current root. A newer visible application root owns
+    /// the shared base surface; an old async fence must not bring it back.
     fn stale_window_frame(&self, native_window: u64, pid: i32) -> bool {
         if native_window == 0 {
             return false;
         }
-        let alias_delta = Self::native_window_alias_delta();
         let layers = self.window_layers.lock().unwrap();
-        let mut layer = layers.get(&native_window).copied();
-        if layer.is_some_and(|layer| layer.root_id == 0 && layer.window_type == 0 && !layer.visible)
-            && native_window >= alias_delta
-        {
-            // HWUI passes the ANativeWindow base two pointers into Surface's
-            // mNativeObject. Resolve probes both addresses, while the BLAST
-            // publication normally registers the lower one. Do not leave the
-            // upper placeholder invisible after its lower alias becomes real.
-            if let Some(alias) = layers.get(&(native_window - alias_delta)).copied() {
-                if alias.pid == pid
-                    && !(alias.root_id == 0 && alias.window_type == 0 && !alias.visible)
-                {
-                    layer = Some(alias);
-                }
-            }
-        }
-        let Some(layer) = layer else {
+        let key = Self::window_layer_key(&layers, native_window, pid);
+        let Some(layer) = layers.get(&key) else {
             return false;
         };
         if layer.pid != pid || !layer.visible {
@@ -529,7 +615,7 @@ impl Daemon {
         self.input_sinks
             .lock()
             .unwrap()
-            .retain(|_, (owner, _, _)| *owner != pid);
+            .retain(|_, sink| sink.pid != pid);
         self.vsync_sinks.lock().unwrap().remove(&pid);
         self.window_layers
             .lock()
@@ -684,8 +770,8 @@ impl Daemon {
         }
         let sinks = self.input_sinks.lock().unwrap();
         for (surface_id, event) in events {
-            if let Some((_, _, tx)) = sinks.get(&surface_id) {
-                let _ = tx.send(Message::InputEvent { surface_id, event });
+            if let Some(sink) = sinks.get(&surface_id) {
+                sink.send_event(surface_id, event);
             }
         }
     }
@@ -747,6 +833,7 @@ struct Peer {
     connection_id: u64,
     /// Server-initiated messages (forwarded `GuestCall`s) for this peer.
     inbox: Receiver<Message>,
+    input_wake: OnceLock<Option<Arc<InputWake>>>,
     /// Replies to calls this connection forwarded to other guests.
     pending: Arc<Mutex<Vec<Message>>>,
 }
@@ -809,6 +896,7 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         pid,
         connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
         inbox,
+        input_wake: OnceLock::new(),
         pending,
     };
     // `inbox_tx` is cloned into every service registration; keeping the original
@@ -898,10 +986,21 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
     let result = loop {
-        // Deliver anything queued for this peer before waiting again, so a
-        // guest call cannot be starved by a busy requester.
+        // Clear before draining: an event queued after the drain must still
+        // leave a wakeup pending. Only input subscribers pay for the extra fd.
+        let wake = peer.input_wake.get().and_then(Option::as_ref);
+        if let Some(wake) = wake {
+            wake.clear();
+        }
         if !drain_inbox(&peer.inbox, &conn) {
             break Ok(());
+        }
+        if let Some(wake) = wake {
+            match wake.socket_ready(conn.as_raw_fd(), INBOX_POLL) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => break Err(error),
+            }
         }
 
         let received = match conn.recv_message() {
@@ -1209,7 +1308,7 @@ fn forget_peer(daemon: &Arc<Daemon>, peer: &Peer) {
     // tap that was meant for it.
     let mut sinks = daemon.input_sinks.lock().unwrap();
     let before = sinks.len();
-    sinks.retain(|_, (_, connection_id, _)| *connection_id != peer.connection_id);
+    sinks.retain(|_, sink| sink.connection_id != peer.connection_id);
     if sinks.len() != before {
         crate::info!(
             "connection {} (pid {}) closed; dropped its input sink",
@@ -1290,11 +1389,16 @@ fn handle(
                 daemon.remember_surface_owner(surface_id, peer.pid);
                 crate::info!("surface {surface_id} attached to guest {}", peer.pid);
             }
-            daemon
-                .input_sinks
-                .lock()
-                .unwrap()
-                .insert(surface_id, (peer.pid, peer.connection_id, inbox.clone()));
+            let wake = peer.input_wake.get_or_init(|| InputWake::new().map(Arc::new));
+            daemon.input_sinks.lock().unwrap().insert(
+                surface_id,
+                InputSink {
+                    pid: peer.pid,
+                    connection_id: peer.connection_id,
+                    inbox: inbox.clone(),
+                    wake: wake.clone(),
+                },
+            );
             crate::info!(
                 "pid {} subscribed to input on surface {surface_id}",
                 peer.pid
@@ -1322,7 +1426,7 @@ fn handle(
                     .or_else(|| sinks.keys().max().copied())
             };
             if let Some(id) = target {
-                if let Some((_, _, tx)) = sinks.get(&id) {
+                if let Some(sink) = sinks.get(&id) {
                     match &event {
                         pengudroid_proto::InputKind::CommitText { text }
                         | pengudroid_proto::InputKind::PreeditText { text } => {
@@ -1330,10 +1434,7 @@ fn handle(
                         }
                         _ => crate::info!("injected {:?} on surface {id}", event),
                     }
-                    let _ = tx.send(Message::InputEvent {
-                        surface_id: id,
-                        event,
-                    });
+                    sink.send_event(id, event);
                 }
             } else {
                 crate::warn!("input injected but no surface is known");
@@ -1576,15 +1677,13 @@ fn handle(
                 // apphost publishes position on Surface.mNativeObject.
                 // Bind to the actual registered root, not its placeholder.
                 let mut key = native_window;
-                if daemon.qt_host.is_some()
-                    && !layers.get(&key).is_some_and(|l| l.root_id != 0)
-                {
-                    if let Some(alias) = key.checked_sub(Daemon::native_window_alias_delta()) {
-                        if layers.get(&alias).is_some_and(|l| {
-                            l.pid == parent_pid && l.root_id != 0 && l.visible && l.window_type > 1
-                        }) {
-                            key = alias;
-                        }
+                if daemon.qt_host.is_some() {
+                    let resolved = Daemon::window_layer_key(&layers, native_window, parent_pid);
+                    if layers
+                        .get(&resolved)
+                        .is_some_and(|l| l.pid == parent_pid && l.visible && l.window_type > 1)
+                    {
+                        key = resolved;
                     }
                 }
                 let layer = layers.get_mut(&key).filter(|l| l.pid == parent_pid);
@@ -1720,11 +1819,12 @@ fn handle(
                     .insert((peer.pid, native_window), presenter_serial);
             }
             let mut layers = daemon.window_layers.lock().unwrap();
-            let existing = layers
-                .get(&native_window)
-                .copied()
-                .filter(|layer| layer.pid == peer.pid);
-            if existing.is_none() && native_window != 0 {
+            let key = Daemon::window_layer_key(&layers, native_window, peer.pid);
+            let layer = layers
+                .get(&key)
+                .filter(|layer| layer.pid == peer.pid)
+                .copied();
+            if layer.is_none() && native_window != 0 && !layers.contains_key(&native_window) {
                 // Resolve can run before ViewRoot metadata reaches apphost. Keep
                 // an explicit invisible placeholder so a not-yet-registered
                 // HWUI FBO cannot replace the previous visible main frame.
@@ -1738,7 +1838,6 @@ fn handle(
                     },
                 );
             }
-            let layer = existing;
             drop(layers);
             (
                 Some(Message::WindowLayer {
@@ -2547,6 +2646,7 @@ mod tests {
             pid: std::process::id() as i32,
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             inbox,
+            input_wake: OnceLock::new(),
             pending: Arc::new(Mutex::new(Vec::new())),
         };
         (peer, tx)
@@ -2559,6 +2659,37 @@ mod tests {
     ) -> (Option<Message>, Vec<OwnedFd>, bool) {
         let (tx, _rx) = std::sync::mpsc::channel();
         handle(daemon, peer, &tx, m)
+    }
+
+    #[test]
+    fn input_sink_wakes_an_idle_socket_reader() {
+        use pengudroid_proto::InputKind;
+        let wake = Arc::new(InputWake::new().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = InputSink {
+            pid: 1,
+            connection_id: 1,
+            inbox: tx,
+            wake: Some(Arc::clone(&wake)),
+        };
+        let mut fd = libc::pollfd {
+            fd: wake.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        for pressed in [true, false] {
+            sink.send_event(7, InputKind::PointerButton { button: 272, pressed });
+        }
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        wake.clear();
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        for expected in [true, false] {
+            assert!(matches!(rx.try_recv().unwrap(), Message::InputEvent {
+                surface_id: 7,
+                event: InputKind::PointerButton { button: 272, pressed },
+            } if pressed == expected));
+        }
     }
 
     #[test]
@@ -2893,18 +3024,26 @@ mod tests {
             "visible metadata consumes the queued native frame"
         );
 
-        let (reply, _, _) = call(
-            &d,
-            &p,
-            Message::ResolveWindowLayer {
-                native_window: 0xa0a0,
-                presenter_serial: 1,
-            },
-        );
-        assert!(reply.is_some());
-        assert!(d.stale_window_frame(0xa0a0, p.pid));
+        let surface = 0xa090;
+        let native_window = surface + Daemon::native_window_alias_delta();
+        let resolve = || {
+            call(
+                &d,
+                &p,
+                Message::ResolveWindowLayer {
+                    native_window,
+                    presenter_serial: 1,
+                },
+            )
+            .0
+        };
+        assert!(matches!(
+            resolve(),
+            Some(Message::WindowLayer { window_type: 0, .. })
+        ));
+        assert!(d.stale_window_frame(native_window, p.pid));
         d.pending_wlegl_frames.lock().unwrap().insert(
-            (p.pid, 0xa0a0),
+            (p.pid, native_window),
             PendingWleglFrame {
                 surface_id: 1,
                 fds: Vec::new(),
@@ -2917,30 +3056,49 @@ mod tests {
                 presenter_serial: 1,
             },
         );
-        let (reply, _, _) = call(
-            &d,
-            &p,
-            Message::RegisterWindowLayer {
-                native_window: 0xa090,
+        let frame = [440, 36, 720, 200];
+        let surface_insets = [8, 8, 8, 8];
+        let register = |visible| {
+            call(
+                &d,
+                &p,
+                Message::RegisterWindowLayer {
+                    native_window: surface,
+                    root_id: 101,
+                    window_type: 1000,
+                    visible,
+                    frame,
+                    surface_insets,
+                },
+            )
+            .0
+        };
+        assert_eq!(register(true), Some(Message::Ack));
+        assert_eq!(
+            resolve(),
+            Some(Message::WindowLayer {
+                native_window,
                 root_id: 101,
-                window_type: 1,
+                window_type: 1000,
                 visible: true,
-                frame: [0, 0, 720, 1600],
-                surface_insets: [0; 4],
-            },
+                frame,
+                surface_insets,
+            }),
+            "HWUI must resolve the popup from its ANativeWindow without probing another address"
         );
-        assert_eq!(reply, Some(Message::Ack));
         assert!(
-            !d.stale_window_frame(0xa0a0, p.pid),
+            !d.stale_window_frame(native_window, p.pid),
             "the lower BLAST alias releases the upper ANativeWindow placeholder"
         );
         assert!(
             !d.pending_wlegl_frames
                 .lock()
                 .unwrap()
-                .contains_key(&(p.pid, 0xa0a0)),
+                .contains_key(&(p.pid, native_window)),
             "visible lower metadata also replays the upper alias frame"
         );
+        assert_eq!(register(false), Some(Message::Ack));
+        assert!(d.stale_window_frame(native_window, p.pid));
     }
 
     #[test]

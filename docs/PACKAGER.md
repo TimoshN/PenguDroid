@@ -110,6 +110,12 @@ icon, category and permissions pre-filled from the APK is shown. "Собрать
 6. signs it with the bundled regular key (`rpmsign-external sign`) and records
    the key id.
 
+Use a distinct Aurora package ID for each Android package and keep that ID
+across updates. The Aurora ID owns the launcher entry, icon and private data;
+changing only the APK passed to an installed host (such as MaxNext) does not
+create a separate Aurora application. Check the suggested ID, especially for
+non-Latin labels where the suggestion can fall back to `AndroidApp`.
+
 The result is written to
 `~/Documents/PenguDroid/<application name>/<id>-<version>-<release>.<arch>.rpm`
 (one directory per application, named after the display name entered in the

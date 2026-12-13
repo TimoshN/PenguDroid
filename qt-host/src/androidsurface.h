@@ -46,6 +46,7 @@ public:
     void applyFrame(const GuestFrame &frame);
     // Opt-in host-stage timing; enabled before the first guest frame.
     void startFrameProfile();
+    void startStartupTiming();
     /** A popup's rectangle in guest display coordinates (parent 0 = base). */
     void setSurfaceLayout(quint32 surface, quint32 parent,
                           qint32 x, qint32 y, quint32 width, quint32 height);
@@ -56,7 +57,7 @@ public:
     void startSelfTest();
 
     /** The guest asked for a file with this MIME type (empty = any). */
-    void requestFilePick(const QString &mime);
+    void requestFilePick(quint32 surface, const QString &action, const QString &mime);
 
 public slots:
     // Android's Back: dismisses the guest's popup/menu, or navigates back.
@@ -83,7 +84,7 @@ signals:
     void keyboardVisibleChanged();
     void frameProfileReport(int received, int replaced, const QByteArray &samples);
     /** Forwarded from the daemon link: the guest wants a file picked. */
-    void filePickRequested(const QString &mime);
+    void filePickRequested(const QString &action, const QString &mime);
 
 protected:
     void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry);
@@ -103,6 +104,7 @@ private slots:
     void produceSelfTestFrame();
 
 private:
+    quint32 m_pickerSurface = 0;
     struct Import
     {
         unsigned texture;
@@ -137,7 +139,7 @@ private:
     };
 
     /** Import a layer's pending frame on the render thread. */
-    void importPending(Layer &layer);
+    bool importPending(Layer &layer);
     unsigned importGralloc(const GuestFrame &frame);
     QSGTexture *importCpu(const GuestFrame &frame);
 
@@ -161,6 +163,9 @@ private:
 
     // GUI counters are transferred while Qt blocks the GUI for scene-graph
     // sync. Timing samples and swap counters are render-thread-only.
+    qint64 m_startupImportNs = 0;
+    bool m_startupSwapLogged = false;
+    QMetaObject::Connection m_startupSwapConnection;
     bool m_profileFrames = false;
     int m_profileReceived = 0;
     int m_profileReplaced = 0;

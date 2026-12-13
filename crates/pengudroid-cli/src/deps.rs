@@ -47,6 +47,11 @@ pub fn is_bionic(sym: &str) -> bool {
 /// `PENGUDROID_AURORA_LIBDIR`, this works for a binary that the PenguDroid
 /// Packager installs under a package name chosen at runtime.
 pub(crate) fn package_libdir() -> Option<PathBuf> {
+    if let Some(lib) = crate::launcher::aurora_package_data_dir().map(|data| data.join("lib")) {
+        if lib.is_dir() {
+            return Some(lib);
+        }
+    }
     let exe = std::env::current_exe().ok()?;
     let name = exe.file_name()?.to_owned();
     let mut candidates = Vec::new();

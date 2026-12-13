@@ -52,8 +52,8 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::Duration;
 
 use pengudroid_socket::{Connection, Listener};
@@ -258,6 +258,7 @@ pub struct QtHostLink {
     path: PathBuf,
     writer: Mutex<Option<Connection>>,
     events: Mutex<VecDeque<HostEvent>>,
+    dispatcher: OnceLock<Thread>,
 }
 
 impl QtHostLink {
@@ -308,6 +309,7 @@ impl QtHostLink {
             path,
             writer: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
+            dispatcher: OnceLock::new(),
         });
         let accept_link = Arc::clone(&link);
         std::thread::Builder::new()
@@ -315,6 +317,20 @@ impl QtHostLink {
             .spawn(move || accept_loop(accept_link, listener))
             .expect("spawn qt-host accept thread");
         Some(link)
+    }
+
+    #[cfg(all(test, feature = "wayland"))]
+    pub(crate) fn test_pair() -> (Arc<Self>, Connection) {
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let link = Arc::new(Self {
+            path: PathBuf::from("qt-test"),
+            writer: Mutex::new(Some(Connection::from_stream(writer))),
+            events: Mutex::new(VecDeque::new()),
+            dispatcher: OnceLock::new(),
+        });
+        let reader = Connection::from_stream(reader);
+        reader.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        (link, reader)
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -453,6 +469,23 @@ impl QtHostLink {
             .map_err(|e| format!("Qt host file-pick send failed: {e}"))
     }
 
+    pub(crate) fn wake_current_thread_on_input(&self) {
+        let _ = self.dispatcher.set(std::thread::current());
+    }
+
+    fn enqueue(&self, event: HostEvent) {
+        let mut events = self.events.lock().unwrap();
+        let was_empty = events.is_empty();
+        events.push_back(event);
+        drop(events);
+        if was_empty {
+            if let Some(dispatcher) = self.dispatcher.get() {
+                // The token is retained if input arrives before park_timeout.
+                dispatcher.unpark();
+            }
+        }
+    }
+
     /// Drain received events for the daemon main loop.
     pub fn drain(&self) -> Vec<HostEvent> {
         let mut guard = self.events.lock().unwrap();
@@ -533,7 +566,7 @@ fn serve_connection(link: &Arc<QtHostLink>) {
                     debug!("Qt host sent unexpected ancillary fds; closed");
                 }
                 match parse_event(&body) {
-                    Ok(event) => link.events.lock().unwrap().push_back(event),
+                    Ok(event) => link.enqueue(event),
                     Err(e) => warn!("Qt host sent a malformed frame: {e}"),
                 }
             }
@@ -720,6 +753,7 @@ mod tests {
             path: PathBuf::new(),
             writer: Mutex::new(Some(Connection::from_stream(daemon))),
             events: Mutex::new(VecDeque::new()),
+            dispatcher: OnceLock::new(),
         }));
         for _ in 0..2 {
             ime.set_visible(true).unwrap();
@@ -727,6 +761,33 @@ mod tests {
         }
         ime.set_visible(false).unwrap();
         assert_eq!(host.recv_frame().unwrap().0, [TAG_IME_HIDE, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn queued_touch_preserves_boundaries_and_slot_order() {
+        let link = QtHostLink {
+            path: PathBuf::new(),
+            writer: Mutex::new(None),
+            events: Mutex::new(VecDeque::new()),
+            dispatcher: OnceLock::new(),
+        };
+        let phases = [TOUCH_DOWN, TOUCH_MOTION, TOUCH_MOTION, TOUCH_UP];
+        for (i, phase) in phases.into_iter().enumerate() {
+            link.enqueue(HostEvent::Touch {
+                surface_id: 1,
+                phase,
+                slot: 2,
+                x: i as f32,
+                y: 0.0,
+            });
+        }
+        let events = link.drain();
+        assert_eq!(events.len(), phases.len());
+        for (i, event) in events.into_iter().enumerate() {
+            assert!(matches!(event, HostEvent::Touch { slot: 2, phase, x, .. }
+                if phase == phases[i] && x == i as f32));
+        }
+        assert!(link.drain().is_empty());
     }
 
     #[test]

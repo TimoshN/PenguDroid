@@ -6,6 +6,7 @@
 #include "androidsurface.h"
 
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <QDateTime>
@@ -22,7 +23,6 @@
 #include <QTouchEvent>
 #include <QQuickWindow>
 #include <QGuiApplication>
-#include <QElapsedTimer>
 #include <QInputMethod>
 #include <QInputMethodEvent>
 #include <QFocusEvent>
@@ -38,11 +38,53 @@ const int kMaxImports = 8;
 /** The mouse is one synthetic touch slot. */
 const int kMouseSlot = 0;
 
+// Use the same clock as the guest's PENGUDROID_TRACE_INPUT_TIMING.
 qint64 profileNs()
 {
-    static const QElapsedTimer clock = []() { QElapsedTimer t; t.start(); return t; }();
-    return clock.nsecsElapsed();
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return qint64(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
+
+// Reuse the scene graph and its geometry across frames. Draw order fixes
+// the material type: the first node is opaque, overlays are blended.
+class LayerNode : public QSGGeometryNode
+{
+public:
+    explicit LayerNode(bool opaque)
+    {
+        setMaterial(opaque ? new QSGOpaqueTextureMaterial : new QSGTextureMaterial);
+        setFlag(QSGNode::OwnsMaterial);
+        textureMaterial()->setFiltering(QSGTexture::Linear);
+        setGeometry(new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(),
+                                    kVertexCount));
+        setFlag(QSGNode::OwnsGeometry);
+        geometry()->setDrawingMode(GL_TRIANGLE_STRIP);
+    }
+
+    void setFrame(QSGTexture *texture, const QRectF &rect, bool flip)
+    {
+        // The imported wrapper can be replaced at the same address.
+        textureMaterial()->setTexture(texture);
+        markDirty(QSGNode::DirtyMaterial);
+        if (m_rect == rect && m_flip == flip)
+            return;
+        m_rect = rect;
+        m_flip = flip;
+        QSGGeometry::updateTexturedRectGeometry(
+            geometry(), rect, QRectF(0, flip ? 1 : 0, 1, flip ? -1 : 1));
+        markDirty(QSGNode::DirtyGeometry);
+    }
+
+private:
+    QSGOpaqueTextureMaterial *textureMaterial() const
+    {
+        return static_cast<QSGOpaqueTextureMaterial *>(material());
+    }
+
+    QRectF m_rect;
+    bool m_flip = false;
+};
 
 QList<qint32> frameKey(const GuestFrame &frame)
 {
@@ -102,6 +144,21 @@ void AndroidSurfaceItem::setFlipY(bool flip)
     update();
 }
 
+void AndroidSurfaceItem::startStartupTiming()
+{
+    if (!window() || m_startupSwapConnection)
+        return;
+    m_startupSwapConnection = connect(window(), &QQuickWindow::frameSwapped, this, [this]() {
+        if (!m_startupImportNs)
+            return;
+        qInfo("startup qt: first guest root swap mono_us=%lld since_import_us=%lld",
+              static_cast<long long>(profileNs() / 1000),
+              static_cast<long long>((profileNs() - m_startupImportNs) / 1000));
+        m_startupSwapLogged = true;
+        disconnect(m_startupSwapConnection);
+    }, Qt::DirectConnection);
+}
+
 void AndroidSurfaceItem::startFrameProfile()
 {
     if (!window() || m_profileFrames)
@@ -109,7 +166,7 @@ void AndroidSurfaceItem::startFrameProfile()
     m_profileFrames = true;
     connect(this, &AndroidSurfaceItem::frameProfileReport, this,
             [](int received, int replaced, const QByteArray &samples) {
-        qInfo("guest-frame-profile received=%d replaced=%d samples_us=queue/import/swap %s",
+        qInfo("guest-frame-profile received=%d replaced=%d samples_us=queue/import/swap/mono %s",
               received, replaced, samples.constData());
     }, Qt::QueuedConnection);
     connect(window(), &QQuickWindow::frameSwapped, this, [this]() {
@@ -121,6 +178,8 @@ void AndroidSurfaceItem::startFrameProfile()
         m_profileSamples += QByteArray::number(m_frameImportUs);
         m_profileSamples += '/';
         m_profileSamples += QByteArray::number((swapped - m_frameImportNs) / 1000);
+        m_profileSamples += '/';
+        m_profileSamples += QByteArray::number(swapped / 1000);
         m_profileSamples += ' ';
         m_frameImportNs = 0;
         if (++m_profileCount == 60) {
@@ -228,10 +287,11 @@ void AndroidSurfaceItem::sendWindowVisibility(bool visible)
         m_link->sendVisibility(m_surface, visible && QGuiApplication::applicationState() == Qt::ApplicationActive);
 }
 
-void AndroidSurfaceItem::requestFilePick(const QString &mime)
+void AndroidSurfaceItem::requestFilePick(quint32 surface, const QString &action, const QString &mime)
 {
-    qWarning("guest requested a file pick (mime=%s)", qPrintable(mime));
-    emit filePickRequested(mime);
+    m_pickerSurface = surface;
+    qInfo("guest requested a file pick (action=%s mime=%s)", qPrintable(action), qPrintable(mime));
+    emit filePickRequested(action, mime);
 }
 
 // ---------------------------------------------------------------------------
@@ -344,10 +404,10 @@ void AndroidSurfaceItem::sendKey(int qtKey, const QString &text)
 
 void AndroidSurfaceItem::sendFilePicked(const QString &path)
 {
-    qWarning("file pick result: %s",
-             path.isEmpty() ? "cancelled" : qPrintable(path));
-    if (m_link && m_surface != 0)
-        m_link->sendFilePicked(m_surface, path);
+    qInfo("file pick result: %s", path.isEmpty() ? "cancelled" : "selected");
+    if (m_link && m_pickerSurface != 0)
+        m_link->sendFilePicked(m_pickerSurface, path);
+    m_pickerSurface = 0;
 }
 
 void AndroidSurfaceItem::geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry)
@@ -371,21 +431,23 @@ void AndroidSurfaceItem::pushTouch(int phase, int slot, const QPointF &position)
 {
     if (!m_link || m_surface == 0)
         return;
-    const QPointF scene = mapToScene(position);
-    if (phase != Protocol::TouchMotion) {
+    const bool boundary = phase != Protocol::TouchMotion;
+    const qint64 touchUs = boundary && m_profileFrames ? profileNs() / 1000 : 0;
+    // The daemon scales item-local positions to guest buffer coordinates.
+    // Scene positions include the host chrome and are only for diagnostics.
+    m_link->sendTouch(m_surface, phase, quint32(slot),
+                      float(position.x()), float(position.y()));
+    if (boundary) {
+        const QPointF scene = mapToScene(position);
         qWarning("touch %s slot=%d local=(%.1f,%.1f) scene=(%.1f,%.1f) "
-                 "item=(%.1f,%.1f %.1fx%.1f) window=%dx%d",
+                 "item=(%.1f,%.1f %.1fx%.1f) window=%dx%d mono_us=%lld",
                  Protocol::touchPhaseName(phase), slot,
                  position.x(), position.y(), scene.x(), scene.y(),
                  x(), y(), width(), height(),
                  window() ? int(window()->width()) : 0,
-                 window() ? int(window()->height()) : 0);
+                 window() ? int(window()->height()) : 0,
+                 static_cast<long long>(touchUs));
     }
-    // The daemon scales from the item's displayed dimensions to the guest
-    // buffer. Scene coordinates also contain the 132 px status-bar offset
-    // and therefore cannot be used with that transform.
-    m_link->sendTouch(m_surface, phase, quint32(slot),
-                      float(position.x()), float(position.y()));
 }
 
 void AndroidSurfaceItem::touchEvent(QTouchEvent *event)
@@ -468,9 +530,11 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
         if (it->pendingValid) {
             const bool measure = m_profileFrames && it.key() == m_surface && it->pendingNs != 0;
             const qint64 started = measure ? profileNs() : 0;
-            importPending(*it);
+            const bool imported = importPending(*it);
             it->pendingValid = false;
-            if (measure) {
+            if (imported && it.key() == m_surface && !m_startupSwapLogged && !m_startupImportNs)
+                m_startupImportNs = profileNs();
+            if (measure && imported) {
                 m_frameImportNs = profileNs();
                 // Waiting for QSG sync and EGLImage import are timed separately.
                 m_frameArrivalNs = it->pendingNs;
@@ -487,16 +551,14 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
     // Both HWUI and Qt Quick textures are premultiplied-alpha, so the
     // default QSGTextureMaterial blending is exactly what the scrim needs.
     QSGNode *root = old ? old : new QSGNode;
-    while (QSGNode *child = root->firstChild()) {
-        root->removeChildNode(child);
-        delete child;
-    }
-
+    QSGNode *next = root->firstChild();
     const QRectF fullRect = boundingRect();
 
-    int drawn = 0;
     for (quint32 id : m_layerOrder) {
-        const Layer &layer = m_layers[id];
+        const auto layerIt = m_layers.constFind(id);
+        if (layerIt == m_layers.constEnd())
+            continue;
+        const Layer &layer = layerIt.value();
         if (!layer.hasFrame || !layer.texture)
             continue;
 
@@ -518,54 +580,32 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
                               layer.rect.height() * sy);
             }
         }
-        const float x = float(rect.x());
-        const float y = float(rect.y());
-        const float w = float(rect.width());
-        const float h = float(rect.height());
-
-        QSGGeometryNode *node = new QSGGeometryNode;
-        QSGTextureMaterial *material = (drawn == 0)
-            ? static_cast<QSGTextureMaterial *>(new QSGOpaqueTextureMaterial)
-            : new QSGTextureMaterial;
-        material->setFiltering(QSGTexture::Linear);
-        node->setMaterial(material);
-        node->setFlag(QSGNode::OwnsMaterial);
-        node->setGeometry(new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(),
-                                          kVertexCount));
-        node->setFlag(QSGNode::OwnsGeometry);
-        node->geometry()->setDrawingMode(GL_TRIANGLE_STRIP);
-
-        material->setTexture(layer.texture);
-        QSGGeometry *geometry = node->geometry();
-        geometry->allocate(kVertexCount);
-        QSGGeometry::TexturedPoint2D *vertices = geometry->vertexDataAsTexturedPoint2D();
-
-        // Gralloc/HWUI buffers follow the GL convention (row 0 at the
-        // bottom); CPU snapshots are top-down (the wl_shm convention).
-        const bool flip = layer.isCpu ? false : m_flipY;
-        if (flip) {
-            vertices[0].set(x, y, 0.0f, 1.0f);
-            vertices[1].set(x + w, y, 1.0f, 1.0f);
-            vertices[2].set(x, y + h, 0.0f, 0.0f);
-            vertices[3].set(x + w, y + h, 1.0f, 0.0f);
+        LayerNode *node;
+        if (next) {
+            node = static_cast<LayerNode *>(next);
+            next = next->nextSibling();
         } else {
-            vertices[0].set(x, y, 0.0f, 0.0f);
-            vertices[1].set(x + w, y, 1.0f, 0.0f);
-            vertices[2].set(x, y + h, 0.0f, 1.0f);
-            vertices[3].set(x + w, y + h, 1.0f, 1.0f);
+            node = new LayerNode(root->firstChild() == nullptr);
+            root->appendChildNode(node);
         }
-        root->appendChildNode(node);
-        ++drawn;
+        // Gralloc/HWUI is bottom-up; CPU snapshots are top-down.
+        node->setFrame(layer.texture, rect, !layer.isCpu && m_flipY);
+    }
+    while (next) {
+        QSGNode *unused = next;
+        next = next->nextSibling();
+        root->removeChildNode(unused);
+        delete unused;
     }
 
-    if (drawn == 0) {
+    if (!root->firstChild()) {
         delete root;
         return nullptr;
     }
     return root;
 }
 
-void AndroidSurfaceItem::importPending(Layer &layer)
+bool AndroidSurfaceItem::importPending(Layer &layer)
 {
     const GuestFrame frame = layer.pending;
     layer.pending = GuestFrame();
@@ -584,7 +624,7 @@ void AndroidSurfaceItem::importPending(Layer &layer)
         }
         for (int fd : frame.fds)
             ::close(fd);
-        return;
+        return texture != nullptr;
     }
 
     unsigned texture = importGralloc(frame);
@@ -593,7 +633,7 @@ void AndroidSurfaceItem::importPending(Layer &layer)
     if (!texture) {
         qWarning("AndroidSurface: gralloc import failed: %s",
                  qPrintable(m_gralloc.lastError()));
-        return;
+        return false;
     }
 
     if (layer.texture && layer.isCpu) {
@@ -607,11 +647,12 @@ void AndroidSurfaceItem::importPending(Layer &layer)
         // this flag QSGTextureMaterial turns blending off even for a popup.
         layer.texture = window()->createTextureFromId(
             texture, frame.size(), QQuickWindow::TextureHasAlphaChannel);
-        layer.textureGlId = texture;
+        layer.textureGlId = layer.texture ? texture : 0;
         layer.textureSize = frame.size();
         layer.isCpu = false;
     }
-    layer.hasFrame = true;
+    layer.hasFrame = layer.texture != nullptr;
+    return layer.hasFrame;
 }
 
 unsigned AndroidSurfaceItem::importGralloc(const GuestFrame &frame)

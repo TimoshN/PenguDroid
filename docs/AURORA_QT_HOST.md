@@ -110,22 +110,52 @@ separate guest data. Both packages install the Silica app at
 `/usr/share/<package>/runtime-bin/pengudroid`. The desktop entry runs the Qt
 host, which:
 
-1. sets `PENGUDROID_QT_HOST=1`, a dedicated control socket
-   (`PENGUDROID_SOCKET=$XDG_RUNTIME_DIR/pengudroid/qt-host-daemon.sock`)
-   and the link socket;
+1. sets `PENGUDROID_QT_HOST=1` and package-specific control and Qt link
+   sockets (MaxNext retains its original socket names for diagnostics);
 2. starts the daemon directly as a foreground `QProcess` child through the
    dynamic loader (its log is in the package cache as
    `cache/pengudroid-daemon.log`);
 3. connects to the link;
 4. launches the guest with `pengudroid --cli launch <apk> --backend art …`.
-   With no command-line guest arguments it defaults to `MaxNext.apk`; any
-   explicit arguments are forwarded verbatim.
+   With no command-line guest arguments it finds the single APK in the
+   package's `apps/` directory. Explicit guest arguments are forwarded as before.
 
 `PENGUDROID_SELF_EXE` and `PENGUDROID_SPAWN_LOADER` make every later
 `art-test`/`__art`/daemon spawn work even though `/proc/self/exe` names the
 dynamic loader on this path. A separate control socket keeps the qt-host
 daemon independent of any regular PenguDroid daemon already serving the
 same user.
+
+### Qt-host RPM for a different APK
+
+Give the APK its own Aurora package ID using [PenguDroid Packager](PACKAGER.md).
+On the build host, convert that base RPM to a Qt-host release with:
+
+```sh
+tools/build-aurora-apk-qt-host.sh BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS
+```
+
+Use a release number greater than the installed release. `QT_HOST_BIN` is the
+matching PSDK qmake build of `qt-host/pengudroid-qthost.pro`, and
+`RUST_ARTIFACTS` is the matching architecture's generic unified release
+directory produced by `tools/build-aurora-packager.sh` (for example
+`target/aurora-packager/cargo/armv7-unknown-linux-gnueabihf/release`).
+Build them from the same source revision. The converter keeps the original
+APK, launcher identity and icon, native APK libraries, and runtime data. It
+installs the Qt host as the package's main executable and signs and validates
+the resulting RPM. MaxNext does not need to be installed.
+
+### Android locale
+
+At each guest launch, PenguDroid uses the Aurora session's UI locale from
+`LC_ALL`, `LC_MESSAGES`, or `LANG`, in that order. For example,
+`LANG=ru_RU.utf8` becomes `ru-RU`. The launcher exposes the tag as
+`ro.product.locale` and initializes ART with `-Duser.locale`; Android
+resource configurations use the resulting Java locale list. Unset or
+language-neutral (`C`/`POSIX`) locales fall back to `en-US`. An explicit
+`PENGUDROID_PROP_ro.product.locale` in the launch environment takes precedence
+for diagnostics. The phone's language is picked up on the next launch with
+an updated Aurora session locale.
 
 ### MaxNext on ARMv7hl
 
@@ -1305,6 +1335,46 @@ saved playback settings and the release-89 mapping verified
 then confirmed repeated Chats↔Settings navigation worked in MaxNext itself,
 closing the interactive PNG-crash regression gate.
 
+##### ARMv7 Calls and chat popup layers
+
+On `.50` (release 89), Android registered a visible type-1000 popup at
+`0xede02fc0`, but HWUI passed `0xede02fc8` and the GLES shim resolved it as
+an unknown window. Its fallback subtracted 16 bytes (the AArch64 offset)
+instead of 8, so it could not route the popup to a separate overlay.
+
+The daemon now resolves both addresses with the same ABI offset used for
+subsurface placement and stale-frame rejection. The ARMv7 QEMU protocol
+check sees type 1000, the frame, surface insets and visibility on both show
+and hide, for both full-display and anchored popup geometry. Evidence:
+`target/aurora/qthost-50/r90-popups/{r89-armv7-layer,qemu-armv7-layer}.log`.
+Release 90 was installed on `.50` and resolved the real type-1000 root,
+but opening Calls → menu failed with `subsurface creation failed` and
+HWUI aborted (`target/aurora/qthost-50/r90-popups/phone-launch.log`). The
+Aurora 5.1.5 Lipstick Wayland registry lacks `wl_subcompositor`.
+
+Qt-host mode now uses role-less broker surfaces for popup layers, just as
+for the activity. The daemon sends popup layout, frames and closure to Qt
+instead of asking Lipstick to create a Wayland subsurface. A Weston-backed
+regression with `wl_subcompositor` disabled in the broker verifies layout,
+repositioning, frame delivery, closing, and opening another overlay without
+reviving the retired layer (`target/aurora/qthost-50/r91-popups/qt-popup-test.log`).
+Signed release 91 was installed on `.50` and launched with the unchanged
+profile. Three scripted Calls → overflow → Back cycles created and hid
+three distinct Qt overlays with the same ART process still running
+(`target/aurora/qthost-50/r91-popups/{install,phone-calls-smoke}.log`). This
+verifies the device lifecycle, not final on-screen pixels or the long-press
+message menu, which still need a visual check.
+
+The AArch64 build of 91 installed and started on Dialog-S `.110` with the
+saved profile unchanged. The running guest mapped the new EGL shim and
+resolved the 1080×2460 activity layer. On the unlocked device, screenshots
+showed the Calls overflow above the still-visible Calls screen and the
+long-press reaction menu anchored above a message in Favorites. An outside
+tap dismissed the Calls menu; exiting message selection dismissed the
+reaction menu without closing Favorites. The same guest remained alive.
+Evidence: `target/aurora/qthost-110/r91-popups/{calls-visual,calls-visual-dismissed,favorites-menu,favorites-dismissed}.png`
+and `target/aurora/qthost-110/r91-popups/visual-lifecycle.log`.
+
 ### Self-test
 
 ```sh
@@ -1436,6 +1506,31 @@ Maliit, dismissing the menu by either its close button or an outside tap
 keeps it hidden, and tapping the message field reopens it. Swiping Maliit
 away and tapping the editor still works.
 
+On `.110` with release 91, switching from the paperclip's Gallery tab to
+**File** could reopen Maliit and leave the attachment sheet laid out with a
+keyboard gap. The Android composer at the same coordinates was underneath
+the media bar: the runtime's editor fallback found it anyway, called
+`requestFocus()`, and published a 923 px IME inset before the app hid it
+again. Release 92 checks front-to-back touch order and stops at an
+intervening touchable view. It prevented the spurious show, but the sheet
+still began at y=916 after hiding the keyboard instead of y=1839 when it
+had never been shown (a 923 px difference). Direct insets dispatch updates
+the view tree, not the live `ViewRootImpl` cache or the visible display
+frame. Release 93 passes the same `InsetsState` to the live controller as
+to the window relayout reply and refreshes the cache before dispatching to
+the view tree.
+
+Verified twice on `.110` with release 93: focusing the composer shows the
+keyboard, the paperclip hides it and removes the 923 px inset, and switching
+to File does not reopen it. The Send files sheet started at y=1839 in both
+runs, matching the no-keyboard baseline. The native picker opened and
+cancelled back to the chat without showing the keyboard; the saved profile
+was unchanged.
+
+Evidence: `target/aurora/qthost-110/r91-attachment/repro-MaxNext.launch.log`,
+`target/aurora/qthost-110/r92-attachment/{files-late,files-without-previous-ime}.png`,
+and `target/aurora/qthost-110/r93-attachment/{repro-result.log,repro-repeat.log,files.png,native-files.png}`.
+
 On `.50`, release 64 reapplied the window's `STATE_ALWAYS_HIDDEN` on each
 `EditText.restartInput()` after typing. Release 65 preserves IME visibility
 when only the input connection is restarted and does not apply window-entry
@@ -1535,6 +1630,35 @@ with the `MediaIndexing` permission. On `.110`, MAX showed images in the
 attachment gallery and added a test document to Favorites after picking it
 from `Documents`. Release `0.3.0-20.aurora` adds a MIME fallback for common
 image extensions; a PNG was then selectable directly in the MAX gallery.
+On `.110` the embedded Gallery showed only the camera tile in releases 91
+and 93. Release 93 registered the local provider but did not log a published
+catalog, although 79 PNG/JPEG files were still present in the guest-visible
+`Pictures` tree. The native Aurora image picker still listed the photos
+via **File → Open file manager → Photos**. A diagnostic release 94 returned
+79 rows from a direct `ContentResolver` query in the MAX process, but MAX's
+own log showed it had already completed its one-time media prefetch at
+startup and handed the attachment UI an empty album. The Qt host had been
+registering its local MediaStore provider after `handleBindApplication`
+and WebView setup, too late for that prefetch. Opening Gallery reused the
+empty result instead of querying again.
+
+Release 95 registers the provider using the prepared `LoadedApk`'s context
+before `Application.onCreate`. On two cold starts on `.110`, MAX's own
+prefetch found 79 pictures, and opening the paperclip directly showed the
+camera tile plus the image thumbnails, without using the File tab. The
+saved profile and media permissions were unchanged. Evidence:
+`target/aurora/qthost-110/r94-gallery/{catalog-after-gallery,max-media-repository}.log`
+and `target/aurora/qthost-110/r95-gallery/{provider-order.log,max-media-repository.log,gallery.png,gallery-repeat.png}`.
+
+Release 95 also installed with saved profiles unchanged on `.50` (ARMv7)
+and `.108` (AArch64). On `.50`, the provider published 178 pictures and
+MAX's Gallery reported 179 UI entries (including the camera tile) when
+opened directly. A screenshot was unavailable because `audb-agent` had
+stopped. On `.108`, the provider published 15 pictures, but the launch
+ended at the sign-in screen, so the in-chat Gallery was not tested.
+Evidence: `target/aurora/qthost-50/r95-gallery/{phone-launch,gallery-items}.log`
+and `target/aurora/qthost-108/r95-gallery/release-95-runtime.log`.
+
 Release `0.3.0-21.aurora` supplies the main guest process name in both
 `ApplicationInfo` and `AppBindData`. With `ApplicationInfo.processName`
 missing, WorkManager treated MAX as a secondary process and skipped the
@@ -1577,7 +1701,30 @@ loaded states were captured on the device as
 `target/aurora/qthost-110/loading-release7.png` and
 `loaded-release7.png`.
 
-## Experimental Camera2 on Aurora
+#### Taking a photo from the MAX attachment gallery
+
+MAX 26.41.0 (APK version code 6931) opens its own CameraX view from the
+paperclip's camera tile; it does not send an `ACTION_IMAGE_CAPTURE` intent.
+The guest doesn't have an Android camera service, so CameraX finds zero
+cameras. The version-gated `max_camera.rs` adapter detects when MAX expands
+that view and asks the Qt host for an explicit photo via the existing picker
+round trip. `PENGUDROID_MAX_CAMERA=0` disables the adapter.
+
+The host uses Aurora's StreamCamera C API for front and rear preview. It
+excludes the screen capture source, releases camera buffers as they arrive,
+and stops the camera when taking the preview still, closing the page, or
+backgrounding the app. The Sailjail `Camera` permission is declared by the
+MaxNext package. **Use photo** passes one JPEG through a temporary private
+cache file. The guest imports it through the read-only attachment provider
+and uses MAX's attachment-editor event, not MediaStore writes or automatic
+sending. This is VGA where available; it is not Android Camera2 emulation,
+full-resolution still capture, a video recorder, or a call-camera bridge.
+
+The signed release 101 was verified on `.50` (ARMv7) in Favorites: open the
+paperclip's camera tile, switch rear/front, take a photo, and confirm the
+JPEG displays in MAX's editor and selected thumbnail. Reopening and
+cancelling also worked; no test photo was sent. Evidence:
+`target/aurora/qthost-50/camera/report.md`.
 
 The [AIDL camera HAL and StreamCamera bridge](../native/camera-provider/README.md)
 are separate from the MAX photo flow. The standalone HAL broker can relay I420
@@ -1587,7 +1734,8 @@ registered with the guest camera service.
 The separate [`--camera2-discovery` probe](../runtime/camera/README.md) exposes
 the host's real mode inventory through an in-process `media.camera` in the
 guest. It does not open or stream a camera. The switch is for test launches
-only; regular MAX launches are unchanged. On phone `.108` (MaxNext r107), opening the attachment picker
+only; a regular MAX launch still uses the existing photo adapter where
+supported. On phone `.108` (MaxNext r107), opening the attachment picker
 made MAX's CameraX enumerate IDs `0` and `1`, read both sets of
 characteristics, and request camera `0`. The probe returned `CAMERA_DISABLED`
 as designed.
@@ -2117,6 +2265,72 @@ Prioritize phase alignment and buffer release feedback over optimizing the
 current texture-cache lookup. These are separate runs and clocks from the
 guest MOVE samples above; adding the reported percentiles would not produce
 an end-to-end input latency estimate.
+
+### ARMv7 (.50): touch and frame cadence
+
+With `guest-frame-profile` enabled, new Qt builds append the monotonic swap
+instant to each sample (`queue/import/swap/mono`, all in microseconds). The
+same clock is logged on the Qt DOWN/UP boundaries, before sending to the daemon.
+Enable `PENGUDROID_TRACE_INPUT_TIMING=1` in the guest profile to compare with
+receipt/poll/async-present, and repeat the same alternating swipe on a warmed
+Chats list. Save the two log deltas as `ui.log` and `guest.log` in one directory
+per run, then compare them:
+
+```sh
+python3 tools/diagnostics/qthost-gesture-profile.py RUN_A RUN_B
+```
+
+The report counts frames between DOWN and UP, not across the whole run with
+idle time included. Qt reports only whole 60-frame batches; gestures with
+incomplete Qt coverage are excluded from the Qt rate. Older logs can still
+report guest rates using the guest input-poll edges. An async ACK is not a Qt
+swap, and a Qt swap is not physical scanout or proof of changed pixels. The
+Qt path translates touch through the existing single-pointer bridge; the
+swipe test does not validate multi-touch or the touchscreen hardware latency.
+
+The `.50` replay used `audb -d phone50 swipe --duration 750 --steps 45`
+with `(365,1020) → (365,540)` alternating with the reverse. In release 95's
+8-swipe warm test the guest polled 49.5 motion samples/s and submitted 44.1
+frames/s. Qt import was only 0.06/0.10 ms p50/p95; host receipt → QSG sync
+was 6.31/15.91 ms, and the guest's asynchronous GPU fence was 6.50/10.34 ms.
+The existing opt-in `PENGUDROID_GRALLOC_RING=1` cut that fence to
+4.39/6.83 ms, but advanced only from 44.1 to 44.5 guest frames/s. On release
+96, replay with 90 rather than 45 input steps reached 62–64 polled motion
+samples/s but didn't reach 60 Qt swaps/s with either the ring or explicit
+`PENGUDROID_ART_JIT=1` profile. The latter is not a JIT-on/off comparison: the
+packaged AOT files can already enable JIT on the normal launch. Experimental
+profile overrides were not retained.
+
+The Qt host now reuses scene-graph nodes, materials and quad geometry across
+frames. It doesn't compute scene coordinates for MOVE events. The daemon's
+Qt link wakes the main dispatch thread when input arrives instead of waiting
+for the regular 8 ms service tick. An input subscription also wakes its socket
+writer when an event is queued rather than waiting for its receive timeout.
+The same thread still writes events and replies in order; the wire protocol is
+unchanged.
+
+Between releases 96 and 97 (adding the subscription wake), Qt DOWN/UP → guest
+input poll improved from **11.4/25.3 ms to 5.0/12.3 ms p50/p95**. All 16
+boundaries made it to the guest on each run. These figures stop at the input
+pump, not Android main-thread handling or the resulting frame. In the same
+45-step runs, Qt root swaps averaged 48.3 and 37.0 FPS during contact; they did
+not run over identical list contents or start at the same scroll position, so
+those two rates don't establish the rendering impact of the subscription wake.
+The 90-step run on release 97 (16.7 ms guest interval) polled 67.0 motion
+samples/s and recorded **50.2 Qt root swaps/s**, with a 28.1 ms p95 gap. Its
+best individual swipe averaged 56.8 swaps/s. With the optional gralloc ring
+another 90-step run averaged **51.2 swaps/s**, with a 27.3 ms p95 gap and a best
+single swipe of 58.4 swaps/s. This is not stable 60 FPS.
+
+A separate trial without guest tracing rendered into confirmed 576×1152 EGL
+buffers (240 dpi), versus 720×1440 (300 dpi). It logged 49.5 Qt swaps/s over
+seven fully sampled swipes versus 50.2 over eight in the full-size run. This
+is not an equivalent-input comparison: the daemon still used its initial
+720×1440 surface dimensions to translate touches, so reducing the guest
+buffer size alone is not a usable profile. Native resolution and the saved
+app profile were restored. The installed release 97 also passed the real
+Calls popup open/dismiss and Chats/Settings navigation checks on `.50`.
+Artifacts: `target/aurora/qthost-50/ui-perf/report.md`.
 
 ## Status and limitations
 

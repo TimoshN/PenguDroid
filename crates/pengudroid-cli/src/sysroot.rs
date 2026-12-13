@@ -1324,6 +1324,10 @@ pub fn art_test(args: &[String]) -> i32 {
         .arg("--libs")
         .arg(&art_libs);
     cmd.args(&passthrough);
+    cmd.env(
+        crate::locale::ANDROID_LOCALE_PROPERTY_ENV,
+        crate::locale::guest_language_tag(),
+    );
     if configured_guest.is_some() {
         if let Some(root) = &guest_root {
             cmd.env("PENGUDROID_ARM64_GUEST_ROOT", root);
@@ -1830,14 +1834,33 @@ pub fn art_main(args: &[String]) -> i32 {
     };
 
     crate::launcher::report_launch_stage("7/25 CONFIGURING ART VM OPTIONS...");
-    let runtime_classpath = match crate::apk::prepare_runtime_dex_class_path(&classpath) {
-        Ok(Some(path)) => path,
-        Ok(None) => classpath.join(":"),
-        Err(error) => {
-            eprintln!("dex-cache: {error}; using the original APK class path");
-            classpath.join(":")
+    let runtime_classpath = {
+        let _span = crate::launcher::launch_span("art.resolve_dex_and_aot");
+        match crate::apk::prepare_runtime_dex_class_path(&classpath) {
+            Ok(Some(path)) => path,
+            Ok(None) => classpath.join(":"),
+            Err(error) => {
+                eprintln!("dex-cache: {error}; using the original APK class path");
+                classpath.join(":")
+            }
         }
     };
+    let mut image_location = layout.framework.join("boot.art");
+    if cfg!(target_arch = "arm")
+        && std::env::var_os("PENGUDROID_ART_BOOT_IMAGE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let staged = layout.framework.join("pengudroid-boot");
+        if staged.join("arm/boot.art").is_file() {
+            image_location = staged.join("boot.art");
+            println!("art: experimental ARM32 boot image requested: {} (ART validates compatibility)", image_location.display());
+        } else {
+            eprintln!("art: experimental ARM32 boot image not packaged; keeping the default image location");
+        }
+    }
+    // AndroidRuntime normally passes the system language tag when it starts
+    // ART. Libcore reads user.locale when it first initializes Locale.
+    let language_tag = crate::locale::guest_language_tag();
+    println!("art: Android locale = {language_tag}");
     let mut options: Vec<CString> = vec![
         CString::new(format!("-Xbootclasspath:{}", layout.boot_classpath())).unwrap_or_default(),
         CString::new(format!(
@@ -1850,17 +1873,14 @@ pub fn art_main(args: &[String]) -> i32 {
         // `framework/x86_64/boot.art` (the file this image really has). Passing
         // `framework/x86_64/boot.art` instead makes ART look for
         // `framework/x86_64/x86_64/boot.art` and miss.
-        CString::new(format!(
-            "-Ximage:{}",
-            layout.framework.join("boot.art").display()
-        ))
-        .unwrap_or_default(),
+        CString::new(format!("-Ximage:{}", image_location.display())).unwrap_or_default(),
         CString::new(format!(
             "-Djava.library.path={}",
             java_library_path(&layout)
         ))
         .unwrap_or_default(),
         CString::new(format!("-Xmx{xmx}")).unwrap_or_default(),
+        CString::new(format!("-Duser.locale={language_tag}")).unwrap_or_default(),
     ];
     for opt in &vm_extra {
         options.push(CString::new(opt.as_str()).unwrap_or_default());

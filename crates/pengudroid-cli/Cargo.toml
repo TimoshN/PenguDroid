@@ -26,6 +26,7 @@ wayland-backend = { version = "0.3", optional = true }
 wayland-egl = { version = "0.32", optional = true }
 miniz_oxide.workspace = true
 roxmltree = "0.21.2"
+sha2 = "0.10.9"
 async-io = "2"
 async-trait = "0.1"
 zbus = "5.19"

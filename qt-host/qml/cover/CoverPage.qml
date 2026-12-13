@@ -10,7 +10,7 @@ CoverBackground {
     Label {
         id: label
         anchors.centerIn: parent
-        text: "PenguDroid\nQt host"
+        text: hostDisplayName
         horizontalAlignment: Text.AlignHCenter
     }
 }

@@ -840,6 +840,54 @@ pub unsafe extern "C" fn __pengudroid_binder_set_reply(
     true
 }
 
+#[derive(Default)]
+struct StickyBroadcasts {
+    codes: [u32; 2],
+    messages: Vec<(String, Vec<u8>)>,
+}
+
+static STICKY_BROADCASTS: Mutex<StickyBroadcasts> = Mutex::new(StickyBroadcasts {
+    codes: [0; 2],
+    messages: Vec::new(),
+});
+
+/// Install a typed sticky Intent for the given action. An empty body removes it.
+///
+/// # Safety
+/// `action` and `body` must be readable for their lengths; `body` may be null
+/// when the length is zero.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_binder_set_sticky_broadcast(
+    legacy: u32,
+    with_feature: u32,
+    action: *const u8,
+    action_len: usize,
+    body: *const u8,
+    body_len: usize,
+) -> bool {
+    if legacy == 0
+        || with_feature == 0
+        || action.is_null()
+        || action_len == 0
+        || (body.is_null() && body_len != 0)
+    {
+        return false;
+    }
+    let Ok(action) = std::str::from_utf8(std::slice::from_raw_parts(action, action_len)) else {
+        return false;
+    };
+    let mut replies = STICKY_BROADCASTS.lock().unwrap_or_else(|e| e.into_inner());
+    replies.codes = [legacy, with_feature];
+    replies.messages.retain(|(name, _)| name != action);
+    if body_len != 0 {
+        replies.messages.push((
+            action.to_owned(),
+            std::slice::from_raw_parts(body, body_len).to_vec(),
+        ));
+    }
+    true
+}
+
 /// The installed reply body for this transaction, if any.
 fn installed_reply(handle: u32, code: u32) -> Option<Vec<u8>> {
     let replies = SERVICE_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2906,7 +2954,6 @@ fn compositor_vsync_requested() -> bool {
 /// connection's own input subscription mechanism.
 fn start_compositor_vsync() {
     static STARTED: Once = Once::new();
-    eprintln!("[binder] compositor vsync: start requested");
     STARTED.call_once(|| {
         if !compositor_vsync_requested() {
             eprintln!("[binder] compositor vsync: disabled by environment");
@@ -3695,6 +3742,108 @@ fn read_string16(data: &[u8], at: usize) -> Option<(Option<String>, usize)> {
         return None;
     }
     Some((Some(decode_utf16le(payload)), next))
+}
+
+/// Read the action array at the start of the API-37 IntentFilter parcel.
+fn receiver_filter_actions(data: &[u8], with_feature: bool) -> Option<Vec<String>> {
+    if data.get(8..12)? != b"TSYS" {
+        return None;
+    }
+    let (descriptor, mut at) = read_string16(data, 12)?;
+    if descriptor.as_deref() != Some("android.app.IActivityManager") {
+        return None;
+    }
+    let after_binder = |at: usize| {
+        if !matches!(u32_at(data, at)?, BINDER_TYPE_BINDER | BINDER_TYPE_HANDLE) {
+            return None;
+        }
+        // flat_binder_object plus the libbinder stability word (0 for null).
+        matches!(u32_at(data, at + 24)?, 0 | 3 | 0xc | 0x3f).then_some(at + 28)
+    };
+    at = after_binder(at)?;
+    let strings = if with_feature { 3 } else { 1 };
+    for _ in 0..strings {
+        at = read_string16(data, at)?.1;
+    }
+    at = after_binder(at)?;
+    if u32_at(data, at)? != 1 {
+        return None;
+    }
+    let count = u32_at(data, at + 4)?;
+    if count > 256 {
+        return None;
+    }
+    at += 8;
+    let mut actions = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (action, next) = read_string16(data, at)?;
+        actions.push(action?);
+        at = next;
+    }
+    Some(actions)
+}
+
+impl StickyBroadcasts {
+    fn matching(&self, code: u32, data: &[u8]) -> Option<&[u8]> {
+        let variant = self.codes.iter().position(|&id| id == code)?;
+        let actions = receiver_filter_actions(data, variant == 1)?;
+        actions.iter().find_map(|action| {
+            self.messages
+                .iter()
+                .find(|(name, _)| name == action)
+                .map(|(_, body)| body.as_slice())
+        })
+    }
+}
+
+#[cfg(test)]
+mod sticky_broadcast_tests {
+    use super::*;
+
+    fn registration(with_feature: bool, action: &str, required_permission: &str) -> Vec<u8> {
+        let mut data = aidl_interface_token("android.app.IActivityManager");
+        let append_binder = |data: &mut Vec<u8>, ty: u32, stability: u32| {
+            data.extend(ty.to_le_bytes());
+            data.extend([0u8; 20]);
+            data.extend(stability.to_le_bytes());
+        };
+        append_binder(&mut data, BINDER_TYPE_BINDER, 0x3f);
+        data.extend(string16("com.example.guest"));
+        if with_feature {
+            data.extend((-1i32).to_le_bytes()); // callingFeatureId
+            data.extend(string16("null")); // receiverId
+        }
+        append_binder(&mut data, BINDER_TYPE_BINDER, 0); // null receiver
+        data.extend(1u32.to_le_bytes()); // IntentFilter is present
+        data.extend(1u32.to_le_bytes()); // one action in the filter
+        data.extend(string16(action));
+        data.extend([0u8; 16]); // no categories, schemes, etc.
+        data.extend(string16(required_permission));
+        data
+    }
+
+    #[test]
+    fn sticky_reply_matches_only_the_registration_filter_actions() {
+        let battery = "android.intent.action.BATTERY_CHANGED";
+        let network = "android.net.conn.CONNECTIVITY_CHANGE";
+        let sticky = StickyBroadcasts {
+            codes: [13, 14],
+            messages: vec![(network.into(), vec![1]), (battery.into(), vec![2])],
+        };
+        for (code, with_feature) in [(13, false), (14, true)] {
+            let b = registration(with_feature, battery, "");
+            assert_eq!(sticky.matching(code, &b), Some(&[2][..]));
+            assert_eq!(
+                sticky.matching(code, &registration(with_feature, network, battery)),
+                Some(&[1][..])
+            );
+            assert_eq!(
+                sticky.matching(code, &registration(with_feature, "com.example.OTHER", battery)),
+                None
+            );
+            assert_eq!(sticky.matching(code, &b[..20]), None);
+        }
+    }
 }
 
 /// Read one `Parcel.writeString8` field.
@@ -5775,6 +5924,15 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     tr.code,
                     bytes.len()
                 ));
+            }
+        }
+    }
+    if tr.target_handle == handle_for("activity") && tr.data_ptr != 0 {
+        let sticky = STICKY_BROADCASTS.lock().unwrap_or_else(|e| e.into_inner());
+        if sticky.codes.contains(&tr.code) {
+            let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+            if let Some(body) = sticky.matching(tr.code, data) {
+                parcel.extend_from_slice(body);
             }
         }
     }

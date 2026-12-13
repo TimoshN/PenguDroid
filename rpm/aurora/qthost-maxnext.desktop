@@ -15,7 +15,7 @@ MimeType=application/vnd.android.package-archive;
 X-Nemo-Single-Instance=yes
 
 [X-Application]
-Permissions=Internet;Audio;Microphone;Downloads;Documents;Pictures;MediaIndexing
+Permissions=Internet;Audio;Microphone;Downloads;Documents;Pictures;MediaIndexing;Camera
 OrganizationName=io.github.denizomer10
 ApplicationName=MaxNext
 

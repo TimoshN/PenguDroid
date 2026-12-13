@@ -18,45 +18,64 @@ pub(super) fn picked_directory(data_dir: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Install before `Application.onCreate` can start querying MediaStore. When
+/// possible use a ContextImpl for the already prepared LoadedApk; the fallback
+/// uses the real Application if early context creation is unavailable.
 pub(super) fn install(
     env: &JniEnv,
     thread: JObject,
+    loaded_apk: Option<JObject>,
     app_info: JObject,
     package: &str,
     data_dir: &Path,
-) {
+) -> bool {
     let Some(_frame) = env.local_frame(64) else {
-        return;
+        return false;
     };
-    if install_local(env, thread, app_info, package, data_dir).is_some() {
+    if context(env, thread, loaded_apk)
+        .and_then(|context| install_local(env, thread, context, app_info, package, data_dir))
+        .is_some()
+    {
         INSTALLED.store(true, Ordering::Release);
-        println!("apphost: installed local attachment and media providers");
+        let when = if loaded_apk.is_some() { "before" } else { "after" };
+        println!("apphost: installed local attachment and media providers {when} application bind");
+        true
     } else {
         env.describe_exception();
         eprintln!("apphost: local attachment provider unavailable");
+        false
     }
+}
+
+fn context(env: &JniEnv, thread: JObject, loaded_apk: Option<JObject>) -> Option<JObject> {
+    let context = if let Some(apk) = loaded_apk {
+        let class = env.find_class("android/app/ContextImpl")?;
+        let create = env.static_method_id(
+            class,
+            "createAppContext",
+            "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;",
+        )?;
+        env.call_static_object(class, create, &[JValue { l: thread }, JValue { l: apk }])?
+    } else {
+        let class = env.find_class("android/app/ActivityThread")?;
+        let field = env.field_id(class, "mInitialApplication", "Landroid/app/Application;")?;
+        env.object_field(thread, field)
+    };
+    (!context.is_null()).then_some(context)
 }
 
 fn install_local(
     env: &JniEnv,
     thread: JObject,
+    context: JObject,
     app_info: JObject,
     package: &str,
     data_dir: &Path,
 ) -> Option<()> {
     let thread_class = env.find_class("android/app/ActivityThread")?;
-    let field = env.field_id(
-        thread_class,
-        "mInitialApplication",
-        "Landroid/app/Application;",
-    )?;
-    let app = env.object_field(thread, field);
-    if app.is_null() {
-        return None;
-    }
     let ctx = env.find_class("android/content/Context")?;
     let get_loader = env.method_id(ctx, "getClassLoader", "()Ljava/lang/ClassLoader;")?;
-    let parent = env.call_object(app, get_loader, &[])?;
+    let parent = env.call_object(context, get_loader, &[])?;
 
     let bytes = env.new_byte_array(DEX.len() as i32)?;
     env.set_byte_array_region(bytes, 0, DEX);
@@ -143,7 +162,7 @@ fn install_local(
         "attachInfo",
         "(Landroid/content/Context;Landroid/content/pm/ProviderInfo;)V",
     )?;
-    if !env.call_void(provider, attach, &[JValue { l: app }, JValue { l: info }]) {
+    if !env.call_void(provider, attach, &[JValue { l: context }, JValue { l: info }]) {
         return None;
     }
     let get_transport = env.method_id(

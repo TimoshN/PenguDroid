@@ -1993,7 +1993,7 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
     }
     rec.layer_resolved = true;
     let native_window = rec.native_window as u64;
-    let query = |native_window| -> Result<Message, String> {
+    let query = || -> Result<Message, String> {
         let conn = st.conn.as_ref().ok_or("daemon is unavailable")?;
         conn.send_message(
             &Message::ResolveWindowLayer {
@@ -2010,13 +2010,9 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
     let deadline = std::time::Instant::now() + Duration::from_millis(100);
     let mut result;
     loop {
-        result = query(native_window);
-        // Surface.mNativeObject addresses the containing native Surface; HWUI
-        // passes the ANativeWindow base 16 bytes into it. Metadata only.
-        if native_window >= 16 && matches!(&result, Ok(Message::WindowLayer { window_type: 0, .. }))
-        {
-            result = query(native_window - 16);
-        }
+        // The daemon matches the ANativeWindow to its registered Surface
+        // using the same ABI offset it uses for presentation and retirement.
+        result = query();
         let pending = match &result {
             Ok(Message::WindowLayer { window_type: 0, .. }) => true,
             Ok(Message::WindowLayer {

@@ -60,12 +60,9 @@ impl BindTrace {
         started: Instant,
         providers: &[crate::apk::Component],
     ) -> Option<Self> {
-        // Normal standalone launches have a surface and therefore a visible
-        // timing report. Keep ordinary probe commands lightweight unless the
-        // diagnostic is explicitly requested.
-        if std::env::var_os("PENGUDROID_SURFACE_ID").is_none()
-            && std::env::var_os("PENGUDROID_TRACE_BIND").is_none()
-        {
+        // Sampling Java stacks can itself perturb the main-thread timing.
+        // The inexpensive phase timers remain enabled in ordinary launches.
+        if !std::env::var_os("PENGUDROID_TRACE_BIND").is_some_and(|value| value != "0") {
             return None;
         }
         let vm = env.get_java_vm()? as usize;

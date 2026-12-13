@@ -114,18 +114,29 @@ impl ApkInfo {
 
 /// Read and parse an APK at `path`.
 pub fn read_apk(path: &str) -> Result<ApkInfo, String> {
-    let data = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
-    read_apk_bytes(&data)
+    let archive = ApkFile::open(path)?;
+    read_apk_metadata(|name| archive.extract(name))
 }
 
 /// Read and parse an APK that is already in memory.
 pub fn read_apk_bytes(data: &[u8]) -> Result<ApkInfo, String> {
-    let manifest = extract_named_bytes(data, "AndroidManifest.xml")?;
-    let mut info = parse_axml(&manifest)?;
-    // A split has no resource table of its own worth reading here; the base
-    // APK's references stay `ValueRef` if it has none either.
-    if let Ok(table) = extract_named_bytes(data, "resources.arsc") {
-        resolve_meta_references(&mut info, &table);
+    let entries = read_central_directory(data)?;
+    read_apk_metadata(|name| extract_entry(data, find_entry(&entries, name)?))
+}
+
+fn read_apk_metadata(extract: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<ApkInfo, String> {
+    let mut info = parse_axml(&extract("AndroidManifest.xml")?)?;
+    let has_refs = |meta: &[(String, MetaValue)]| {
+        meta.iter().any(|(_, value)| matches!(value, MetaValue::ValueRef(_)))
+    };
+    // Only read resources.arsc if one of the returned metadata fields needs it.
+    if has_refs(&info.application_meta)
+        || info.activities.iter().chain(&info.services).chain(&info.receivers)
+            .chain(&info.providers).any(|component| has_refs(&component.meta))
+    {
+        if let Ok(table) = extract("resources.arsc") {
+            resolve_meta_references(&mut info, &table);
+        }
     }
     Ok(info)
 }
@@ -351,10 +362,19 @@ fn find_eocd(data: &[u8]) -> Result<usize, String> {
 fn read_central_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let eocd = find_eocd(data)?;
     let total_entries = le_u16(data, eocd + 10)? as usize;
+    let cd_size = le_u32(data, eocd + 12)? as usize;
     let cd_offset = le_u32(data, eocd + 16)? as usize;
+    let cd = data[..eocd].get(cd_offset..cd_offset.saturating_add(cd_size))
+        .ok_or("central directory outside ZIP")?;
+    parse_central_directory(cd, total_entries)
+}
 
+fn parse_central_directory(data: &[u8], total_entries: usize) -> Result<Vec<ZipEntry>, String> {
+    if total_entries > data.len() / 46 {
+        return Err("truncated ZIP central directory".into());
+    }
     let mut out = Vec::with_capacity(total_entries);
-    let mut off = cd_offset;
+    let mut off = 0;
     for n in 0..total_entries {
         if le_u32(data, off)? != 0x0201_4b50 {
             return Err(format!("bad central directory signature for entry {n}"));
@@ -384,9 +404,12 @@ fn read_central_directory(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
 }
 
 fn entry_data_start(data: &[u8], entry: &ZipEntry) -> Result<usize, String> {
-    let l = entry.local_offset;
+    local_payload_offset(data, entry.local_offset, &entry.name)
+}
+
+fn local_payload_offset(data: &[u8], l: usize, name: &str) -> Result<usize, String> {
     if le_u32(data, l)? != 0x0403_4b50 {
-        return Err(format!("bad local header signature for `{}`", entry.name));
+        return Err(format!("bad local header signature for `{name}`"));
     }
     // The local header stores its own filename/extra lengths, which may differ
     // from the central directory's, so read them from here.
@@ -403,14 +426,76 @@ fn extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
         .get(data_start..data_end)
         .ok_or_else(|| format!("truncated data for `{}`", entry.name))?;
 
+    inflate_entry(entry, compressed)
+}
+
+fn inflate_entry(entry: &ZipEntry, compressed: &[u8]) -> Result<Vec<u8>, String> {
     match entry.method {
         0 => Ok(compressed.to_vec()),
         8 => decompress_to_vec(compressed)
             .map_err(|e| format!("inflate failed for `{}`: {e:?}", entry.name)),
-        m => Err(format!(
-            "unsupported compression method {m} for `{}`",
-            entry.name
-        )),
+        m => Err(format!("unsupported compression method {m} for `{}`", entry.name)),
+    }
+}
+
+fn find_entry<'a>(entries: &'a [ZipEntry], name: &str) -> Result<&'a ZipEntry, String> {
+    entries.iter().find(|entry| entry.name == name).ok_or_else(|| format!("no entry `{name}`"))
+}
+
+/// File-backed ZIP access for startup metadata. In particular, do not read the
+/// whole 216 MiB WebView APK a second time after Android verifies its signer.
+struct ApkFile {
+    file: std::fs::File,
+    len: u64,
+    entries: Vec<ZipEntry>,
+}
+
+impl ApkFile {
+    fn open(path: &str) -> Result<Self, String> {
+        Self::open_inner(path).map_err(|e| format!("cannot read APK `{path}`: {e}"))
+    }
+
+    fn open_inner(path: &str) -> Result<Self, String> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let tail_len = len.min(65_557) as usize;
+        let mut tail = vec![0; tail_len];
+        let tail_start = len - tail_len as u64;
+        file.read_exact_at(&mut tail, tail_start).map_err(|e| e.to_string())?;
+        let end = find_eocd(&tail)?;
+        let size = le_u32(&tail, end + 12)? as usize;
+        let offset = le_u32(&tail, end + 16)? as u64;
+        let count = le_u16(&tail, end + 10)? as usize;
+        if count > size / 46 || offset + size as u64 > tail_start + end as u64 {
+            return Err("central directory outside ZIP".into());
+        }
+        // ZIP32 stores the entry count in 16 bits and the three variable
+        // fields of each entry are 16 bits as well. Limit allocation even for
+        // an invalid EOCD which points into a very large or sparse file.
+        const MAX_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
+        if size > MAX_DIRECTORY_BYTES {
+            return Err("ZIP central directory exceeds metadata read limit".into());
+        }
+        let mut directory = vec![0; size];
+        file.read_exact_at(&mut directory, offset).map_err(|e| e.to_string())?;
+        let entries = parse_central_directory(&directory, count)?;
+        Ok(Self { file, len, entries })
+    }
+
+    fn extract(&self, name: &str) -> Result<Vec<u8>, String> {
+        use std::os::unix::fs::FileExt;
+        let entry = find_entry(&self.entries, name)?;
+        let offset = entry.local_offset as u64;
+        let mut header = [0; 30];
+        self.file.read_exact_at(&mut header, offset).map_err(|e| e.to_string())?;
+        let start = offset + local_payload_offset(&header, 0, name)? as u64;
+        if start + entry.compressed_size as u64 > self.len {
+            return Err(format!("truncated data for `{name}`"));
+        }
+        let mut payload = vec![0; entry.compressed_size];
+        self.file.read_exact_at(&mut payload, start).map_err(|e| e.to_string())?;
+        if entry.method == 0 { Ok(payload) } else { inflate_entry(entry, &payload) }
     }
 }
 
@@ -426,24 +511,42 @@ fn dex_source_stamp(path: &str) -> Result<String, String> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let metadata = std::fs::metadata(&canonical)
         .map_err(|error| format!("cannot stat {}: {error}", canonical.display()))?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    Ok(format!(
-        "{}:{}:{}",
-        canonical.display(),
-        metadata.len(),
-        modified
-    ))
+    use std::os::unix::fs::MetadataExt;
+    Ok(format!("{:?}:{}:{}:{}:{}:{}:{}:{}", canonical, metadata.len(), metadata.dev(),
+        metadata.ino(), metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec()))
+}
+
+fn dex_source_manifest(classpath: &[String]) -> Result<String, String> {
+    Ok(classpath.iter().map(|path| dex_source_stamp(path)).collect::<Result<Vec<_>, _>>()?.join("\n"))
+}
+
+fn dex_source_digests(classpath: &[String]) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut result = Vec::new();
+    for path in classpath {
+        let mut file = std::fs::File::open(path).map_err(|e| format!("cannot open `{path}`: {e}"))?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest).map_err(|e| format!("cannot hash `{path}`: {e}"))?;
+        result.push(format!("{:x}", digest.finalize()));
+    }
+    Ok(result.join("\n"))
+}
+
+fn valid_dex_classpath(root: &std::path::Path, cached: &str) -> bool {
+    let mut paths = cached.split(':').peekable();
+    paths.peek().is_some() && paths.all(|path| {
+        let path = std::path::Path::new(path);
+        path.parent() == Some(root) && path.symlink_metadata().is_ok_and(|metadata| {
+            !metadata.file_type().is_symlink()
+                && (metadata.is_dir() || (metadata.is_file() && metadata.len() >= 112))
+        })
+    })
 }
 
 /// Materialise DEX as ordinary files when ART could not mmap their ZIP payloads
-/// directly. The APK is never modified. A source path/size/mtime manifest keeps
-/// the app-scoped cache coherent across upgrades without hashing the APK on
-/// every launch. Any failure returns to the original APK class path.
+/// directly. The original signed APK is never modified. A quick file stamp
+/// covers normal relaunches; if an RPM changes the path/inode, compare the
+/// ordered APK/split digests before invalidating the extracted DEX/resources.
 pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<String>, String> {
     if classpath.is_empty() {
         return Ok(None);
@@ -454,31 +557,35 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
     let root = PathBuf::from(prefix)
         .join("code_cache")
         .join("pengudroid-dex-v2");
-    let manifest = classpath
-        .iter()
-        .map(|path| dex_source_stamp(path))
-        .collect::<Result<Vec<_>, _>>()?
-        .join("\n");
-    let manifest_path = root.join("sources-v2");
+    let cached = prepare_dex_cache(classpath, &root)?;
+    if let Some(cached) = &cached {
+        let _ = RUNTIME_DEX_CLASSPATH.set(cached.clone());
+        report_precompiled_odex(classpath, cached);
+    }
+    Ok(cached)
+}
+
+fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    let manifest = dex_source_manifest(classpath)?;
+    let manifest_path = root.join("sources-v3");
+    let digest_path = root.join("content-sha256");
     let paths_path = root.join("classpath-v2");
-    if std::fs::read_to_string(&manifest_path).ok().as_deref() == Some(manifest.as_str()) {
-        if let Ok(cached) = std::fs::read_to_string(&paths_path) {
-            let paths: Vec<&str> = cached.split(':').filter(|path| !path.is_empty()).collect();
-            if !paths.is_empty()
-                && paths.iter().all(|path| {
-                    std::fs::metadata(path)
-                        .map(|metadata| {
-                            metadata.is_dir() || (metadata.is_file() && metadata.len() >= 112)
-                        })
-                        .unwrap_or(false)
-                })
-            {
-                let _ = RUNTIME_DEX_CLASSPATH.set(cached.clone());
-                println!(
-                    "dex-cache: using cached DEX/resources ({} class-path entries); original APK is unchanged",
-                    paths.len()
-                );
-                report_precompiled_odex(classpath, &cached);
+    if let Some(cached) = std::fs::read_to_string(&paths_path).ok()
+        .filter(|cached| valid_dex_classpath(root, cached))
+    {
+        if std::fs::read_to_string(&manifest_path).ok().as_deref() == Some(manifest.as_str()) {
+            println!("dex-cache: using cached DEX/resources ({} class-path entries); original APK is unchanged", cached.split(':').count());
+            return Ok(Some(cached));
+        }
+        if let Ok(previous) = std::fs::read_to_string(&digest_path) {
+            let started = std::time::Instant::now();
+            if dex_source_digests(classpath)? == previous && dex_source_manifest(classpath)? == manifest {
+                let pending = root.join(format!("sources-v3.tmp-{}", std::process::id()));
+                std::fs::write(&pending, &manifest)
+                    .and_then(|()| std::fs::rename(&pending, &manifest_path))
+                    .map_err(|e| format!("cannot refresh APK source stamp: {e}"))?;
+                println!("dex-cache: APK content unchanged after path or metadata change (SHA-256 in {} ms); reusing DEX/resources", started.elapsed().as_millis());
                 return Ok(Some(cached));
             }
         }
@@ -511,8 +618,10 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
         .map_err(|error| format!("cannot create {}: {error}", staging.display()))?;
     let mut outputs = Vec::<String>::new();
     let mut resource_outputs = Vec::<String>::new();
+    let mut digests = Vec::new();
     let mut dex_count = 0usize;
     for (source_index, (data, entries)) in sources.iter().enumerate() {
+        digests.push(format!("{:x}", Sha256::digest(data)));
         for entry in entries.iter().filter(|entry| entry.name.ends_with(".dex")) {
             let name = entry.name.replace('/', "_");
             let output = staging.join(format!("{source_index:03}-{name}"));
@@ -524,7 +633,7 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
                 .permissions();
             permissions.set_readonly(true);
             std::fs::set_permissions(&output, permissions).map_err(|error| error.to_string())?;
-            outputs.push(output.display().to_string());
+            outputs.push(root.join(output.file_name().unwrap()).display().to_string());
             dex_count += 1;
         }
         // DexPathList explicitly supports directories for resource lookup.
@@ -554,7 +663,7 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
             has_resources = true;
         }
         if has_resources {
-            resource_outputs.push(resource_root.display().to_string());
+            resource_outputs.push(root.join(resource_root.file_name().unwrap()).display().to_string());
         }
     }
     outputs.extend(resource_outputs);
@@ -563,25 +672,20 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
         return Ok(None);
     }
     let cached_classpath = outputs.join(":");
-    std::fs::write(staging.join("sources-v2"), &manifest).map_err(|error| error.to_string())?;
-    std::fs::write(staging.join("classpath-v2"), &cached_classpath)
-        .map_err(|error| error.to_string())?;
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::rename(&staging, &root).map_err(|error| error.to_string())?;
-    // The staging path and final path have the same parent and basename prefix;
-    // classpath entries must name their final stable locations.
-    let cached_classpath = cached_classpath.replace(
-        &format!("{}/", staging.display()),
-        &format!("{}/", root.display()),
-    );
-    std::fs::write(&paths_path, &cached_classpath).map_err(|error| error.to_string())?;
-    let _ = RUNTIME_DEX_CLASSPATH.set(cached_classpath.clone());
+    if dex_source_manifest(classpath)? != manifest {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("APK changed while preparing DEX cache".into());
+    }
+    std::fs::write(staging.join("sources-v3"), &manifest).map_err(|e| e.to_string())?;
+    std::fs::write(staging.join("content-sha256"), digests.join("\n")).map_err(|e| e.to_string())?;
+    std::fs::write(staging.join("classpath-v2"), &cached_classpath).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(root);
+    std::fs::rename(&staging, root).map_err(|error| error.to_string())?;
     println!(
         "dex-cache: unpacked {} DEX file(s) plus resources in {} ms; original APK is unchanged",
         dex_count,
         started.elapsed().as_millis()
     );
-    report_precompiled_odex(classpath, &cached_classpath);
     Ok(Some(cached_classpath))
 }
 
@@ -663,16 +767,24 @@ pub fn install_precompiled_odex(classpath: &[String], dex_paths: &str) -> Result
             continue;
         };
         let stem = name.strip_suffix(".dex").unwrap_or(name);
-        let mut complete = true;
-        for extension in ["odex", "vdex"] {
-            let source = source_dir.join(format!("{stem}.{extension}"));
-            let target = oat_dir.join(format!("{stem}.{extension}"));
-            if std::fs::metadata(&source).is_err() {
-                complete = false;
-                break;
+        let artifacts = [format!("{stem}.odex"), format!("{stem}.vdex")];
+        if !artifacts.iter().all(|name| source_dir.join(name).is_file()) {
+            // A DEX cache can now outlive the RPM that supplied these links.
+            // A new release without a complete pair must not use the old code.
+            for name in artifacts {
+                match std::fs::remove_file(oat_dir.join(name)) {
+                    Ok(()) => {},
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(e) => return Err(format!("cannot remove stale AOT artifact: {e}")),
+                }
             }
-            std::fs::create_dir_all(&oat_dir)
-                .map_err(|error| format!("cannot create {}: {error}", oat_dir.display()))?;
+            continue;
+        }
+        std::fs::create_dir_all(&oat_dir)
+            .map_err(|error| format!("cannot create {}: {error}", oat_dir.display()))?;
+        for name in artifacts {
+            let source = source_dir.join(&name);
+            let target = oat_dir.join(&name);
             let current = std::fs::read_link(&target).ok();
             if current.as_deref() == Some(source.as_path()) {
                 continue;
@@ -694,9 +806,7 @@ pub fn install_precompiled_odex(classpath: &[String], dex_paths: &str) -> Result
             permissions.set_readonly(true);
             std::fs::set_permissions(&target, permissions).map_err(|error| error.to_string())?;
         }
-        if complete {
-            installed += 1;
-        }
+        installed += 1;
     }
     Ok(installed)
 }
@@ -747,14 +857,17 @@ impl NativeLib {
 
 /// List the native libraries in an APK across every ABI it ships.
 pub fn native_libs(path: &str) -> Result<Vec<NativeLib>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
-    native_libs_bytes(&data)
+    Ok(native_lib_entries(ApkFile::open(path)?.entries.into_iter().map(|entry| entry.name)))
 }
 
 /// List the native libraries of an in-memory APK.
 pub fn native_libs_bytes(data: &[u8]) -> Result<Vec<NativeLib>, String> {
+    Ok(native_lib_entries(apk_entries_bytes(data)?))
+}
+
+fn native_lib_entries(entries: impl IntoIterator<Item = String>) -> Vec<NativeLib> {
     let mut out = Vec::new();
-    for entry in apk_entries_bytes(data)? {
+    for entry in entries {
         // Shape: lib/<abi>/<file>.so
         let parts: Vec<&str> = entry.split('/').collect();
         if parts.len() == 3 && parts[0] == "lib" && parts[2].ends_with(".so") {
@@ -766,7 +879,7 @@ pub fn native_libs_bytes(data: &[u8]) -> Result<Vec<NativeLib>, String> {
         }
     }
     out.sort_by(|a, b| (&a.abi, &a.file).cmp(&(&b.abi, &b.file)));
-    Ok(out)
+    out
 }
 
 /// Extract a named entry from an APK (any file, not just the manifest).
@@ -1546,7 +1659,62 @@ mod tests {
         std::fs::write(shipped.join("000-classes.odex"), b"oat2").unwrap();
         assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
         assert_eq!(std::fs::read(oat_dir.join("000-classes.odex")).unwrap(), b"oat2");
+        // A later RPM can supply a replacement pair or none at all.
+        let new_apk = dir.join("new").join("MaxNext.apk");
+        let new_path = new_apk.display().to_string();
+        let new_oat = precompiled_odex_dir(&new_path).unwrap();
+        std::fs::create_dir_all(&new_oat).unwrap();
+        std::fs::write(new_oat.join("000-classes.odex"), b"new-oat").unwrap();
+        std::fs::write(new_oat.join("000-classes.vdex"), b"new-vdex").unwrap();
+        assert_eq!(install_precompiled_odex(&[new_path], &dex_paths).unwrap(), 1);
+        assert_eq!(std::fs::read(oat_dir.join("000-classes.odex")).unwrap(), b"new-oat");
+        assert!(oat_dir.join("000-classes2.vdex").symlink_metadata().is_err());
+        assert!(oat_dir.join("000-classes2.odex").symlink_metadata().is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dex_cache_reuses_identical_apk_and_invalidates_changed_bytes() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("dex-content-id");
+        let root = dir.join("cache");
+        let apk = dir.join("first.apk");
+        let new_apk = dir.join("second.apk");
+        let data = make_zip("classes.dex", &[1; 128]); // unaligned ZIP payload
+        std::fs::write(&apk, &data).unwrap();
+        let first = [apk.display().to_string()];
+        let cached = prepare_dex_cache(&first, &root).unwrap().unwrap();
+        let dex = std::path::Path::new(&cached);
+        let inode = dex.metadata().unwrap().ino();
+        std::fs::write(&new_apk, &data).unwrap();
+        let second = [new_apk.display().to_string()];
+        assert_eq!(prepare_dex_cache(&second, &root).unwrap().unwrap(), cached);
+        assert_eq!(dex.metadata().unwrap().ino(), inode);
+        assert_eq!(std::fs::read_to_string(root.join("sources-v3")).unwrap(), dex_source_manifest(&second).unwrap());
+        std::fs::write(&new_apk, make_zip("classes.dex", &[2; 128])).unwrap();
+        assert_eq!(prepare_dex_cache(&second, &root).unwrap().unwrap(), cached);
+        assert_eq!(std::fs::read(dex).unwrap(), [2; 128]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_backed_zip_matches_memory_reader() {
+        let dir = scratch("zip-ranges");
+        let path = dir.join("fixture.apk");
+        let content = b"sample JNI library";
+        let zip = make_zip("lib/armeabi-v7a/libsample.so", content);
+        std::fs::write(&path, &zip).unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(native_libs(path).unwrap()[0].entry, native_libs_bytes(&zip).unwrap()[0].entry);
+        let archive = ApkFile::open(path).unwrap();
+        assert_eq!(archive.extract("lib/armeabi-v7a/libsample.so").unwrap(), content);
+        assert!(archive.extract("AndroidManifest.xml").is_err());
+        let mut malformed = zip.clone();
+        let cd = find_eocd(&malformed).unwrap();
+        malformed[cd + 16..cd + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(path, malformed).unwrap();
+        assert!(ApkFile::open(path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

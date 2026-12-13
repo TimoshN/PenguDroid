@@ -12,6 +12,7 @@
 
 mod apk;
 mod apphost;
+mod battery;
 mod audio;
 mod bind_trace;
 mod broker;
@@ -32,6 +33,7 @@ mod jni;
 mod keyboard;
 mod keymap_gesture;
 mod launcher;
+mod locale;
 mod main_thread_probe;
 mod native;
 mod nativelib;

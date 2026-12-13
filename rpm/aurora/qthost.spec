@@ -10,7 +10,7 @@ Name:           %{pkg}
 Version:        %{?qthost_version}%{!?qthost_version:0.3.0}
 Release:        %{?qthost_release}%{!?qthost_release:1}%{?qthost_release_suffix}%{!?qthost_release_suffix:.aurora}
 Summary:        Experimental Android compatibility layer for Aurora OS (Silica Qt host)
-License:        Apache-2.0
+License:        %{?qthost_license}%{!?qthost_license:Apache-2.0}
 URL:            https://github.com/denizomer10/PenguDroid
 Source0:        pengudroid-aurora.tar.gz
 
