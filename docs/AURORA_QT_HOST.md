@@ -1234,6 +1234,34 @@ PulseAudio `PenguDroid` stream at 48 kHz stereo on the phone's hardware sink
 (`r88-audio/live-user-audio.log`). The experimental mode remains scoped to
 that running process; no default profile or app data was changed.
 
+##### MaxNext microphone and WebRTC call setup
+
+The MaxNext desktop profile opts into Aurora's `Microphone` permission.
+API 37 `AudioRecord` opens the physical PulseAudio `source.droid` on start
+and closes it on stop/release; `source.null` and sink monitors are not used
+as microphone inputs. The API 37 JNI gate compares native declarations only:
+`AudioRecord.native_setup` also has a non-native Java overload.
+
+For `.50` (ARMv7) → `.108` (AArch64), the original incoming banner proved that
+call signalling worked. The caller's WebRTC initializer failed to load
+`libaudioeffect_jni.so`, while the receiver's Android `AudioRecord` failed its
+input buffer query. After packaging the ARMv7 library and hosting capture,
+release 119 delivered microphone PCM on `.108`, but `.50` now aborted in
+WebRTC's pacing controller (`pacing_rate > DataRate::Zero()`). WebRTC uses
+`llround(double)` when scaling a `DataRate`. ARMv7 needs an explicit softfp →
+hard-float thunk for its input; the 64-bit integer result already belongs in
+`r0:r1`. The same fix covers `lrint` and `lrintf`. The QEMU probe
+`tools/diagnostics/check-armv7-softfp-rounding.c` tests the real `LIBM`
+exports, including a result that needs both core registers.
+
+With `.50` on 120 and `.108` on 119, both in-call timers showed 00:42 in
+`target/aurora/call-test/{50,108}-final-sustained.png`. Both `AudioRecord`s
+read 16 kHz mono PCM from `source.droid`, and both PulseAudio playback streams
+ran on hardware sinks (`{50,108}-final-audio.log`). Capture stopped on both
+phones at hang-up. `.108` still exited during ART teardown after hang-up
+(`108-final-hangup-detail.log`); this was after successful call setup and is
+not evidence of a failed microphone or transport.
+
 ##### ARMv7 non-local return and the PNG abort
 
 On `.50`, standalone `PngBitmapProbe` against release 88 decoded a generated
@@ -1564,8 +1592,10 @@ made MAX's CameraX enumerate IDs `0` and `1`, read both sets of
 characteristics, and request camera `0`. The probe returned `CAMERA_DISABLED`
 as designed.
 
-`--camera2-preview` adds an explicit one-launch foreground grant in the Qt
-host. It uses the same StreamCamera wire protocol, but connects Camera2
+The explicit `--camera2-preview` and `--camera2-photo` test profiles establish
+a one-launch foreground grant without a Qt startup dialog. Normal launches
+do not grant Camera2 preview or still capture. The preview profile uses the
+same StreamCamera wire protocol, but connects Camera2
 `connectDevice` directly to a preview-only session in the guest rather than
 starting a HAL or `cameraserver`. On `.108` (MaxNext r111), opening the
 attachment picker queued physical rear-camera frames to MAX's PRIVATE preview
@@ -1573,7 +1603,7 @@ surface. Closing and reopening the picker stopped and restarted the stream;
 backgrounding revoked the grant. MAX also configured a JPEG ImageReader, but
 it received no frames: still capture is not available in preview-only mode.
 
-`--camera2-photo` is a separate test build and consent choice. It accepts a
+`--camera2-photo` is a separate opt-in test build. It accepts a
 single Camera2 still request, encodes the physical frame as JPEG, and delivers
 it to the app's ImageReader (not the MAX-specific attachment adapter). It
 never sends a chat message or writes an attachment on the app's behalf.

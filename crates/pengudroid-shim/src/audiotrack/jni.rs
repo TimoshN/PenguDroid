@@ -80,6 +80,9 @@ pub(super) unsafe fn call_object(env: Env, object: Object, id: Id, args: &[Value
 pub(super) unsafe fn call_int(env: Env, object: Object, id: Id, args: &[Value]) -> i32 {
     call!(env, 51, (object, id, args.as_ptr()): (Object, Id, *const Value) -> i32)
 }
+pub(super) unsafe fn call_boolean(env: Env, object: Object, id: Id) -> bool {
+    call!(env, 39, (object, id, std::ptr::null()): (Object, Id, *const Value) -> u8) != 0
+}
 pub(super) unsafe fn new_object(env: Env, class: Object, id: Id) -> Object {
     call!(env, 30, (class, id, std::ptr::null()): (Object, Id, *const Value) -> Object)
 }
@@ -107,6 +110,18 @@ pub(super) unsafe fn get_shorts(env: Env, array: Object, start: i32, out: &mut [
 pub(super) unsafe fn get_floats(env: Env, array: Object, start: i32, out: &mut [f32]) {
     call!(env, 205, (array, start, out.len() as i32, out.as_mut_ptr()):
         (Object, i32, i32, *mut f32) -> ())
+}
+pub(super) unsafe fn set_bytes(env: Env, array: Object, start: i32, values: &[u8]) {
+    call!(env, 208, (array, start, values.len() as i32, values.as_ptr().cast()):
+        (Object, i32, i32, *const i8) -> ())
+}
+pub(super) unsafe fn set_shorts(env: Env, array: Object, start: i32, values: &[i16]) {
+    call!(env, 210, (array, start, values.len() as i32, values.as_ptr()):
+        (Object, i32, i32, *const i16) -> ())
+}
+pub(super) unsafe fn set_floats(env: Env, array: Object, start: i32, values: &[f32]) {
+    call!(env, 213, (array, start, values.len() as i32, values.as_ptr()):
+        (Object, i32, i32, *const f32) -> ())
 }
 pub(super) unsafe fn set_ints(env: Env, array: Object, values: &[i32]) {
     call!(env, 211, (array, 0, values.len() as i32, values.as_ptr()):

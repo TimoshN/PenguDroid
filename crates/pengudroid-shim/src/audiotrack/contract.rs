@@ -153,7 +153,12 @@ pub(super) fn validate(
                 "typed wrapper ABI disagrees with {name}{descriptor}"
             ));
         }
-        let candidates: Vec<_> = declarations.iter().filter(|d| d.name == name).collect();
+        // A Java convenience wrapper may share the JNI method's name (e.g.
+        // AudioRecord.native_setup). Only competing *native* overloads count.
+        let candidates: Vec<_> = declarations
+            .iter()
+            .filter(|d| d.name == name && d.modifiers & NATIVE != 0)
+            .collect();
         if candidates.len() != 1 {
             return Err(format!("missing/overloaded native {name}{descriptor}"));
         }
@@ -172,7 +177,7 @@ pub(super) fn validate(
         for declaration in declarations.iter().filter(|d| d.modifiers & NATIVE != 0) {
             if !names.contains(declaration.name.as_str()) {
                 return Err(format!(
-                    "unknown AudioTrack native {}{}",
+                    "unknown native {}{} in closed audio contract",
                     declaration.name, declaration.descriptor
                 ));
             }
@@ -325,7 +330,7 @@ mod tests {
         assert_eq!(specs.iter().filter(|s| s.is_static).count(), 4);
         validate(&specs, &declared(&specs), true).unwrap();
         let sys = system_specs();
-        assert_eq!(sys.len(), 2);
+        assert_eq!(sys.len(), 3);
         validate(&sys, &declared(&sys), false).unwrap();
         let actual = super::super::runtime_contract::track_declarations();
         assert_eq!(actual.len(), 57);

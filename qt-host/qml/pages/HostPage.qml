@@ -74,45 +74,6 @@ Page {
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)
 
-    Rectangle {
-        id: previewConsent
-        property bool decided: false
-        anchors.fill: parent
-        z: 30
-        color: "#10161d"
-        visible: askCameraPreview && !decided
-
-        Column {
-            anchors.centerIn: parent
-            width: parent.width - 2 * Theme.horizontalPageMargin
-            spacing: Theme.paddingLarge
-            Label {
-                width: parent.width
-                wrapMode: Text.Wrap
-                color: "#f2f5f7"
-                text: askCameraPhoto
-                      ? qsTr("Allow %1 to use the physical camera for preview and photos until you leave the app?").arg(hostDisplayName)
-                      : qsTr("Allow %1 to use the physical camera for preview until you leave the app?").arg(hostDisplayName)
-            }
-            Button {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: askCameraPhoto ? qsTr("Allow preview and photos once") : qsTr("Allow preview once")
-                onClicked: {
-                    previewConsent.decided = true
-                    hostLink.cameraPreviewDecision(true)
-                }
-            }
-            Button {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: qsTr("Continue without camera")
-                onClicked: {
-                    previewConsent.decided = true
-                    hostLink.cameraPreviewDecision(false)
-                }
-            }
-        }
-    }
-
     // Silica loading placeholder. It is above the scene-graph surface from
     // the moment QML is constructed, while the daemon/ART are still starting,
     // and fades out only after the first guest frame reaches the item.

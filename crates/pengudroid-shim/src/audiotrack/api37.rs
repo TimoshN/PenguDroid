@@ -7,6 +7,7 @@ use super::engine::{self, ChannelMasks, Track, BAD_VALUE, INVALID_OPERATION};
 #[path = "jni_tests.rs"]
 mod jni_tests;
 use super::jni::{self, Env, Id, Object};
+use super::record::{self, new_recorder_id};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -140,14 +141,18 @@ unsafe fn install(env: Env) -> Result<(), String> {
         required_class(env, c"android/media/AudioTrack").map_err(|_| "AudioTrack class missing")?;
     let system = required_class(env, c"android/media/AudioSystem")
         .map_err(|_| "AudioSystem class missing")?;
+    let capture = required_class(env, c"android/media/AudioRecord")
+        .map_err(|_| "AudioRecord class missing")?;
     let track_specs = track_specs();
     let system_specs = system_specs();
+    let record_specs = record::specs();
     let track_declarations =
         contract::declarations(env, track).map_err(|_| "AudioTrack reflection failed")?;
     let system_declarations =
         contract::declarations(env, system).map_err(|_| "AudioSystem reflection failed")?;
     contract::validate(&track_specs, &track_declarations, true)?;
     contract::validate(&system_specs, &system_declarations, false)?;
+    record::prepare(env, capture, &record_specs)?;
     if METADATA.get().is_none() {
         let metadata = Metadata::resolve(env, vm, track)
             .map_err(|_| "audio JNI metadata resolution failed")?;
@@ -157,12 +162,13 @@ unsafe fn install(env: Env) -> Result<(), String> {
             return Err("audio metadata already installed".into());
         }
     }
-    // Validate both classes and every pointer before the first registration.
+    // Validate all classes and every pointer before the first registration.
     // RegisterNatives has no transactional rollback; a failure is fatal to the
     // caller's framework gate, and READY remains false (no new hosted handles).
     for (class, name, specs) in [
         (track, "android/media/AudioTrack", track_specs),
         (system, "android/media/AudioSystem", system_specs),
+        (capture, "android/media/AudioRecord", record_specs),
     ] {
         let methods: Vec<_> = specs.iter().map(Spec::native).collect();
         let result = jni::register_natives(env, class, &methods);
@@ -185,7 +191,7 @@ unsafe fn install(env: Env) -> Result<(), String> {
             );
         }
     }
-    eprintln!("audio: hosted API37 AudioSystem=2 AudioTrack=57 output_rate={} (original groups must precede this call)", engine::OUTPUT_RATE);
+    eprintln!("audio: hosted API37 AudioSystem=3 AudioTrack=57 AudioRecord=27 output_rate={} (original groups must precede this call)", engine::OUTPUT_RATE);
     Ok(())
 }
 
@@ -204,6 +210,7 @@ pub(super) fn system_specs() -> Vec<Spec> {
     vec![
         entry!(c"newAudioSessionId", c"()I", true, native_new_session, () -> i32),
         entry!(c"newAudioPlayerId", c"()I", true, native_new_player, () -> i32),
+        entry!(c"newAudioRecorderId", c"()I", true, new_recorder_id, () -> i32),
     ]
 }
 pub(super) fn track_specs() -> Vec<Spec> {

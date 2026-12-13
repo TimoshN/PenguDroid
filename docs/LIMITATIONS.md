@@ -570,16 +570,20 @@ keep a real policy state defaulting to `ALLOW_CAPTURE_BY_ALL` and validate
 1..=3 exactly like the framework (`SUCCESS`/`ERROR_BAD_VALUE`). Empty is
 truthful here — audio reaches the host without a framework port — but it also
 means anything that enumerates ports or patches to *choose* a route sees none.
-**`AudioTrack` no longer goes through it**: the Java class is hosted at the JNI
-boundary (`crates/pengudroid-shim/src/audiotrack.rs` interposes
-`AndroidRuntime::registerNativeMethods` and replaces the native table
-`libmedia_jni` installs), so playback is a bounded queue drained into the
-PulseAudio-first host sink (`pw-cat` and `aplay` remain fallbacks).
-What that does *not* provide is mixing, effects, volume scaling or routing —
-those were `AudioFlinger`'s job and there is no replacement. `AudioRecord`, the
-`AudioEffect`s and audio routing are therefore still unimplemented. The OpenSL ES
-**buffer-queue player** is implemented (`Enqueue` → host PCM sink), but recorders,
-prefetch and effects are still `SL_RESULT_FEATURE_UNSUPPORTED`;
+**API 37 `AudioTrack` and `AudioRecord` bypass AudioFlinger** through validated
+JNI tables installed after the original Android runtime registrations. Playback
+uses a bounded queue and a PulseAudio-first host sink (`pw-cat`/`aplay` remain
+fallbacks). `AudioRecord` is opt-in (`PENGUDROID_MICROPHONE=1`); the MaxNext
+Aurora launcher requests `Microphone` and selects the physical `source.droid`
+rather than Aurora's idle `source.null`. Capture starts only on
+`AudioRecord.startRecording()` and closes on stop/release. Mono/stereo PCM
+reads are supported; Android route selection, hardware audio effects, capture
+position callbacks/timestamps and native AAudio/OpenSL ES capture are not.
+The original `libaudioeffect_jni.so` still has to load so WebRTC can check
+whether hardware effects are available and fall back when they aren't.
+The OpenSL ES **buffer-queue player** is implemented (`Enqueue` → host PCM
+sink), but recorders, prefetch and effects still return
+`SL_RESULT_FEATURE_UNSUPPORTED`;
 `PackageManager` and `ActivityManager` answer minimally. These are honest
 placeholders, not partial implementations.
 

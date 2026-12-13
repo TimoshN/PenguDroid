@@ -239,6 +239,7 @@ unsafe extern "C" fn field_id(
         b"mJniData" => 2,
         b"mStreamType" => 3,
         b"SDK_INT" => 4,
+        b"mNativeAudioRecordHandle" => 5,
         _ => panic!("unknown field"),
     }) as Id
 }
@@ -262,6 +263,8 @@ unsafe extern "C" fn method_id(
         b"getVolumeControlStream" => 11,
         b"<init>" => 12,
         b"allowDefaults" => 13,
+        b"getCapturePreset" => 14,
+        b"isReadOnly" => 15,
         _ => panic!("unknown method"),
     }) as Id
 }
@@ -329,6 +332,8 @@ unsafe extern "C" fn call_object(
             };
             let declarations = if name == "android/media/AudioTrack" {
                 state(env).declarations.clone()
+            } else if name == "android/media/AudioRecord" {
+                crate::audiotrack::runtime_contract::record_declarations()
             } else {
                 [
                     "newAudioSessionId",
@@ -599,7 +604,7 @@ fn registration_and_jni_lifecycle_are_fail_closed_typed_bounded_and_repeatable()
         h.state.declarations = original;
         h.state.fail_register = true;
         assert_eq!(register(h.env()), -1);
-        assert_eq!(h.state.globals, 4);
+        assert_eq!(h.state.globals, 5);
         assert_eq!(h.state.frames, 0);
         let (track, _, _, result) = h.setup(44_100, 51, engine::PCM_16);
         assert_eq!(result, INVALID_OPERATION);
@@ -612,7 +617,7 @@ fn registration_and_jni_lifecycle_are_fail_closed_typed_bounded_and_repeatable()
         h.state.register_exception = false;
         assert_eq!(register(h.env()), 0);
         assert_eq!(register(h.env()), 0);
-        assert_eq!(h.state.globals, 4);
+        assert_eq!(h.state.globals, 5);
         assert_eq!(h.state.frames, 0);
         assert_eq!(
             h.state
@@ -620,7 +625,7 @@ fn registration_and_jni_lifecycle_are_fail_closed_typed_bounded_and_repeatable()
                 .iter()
                 .map(Vec::len)
                 .collect::<Vec<_>>(),
-            [57, 57, 57, 2, 57, 2]
+            [57, 57, 57, 3, 27, 57, 3, 27]
         );
         let (track, rates, sessions, result) = h.setup(44_100, 51, engine::PCM_16);
         assert_eq!(result, 0);
@@ -851,7 +856,7 @@ fn registration_and_jni_lifecycle_are_fail_closed_typed_bounded_and_repeatable()
             native_release(h.env(), track);
             assert!(engine::get(handle).is_none());
         }
-        assert_eq!(h.state.globals, 4);
+        assert_eq!(h.state.globals, 5);
         assert_eq!(h.state.frames, 0);
         assert!(!h.state.pending);
         READY.store(false, Ordering::Release);

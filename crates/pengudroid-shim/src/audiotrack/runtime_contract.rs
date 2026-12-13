@@ -63,7 +63,44 @@ pub(super) fn track_declarations() -> Vec<Declaration> {
 0112 native_write_short([SIIIZ)I
 0111 native_release()V
 ";
-    DEX.lines()
+    declarations(DEX)
+}
+
+pub(super) fn record_declarations() -> Vec<Declaration> {
+    declarations("
+0112 native_disableDeviceCallback()V
+0112 native_enableDeviceCallback()V
+0102 native_finalize()V
+0102 native_getMetrics()Landroid/os/PersistableBundle;
+0102 native_getPortId()I
+0102 native_getRoutedDeviceIds()[I
+0112 native_get_active_microphones(Ljava/util/ArrayList;)I
+0112 native_get_buffer_size_in_frames()I
+0112 native_get_marker_pos()I
+011a native_get_min_buff_size(III)I
+0112 native_get_pos_update_period()I
+0112 native_get_timestamp(Landroid/media/AudioTimestamp;I)I
+0112 native_read_in_byte_array([BIIZ)I
+0112 native_read_in_direct_buffer(Ljava/lang/Object;IZ)I
+0112 native_read_in_float_array([FIIZ)I
+0112 native_read_in_short_array([SIIZ)I
+0112 native_setInputDevice(I)Z
+0102 native_setLogSessionId(Ljava/lang/String;)V
+0112 native_set_marker_pos(I)I
+0112 native_set_pos_update_period(I)I
+0102 native_set_preferred_microphone_direction(I)I
+0102 native_set_preferred_microphone_field_dimension(F)I
+0102 native_setup(Ljava/lang/Object;Ljava/lang/Object;[ILjava/lang/Object;II[ILandroid/os/Parcel;JII)I
+0002 native_setup(Ljava/lang/Object;Ljava/lang/Object;[IIIII[ILjava/lang/String;JI)I
+0102 native_shareAudioHistory(Ljava/lang/String;J)I
+0112 native_start(II)I
+0112 native_stop()V
+0111 native_release()V
+")
+}
+
+fn declarations(dex: &str) -> Vec<Declaration> {
+    dex.lines()
         .filter(|line| !line.is_empty())
         .map(|line| {
             let (flags, method) = line.split_once(' ').unwrap();

@@ -1,4 +1,4 @@
-//! Android 17 / API 37 AudioTrack, hosted at the JNI boundary.
+//! Android 17 / API 37 AudioTrack and AudioRecord, hosted at the JNI boundary.
 //!
 //! The loader must run the original libandroid_runtime registration groups first,
 //! then call `__pengudroid_register_audio_api37` after the last group. Those groups
@@ -17,6 +17,7 @@ mod api37;
 mod contract;
 mod engine;
 mod jni;
+mod record;
 #[cfg(test)]
 mod runtime_contract;
 

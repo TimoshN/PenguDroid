@@ -12,6 +12,9 @@ use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+mod capture;
+pub use capture::{Capture, CaptureFormat};
+
 /// Environment variable selecting the host output backend.
 pub const BACKEND_ENV: &str = "PENGUDROID_AUDIO_BACKEND";
 

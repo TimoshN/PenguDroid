@@ -121,6 +121,7 @@ libaudio_aidl_conversion_common_cpp.so
 libaudiobase.so
 libaudioclient.so
 libaudioclient_aidl_conversion.so
+libaudioeffect_jni.so
 libaudiofoundation.so
 libaudiomanager.so
 libaudiopolicy.so

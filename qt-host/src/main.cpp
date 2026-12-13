@@ -95,6 +95,7 @@ struct Options
     bool cameraDiscovery = false;
     bool cameraPreview = false;
     bool cameraPhoto = false;
+    bool microphone = false;
     bool startDaemon = true;
     bool launchGuest = true;
     QString socketPath;
@@ -124,6 +125,8 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
             options.cameraDiscovery = true;
             options.cameraPreview = true;
             options.cameraPhoto = argument == QStringLiteral("--camera2-photo");
+        } else if (argument == QStringLiteral("--microphone")) {
+            options.microphone = true;
         } else if (argument == QStringLiteral("--no-daemon")) {
             options.startDaemon = false;
         } else if (argument == QStringLiteral("--no-launch")) {
@@ -436,6 +439,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     qunsetenv("PENGUDROID_CAMERA2_PREVIEW_FD");
     qunsetenv("PENGUDROID_CAMERA2_PHOTO");
+    // Only the signed launch profile which requests Aurora's Microphone
+    // permission enables guest capture. Open the source on AudioRecord.start.
+    qunsetenv("PENGUDROID_MICROPHONE");
+    qunsetenv("PENGUDROID_MICROPHONE_SOURCE");
+    if (options.microphone && options.launchGuest && !options.selfTest) {
+        qputenv("PENGUDROID_MICROPHONE", "1");
+        // Aurora's Pulse default is source.null when no recording is routed.
+        qputenv("PENGUDROID_MICROPHONE_SOURCE", "source.droid");
+    }
     QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, &link,
                      [&grant](Qt::ApplicationState state) {
                          if (state != Qt::ApplicationActive) grant.revoke();
@@ -445,12 +457,11 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
-    view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), applicationName());
     if (!options.selfTest) prepareCameraDiscovery(options);
-    const bool askPreview = options.cameraPreview && options.launchGuest && !options.selfTest
+    // Only the explicit preview/photo launch profiles can grant Camera2
+    // access. Regular launches do not wait for a camera decision.
+    const bool previewConfigured = options.cameraPreview
             && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
-    view->rootContext()->setContextProperty(QStringLiteral("askCameraPreview"), askPreview);
-    view->rootContext()->setContextProperty(QStringLiteral("askCameraPhoto"), options.cameraPhoto);
     view->setSource(QUrl(QStringLiteral("qrc:/qml/qthost.qml")));
 
     // The item is created by QML; the context property for the link is set
@@ -465,7 +476,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     } else {
         if (options.startDaemon)
             ensureDaemon(options);
-        QTimer::singleShot(0, [&link, &options, &view, &surface, &grant, askPreview]() {
+        QTimer::singleShot(0, [&link, &options, &view, &surface, &grant, previewConfigured]() {
             if (!link.connectToDaemon(options.socketPath, 15000)) {
                 qWarning("qthost: cannot connect to %s",
                          qPrintable(options.socketPath));
@@ -478,20 +489,38 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                     surface->startFrameProfile();
                 wireSurface(&link, surface);
             }
-            if (askPreview) {
-                QObject::connect(&link, &HostLink::cameraPreviewDecision, &link,
-                                 [&options, &grant, surface, decided = false](bool allowed) mutable {
-                    if (decided) return;
-                    decided = true;
-                    launchGuest(options, allowed && surface && surface->isVisible() ? &grant : nullptr);
-                });
-                if (surface) {
-                    QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
-                        if (!surface->isVisible()) grant.revoke();
-                    });
-                }
-            } else if (options.launchGuest) {
+            if (!options.launchGuest)
+                return;
+            if (!previewConfigured || !surface) {
                 launchGuest(options);
+                return;
+            }
+
+            QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
+                if (!surface->isVisible()) grant.revoke();
+            });
+            const auto launch = [&options, &grant, surface]() {
+                launchGuest(options, surface->isVisible() ? &grant : nullptr);
+            };
+            if (qGuiApp->applicationState() == Qt::ApplicationActive) {
+                launch();
+            } else {
+                // Aurora may report activation just after the daemon connects.
+                // Give explicit camera profiles one brief chance to start in
+                // the foreground; launchGuest falls back to discovery otherwise.
+                auto *timer = new QTimer(&link);
+                timer->setSingleShot(true);
+                QObject::connect(timer, &QTimer::timeout, timer, [timer, launch]() {
+                    timer->blockSignals(true);
+                    launch();
+                    timer->deleteLater();
+                });
+                QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, timer,
+                                 [timer](Qt::ApplicationState state) {
+                    if (state == Qt::ApplicationActive)
+                        timer->start(0);
+                });
+                timer->start(1000);
             }
         });
     }

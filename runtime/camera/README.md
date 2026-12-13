@@ -6,10 +6,12 @@ A test RPM can opt into discovery, preview, or JPEG stills:
 bash tools/build-aurora-qt-host.sh --release N --camera2-photo
 ```
 
-The builder puts the selected switch in the signed desktop `Exec` and grants
-Aurora's `Camera` permission for that test RPM. Regular RPMs are unchanged.
+The builder puts the selected switch in the signed desktop `Exec` and requests
+Aurora's `Camera` permission for that test RPM. The selected profile is the
+opt-in; there is no additional startup dialog in the Qt host. Regular RPMs
+do not enable Camera2 preview or still capture.
 
-Both probes enumerate Aurora's built-in StreamCamera modes without opening a
+These profiles enumerate Aurora's built-in StreamCamera modes without opening a
 camera. They publish an in-process Java `media.camera` for Camera2 without a
 separate AOSP `cameraserver`. An existing cached service is not replaced;
 package-manager feature flags are unchanged. This path does not rely on a
@@ -17,11 +19,11 @@ MAX-specific attachment adapter.
 
 - **`--camera2-discovery`:** Camera2 can list IDs and read characteristics.
   Opens are denied.
-- **`--camera2-preview`:** With one-time Qt host consent, `connectDevice` can
-  provide one physical camera for a repeating preview request on a PRIVATE
-  display surface. A JPEG/YUV ImageReader can be registered but stays idle.
-- **`--camera2-photo`:** With explicit preview-and-photo consent, the guest
-  also accepts a non-repeating still request to a configured JPEG ImageReader.
+- **`--camera2-preview`:** For a foreground launch, `connectDevice` can provide
+  one physical camera for a repeating preview request on a PRIVATE display
+  surface. A JPEG/YUV ImageReader can be registered but stays idle.
+- **`--camera2-photo`:** The guest also accepts a non-repeating still request
+  to a configured JPEG ImageReader.
   It encodes one frame in memory, applies the requested JPEG quality and EXIF
   orientation, and queues the JPEG with the same timestamp as its capture
   result. The app decides what to do with the delivered image; PenguDroid

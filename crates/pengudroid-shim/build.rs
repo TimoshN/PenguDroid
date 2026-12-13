@@ -236,6 +236,11 @@ fn compile_math_shim(out_dir: &PathBuf) {
         "copysignf",
     ];
 
+    // Unlike round/rint, these return integers in both ABIs. WebRTC uses
+    // llround(double) to construct its pacing DataRate from a floating factor.
+    const DOUBLE_TO_INTEGER: &[&str] = &["llround", "lrint"];
+    const FLOAT_TO_INTEGER: &[&str] = &["lrintf"];
+
     let mut assembly =
         String::from(".syntax unified\n.arch armv7-a\n.fpu vfpv3-d16\n.arm\n.text\n");
     let mut rust = String::from("static MATH_NAMES: &[&str] = &[\n");
@@ -245,6 +250,8 @@ fn compile_math_shim(out_dir: &PathBuf) {
         (BINARY_DOUBLE, 1u8),
         (UNARY_FLOAT, 2u8),
         (BINARY_FLOAT, 3u8),
+        (DOUBLE_TO_INTEGER, 4u8),
+        (FLOAT_TO_INTEGER, 5u8),
     ] {
         for name in names {
             writeln!(rust, "    \"{name}\",").unwrap();
@@ -261,17 +268,19 @@ fn compile_math_shim(out_dir: &PathBuf) {
                 "    blx __pengudroid_math_lookup\n    mov r12, r0\n    cmp r12, #0\n    beq 1f\n",
             );
             match kind {
-                0 => assembly.push_str("    vldr d0, [sp, #0]\n"),
+                0 | 4 => assembly.push_str("    vldr d0, [sp, #0]\n"),
                 1 => assembly.push_str("    vldr d0, [sp, #0]\n    vldr d1, [sp, #8]\n"),
-                2 => assembly.push_str("    vldr s0, [sp, #0]\n"),
+                2 | 5 => assembly.push_str("    vldr s0, [sp, #0]\n"),
                 3 => assembly.push_str("    vldr s0, [sp, #0]\n    vldr s1, [sp, #4]\n"),
                 _ => unreachable!(),
             }
             assembly.push_str("    blx r12\n");
-            if kind < 2 {
-                assembly.push_str("    vmov r0, r1, d0\n");
-            } else {
-                assembly.push_str("    vmov r0, s0\n");
+            match kind {
+                0 | 1 => assembly.push_str("    vmov r0, r1, d0\n"),
+                2 | 3 => assembly.push_str("    vmov r0, s0\n"),
+                // long or long long already returned in r0 or r0:r1.
+                4 | 5 => (),
+                _ => unreachable!(),
             }
             assembly.push_str("    b 2f\n1:\n    mov r0, #0\n    mov r1, #0\n2:\n    ldr lr, [sp, #16]\n    add sp, sp, #24\n    bx lr\n");
             writeln!(assembly, ".size {internal}, .-{internal}").unwrap();
