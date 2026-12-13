@@ -1292,6 +1292,49 @@ phones at hang-up. `.108` still exited during ART teardown after hang-up
 (`108-final-hangup-detail.log`); this was after successful call setup and is
 not evidence of a failed microphone or transport.
 
+##### MaxNext voice messages on AArch64
+
+On Dialog-S (`.110`, release 127), two local Ogg/Opus voice recordings
+decoded successfully outside the app but averaged about −63 dBFS (peaks
+about −47 dBFS). A follow-up 8.4-second recording with speech on the same
+build averaged −32 dBFS and peaked at −14.5 dBFS. Capture through
+`source.droid` works in that trial; the earlier quiet recordings alone do
+not establish a microphone fault.
+
+Separately, the Qt HIDL player profile advertised AAC/AVC but no Opus.
+The standalone `tools/diagnostics/Codec2OpusDecodeProbe.java` found no
+`audio/opus` decoder with that profile on the installed build. Without the
+filter it decoded a synthetic mono tone with `c2.android.opus.decoder`.
+The profile now also advertises that decoder when it is present in the
+backing store. This does not change microphone gain or add an Opus plugin
+on builds that lack one. The signed release 129 was installed on `.110`
+without changing the user profile. With the Qt HIDL filter enabled, its
+standalone probe selected `c2.android.opus.decoder` and decoded 48,648
+samples from the synthetic fixture. The actual play tap still stopped
+before decoding: Media3 could not discover `OneMeMediaSessionService`
+through `PackageManager.queryIntentServices`. The manifest declares a
+non-exported service with the `androidx.media3.session.MediaSessionService`
+action, so the broker now publishes matching `ResolveInfo`s for queries
+scoped to the hosted package. The API-37 activity-manager bind path reads
+its typed `Intent` and accepts that declared service even though the Java
+class name starts with `one.me`, not `ru.oneme.app`.
+
+Release 131 confirmed discovery, service creation, and the bind callback on
+`.110`. The session then rejected the connection: `getPackagesForUid`
+wrote two status words, which made Java read a zero-length package array.
+The broker now emits one status word and the package array for the virtual
+app UID or the process's own real UID (used by local Binder calls). On
+release 132 the controller connected, the actual 8-second message in
+Favorites played with an advancing waveform and pause control, and the
+runtime created `c2.android.opus.decoder` plus a 48 kHz mono PulseAudio
+stream on the hardware sink. See `target/aurora/voice110/r132-play-audio.log`.
+
+The short-tap microphone tooltip on the same device requested `BOTTOM|END`
+with offsets `(17, 106)`. Release 127 placed the full-size buffer at `(0, 0)`,
+showing the tooltip over the upper-left status bar. Release 129 positioned
+it at `(583, 2241)`, immediately above the microphone button. Composition
+and input share the recovered popup origin.
+
 ##### ARMv7 non-local return and the PNG abort
 
 On `.50`, standalone `PngBitmapProbe` against release 88 decoded a generated
@@ -1765,6 +1808,65 @@ rear camera open, steady Qt swaps rose from about 3.3/s (r114) to 14.3/s
 (r115); the front camera queued about 11 frames/s. Qt swap rate is not
 physical scanout. Both cameras produced preview frames; visual orientation
 still depends on the phone and app's display transform.
+
+#### Video messages from the chat composer
+
+The round camera button next to the paperclip is MAX's separate video-message
+recorder. On AArch64, build with `--camera2-video` to opt in. The signed
+launcher grants Camera2 and the microphone in the foreground. With a live
+grant, the guest publishes `android.hardware.camera.any` and MP4 encoder
+profiles for the available physical camera modes. Photo-only and ordinary
+profiles do not gain that feature.
+
+MAX's CameraX pipeline crops its own private camera stream and renders to a
+MediaCodec input surface. The Qt Codec2 profile exposes the installed AVC
+and AAC encoders, uses CCodec's local BufferQueue for the input surface, and
+queues CPU-visible EGL frames with the app's presentation timestamps. MAX
+captures audio, muxes the MP4, and retains its own review/send flow. This is
+not a general-purpose Camera2 encoder-target or MediaRecorder implementation.
+
+On Dialog-S `.110`, signed release 137 recorded twice in Favorites without
+sending. The first 12.5-second clip decoded to 104 distinct H.264 frames at
+352×352, with a mono AAC track at 44.1 kHz. The preview was dark and the
+sample averaged about 8 fps; smoothness and rear-camera switching have not
+been verified. If the foreground camera grant is revoked after switching
+apps, close and reopen MaxNext to obtain a new grant.
+
+Release 137 could crash the Android `RenderThread` when the recording sheet
+closed and the chat's video resumed. Dialog-S register and mapping dumps
+identified `AHardwareBuffer_getDataSpace` → `GraphicBufferMapper::getDataspace`
+loading vtable offset `0xf0`, outside the hosted mapper's implemented slots.
+Release 138 reports that dataspace metadata is unavailable for its memfd
+buffers, preserving `libnativewindow`'s `DATASPACE_UNKNOWN` fallback instead
+of jumping through that slot. On `.110`, discarding a live recording and
+pausing then discarding both finalized MP4, stopped capture, and returned to
+the chat with the same guest PID. Neither clip was sent.
+
+Releases 139–140 fixed two independent issues seen on `.110`:
+
+- MAX caches EGL output dimensions before its first `eglMakeCurrent`. A
+  not-yet-classified preview window used to report the 1080×2460 Qt root size
+  before resolving to the 480×480 preview. An early EGL size query now uses
+  the real native window dimensions without classifying the layer. The new
+  recorded test clip has a circular mask; a release-138 clip already has
+  the distorted mask baked into its frames.
+- The vendor StreamCamera AVC decoder accepted the release-138 352×352
+  clip but never produced a picture before exhausting Codec2 input slots.
+  Small square clips now use libavc from the first picture; widescreen
+  playback still uses the configured StreamCamera path. In release 140 the
+  existing 9-second clip played in Favorites with decoded frames visible
+  on successive screenshots.
+
+Release 141 fixes live preview separately. In release 140, MAX's default
+CameraX `SurfaceView` consumed the 480×480 preview through BLAST, but the
+host rejected its empty crop and showed a static placeholder while recording
+continued. The authorized video profile now reports the basic Camera2
+`LEGACY` hardware level, so CameraX selects its compatible `TextureView`:
+HWUI draws the latest camera frame inside MAX's circular outline. Discovery,
+photo-only mode, and the Camera2-only open policy are unchanged. On `.110`,
+successive live screenshots showed hand movement inside the circle. Pausing
+finalized a 352×352 H.264/AAC clip; discarding closed the camera and returned
+to the chat without restarting the guest. The test clip was not sent.
 
 ## Experimental Android System WebView
 

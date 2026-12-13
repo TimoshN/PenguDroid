@@ -2,16 +2,21 @@
 //! a connected anonymous preview socket after consent.
 
 use crate::jni::{JObject, JValue, JniEnv};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Write as _;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const PREVIEW_FD: &str = "PENGUDROID_CAMERA2_PREVIEW_FD";
 const PHOTO: &str = "PENGUDROID_CAMERA2_PHOTO";
+const VIDEO: &str = "PENGUDROID_CAMERA2_VIDEO";
 
 pub(super) struct Grant {
     fd: OwnedFd,
     photo: bool,
+    video: bool,
 }
 
 static ART_GRANT: Mutex<Option<Grant>> = Mutex::new(None);
@@ -20,13 +25,14 @@ static ART_GRANT: Mutex<Option<Grant>> = Mutex::new(None);
 pub(super) fn take_inherited_grant() -> Option<Grant> {
     let value = std::env::var_os(PREVIEW_FD);
     let photo = std::env::var(PHOTO).as_deref() == Ok("1");
+    let video =
+        photo && cfg!(target_arch = "aarch64") && std::env::var(VIDEO).as_deref() == Ok("1");
     // SAFETY: the command handlers call this before creating any threads.
     unsafe {
-        if value.is_some() {
-            std::env::remove_var(PREVIEW_FD);
-        }
-        if std::env::var_os(PHOTO).is_some() {
-            std::env::remove_var(PHOTO);
+        for key in [PREVIEW_FD, PHOTO, VIDEO] {
+            if std::env::var_os(key).is_some() {
+                std::env::remove_var(key);
+            }
         }
     }
     let value = value?.into_string().ok()?;
@@ -42,6 +48,7 @@ pub(super) fn take_inherited_grant() -> Option<Grant> {
         Grant {
             fd: unsafe { OwnedFd::from_raw_fd(raw) },
             photo,
+            video,
         }
     })
 }
@@ -83,12 +90,15 @@ fn is_preview_transport(fd: i32) -> bool {
 }
 
 pub(super) fn forward_grant(cmd: &mut std::process::Command, grant: Option<&Grant>) {
-    cmd.env_remove(PREVIEW_FD).env_remove(PHOTO);
+    cmd.env_remove(PREVIEW_FD).env_remove(PHOTO).env_remove(VIDEO);
     if let Some(grant) = grant {
         let raw = grant.fd.as_raw_fd();
         cmd.env(PREVIEW_FD, raw.to_string());
         if grant.photo {
             cmd.env(PHOTO, "1");
+        }
+        if grant.video {
+            cmd.env(VIDEO, "1");
         }
         // SAFETY: just fcntl in the child. Caller owns fd until cmd.spawn().
         unsafe {
@@ -114,38 +124,121 @@ pub(super) fn init_art_grant() {
 
 const DEX: &[u8] = include_bytes!("../../../runtime/camera/classes.dex");
 
-pub(super) fn install(env: &JniEnv) -> bool {
+#[derive(Clone, Copy, Default)]
+pub(super) struct Installed {
+    pub discovery: bool,
+    pub video: bool,
+}
+
+pub(super) fn install(env: &JniEnv) -> Installed {
     if std::env::var("PENGUDROID_QT_HOST").as_deref() != Ok("1") {
-        return false;
+        return Installed::default();
     }
     let Ok(modes) = std::env::var("PENGUDROID_CAMERA2_DISCOVERY_MODES") else {
-        return false;
+        return Installed::default();
     };
     if modes.is_empty() || modes.len() > 80 {
-        return false;
+        return Installed::default();
     }
     let grant = ART_GRANT.lock().unwrap().take();
     let fd = grant.as_ref().map_or(-1, |grant| grant.fd.as_raw_fd());
     let photo = grant.as_ref().is_some_and(|grant| grant.photo);
-    let Some(preview) = publish(env, &modes, fd, photo) else {
+    let requested_video = grant.as_ref().is_some_and(|grant| grant.video);
+    let Some(preview) = publish(env, &modes, fd, photo, requested_video) else {
         env.describe_exception();
         env.exception_clear();
         eprintln!(
             "camera2-discovery: framework setup failed; leaving the normal camera path untouched"
         );
-        return false;
+        return Installed::default();
     };
-    if preview && photo {
+    let video = preview && requested_video && install_recording_profiles(&modes).is_some();
+    if video {
+        println!("camera2-video: installed media.camera with host video grant");
+    } else if preview && photo {
         println!("camera2-photo: installed media.camera with host photo grant");
     } else if preview {
         println!("camera2-preview: installed media.camera with host preview grant");
     } else {
         println!("camera2-discovery: installed read-only media.camera");
     }
-    true
+    Installed {
+        discovery: true,
+        video,
+    }
 }
 
-fn publish(env: &JniEnv, modes: &str, fd: i32, photo: bool) -> Option<bool> {
+fn recording_profiles(modes: &str) -> Option<String> {
+    let mut xml = String::from("<?xml version=\"1.0\"?><MediaSettings>\n");
+    let mut ids = [false; 2];
+    for mode in modes.split(';') {
+        let fields = mode
+            .split(',')
+            .map(str::parse::<u16>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let [id, width, height, fps, orientation] = fields[..] else {
+            return None;
+        };
+        let seen = ids.get_mut(id as usize)?;
+        if *seen
+            || !(2..=1280).contains(&width)
+            || !(2..=960).contains(&height)
+            || width % 2 != 0
+            || height % 2 != 0
+            || !(1..=60).contains(&fps)
+            || orientation > 270
+            || orientation % 90 != 0
+        {
+            return None;
+        }
+        *seen = true;
+        let quality = match width.min(height) {
+            720.. => "720p",
+            480.. => "480p",
+            240.. => "qvga",
+            _ => "qcif",
+        };
+        writeln!(xml, "<CamcorderProfiles cameraId=\"{id}\">").ok()?;
+        for quality in ["low", "high", quality] {
+            writeln!(xml, r#"<EncoderProfile quality="{quality}" fileFormat="mp4" duration="60">
+<Video codec="h264" bitRate="1500000" width="{width}" height="{height}" frameRate="{fps}"/>
+<Audio codec="aac" bitRate="96000" sampleRate="48000" channels="1"/>
+</EncoderProfile>"#).ok()?;
+        }
+        xml.push_str("</CamcorderProfiles>\n");
+    }
+    xml.push_str("<EncoderOutputFileFormat name=\"mp4\"/></MediaSettings>\n");
+    Some(xml)
+}
+
+fn install_recording_profiles(modes: &str) -> Option<()> {
+    let symbol = crate::apphost::shim_symbol("__pengudroid_codec2_enable_recording")?;
+    let enable: unsafe extern "C" fn(i32) = unsafe { std::mem::transmute(symbol) };
+    let xml = recording_profiles(modes)?;
+    let fd = unsafe {
+        libc::memfd_create(
+            c"pd-camera-profiles".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut profiles = unsafe { File::from_raw_fd(fd) };
+    profiles.write_all(xml.as_bytes()).ok()?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+        return None;
+    }
+    // MediaProfiles reads the property lazily, potentially long after bind.
+    static PROFILES: OnceLock<File> = OnceLock::new();
+    PROFILES.set(profiles).ok()?;
+    unsafe { enable(fd) };
+    Some(())
+}
+
+fn publish(env: &JniEnv, modes: &str, fd: i32, photo: bool, video: bool) -> Option<bool> {
     let _frame = env.local_frame(32)?;
     let manager = env.find_class("android/os/ServiceManager")?;
     let cache_id = env.static_field_id(manager, "sCache", "Ljava/util/Map;")?;
@@ -203,7 +296,7 @@ fn publish(env: &JniEnv, modes: &str, fd: i32, photo: bool) -> Option<bool> {
     let create = env.static_method_id(
         class,
         "create",
-        "(Ljava/lang/String;IZ)Landroid/os/IBinder;",
+        "(Ljava/lang/String;IZZ)Landroid/os/IBinder;",
     )?;
     let modes = non_null(env.new_string(modes))?;
     let mut preview = fd >= 0;
@@ -228,6 +321,7 @@ fn publish(env: &JniEnv, modes: &str, fd: i32, photo: bool) -> Option<bool> {
             JValue { l: modes },
             JValue { i: fd },
             JValue { z: u8::from(photo) },
+            JValue { z: u8::from(video) },
         ],
     );
     let binder = match attempt.and_then(non_null) {
@@ -240,7 +334,12 @@ fn publish(env: &JniEnv, modes: &str, fd: i32, photo: bool) -> Option<bool> {
             non_null(env.call_static_object(
                 class,
                 create,
-                &[JValue { l: modes }, JValue { i: -1 }, JValue { z: 0 }],
+                &[
+                    JValue { l: modes },
+                    JValue { i: -1 },
+                    JValue { z: 0 },
+                    JValue { z: 0 },
+                ],
             )?)?
         }
         None => return None,
@@ -257,6 +356,17 @@ fn non_null(value: JObject) -> Option<JObject> {
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    #[test]
+    fn recording_profiles_use_only_the_granted_camera_modes() {
+        let xml = recording_profiles("0,640,480,30,90;1,320,240,15,270").unwrap();
+        assert_eq!(xml.matches("<CamcorderProfiles ").count(), 2);
+        assert_eq!(xml.matches(r#"width="640" height="480" frameRate="30""#).count(), 3);
+        assert_eq!(xml.matches(r#"width="320" height="240" frameRate="15""#).count(), 3);
+        assert!(recording_profiles("0,640,480,30,90;0,320,240,15,270").is_none());
+        assert!(recording_profiles("1,640,480,0,90").is_none());
+        assert!(recording_profiles("2,640,480,30,90").is_none());
+    }
 
     #[test]
     fn grant_requires_inherited_anonymous_stream() {
@@ -281,6 +391,7 @@ mod tests {
         let grant = Grant {
             fd: OwnedFd::from(stream),
             photo: true,
+            video: true,
         };
         let path = format!("/proc/self/fd/{}", grant.fd.as_raw_fd());
         let mut unrelated = std::process::Command::new("/bin/sh");
@@ -294,7 +405,7 @@ mod tests {
         let mut art = std::process::Command::new("/bin/sh");
         art.args([
             "-c",
-            "test -S \"$1\" && test -n \"$PENGUDROID_CAMERA2_PREVIEW_FD\" && test \"$PENGUDROID_CAMERA2_PHOTO\" = 1",
+            "test -S \"$1\" && test -n \"$PENGUDROID_CAMERA2_PREVIEW_FD\" && test \"$PENGUDROID_CAMERA2_PHOTO\" = 1 && test \"$PENGUDROID_CAMERA2_VIDEO\" = 1",
             "sh",
             &path,
         ]);

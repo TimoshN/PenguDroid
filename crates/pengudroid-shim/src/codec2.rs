@@ -25,6 +25,7 @@
 //! local object, so the decoder's `onWorkDone` calls it directly.
 
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::binder::push_buffer_object;
@@ -234,6 +235,29 @@ unsafe fn copy_hidl_string(base: *const u8, off: usize) -> (u64, u64) {
     crate::binder::leak_cstr(&text)
 }
 
+static RECORDING_CODECS: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_codec2_enable_recording(profiles_fd: i32) {
+    if profiles_fd < 0 {
+        return;
+    }
+    crate::set_prop("media.settings.xml", &format!("/proc/self/fd/{profiles_fd}"));
+    // The software HIDL store does not implement createInputSurface, and
+    // PenguDroid has no remote OMX service. Use CCodec's local BufferQueue.
+    crate::set_prop("debug.stagefright.c2inputsurface", "-1");
+    RECORDING_CODECS.store(true, Ordering::Release);
+}
+
+/// The Qt profile uses the HIDL store to avoid missing work metadata from the
+/// in-process AAC decoder. Recording adds the AVC/AAC pair to that same store.
+fn qt_codec(name: &[u8], recording: bool) -> bool {
+    matches!(
+        name,
+        b"c2.android.avc.decoder" | b"c2.android.aac.decoder" | b"c2.android.opus.decoder"
+    ) || (recording && matches!(name, b"c2.android.avc.encoder" | b"c2.android.aac.encoder"))
+}
+
 /// Build the `listComponents` reply from the traits vector the implementation
 /// handed us.
 ///
@@ -244,9 +268,8 @@ unsafe fn copy_hidl_string(base: *const u8, off: usize) -> (u64, u64) {
 unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>) {
     let data = *(vec as *const *const u8);
     let count = *(vec.add(8) as *const u32) as usize;
-    // Advertise just the codecs used by the experimental Qt player. The
-    // in-process AAC decoder on this guest drops output work metadata; use
-    // the same HIDL service for stock AAC and AVC while this route is enabled.
+    // Only filter existing components; never advertise an unregistered codec.
+    let recording = RECORDING_CODECS.load(Ordering::Acquire);
     let selected: Vec<_> = (0..count)
         .filter(|&i| {
             if !qt_player_codec2() {
@@ -255,11 +278,7 @@ unsafe fn build_traits_reply(status: i32, vec: *const u8) -> (Vec<u8>, Vec<u64>)
             let src = data.add(i * 64);
             let ptr = *(src as *const *const u8);
             let len = *(src.add(8) as *const u32) as usize;
-            const CODECS: [&[u8]; 2] = [b"c2.android.avc.decoder", b"c2.android.aac.decoder"];
-            !ptr.is_null()
-                && CODECS.iter().any(|codec| {
-                    len == codec.len() && std::slice::from_raw_parts(ptr, len) == *codec
-                })
+            !ptr.is_null() && qt_codec(std::slice::from_raw_parts(ptr, len), recording)
         })
         .collect();
     let count = selected.len();
@@ -969,6 +988,19 @@ pub(crate) unsafe fn dispatch(
 #[cfg(test)]
 mod abi_tests {
     use super::*;
+
+    #[test]
+    fn qt_player_exposes_voice_messages_alongside_video_codecs() {
+        assert!(qt_codec(b"c2.android.opus.decoder", false));
+        assert!(qt_codec(b"c2.android.aac.decoder", false));
+        assert!(qt_codec(b"c2.android.avc.decoder", false));
+        assert!(!qt_codec(b"c2.android.avc.encoder", false));
+        assert!(!qt_codec(b"c2.android.aac.encoder", false));
+        assert!(qt_codec(b"c2.android.avc.encoder", true));
+        assert!(qt_codec(b"c2.android.aac.encoder", true));
+        assert!(!qt_codec(b"c2.android.opus.encoder", true));
+        assert!(!qt_codec(b"c2.android.inproc.opus.decoder", true));
+    }
 
     #[test]
     fn parcel_native_fields_match_api37_pointer_width() {

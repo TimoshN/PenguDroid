@@ -1141,7 +1141,7 @@ pub unsafe extern "C" fn _ZN7android7Surface16setBuffersFormatEi(
 }
 
 // ---------------------------------------------------------------------------
-// GraphicBufferMapper metadata setters and the YCbCr lock
+// GraphicBufferMapper metadata accessors and the YCbCr lock
 // ---------------------------------------------------------------------------
 // `Surface::queueBuffer` calls `Surface::applyGrallocMetadataLocked`, which
 // pushes the buffer's colour metadata into the gralloc mapper through these
@@ -1154,6 +1154,31 @@ pub unsafe extern "C" fn _ZN7android7Surface16setBuffersFormatEi(
 //
 // The `dataspace` argument is a `Dataspace` enum (an `int`) and the SMPTE/Cta
 // arguments are `std::optional` of small structs; none of them is inspected.
+
+/// The hosted gralloc mapper has no HDR metadata. Mirror the C2 helper's
+/// no-gralloc4 path: success without touching the caller's empty shared_ptrs.
+/// Otherwise CCodec's recording input probes metadata beyond our mapper ABI.
+#[export_name = "_ZN7android32GetHdrMetadataFromGralloc4HandleEPK13native_handlePNSt3__110shared_ptrIN13C2StreamParamI6C2Info25C2HdrStaticMetadataStructLi6154EvE5inputEEEPNS4_INS5_IS6_26C2HdrDynamicMetadataStructLi6163EvE5inputEEE"]
+pub extern "C" fn codec2_no_gralloc_hdr_metadata(
+    _handle: *const NativeHandle,
+    _static_info: *mut c_void,
+    _dynamic_info: *mut c_void,
+) -> i32 {
+    0
+}
+
+/// `AHardwareBuffer_getDataSpace` reaches this via `GraphicBuffer::getDataspace`.
+/// Hosted buffers don't store gralloc color metadata. Report it as unavailable
+/// so libnativewindow returns DATASPACE_UNKNOWN, rather than dispatching through
+/// the unsupported metadata slot of the hosted GrallocMapper vtable.
+#[no_mangle]
+pub extern "C" fn _ZN7android19GraphicBufferMapper12getDataspaceEPK13native_handlePNS_8hardware8graphics6common4V1_29DataspaceE(
+    _this: *mut c_void,
+    _handle: *const NativeHandle,
+    _dataspace: *mut i32,
+) -> i32 {
+    -libc::ENOSYS
+}
 
 /// `GraphicBufferMapper::setDataspace(handle, Dataspace)`.
 #[no_mangle]

@@ -1245,6 +1245,8 @@ struct SurfaceRec {
     owns_surface: bool,
     native_window: usize,
     texture_window: bool,
+    encoder_window: bool,
+    presentation_ns: Option<i64>,
     texture_connected: bool,
     texture_window_retained: bool,
     layer_resolved: bool,
@@ -4698,7 +4700,9 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
     // the window's dimensions keeps the FBO, the viewport and the presented
     // buffer in agreement; the env vars are only a fallback.
     let texture_window_retained = hosted_video_textures() && video_texture::retain_window(native_window);
-    let texture_window = texture_window_retained && video_texture::is_texture_window(native_window);
+    let encoder_window = texture_window_retained && video_texture::is_encoder_window(native_window);
+    let texture_window = encoder_window
+        || (texture_window_retained && video_texture::is_texture_window(native_window));
     let (mut w, mut h) = if texture_window {
         video_texture::window_dimensions(native_window).unwrap_or_else(|| window_size(native_window))
     } else {
@@ -4712,7 +4716,8 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         eprintln!("[gleshim] eglCreateWindowSurface -> {w}x{h}");
     }
     let early_surface = if texture_window {
-        eprintln!("[gleshim] nested SurfaceTexture EGL window {native_window:p} {w}x{h}");
+        let kind = if encoder_window { "encoder" } else { "SurfaceTexture" };
+        eprintln!("[gleshim] nested {kind} EGL window {native_window:p} {w}x{h}");
         None
     } else {
         std::env::var("PENGUDROID_SURFACE_ID")
@@ -4737,6 +4742,8 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         owns_surface: false,
         native_window: native_window as usize,
         texture_window,
+        encoder_window,
+        presentation_ns: None,
         texture_connected: false,
         texture_window_retained,
         layer_resolved: texture_window,
@@ -5017,6 +5024,8 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         owns_surface: false,
         native_window: 0,
         texture_window: false,
+        encoder_window: false,
+        presentation_ns: None,
         texture_connected: false,
         texture_window_retained: false,
         layer_resolved: true,
@@ -5072,12 +5081,20 @@ pub unsafe extern "C" fn eglQuerySurface(
     // SAFETY: non-null surfaces are `SurfaceRec` pointers from the create calls.
     let rec = &*(surface as *const SurfaceRec);
     match attribute {
-        0x3057 => {
-            *value = rec.w as c_int; // EGL_WIDTH
-            EGL_TRUE
-        }
-        0x3056 => {
-            *value = rec.h as c_int; // EGL_HEIGHT
+        0x3057 | 0x3056 => {
+            // Some TextureView producers have no consumer name yet. Until
+            // the first bind resolves the window, rec.w/h may be the Qt root
+            // size. CameraX caches these EGL dimensions *before* that bind,
+            // then uses them for every viewport. Query the actual Android
+            // window here without prematurely classifying it as a texture.
+            let (w, h) = if rec.texture_window_retained && !rec.layer_resolved {
+                video_texture::window_dimensions(rec.native_window as *mut c_void)
+                    .filter(|&(w, h)| w > 1 && h > 1)
+                    .unwrap_or((rec.w, rec.h))
+            } else {
+                (rec.w, rec.h)
+            };
+            *value = if attribute == 0x3057 { w as c_int } else { h as c_int };
             EGL_TRUE
         }
         // EGL_SWAP_BEHAVIOR -> EGL_BUFFER_DESTROYED. hwui queries this right
@@ -5228,16 +5245,20 @@ pub unsafe extern "C" fn eglDupNativeFenceFDANDROID(_dpy: EGLDisplay, _sync: *mu
 ///
 /// Android's `libEGL` extension. `libandroid_runtime` imports it, and that was
 /// the per-frame path that reached the Bionic `libEGL` instead of this shim.
-/// A surface here is a synchronous offscreen FBO, so a presentation timestamp
-/// has nothing to do; accepting it is the whole contract.
+/// Display surfaces ignore presentation timestamps; an encoder's BufferQueue
+/// needs the timestamp on the next queued buffer to preserve frame pacing.
 #[no_mangle]
 pub unsafe extern "C" fn eglPresentationTimeANDROID(
     _dpy: EGLDisplay,
     surface: EGLSurface,
-    _time: i64,
+    time: i64,
 ) -> u32 {
     if surface.is_null() {
         return EGL_FALSE;
+    }
+    let rec = &mut *(surface as *mut SurfaceRec);
+    if rec.encoder_window {
+        rec.presentation_ns = Some(time);
     }
     EGL_TRUE
 }

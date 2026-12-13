@@ -1,6 +1,6 @@
 # PenguDroid Camera2 probes
 
-A test RPM can opt into discovery, preview, or JPEG stills:
+A test RPM can opt into discovery, preview, JPEG stills, or video messages:
 
 ```sh
 bash tools/build-aurora-qt-host.sh --release N --camera2-photo
@@ -28,6 +28,13 @@ MAX-specific attachment adapter.
   orientation, and queues the JPEG with the same timestamp as its capture
   result. The app decides what to do with the delivered image; PenguDroid
   doesn't create an attachment or send it.
+- **`--camera2-video` (AArch64):** The RPM also requests microphone access.
+  The guest exposes the physical modes as AVC/AAC camcorder profiles. An app
+  such as MAX can render its PRIVATE camera stream to a MediaCodec input
+  surface and mux the resulting video and captured audio itself. With a
+  foreground video grant the Camera2 device reports the legacy hardware
+  level so CameraX uses its compatible `TextureView` preview, which follows
+  the app's clipping and layout. The legacy Camera1 API remains disabled.
 
 The guest starts StreamCamera only when it needs a frame, not during discovery
 or `connectDevice`. Camera frames travel over an anonymous socketpair. The
@@ -36,8 +43,8 @@ process so its renderer samples the CPU-written preview buffers, rather than
 allocating an empty EGL texture. Preview frames go directly into RGBA
 ImageWriter buffers; their BufferQueue transform carries rotation and
 mirroring separately from the I420 pixels and JPEG orientation.
-Recording, image analysis, torch, capture bursts and shared camera sessions
-are not implemented.
+Direct Camera2 encoder outputs, image analysis, torch, capture bursts and
+shared camera sessions are not implemented.
 
 The inherited socket is a one-launch grant; the host shuts it down on leaving
 the foreground, hiding the guest surface, losing the runtime connection, or

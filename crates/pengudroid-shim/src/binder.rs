@@ -1037,6 +1037,12 @@ pub extern "C" fn __pengudroid_binder_set_activity_lifecycle_transactions(
 /// manager. The shim checks the component before admitting a request, so an
 /// unhostable start fails in the caller instead of being acknowledged.
 static HOSTED_PACKAGE: Mutex<Option<String>> = Mutex::new(None);
+static HOSTED_ANDROID_UID: AtomicU32 = AtomicU32::new(u32::MAX);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_binder_set_hosted_uid(uid: u32) {
+    HOSTED_ANDROID_UID.store(uid, Ordering::Release);
+}
 static HOSTED_ACTIVITIES: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
@@ -1934,9 +1940,35 @@ static APPLICATION_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
 static ACTIVITY_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
-static SERVICE_ENTRIES: std::sync::LazyLock<
-    std::sync::Mutex<(u32, std::collections::BTreeMap<String, Vec<u8>>)>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::BTreeMap::new())));
+type PackageServiceTable = (u32, std::collections::BTreeMap<String, Vec<u8>>);
+static SERVICE_ENTRIES: Mutex<PackageServiceTable> = Mutex::new((0, std::collections::BTreeMap::new()));
+static SERVICE_QUERIES: Mutex<PackageServiceTable> = Mutex::new((0, std::collections::BTreeMap::new()));
+
+/// Install a framework-marshalled ResolveInfo list for an action in the hosted package.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_binder_set_service_query(
+    code: u32,
+    action: *const u8,
+    action_len: usize,
+    body: *const u8,
+    body_len: usize,
+) -> bool {
+    if code == 0 || action.is_null() || !(1..=4096).contains(&action_len)
+        || body.is_null() || !(4..=128 * 1024).contains(&body_len)
+    {
+        return false;
+    }
+    let Ok(action) = std::str::from_utf8(std::slice::from_raw_parts(action, action_len)) else {
+        return false;
+    };
+    let mut replies = SERVICE_QUERIES.lock().unwrap_or_else(|e| e.into_inner());
+    if replies.0 != 0 && replies.0 != code {
+        return false;
+    }
+    replies.0 = code;
+    replies.1.insert(action.to_owned(), std::slice::from_raw_parts(body, body_len).to_vec());
+    true
+}
 
 #[derive(Default)]
 struct WebViewReplies {
@@ -3581,141 +3613,38 @@ fn hosted_interface_descriptor(handle: u32) -> Option<&'static str> {
     }
 }
 
-/// Every plausible `string16` in a parcel, as `(offset, text)`.
-///
-/// A request parcel is not a flat list of strings: `bindService`/`startService`
-/// put an `IApplicationThread` binder object between the interface descriptor and
-/// the `Intent`, so walking field by field stops at the object. Trying a
-/// `string16` parse at every 2-byte offset and keeping the plausible ones
-/// sidesteps the layout entirely.
-fn string16_candidates(data: &[u8]) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 6 <= data.len() {
-        let len =
-            u32::from_ne_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        if (1..=256).contains(&len) && pos + 4 + len * 2 <= data.len() {
-            let text = decode_utf16le(&data[pos + 4..pos + 4 + len * 2]);
-            let plausible = !text.is_empty()
-                && text
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_' | '-' | ':'));
-            if plausible {
-                out.push((pos, text));
-                // The payload plus the NUL terminator, aligned to 4 bytes.
-                pos += ((len + 1) * 2 + 3) & !3;
-                continue;
-            }
-        }
-        pos += 2;
-    }
-    out
-}
-
-/// Component name carried by a `startService`/`bindService` request.
-///
-/// Uses the first plausible package-like string followed by a class-like string
-/// that lives under it. API-37 Intent writes its ComponentName after the seven
-/// prefix fields, with the component's package as a String16. Its offset is
-/// returned so intent_start can walk back to the Intent for unmarshalling.
-fn service_component(data: &[u8]) -> Option<(String, String, usize)> {
-    let candidates = string16_candidates(data);
-    for (i, (offset, package)) in candidates.iter().enumerate() {
-        if !package.contains('.') || package.starts_with("android.") {
-            continue;
-        }
-        let prefix = format!("{package}.");
-        for (_, class) in candidates.iter().skip(i + 1) {
-            if class.starts_with(&prefix) {
-                return Some((package.clone(), class.clone(), *offset));
-            }
-        }
-    }
-    None
-}
-
-/// Find the `string16` that ends exactly at `end`, returning its start.
-///
-/// Parcel strings are either a 4-byte `-1` (null) or `[u32 len][utf16][nul]`
-/// padded to 4 bytes, and every field is 4-byte aligned, so stepping back in
-/// 4-byte steps finds the length word unambiguously.
-fn string16_start_ending_at(data: &[u8], end: usize) -> Option<usize> {
-    if end < 4 || end > data.len() {
+/// Locate the explicit Intent in API-37 IActivityManager startService or
+/// bindService[Instance], then require a declared service in the hosted app.
+/// Java classes need not share the APK package prefix.
+fn service_component(data: &[u8], bind: bool) -> Option<(String, String, usize)> {
+    if data.get(8..12)? != b"TSYS" {
         return None;
     }
-    let word = u32::from_ne_bytes([data[end - 4], data[end - 3], data[end - 2], data[end - 1]]);
-    if word == u32::MAX {
-        return Some(end - 4);
+    let (descriptor, mut at) = read_string16(data, 12)?;
+    if descriptor.as_deref() != Some("android.app.IActivityManager") {
+        return None;
     }
-    let lowest = end.saturating_sub(4 + 2 * 1024 + 8);
-    let mut start = (end - 4) & !3;
-    loop {
-        if start + 4 <= end {
-            let len = u32::from_ne_bytes([
-                data[start],
-                data[start + 1],
-                data[start + 2],
-                data[start + 3],
-            ]) as usize;
-            if (1..=1024).contains(&len) {
-                let payload_end = start + 4 + len * 2;
-                if (payload_end + 2 + 3) & !3 == end && payload_end + 2 <= data.len() {
-                    return Some(start);
-                }
-            }
-        }
-        if start < lowest || start < 4 {
+    // caller (IApplicationThread), and for bind only, token (nullable IBinder).
+    for _ in 0..if bind { 2 } else { 1 } {
+        if !matches!(u32_at(data, at)?, BINDER_TYPE_BINDER | BINDER_TYPE_HANDLE)
+            || !matches!(u32_at(data, at + 24)?, 0 | 3 | 0xc | 0x3f)
+        {
             return None;
         }
-        start -= 4;
+        at += 28;
     }
-}
-
-/// Find the `string8` that ends exactly at `end`, returning its start.
-///
-/// Walk the API-37 Intent's String8 and nullable Uri fields backwards. Null
-/// strings use -1 and a null Uri uses 0. All field boundaries are 4-byte aligned,
-/// so stepping back in 4-byte steps locates the length word.
-fn string8_start_ending_at(data: &[u8], end: usize) -> Option<usize> {
-    if end < 4 || end > data.len() {
+    if u32_at(data, at)? != 1 {
         return None;
     }
-    let word = u32::from_ne_bytes([data[end - 4], data[end - 3], data[end - 2], data[end - 1]]);
-    // `-1` is a null String8, never a valid length word.
-    if word == u32::MAX {
-        return Some(end - 4);
+    at += 4;
+    let (package, class, _) = intent_component_at(data, at)?;
+    let host = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    if host.as_deref() == Some(package.as_str()) && entries.1.contains_key(&class) {
+        Some((package, class, at))
+    } else {
+        None
     }
-    // A trailing zero word is either a null Uri (a bare `0` int) or the
-    // terminator/padding of a non-null String8 whose length is a multiple of
-    // four. Try the real length scan first, and fall back to the null field
-    // only when no payload fits.
-    let trailing_zero = word == 0;
-    let lowest = end.saturating_sub(4 + 1024 + 8);
-    let mut start = (end - 4) & !3;
-    loop {
-        if start + 4 <= end {
-            let len = u32::from_ne_bytes([
-                data[start],
-                data[start + 1],
-                data[start + 2],
-                data[start + 3],
-            ]) as usize;
-            // `Parcel::writeString8` writes the length, the bytes, one NUL, and
-            // then pads the whole payload to four bytes. The terminator is part
-            // of the padded region, so the next field starts at
-            // `start + 4 + align4(len + 1)` (not align4(len) + 5).
-            if (1..=1024).contains(&len) && start + 4 + len <= data.len() {
-                if start + 4 + ((len + 1 + 3) & !3) == end {
-                    return Some(start);
-                }
-            }
-        }
-        if start < 4 || start < lowest {
-            break;
-        }
-        start -= 4;
-    }
-    trailing_zero.then(|| end - 4)
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -3725,8 +3654,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 /// Read one `Parcel.writeString16` field.
 ///
 /// Returns the decoded string (`None` for a null) and the offset of the next
-/// field. This is the forward counterpart of `string16_start_ending_at` and is
-/// used to validate a candidate `Intent` instead of trusting a backward walk.
+/// field.
 fn read_string16(data: &[u8], at: usize) -> Option<(Option<String>, usize)> {
     let len = u32_at(data, at)?;
     if len == u32::MAX {
@@ -3882,6 +3810,41 @@ fn package_component_argument(data: &[u8]) -> Option<(String, String, usize)> {
     Some((package?, class?, next))
 }
 
+/// Read the package-scoped, action-only subset of API-37 queryIntentServices.
+/// The Intent fields are parsed in order so extras or a package substring
+/// cannot impersonate the requested package or action.
+fn service_query(data: &[u8]) -> Option<(String, String)> {
+    if data.get(8..12)? != b"TSYS" {
+        return None;
+    }
+    let (descriptor, at) = read_string16(data, 12)?;
+    if descriptor.as_deref() != Some("android.content.pm.IPackageManager") || u32_at(data, at)? != 1 {
+        return None;
+    }
+    let (action, data_at) = read_string8(data, at + 4)?;
+    if u32_at(data, data_at)? != 0 {
+        return None; // Uri.NULL_TYPE_ID
+    }
+    let (mime, ident_at) = read_string8(data, data_at + 4)?;
+    let (_, flags_at) = read_string8(data, ident_at)?;
+    let (package, component_at) = read_string8(data, flags_at + 8)?;
+    // Null ComponentName, then no source bounds, categories or selector.
+    if mime.is_some() || u32_at(data, component_at)? != u32::MAX
+        || data.get(component_at + 4..component_at + 16)? != [0; 12]
+    {
+        return None;
+    }
+    // The final arguments are resolvedType (null), flags (long), userId.
+    let args = data.len().checked_sub(16)?;
+    const MATCH_DEFAULT_ONLY: u32 = 0x0001_0000;
+    if args < component_at + 16 || u32_at(data, args)? != u32::MAX
+        || u32_at(data, args + 4)? & MATCH_DEFAULT_ONLY != 0
+    {
+        return None;
+    }
+    Some((package?, action?))
+}
+
 /// Walk one `Intent.mData` field: either a null type id or `[type id][String8]`.
 fn intent_uri_end(data: &[u8], at: usize) -> Option<usize> {
     match u32_at(data, at)? {
@@ -4014,31 +3977,6 @@ fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32)> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&(weak, cookie))?;
     Some((token, result))
-}
-
-/// Offset of the `Intent` that contains the component package at
-/// `package_offset`.
-///
-/// API-37 Intent.writeToParcel writes seven prefix fields: `action` (string8),
-/// `data` (nullable Uri), `type` (string8), `identifier` (string8), `flags` (int),
-/// `extendedFlags` (int), and `package` (string8), then the ComponentName as two
-/// String16s. The package this
-/// function is given is the second of those (the component's), so walking back
-/// over the seven fields before it lands on `action` — the first byte of the
-/// `Intent`, and therefore the offset `Parcel.unmarshall` wants.
-///
-/// Only this API-37 layout is accepted; no older Intent layout is retried.
-fn intent_start(data: &[u8], package_offset: usize) -> Option<usize> {
-    let package = string8_start_ending_at(data, package_offset)?;
-    let extended_flags = package.checked_sub(4)?;
-    let flags = extended_flags.checked_sub(4)?;
-    if flags == 0 {
-        return None;
-    }
-    let identifier = string8_start_ending_at(data, flags)?;
-    let ty = string8_start_ending_at(data, identifier)?;
-    let uri = string8_start_ending_at(data, ty)?;
-    string8_start_ending_at(data, uri)
 }
 
 /// Decode the AIDL interface token of a request parcel.
@@ -4624,12 +4562,30 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("package") {
+        let queries = SERVICE_QUERIES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut own_service_answered = false;
+        if tr.code == queries.0 && queries.0 != 0 && tr.data_size > 0 && tr.data_ptr != 0 {
+            let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+            if let Some((package, action)) = service_query(data) {
+                let hosted = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner());
+                if hosted.as_deref() == Some(package.as_str()) {
+                    own_service_answered = true;
+                    parcel.extend_from_slice(&1u32.to_ne_bytes());
+                    if let Some(body) = queries.1.get(&action) {
+                        parcel.extend_from_slice(body);
+                    } else {
+                        parcel.extend_from_slice(&0u32.to_ne_bytes()); // empty slice
+                    }
+                }
+            }
+        }
+        drop(queries);
         let installed = VENDING_QUERY
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some((code, body)) = installed {
-            if tr.code == code {
+            if tr.code == code && !own_service_answered {
                 let data = if tr.data_size > 0 && tr.data_ptr != 0 {
                     unsafe {
                         std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
@@ -4856,7 +4812,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         } else {
             &[][..]
         };
-        let component = service_component(data);
+        let component = service_component(data, tr.code != start_service);
         if trace_enabled() {
             diag(&format!(
                 "[binder]   -> {} component={component:?}\n",
@@ -4877,27 +4833,12 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 None => parcel.extend_from_slice(&0u32.to_ne_bytes()), // null
             }
         } else {
-            parcel.extend_from_slice(&0u32.to_ne_bytes()); // 0 = accepted
+            // ContextImpl.bindServiceCommon returns false for a zero result.
+            parcel.extend_from_slice(&u32::from(component.is_some()).to_ne_bytes());
         }
-        if let Some((pkg, cls, package_offset)) = component {
-            // The host needs the *real* `Intent`, not just the component: the
-            // action is what `Service.onBind` branches on, and the extras are
-            // what `onStartCommand` checks (`should_start_foreground_extra`).
-            // The whole transaction buffer plus the Intent's offset lets it
-            // unmarshall the framework object with `Parcel.unmarshall`, so no
-            // per-app guess about either is needed.
-            let maybe_offset = intent_start(data, package_offset);
-            if trace_enabled() {
-                diag(&format!(
-                    "[binder]   package_offset={package_offset} intent_offset={maybe_offset:?}\n"
-                ));
-                let mut hex = String::new();
-                for b in data.iter().take(320) {
-                    hex.push_str(&format!("{b:02x}"));
-                }
-                diag(&format!("[binder]   request hex={hex}\n"));
-            }
-            let intent_offset = maybe_offset.unwrap_or(0);
+        if let Some((pkg, cls, intent_offset)) = component {
+            // The host unmarshals the original Intent so onBind sees its action
+            // and onStartCommand receives the original extras.
             note_service_request(
                 &pkg,
                 &cls,
@@ -6004,18 +5945,31 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             }
         }
     }
-    if tr.target_handle == handle_for("package") && tr.code == *IPM_GET_PACKAGES_FOR_UID.lock().unwrap_or_else(|e| e.into_inner())
+    if tr.target_handle == handle_for("package")
+        && tr.code == *IPM_GET_PACKAGES_FOR_UID.lock().unwrap_or_else(|e| e.into_inner())
     {
-        let hosted = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(package) = hosted {
-            // `readException()` (none), then `createStringArray()`: the one
-            // package that runs under this uid.
-            parcel.extend_from_slice(&0i32.to_ne_bytes());
+        let uid = if tr.data_ptr != 0 && tr.data_size > 0 {
+            let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+            after_interface_token(data, "android.content.pm.IPackageManager")
+                .filter(|args| args.len() == 4)
+                .and_then(|args| u32_at(args, 0))
+        } else {
+            None
+        };
+        let android_uid = HOSTED_ANDROID_UID.load(Ordering::Acquire);
+        let hosted = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner());
+        // Java Process.myUid() reports the virtual app UID; local Binder calls
+        // such as MediaSession validation still report the kernel effective UID.
+        let package = hosted.as_deref().filter(|_| {
+            uid == Some(libc::geteuid()) || (android_uid != u32::MAX && uid == Some(android_uid))
+        });
+        // The reply already has its AIDL status word. A second zero before
+        // the array length makes createStringArray() return an empty array.
+        if let Some(package) = package {
             parcel.extend_from_slice(&1i32.to_ne_bytes());
-            parcel.extend_from_slice(&string16(&package));
-            if trace_enabled() {
-                diag(&format!("[binder]   -> getPackagesForUid: {package}\n"));
-            }
+            parcel.extend_from_slice(&string16(package));
+        } else {
+            parcel.extend_from_slice(&(-1i32).to_ne_bytes());
         }
     }
     if tr.target_handle == handle_for("package") && tr.code == IPM_GET_APPLICATION_INFO {
@@ -8026,19 +7980,6 @@ mod tests {
         assert_eq!(last_string16(&parcel).as_deref(), Some("package"));
     }
 
-    #[test]
-    fn android17_intent_location_includes_extended_flags() {
-        let mut data = Vec::new();
-        // action, null Uri, type, identifier, flags, extendedFlags, package.
-        for word in [u32::MAX, 0, u32::MAX, u32::MAX, 4, 0, u32::MAX] {
-            data.extend_from_slice(&word.to_ne_bytes());
-        }
-        let component_package = data.len();
-        data.extend_from_slice(&18u32.to_ne_bytes());
-        data.resize(data.len() + 38, 0);
-        assert_eq!(intent_start(&data, component_package), Some(0));
-    }
-
     fn write_string16(out: &mut Vec<u8>, value: Option<&str>) {
         match value {
             None => out.extend_from_slice(&u32::MAX.to_ne_bytes()),
@@ -8081,6 +8022,67 @@ mod tests {
         write_string16(&mut intent, Some(package));
         write_string16(&mut intent, Some(class));
         intent
+    }
+
+    #[test]
+    fn package_service_query_uses_the_action_and_explicit_package() {
+        let mut data = vec![0; 8];
+        data.extend_from_slice(b"TSYS");
+        write_string16(&mut data, Some("android.content.pm.IPackageManager"));
+        data.extend_from_slice(&1u32.to_ne_bytes()); // typed Intent
+        let action = "androidx.media3.session.MediaSessionService";
+        write_string8(&mut data, Some(action));
+        let uri = data.len();
+        data.extend_from_slice(&0u32.to_ne_bytes());
+        write_string8(&mut data, None); // MIME type
+        write_string8(&mut data, None); // identifier
+        data.extend_from_slice(&[0; 8]); // flags, extended flags
+        write_string8(&mut data, Some("com.example.app"));
+        write_string16(&mut data, None); // component
+        let categories = data.len() + 4;
+        data.extend_from_slice(&[0; 16]); // source bounds, categories, selector, clip data
+        data.extend_from_slice(&(-2i32).to_ne_bytes()); // content user hint
+        data.extend_from_slice(&(-1i32).to_ne_bytes()); // no extras
+        write_string16(&mut data, None); // resolvedType
+        let flags = data.len();
+        data.extend_from_slice(&128u64.to_ne_bytes());
+        data.extend_from_slice(&0u32.to_ne_bytes()); // user id
+        assert_eq!(service_query(&data), Some(("com.example.app".into(), action.into())));
+        for (at, value) in [(uri, 1u32), (categories, 1), (flags, 0x10000)] {
+            let mut other = data.clone();
+            other[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+            assert_eq!(service_query(&other), None);
+        }
+        assert_eq!(service_query(&data[..flags]), None);
+    }
+
+    #[test]
+    fn hosted_service_class_can_be_outside_the_apk_package() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let package = "com.example.app";
+        let class = "org.example.player.SessionService";
+        let _host = reset_table(&HOSTED_PACKAGE, Some(package.into()));
+        let _services = reset_table(&SERVICE_ENTRIES, (1, [(class.into(), vec![])].into()));
+        let parcel = |bind, pkg, cls| {
+            let mut data = vec![0; 8];
+            data.extend_from_slice(b"TSYS");
+            write_string16(&mut data, Some("android.app.IActivityManager"));
+            for i in 0..if bind { 2 } else { 1 } {
+                data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
+                data.extend_from_slice(&[0; 20]);
+                data.extend_from_slice(&(if i == 0 { 0xcu32 } else { 0u32 }).to_ne_bytes());
+            }
+            data.extend_from_slice(&1u32.to_ne_bytes());
+            let at = data.len();
+            data.extend_from_slice(&api37_intent(Some("session"), pkg, cls));
+            (data, at)
+        };
+        for bind in [false, true] {
+            let (data, at) = parcel(bind, package, class);
+            assert_eq!(service_component(&data, bind), Some((package.into(), class.into(), at)));
+            assert!(service_component(&parcel(bind, "com.other.app", class).0, bind).is_none());
+            assert!(service_component(&parcel(bind, package, "com.example.app.Undeclared").0, bind).is_none());
+        }
     }
 
     fn api37_start_activity(package: &str, class: &str) -> Vec<u8> {
@@ -8133,7 +8135,7 @@ mod tests {
     }
 
     #[test]
-    fn string8_length_divisible_by_four_keeps_the_backward_walk_aligned() {
+    fn string8_length_divisible_by_four_keeps_the_intent_aligned() {
         // Eight-byte action: `writeString8` advances by the padded length of
         // `len + 1`, which the old `align(len)` rule got wrong by four bytes.
         let intent = api37_intent(
@@ -8144,7 +8146,7 @@ mod tests {
         let component = intent_component_at(&intent, 0).expect("component");
         assert_eq!(component.0, "org.schabi.newpipe");
         assert_eq!(component.2, 40);
-        assert_eq!(intent_start(&intent, component.2), Some(0));
+        assert_eq!(component.1, "org.schabi.newpipe.MainActivity");
     }
 
     #[test]
@@ -9044,6 +9046,26 @@ mod tests {
         for data in [vec![], service_request("not.IInputManager", "")] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, 203, &data), 1) });
         }
+    }
+
+    #[test]
+    fn packages_for_uid_returns_array_after_one_status_word() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "com.example.player";
+        let _hosted = reset_table(&HOSTED_PACKAGE, Some(name.into()));
+        let code = 20;
+        let _transaction_code = reset_table(&IPM_GET_PACKAGES_FOR_UID, code);
+        let reply = |uid: u32| {
+            let mut request = aidl_interface_token("android.content.pm.IPackageManager");
+            request.extend_from_slice(&uid.to_ne_bytes());
+            unsafe { make_reply(&transaction(handle_for("package"), code, &request), 1) }.parcel
+        };
+        let uid = unsafe { libc::geteuid() };
+        let own = reply(uid);
+        assert_eq!(u32_at(&own, 0), Some(0)); // AIDL status
+        assert_eq!(u32_at(&own, 4), Some(1)); // array length (not another status)
+        assert_eq!(read_string16(&own, 8).unwrap().0.as_deref(), Some(name));
+        assert_eq!(u32_at(&reply(uid ^ 0x4000_0000), 4), Some(u32::MAX));
     }
 
     #[test]

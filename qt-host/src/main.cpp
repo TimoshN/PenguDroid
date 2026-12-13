@@ -127,6 +127,7 @@ struct Options
     bool cameraDiscovery = false;
     bool cameraPreview = false;
     bool cameraPhoto = false;
+    bool cameraVideo = false;
     bool microphone = false;
     bool startDaemon = true;
     bool launchGuest = true;
@@ -163,10 +164,12 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         } else if (argument == QStringLiteral("--camera2-discovery")) {
             options.cameraDiscovery = true;
         } else if (argument == QStringLiteral("--camera2-preview")
-                   || argument == QStringLiteral("--camera2-photo")) {
+                   || argument == QStringLiteral("--camera2-photo")
+                   || argument == QStringLiteral("--camera2-video")) {
             options.cameraDiscovery = true;
             options.cameraPreview = true;
-            options.cameraPhoto = argument == QStringLiteral("--camera2-photo");
+            options.cameraVideo = argument == QStringLiteral("--camera2-video");
+            options.cameraPhoto = options.cameraVideo || argument == QStringLiteral("--camera2-photo");
         } else if (argument == QStringLiteral("--microphone")) {
             options.microphone = true;
         } else if (argument == QStringLiteral("--no-daemon")) {
@@ -392,8 +395,12 @@ void launchGuest(const Options &options, CameraGrant *grant = nullptr)
             auto *guest = new CameraGuest(fd);
             auto env = QProcessEnvironment::systemEnvironment();
             env.insert(QStringLiteral("PENGUDROID_CAMERA2_PREVIEW_FD"), QString::number(fd));
+            env.remove(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"));
+            env.remove(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"));
             if (options.cameraPhoto)
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"), QStringLiteral("1"));
+            if (options.cameraVideo && options.microphone)
+                env.insert(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"), QStringLiteral("1"));
             guest->setProcessEnvironment(env);
             guest->setProcessChannelMode(QProcess::ForwardedChannels);
             guest->start(command.first(), command.mid(1));
@@ -514,7 +521,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), application->applicationDisplayName());
     view->rootContext()->setContextProperty(QStringLiteral("hostIconSource"), applicationIcon());
     if (!options.selfTest) prepareCameraDiscovery(options);
-    // Only the explicit preview/photo launch profiles can grant Camera2
+    // Only the explicit preview, photo and video profiles can grant Camera2
     // access. Regular launches do not wait for a camera decision.
     const bool previewConfigured = options.cameraPreview
             && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();

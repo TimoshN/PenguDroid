@@ -275,6 +275,8 @@ struct WindowApi {
     connect: unsafe extern "C" fn(*mut c_void, i32) -> i32,
     disconnect: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
     usage: unsafe extern "C" fn(*mut c_void, u64) -> i32,
+    consumer_usage: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> i32>,
+    timestamp: Option<unsafe extern "C" fn(*mut c_void, i64) -> i32>,
     format: unsafe extern "C" fn(*mut c_void, i32) -> i32,
     dequeue: unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut i32) -> i32,
     queue: ReturnBuffer,
@@ -303,6 +305,8 @@ fn window_api() -> Option<&'static WindowApi> {
                 connect: super::cast_fn(libc::dlsym(gui, c"_ZN7android7Surface7connectEi".as_ptr()))?,
                 disconnect: super::cast_fn(libc::dlsym(gui, c"_ZN7android7Surface10disconnectEiNS_22IGraphicBufferProducer14DisconnectModeE".as_ptr()))?,
                 usage: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_setUsage".as_ptr()))?,
+                consumer_usage: super::cast_fn(libc::dlsym(gui, c"_ZNK7android7Surface16getConsumerUsageEPm".as_ptr())),
+                timestamp: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_setBuffersTimestamp".as_ptr())),
                 format: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_setBuffersFormat".as_ptr()))?,
                 dequeue: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_dequeueBuffer".as_ptr()))?,
                 queue: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_queueBuffer".as_ptr()))?,
@@ -316,6 +320,19 @@ fn window_api() -> Option<&'static WindowApi> {
         api
     })
     .as_ref()
+}
+
+pub(super) unsafe fn is_encoder_window(window: *mut c_void) -> bool {
+    // The local GraphicBufferSource's producer may have an empty consumer
+    // name until connected. Check its actual allocator usage instead.
+    const VIDEO_ENCODER: u64 = 1 << 16;
+    if !cfg!(target_arch = "aarch64") || !is_native_window(window) {
+        return false;
+    }
+    let Some(usage) = window_api().and_then(|api| api.consumer_usage) else { return false };
+    let surface = window.cast::<u8>().sub(2 * std::mem::size_of::<usize>()).cast();
+    let mut bits = 0;
+    usage(surface, &mut bits) == 0 && bits & VIDEO_ENCODER != 0
 }
 
 pub(super) unsafe fn window_dimensions(window: *mut c_void) -> Option<(u32, u32)> {
@@ -711,7 +728,9 @@ pub(super) unsafe fn present_window(
     use super::video_profile::{elapsed, record, start};
     let started = start();
     let api = window_api().ok_or(-libc::ENOSYS)?;
-    let gpu_post = gpu_post_enabled();
+    // A CPU codec reads the mapped GraphicBuffer bytes, not our host-only
+    // EGLImage cache used when the consumer is another TextureView.
+    let gpu_post = !rec.encoder_window && gpu_post_enabled();
     let (w, h) = (rec.w as usize, rec.h as usize);
     if w == 0 || h == 0 || w > 8192 || h > 8192 || w * h > 4096 * 4096 {
         return Err(-libc::EINVAL);
@@ -828,6 +847,15 @@ pub(super) unsafe fn present_window(
     }
     let transfer_elapsed = elapsed(copy_started).saturating_sub(finish_elapsed);
     let queue_started = start();
+    if rec.encoder_window {
+        if let Some(time) = rec.presentation_ns.take() {
+            let status = api.timestamp.map_or(-libc::ENOSYS, |set| set(window, time));
+            if status != 0 {
+                (api.cancel)(window, buffer, -1);
+                return Err(status);
+            }
+        }
+    }
     let status = (api.queue)(window, buffer, -1);
     if status == 0 {
         record(

@@ -3,6 +3,7 @@ package org.pengudroid.runtime;
 
 import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
+import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
@@ -207,9 +208,16 @@ final class CameraPreview {
                 }
                 case "createDefaultRequest": {
                     int template = (Integer) args[0];
-                    if (template != 1 && template != 2) throw service.unsupported();
-                    return defaultRequest(template == 1 ? CameraMetadata.CONTROL_CAPTURE_INTENT_PREVIEW
-                            : CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+                    switch (template) {
+                        case CameraDevice.TEMPLATE_PREVIEW:
+                            return defaultRequest(CameraMetadata.CONTROL_CAPTURE_INTENT_PREVIEW);
+                        case CameraDevice.TEMPLATE_STILL_CAPTURE:
+                            return defaultRequest(CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+                        case CameraDevice.TEMPLATE_RECORD:
+                            // CameraX may process the PRIVATE stream before encoding.
+                            return defaultRequest(CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD);
+                        default: throw service.unsupported();
+                    }
                 }
                 case "submitRequest":
                     return submit(new CaptureRequest[] {(CaptureRequest) args[0]}, (Boolean) args[1]);
@@ -305,6 +313,8 @@ final class CameraPreview {
             requestSet.invoke(request, CaptureRequest.CONTROL_CAPTURE_INTENT, captureIntent);
             requestSet.invoke(request, CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
             requestSet.invoke(request, CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF);
+            requestSet.invoke(request, CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                    new android.util.Range<>(mode.fps, mode.fps));
             if (captureIntent == CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE) {
                 requestSet.invoke(request, CaptureRequest.JPEG_ORIENTATION, 0);
                 requestSet.invoke(request, CaptureRequest.JPEG_QUALITY, (byte) 95);

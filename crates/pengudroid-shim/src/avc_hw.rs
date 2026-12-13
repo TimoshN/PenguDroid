@@ -413,6 +413,14 @@ unsafe extern "C" fn hook(handle: *mut c_void, ip: *mut c_void, op: *mut c_void)
     }
 }
 
+/// Small square AVC clips are inexpensive for libavc. The Dialog-S vendor
+/// decoder accepted a 352×352 video message but filled all Codec2 input slots
+/// without ever returning a frame. Keep those clips on software from frame 0.
+#[cfg(any(test, target_arch = "aarch64", target_arch = "arm"))]
+fn prefer_software_for_square_clip(width: u32, height: u32) -> bool {
+    width == height && (1..=512).contains(&width)
+}
+
 unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int {
     let state = instance(handle);
     let mut state = state.lock().unwrap();
@@ -451,7 +459,7 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
                 state.width = width;
                 state.height = height;
                 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-                if aurora::installed() {
+                if aurora::installed() && !prefer_software_for_square_clip(width, height) {
                     aurora::advertise_delay(op);
                 }
             }
@@ -460,6 +468,14 @@ unsafe fn decode(handle: *mut c_void, ip: *mut c_void, op: *mut c_void) -> c_int
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if aurora::installed() {
+        if state.pictures == 0 && prefer_software_for_square_clip(state.width, state.height) {
+            eprintln!(
+                "[avc-streamcamera] using software for {}x{} square AVC clip",
+                state.width, state.height
+            );
+            state.software = true;
+            return original(handle, ip, op);
+        }
         return aurora::decode(&mut state, handle, ip, op, data);
     }
     if data.is_empty() {
@@ -823,6 +839,15 @@ mod tests {
         assert!(has_picture(&stream));
         assert!(!has_picture(&stream[..12]));
         assert!(nal_units(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn small_square_video_stays_on_software_without_disabling_wide_video() {
+        assert!(prefer_software_for_square_clip(352, 352));
+        assert!(!prefer_software_for_square_clip(0, 0));
+        assert!(!prefer_software_for_square_clip(1080, 1080));
+        assert!(!prefer_software_for_square_clip(426, 180));
+        assert!(!prefer_software_for_square_clip(1920, 810));
     }
 
     #[test]

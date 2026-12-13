@@ -45,6 +45,8 @@ pub struct Component {
     pub authority: Option<String>,
     /// `android:grantUriPermissions` of a `<provider>`.
     pub grant_uri_permissions: bool,
+    /// Actions from service filters that do not require data or a MIME type.
+    pub service_actions: Vec<String>,
     /// The component's `<meta-data>` children.
     pub meta: Vec<(String, MetaValue)>,
     /// `android:screenOrientation` of an `<activity>`, as the
@@ -1264,6 +1266,8 @@ struct Frame {
     is_intent: bool,
     intent_main: bool,
     intent_launcher: bool,
+    intent_actions: Vec<String>,
+    intent_has_data: bool,
     /// This frame is `<application>`.
     is_application: bool,
     /// This frame is `<queries>`; its provider entries declare package
@@ -1365,6 +1369,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                             authority: attr_str(&pool, &attrs, "authorities"),
                             grant_uri_permissions: attr_bool(&attrs, "grantUriPermissions")
                                 .unwrap_or(false),
+                            service_actions: Vec::new(),
                             meta: Vec::new(),
                             screen_orientation: attr_int(&pool, &attrs, "screenOrientation")
                                 .map(|v| v as i32),
@@ -1416,6 +1421,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                                 theme: attr_ref(&attrs, "theme"),
                                 authority: None,
                                 grant_uri_permissions: false,
+                                service_actions: Vec::new(),
                                 meta: Vec::new(),
                                 // An alias has no orientation of its own; the
                                 // target activity's entry carries it.
@@ -1434,12 +1440,16 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                         frame.meta_value = attr_meta_value(&pool, &attrs);
                     }
                     "action" => {
-                        if let Some(top) = stack.last_mut() {
-                            if attr_str(&pool, &attrs, "name").as_deref()
-                                == Some("android.intent.action.MAIN")
-                            {
-                                top.intent_main = true;
+                        if let Some(top) = stack.last_mut().filter(|top| top.is_intent) {
+                            if let Some(action) = attr_str(&pool, &attrs, "name") {
+                                top.intent_main |= action == "android.intent.action.MAIN";
+                                top.intent_actions.push(action);
                             }
+                        }
+                    }
+                    "data" | "uri-relative-filter-group" => {
+                        if let Some(top) = stack.last_mut().filter(|top| top.is_intent) {
+                            top.intent_has_data = true;
                         }
                     }
                     "category" => {
@@ -1473,6 +1483,14 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                     if let Some(parent) = stack.last_mut() {
                         if parent.comp_index.is_some() {
                             parent.has_intent_filter = true;
+                            if parent.comp_kind == Some(CompKind::Service) && !frame.intent_has_data {
+                                let actions = &mut info.services[parent.comp_index.unwrap()].service_actions;
+                                for action in frame.intent_actions {
+                                    if !actions.contains(&action) {
+                                        actions.push(action);
+                                    }
+                                }
+                            }
                             if frame.intent_main && frame.intent_launcher {
                                 let idx = parent.comp_index.unwrap();
                                 match parent.comp_kind {
@@ -2162,6 +2180,31 @@ mod tests {
         // A receiver with no intent-filter defaults to not exported.
         assert_eq!(info.receivers.len(), 1);
         assert!(!info.receivers[0].exported);
+    }
+
+    #[test]
+    fn service_discovery_keeps_only_actions_that_can_match_without_data() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.app"))]);
+        b.start("application", &[]);
+        b.start("service", &[("name", A::Str("org.example.SessionService"))]);
+        b.start("intent-filter", &[]);
+        b.start("action", &[("name", A::Str("androidx.media3.session.MediaSessionService"))]);
+        b.end("action");
+        b.end("intent-filter");
+        b.start("intent-filter", &[]);
+        b.start("action", &[("name", A::Str("example.play_uri"))]);
+        b.end("action");
+        b.start("data", &[("scheme", A::Str("https"))]);
+        b.end("data");
+        b.end("intent-filter");
+        b.end("service");
+        b.end("application");
+        b.end("manifest");
+        let info = parse_axml(&b.finish()).expect("parse_axml");
+        assert_eq!(info.services[0].name, "org.example.SessionService");
+        assert_eq!(info.services[0].service_actions, ["androidx.media3.session.MediaSessionService"]);
+        assert!(!info.services[0].exported);
     }
 
     #[test]

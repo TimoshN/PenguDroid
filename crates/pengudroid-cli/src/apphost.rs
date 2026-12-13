@@ -999,7 +999,7 @@ fn require_android17(env: &JniEnv) -> Option<()> {
     Some(())
 }
 
-fn install_system_features_cache(env: &JniEnv, nfc: bool, wifi: bool) -> Option<()> {
+fn install_system_features_cache(env: &JniEnv, nfc: bool, wifi: bool, camera_video: bool) -> Option<()> {
     let _frame = env.local_frame(32)?;
     require_android17(env)?;
     let class = env.find_class("android/content/pm/SystemFeaturesCache")?;
@@ -1010,7 +1010,7 @@ fn install_system_features_cache(env: &JniEnv, nfc: bool, wifi: bool) -> Option<
     let (list_class, list) = new_instance(env, "java/util/ArrayList")?;
     let add = env.method_id(list_class, "add", "(Ljava/lang/Object;)Z")?;
     // Describe implemented virtual input/audio, screen modes, and Vulkan WSI.
-    // Do not claim camera, sensors, telephony, or multitouch capabilities.
+    // Advertise camera only with the foreground recording bridge installed.
     for (name, version) in [
         ("android.hardware.audio.output", 0i32),
         ("android.hardware.touchscreen", 0),
@@ -1022,6 +1022,7 @@ fn install_system_features_cache(env: &JniEnv, nfc: bool, wifi: bool) -> Option<
     ]
     .into_iter()
     .chain(nfc.then_some(("android.hardware.nfc", 0)))
+    .chain(camera_video.then_some(("android.hardware.camera.any", 0)))
     // WifiFrameworkInitializer returns no WifiManager without this feature.
     // Advertise the compatibility manager only once its WifiInfo reply exists.
     .chain(wifi.then_some(("android.hardware.wifi", 0)))
@@ -1081,7 +1082,7 @@ fn install_system_features_cache(env: &JniEnv, nfc: bool, wifi: bool) -> Option<
 pub fn probe_platform_state(env: &JniEnv) -> bool {
     let run = || -> Option<()> {
         let _frame = env.local_frame(32)?;
-        install_system_features_cache(env, false, false)?;
+        install_system_features_cache(env, false, false, false)?;
         install_media_transactions(env)?;
         install_media_session_transactions(env)?;
         install_user_thermal_transactions(env)?;
@@ -1169,6 +1170,7 @@ fn configure_protolog(env: &JniEnv) -> bool {
 pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bool {
     crate::launcher::report_launch_stage("19/25 CONFIGURING ANDROID SERVICES...");
     let _ = APP_PACKAGE.set(spec.package.to_string());
+    install_hosted_uid(spec.uid);
     if install_hosted_package(env, spec.package).is_none()
         || install_hosted_activities(spec.activities.iter().map(|entry| entry.name.as_str()))
             .is_none()
@@ -1184,8 +1186,8 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot resolve framework ServiceManager ABI");
         return false;
     }
-    let camera_discovery_active = camera_discovery::install(env);
-    if !camera_discovery_active {
+    let camera = camera_discovery::install(env);
+    if !camera.discovery {
         max_camera::configure(spec.package, spec.version_code);
     }
     if install_application_transactions(env).is_none() {
@@ -1243,7 +1245,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         env.exception_check();
         eprintln!("apphost: no active network published; apps will report no connectivity");
     }
-    if install_system_features_cache(env, nfc, wifi).is_none() {
+    if install_system_features_cache(env, nfc, wifi, camera.video).is_none() {
         eprintln!("apphost: cannot initialize the framework system feature cache");
         return false;
     }
@@ -1273,7 +1275,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     install_provider_replies(env, app_info, spec.package);
     // `RobloxApplication.onCreate` also asks `DisplayManager` for the default
     // display's size, which goes through `IDisplayManager.getDisplayInfo`.
-    install_display_replies(env, camera_discovery_active);
+    install_display_replies(env, camera.discovery);
     if std::env::var_os("PENGUDROID_DUMP_IME_AIDL").is_some() {
         dump_ime_aidl(env);
     }
@@ -5500,9 +5502,8 @@ impl ServiceHost {
             && request.intent_offset > 0
             && request.intent_offset < request.parcel.len()
         {
-            // Hard-locked to Android 17: `Intent` writes `mExtendedFlags`
-            // between `mFlags` and `mPackage`, so the broker's back-walk already
-            // lands on `action`. There is no API-33 layout to try.
+            // The broker reads the API-37 AIDL prefix and points directly at
+            // the start of Intent.writeToParcel, after the presence word.
             if let Some(intent) = self.unmarshall_intent(request, request.intent_offset) {
                 return Some(intent);
             }
@@ -12515,8 +12516,7 @@ fn apply_full_frame_gravity(
     );
 }
 
-/// Resolve TOP with an edge anchor. Android measures LayoutParams.x inward
-/// from the resolved edge, so on the right it offsets the decor's right side.
+/// Recover Android gravity offsets without moving the decor inside its buffer.
 fn anchored_popup_frame(
     [display_width, display_height]: [i32; 2],
     [width, height]: [i32; 2],
@@ -12524,22 +12524,24 @@ fn anchored_popup_frame(
     gravity: i32,
     rtl: bool,
 ) -> Option<[i32; 4]> {
-    if gravity & 0x70 != 0x30 { // Gravity.TOP
-        return None;
+    // Android uses the same axis flags horizontally and vertically: center
+    // (1), near edge (3), far edge (5). Offsets from the far edge are inward.
+    fn axis(display: i32, size: i32, offset: i32, anchor: i32) -> Option<i32> {
+        let room = display - size.clamp(0, display);
+        let origin = match anchor {
+            3 => offset,
+            1 if size > 0 => (room / 2).saturating_add(offset),
+            5 if size > 0 => room.saturating_sub(offset),
+            _ => return None, // Unsupported gravity or WRAP_CONTENT not measured yet.
+        };
+        Some(origin.clamp(0, room))
     }
-    let relative_rtl = gravity & 0x0080_0000 != 0 && rtl;
-    let from_right = match gravity & 0x7 {
-        0x3 => relative_rtl,  // LEFT or START
-        0x5 => !relative_rtl, // RIGHT or END
-        _ => return None,
-    };
-    if from_right && width <= 0 {
-        return None; // Wait for WRAP_CONTENT to be measured.
+    let mut horizontal = gravity & 0x7;
+    if gravity & 0x0080_0000 != 0 && rtl && matches!(horizontal, 3 | 5) {
+        horizontal = 8 - horizontal; // START ↔ END, but leave absolute LEFT/RIGHT alone.
     }
-    let max_x = (display_width - width).max(0);
-    let x = x.clamp(0, max_x);
-    let x = if from_right { max_x - x } else { x };
-    let y = y.clamp(0, (display_height - height).max(0));
+    let x = axis(display_width, width, x, horizontal)?;
+    let y = axis(display_height, height, y, (gravity >> 4) & 0x7)?;
     // Keep the full-size buffer rectangle: HWUI paints the small decor at
     // its buffer origin. Only the layer's position changes.
     Some([x, y, x + display_width, y + display_height])
@@ -12708,17 +12710,6 @@ fn register_window_layers(env: &JniEnv) {
                 && !env.boolean_field(root, stopped)
                 && !view.is_null()
                 && env.call_int(view, visibility, &[]) == Some(0);
-            if visible && window_type > 1 {
-                apply_full_frame_gravity(
-                    env,
-                    root_class,
-                    view_class,
-                    params_class,
-                    root,
-                    view,
-                    params,
-                );
-            }
             let root_id = env
                 .call_static_int(system, identity, &[JValue { l: root }])
                 .unwrap_or(0) as u32 as u64;
@@ -12738,7 +12729,22 @@ fn register_window_layers(env: &JniEnv) {
                 .filter(|frame| frame[2] > frame[0] && frame[3] > frame[1])
                 .unwrap_or([0, 0, surface_w(), surface_h()]);
             let frame = if visible && window_type > 1 {
-                fallback_popup_frame(env, params, view, frame).unwrap_or(frame)
+                if let Some(popup_frame) = fallback_popup_frame(env, params, view, frame) {
+                    popup_frame
+                } else {
+                    // Legacy centering for dialogs. A positioned popup must not
+                    // receive another offset inside its buffer.
+                    apply_full_frame_gravity(
+                        env,
+                        root_class,
+                        view_class,
+                        params_class,
+                        root,
+                        view,
+                        params,
+                    );
+                    frame
+                }
             } else {
                 frame
             };
@@ -13809,6 +13815,13 @@ fn install_hosted_package(env: &JniEnv, package: &str) -> Option<()> {
     }
     println!("binder: hosted package = {package}");
     Some(())
+}
+
+fn install_hosted_uid(uid: i32) {
+    if let (Ok(uid), Some(symbol)) = (u32::try_from(uid), shim_symbol("__pengudroid_binder_set_hosted_uid")) {
+        let set_uid: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(symbol) };
+        unsafe { set_uid(uid) };
+    }
 }
 
 fn install_hosted_activities<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<()> {
@@ -15877,6 +15890,9 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     if install_service_info_replies(env, app_info, spec).is_none() {
         eprintln!("apphost: could not publish manifest ServiceInfo metadata");
     }
+    if install_service_query_replies(env, app_info, spec).is_none() {
+        eprintln!("apphost: could not publish manifest service intent filters");
+    }
     let package = spec.package;
     let Some(pi_class) = env.find_class("android/content/pm/PackageInfo") else {
         eprintln!("apphost: PackageInfo not found");
@@ -16041,29 +16057,7 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
         unsafe { std::mem::transmute(symbol) };
     for service in spec.services {
         let _frame = env.local_frame(32)?;
-        let (class, info) = new_instance(env, "android/content/pm/ServiceInfo")?;
-        for (name, value) in [
-            ("name", service.name.as_str()),
-            ("packageName", spec.package),
-            ("processName", spec.package),
-        ] {
-            let field = env.field_id(class, name, "Ljava/lang/String;")?;
-            env.set_object_field(info, field, env.new_string(value));
-        }
-        let field = env.field_id(
-            class,
-            "applicationInfo",
-            "Landroid/content/pm/ApplicationInfo;",
-        )?;
-        env.set_object_field(info, field, app_info);
-        for (name, value) in [("enabled", true), ("exported", service.exported)] {
-            let field = env.field_id(class, name, "Z")?;
-            env.set_boolean_field(info, field, value);
-        }
-        if let Some(bundle) = build_meta_bundle(env, &service.meta) {
-            let field = env.field_id(class, "metaData", "Landroid/os/Bundle;")?;
-            env.set_object_field(info, field, bundle);
-        }
+        let info = manifest_service_info(env, app_info, spec.package, service)?;
         let bytes = marshal_object(env, info, "android/content/pm/ServiceInfo")?;
         unsafe {
             publish(
@@ -16079,6 +16073,77 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
         "apphost: published {} manifest ServiceInfo entries",
         spec.services.len()
     );
+    Some(())
+}
+
+fn manifest_service_info(
+    env: &JniEnv,
+    app_info: JObject,
+    package: &str,
+    service: &crate::apk::Component,
+) -> Option<JObject> {
+    let (class, info) = new_instance(env, "android/content/pm/ServiceInfo")?;
+    for (name, value) in [("name", service.name.as_str()), ("packageName", package), ("processName", package)] {
+        let field = env.field_id(class, name, "Ljava/lang/String;")?;
+        env.set_object_field(info, field, env.new_string(value));
+    }
+    let field = env.field_id(class, "applicationInfo", "Landroid/content/pm/ApplicationInfo;")?;
+    env.set_object_field(info, field, app_info);
+    for (name, value) in [("enabled", service.enabled), ("exported", service.exported)] {
+        env.set_boolean_field(info, env.field_id(class, name, "Z")?, value);
+    }
+    if let Some(bundle) = build_meta_bundle(env, &service.meta) {
+        let field = env.field_id(class, "metaData", "Landroid/os/Bundle;")?;
+        env.set_object_field(info, field, bundle);
+    }
+    Some(info)
+}
+
+/// Media3 and other clients discover their own services by manifest action.
+/// Build real framework ResolveInfos; they are used only for the hosted package.
+fn install_service_query_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'_>) -> Option<()> {
+    let mut by_action = std::collections::BTreeMap::<&str, Vec<_>>::new();
+    for service in spec.services.iter().filter(|service| service.enabled) {
+        for action in &service.service_actions {
+            by_action.entry(action).or_default().push(service);
+        }
+    }
+    if by_action.is_empty() {
+        return Some(());
+    }
+    let _frame = env.local_frame(32)?;
+    let stub = env.find_class("android/content/pm/IPackageManager$Stub")?;
+    let field = env.static_field_id(stub, "TRANSACTION_queryIntentServices", "I")?;
+    let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+    let symbol = shim_symbol("__pengudroid_binder_set_service_query")?;
+    let publish: unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(symbol) };
+    let ri_class = env.find_class("android/content/pm/ResolveInfo")?;
+    let ri_ctor = env.method_id(ri_class, "<init>", "()V")?;
+    let ri_service = env.field_id(ri_class, "serviceInfo", "Landroid/content/pm/ServiceInfo;")?;
+    let slice_class = env.find_class("android/content/pm/ParceledListSlice")?;
+    let slice_ctor = env.method_id(slice_class, "<init>", "(Ljava/util/List;)V")?;
+    let list_class = env.find_class("java/util/ArrayList")?;
+    let list_ctor = env.method_id(list_class, "<init>", "()V")?;
+    let add = env.method_id(list_class, "add", "(Ljava/lang/Object;)Z")?;
+    for (action, services) in by_action {
+        let _frame = env.local_frame(8)?;
+        let list = env.new_object(list_class, list_ctor, &[])?;
+        for service in services {
+            let _frame = env.local_frame(24)?;
+            let info = manifest_service_info(env, app_info, spec.package, service)?;
+            let resolve = env.new_object(ri_class, ri_ctor, &[])?;
+            env.set_object_field(resolve, ri_service, info);
+            if env.call_boolean(list, add, &[JValue { l: resolve }]) != Some(true) {
+                return None;
+            }
+        }
+        let slice = env.new_object(slice_class, slice_ctor, &[JValue { l: list }])?;
+        let bytes = marshal_object(env, slice, "android/content/pm/ParceledListSlice")?;
+        if !unsafe { publish(code, action.as_ptr(), action.len(), bytes.as_ptr(), bytes.len()) } {
+            return None;
+        }
+    }
     Some(())
 }
 
@@ -16653,7 +16718,7 @@ fn install_resized_payload(env: &JniEnv) {
 }
 
 /// Resolve a symbol exported by the preloaded shim.
-fn shim_symbol(name: &str) -> Option<*mut std::ffi::c_void> {
+pub(super) fn shim_symbol(name: &str) -> Option<*mut std::ffi::c_void> {
     let c = std::ffi::CString::new(name).ok()?;
     let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
     if p.is_null() {
@@ -17473,7 +17538,7 @@ mod tests {
         assert_eq!(frame(TOP_START, true), right);
         assert_eq!(frame(TOP_LEFT, true), left);
         assert_eq!(frame(TOP_RIGHT, true), right);
-        assert_eq!(frame(0x11, false), None); // CENTER is not an edge anchor.
+        assert_eq!(frame(0x11, false), Some([245, 1708, 1325, 4168])); // CENTER plus offsets
     }
 
     #[test]
@@ -17485,6 +17550,23 @@ mod tests {
         assert_eq!(frame([300, 240], [-10, -5]), Some([500, 0, 1300, 600]));
         assert_eq!(frame([0, 0], [20, 200]), None);
         assert_eq!(frame([800, 600], [0, 0]), Some([0, 0, 800, 600]));
+    }
+
+    #[test]
+    fn tooltip_offsets_follow_bottom_end_and_top_center() {
+        let frame = |size, offset, gravity, rtl| {
+            anchored_popup_frame([1080, 2460], size, offset, gravity, rtl)
+        };
+        const BOTTOM_END: i32 = 0x0080_0055;
+        const TOP_CENTER: i32 = 0x31;
+        // The MaxNext mic-button tooltip reports BOTTOM|END, x=17, y=106.
+        assert_eq!(frame([472, 104], [17, 106], BOTTOM_END, false), Some([591, 2250, 1671, 4710]));
+        assert_eq!(frame([472, 104], [17, 106], BOTTOM_END, true), Some([17, 2250, 1097, 4710]));
+        assert_eq!(frame([472, 104], [17, 106], 0x55, true), Some([591, 2250, 1671, 4710]));
+        assert_eq!(frame([472, 104], [-200, 300], TOP_CENTER, false), Some([104, 300, 1184, 2760]));
+        assert_eq!(frame([0, 104], [-200, 300], TOP_CENTER, false), None);
+        assert_eq!(frame([472, 0], [17, 106], BOTTOM_END, false), None);
+        assert_eq!(frame([472, 104], [-30, -40], BOTTOM_END, false), Some([608, 2356, 1688, 4816]));
     }
 
     #[test]

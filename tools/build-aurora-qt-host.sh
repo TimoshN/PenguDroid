@@ -20,7 +20,7 @@
 #                                 [--codec2-armv7-runtime DIR]
 #                                 [--graphic-buffer-probe FILE] [--zero-copy-probe FILE]
 #                                 [--armv7-jump-probe FILE] [--armv7-boot-image-from SYSROOT]
-#                                 [--camera2-discovery|--camera2-preview|--camera2-photo] [--no-sign]
+#                                 [--camera2-discovery|--camera2-preview|--camera2-photo|--camera2-video] [--no-sign]
 #
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
 # (--no-rpm) under the package name; this script then adds the MaxNext
@@ -94,7 +94,7 @@ while [ $# -gt 0 ]; do
         --zero-copy-probe) shift; ZERO_COPY_PROBE=${1:?--zero-copy-probe needs a file} ;;
         --armv7-jump-probe) shift; ARMV7_JUMP_PROBE=${1:?--armv7-jump-probe needs a file} ;;
         --armv7-boot-image-from) shift; ARMV7_BOOT_IMAGE_FROM=${1:?--armv7-boot-image-from needs a full Android 17 ARM32 sysroot} ;;
-        --camera2-discovery|--camera2-preview|--camera2-photo) CAMERA2_MODE=$1 ;;
+        --camera2-discovery|--camera2-preview|--camera2-photo|--camera2-video) CAMERA2_MODE=$1 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option" >&2; exit 2 ;;
     esac
@@ -415,6 +415,12 @@ if [ -n "$CAMERA2_MODE" ]; then
     sed -i "/^Exec=/s/$/ $CAMERA2_MODE/" "$DESKTOP_DEST"
     if ! grep -Eq '^Permissions=([^;]*;)*Camera(;|$)' "$DESKTOP_DEST"; then
         sed -i '/^Permissions=/s/$/;Camera/' "$DESKTOP_DEST"
+    fi
+    if [ "$CAMERA2_MODE" = --camera2-video ]; then
+        sed -i '/^Exec=/s/$/ --microphone/' "$DESKTOP_DEST"
+        if ! grep -Eq '^Permissions=([^;]*;)*Microphone(;|$)' "$DESKTOP_DEST"; then
+            sed -i '/^Permissions=/s/$/;Microphone/' "$DESKTOP_DEST"
+        fi
     fi
 fi
 install -m 0644 "$ICON_SOURCE" "$STAGE/usr/share/icons/hicolor/256x256/apps/$PACKAGE.png"

@@ -42,12 +42,16 @@ public final class CameraDiscovery implements InvocationHandler {
     private final int disabled;
     private final int unsupported;
     private final CameraPreview preview;
+    private final boolean video;
 
-    public static IBinder create(String encodedModes, int previewFd, boolean photo) throws Exception {
-        return new CameraDiscovery(encodedModes, previewFd, photo).binder;
+    public static IBinder create(String encodedModes, int previewFd, boolean photo, boolean video)
+            throws Exception {
+        return new CameraDiscovery(encodedModes, previewFd, photo, video).binder;
     }
 
-    private CameraDiscovery(String encodedModes, int previewFd, boolean photo) throws Exception {
+    private CameraDiscovery(String encodedModes, int previewFd, boolean photo, boolean video)
+            throws Exception {
+        this.video = previewFd >= 0 && photo && video;
         for (String line : encodedModes.split(";", -1)) {
             Mode camera = Mode.parse(line);
             if (cameras.put(camera.id, camera) != null) {
@@ -169,12 +173,23 @@ public final class CameraDiscovery implements InvocationHandler {
         Object result = metadata.newInstance();
         set.invoke(result, CameraCharacteristics.LENS_FACING, mode.facing);
         set.invoke(result, CameraCharacteristics.SENSOR_ORIENTATION, mode.orientation);
+        // StreamCamera stamps delivery in the host monotonic domain, not
+        // Android's elapsedRealtimeNanos() clock (which includes suspend).
+        set.invoke(result, CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE,
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN);
+        set.invoke(result, CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+                new android.util.Range<?>[] {new android.util.Range<>(mode.fps, mode.fps)});
         set.invoke(result, CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE,
                 new android.util.Size(mode.width, mode.height));
         set.invoke(result, CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE,
                 new Rect(0, 0, mode.width, mode.height));
+        // The hosted video device only implements basic camera controls. Use
+        // CameraX's legacy compatibility path, which selects a TextureView
+        // instead of a separate SurfaceView for preview. The TextureView is
+        // composed by Android HWUI and respects the app's circular outline.
         set.invoke(result, CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL,
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED);
+                video ? CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+                      : CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED);
         set.invoke(result, CameraCharacteristics.FLASH_INFO_AVAILABLE, false);
         set.invoke(result, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES, new int[0]);
         set.invoke(result, CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE, 0f);
