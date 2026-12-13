@@ -1319,10 +1319,9 @@ fn forget_peer(daemon: &Arc<Daemon>, peer: &Peer) {
 }
 
 /// ART bring-up is supervised through `launcher -> art-test -> __art`. The
-/// loading surface belongs to the launcher until HWUI attaches it to the guest,
-/// so runtime descendants must be allowed to publish their current stage.
-/// Restrict this to the actual process ancestry rather than opening status
-/// updates to unrelated broker clients.
+/// loading surface belongs to the launcher until the guest's input subscription
+/// attaches it. Allow the guest to configure the surface in the meantime, but
+/// restrict this to real process ancestry, not unrelated broker clients.
 fn same_process_or_descendant(pid: i32, ancestor: i32) -> bool {
     if pid <= 0 || ancestor <= 0 {
         return false;
@@ -1857,16 +1856,20 @@ fn handle(
             surface_id,
             fps_meter,
         } => {
-            let mut graphics = daemon.graphics.lock().unwrap();
-            let owned = daemon
+            // eglMakeCurrent configures the loading surface on the render
+            // connection. SubscribeInput transfers ownership on a different
+            // connection, and either message can reach the broker first.
+            let owner = daemon
                 .surface_owner
                 .lock()
                 .unwrap()
                 .get(&surface_id)
-                .copied()
-                == Some(peer.pid);
-            let ok = owned
-                && graphics
+                .copied();
+            let ok = owner.is_some_and(|owner| same_process_or_descendant(peer.pid, owner))
+                && daemon
+                    .graphics
+                    .lock()
+                    .unwrap()
                     .as_mut()
                     .is_some_and(|gfx| gfx.set_surface_options(surface_id, fps_meter));
             if ok {
@@ -2815,6 +2818,53 @@ mod tests {
         drop(replacement);
         replacement_thread.join().unwrap().unwrap();
         assert!(daemon.input_sinks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn loading_surface_options_do_not_wait_for_guest_input_subscription() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let d = Arc::new(Daemon::new(
+            std::env::temp_dir().join("pd-loading-options-test.sock"),
+            std::env::temp_dir().join("pd-loading-options-test.props"),
+            true,
+        ));
+        let (owner, _) = peer(pengudroid_proto::Role::Cli);
+        let (reply, _, _) = call(
+            &d,
+            &owner,
+            Message::CreateSurface {
+                width: 160,
+                height: 120,
+                title: "Loading".into(),
+            },
+        );
+        let Some(Message::SurfaceCreated { surface_id, .. }) = reply else {
+            panic!("{reply:?}");
+        };
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (mut guest, _) = peer(pengudroid_proto::Role::Guest);
+        guest.pid = child.id() as i32;
+        let options = Message::SetSurfaceOptions {
+            surface_id,
+            fps_meter: false,
+        };
+        let (before_subscribe, _, _) = call(&d, &guest, options.clone());
+        let owner_before_subscribe = d.surface_owner.lock().unwrap().get(&surface_id).copied();
+        let (subscribed, _, _) = call(&d, &guest, Message::SubscribeInput { surface_id });
+        let (after_subscribe, _, _) = call(&d, &guest, options.clone());
+        let (unrelated, _, _) = call(&d, &owner, options);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(owner_before_subscribe, Some(owner.pid));
+        assert_eq!(before_subscribe, Some(Message::Ack));
+        assert_eq!(subscribed, Some(Message::Ack));
+        assert_eq!(after_subscribe, Some(Message::Ack));
+        assert!(matches!(unrelated, Some(Message::Error { .. })));
     }
 
     #[test]

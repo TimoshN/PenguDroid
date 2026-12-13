@@ -5,14 +5,10 @@
 //! how many of them does the translation shim already provide? The answer
 //! determines whether the library can be `dlopen`ed at all.
 //!
-//! Only what is needed is parsed: the section header table, `.dynsym` and its
-//! linked string table. ELF32 and ELF64, little-endian (the shapes that
-//! matter for armv7/arm64/x86-64 Android). No external dependencies and no
-//! `unsafe`.
-//!
-//! This deliberately does **not** resolve `DT_NEEDED`, relocations, or symbol
-//! versions — imports are reported by name, which is what coverage analysis
-//! needs.
+//! Reads the section table and the dynamic symbol and dependency tables in
+//! little-endian ELF32 and ELF64 (the shapes used by Android). No external
+//! dependencies and no `unsafe`. Import and dependency inspection reports
+//! names without emulating the dynamic linker's resolution.
 
 #![forbid(unsafe_code)]
 
@@ -111,8 +107,7 @@ const SHN_UNDEF: u16 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 
-/// Parse an in-memory ELF image.
-pub fn parse(d: &[u8]) -> Result<ElfInfo> {
+fn sections(d: &[u8]) -> Result<(Class, Vec<Section>)> {
     if d.len() < 16 || &d[0..4] != b"\x7fELF" {
         return err("not an ELF file");
     }
@@ -125,23 +120,25 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo> {
         return err("only little-endian ELF is supported");
     }
 
-    let (machine, shoff, shentsize, shnum) = match class {
-        Class::Elf64 => (
-            rd_u16(d, 0x12)?,
-            rd_u64(d, 0x28)? as usize,
-            rd_u16(d, 0x3A)? as usize,
-            rd_u16(d, 0x3C)? as usize,
-        ),
+    let (shoff, shentsize, shnum, min_entsize) = match class {
+        Class::Elf64 => (rd_u64(d, 0x28)?, rd_u16(d, 0x3A)?, rd_u16(d, 0x3C)?, 64),
         Class::Elf32 => (
-            rd_u16(d, 0x12)?,
-            rd_u32(d, 0x20)? as usize,
-            rd_u16(d, 0x2E)? as usize,
-            rd_u16(d, 0x30)? as usize,
+            u64::from(rd_u32(d, 0x20)?),
+            rd_u16(d, 0x2E)?,
+            rd_u16(d, 0x30)?,
+            40,
         ),
     };
-
-    if shoff == 0 || shnum == 0 || shentsize == 0 {
-        return err("ELF has no section header table");
+    if shoff == 0 || shnum == 0 || shentsize < min_entsize {
+        return err("ELF has no valid section header table");
+    }
+    let (shentsize, shnum) = (usize::from(shentsize), usize::from(shnum));
+    let shoff = usize::try_from(shoff).map_err(|_| ElfError("section offset out of range".into()))?;
+    let table_size = shentsize
+        .checked_mul(shnum)
+        .ok_or_else(|| ElfError("section table too large".into()))?;
+    if table_size > d.len().saturating_sub(shoff) {
+        return err("truncated section header table");
     }
 
     let mut sections = Vec::with_capacity(shnum);
@@ -165,7 +162,13 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo> {
         };
         sections.push(s);
     }
+    Ok((class, sections))
+}
 
+/// Parse an in-memory ELF image.
+pub fn parse(d: &[u8]) -> Result<ElfInfo> {
+    let (class, sections) = sections(d)?;
+    let machine = rd_u16(d, 0x12)?;
     let Some(dynsym) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) else {
         return err("no .dynsym section (stripped or not a dynamic object)");
     };
@@ -232,6 +235,52 @@ pub fn parse(d: &[u8]) -> Result<ElfInfo> {
     })
 }
 
+/// Report the `DT_NEEDED` entries of an ELF object, in declaration order.
+pub fn needed_libraries(d: &[u8]) -> Result<Vec<String>> {
+    let (class, sections) = sections(d)?;
+    let Some(dynamic) = sections.iter().find(|s| s.sh_type == SHT_DYNAMIC) else {
+        return Ok(Vec::new());
+    };
+    let contents = |s: &Section| -> Result<&[u8]> {
+        let end = s.offset
+            .checked_add(s.size)
+            .filter(|&end| end <= d.len() as u64)
+            .ok_or_else(|| ElfError("truncated ELF section".into()))?;
+        Ok(&d[s.offset as usize..end as usize])
+    };
+    let strings = sections
+        .get(dynamic.link as usize)
+        .ok_or_else(|| ElfError("bad .dynamic sh_link".into()))?;
+    let strings = contents(strings)?;
+    let word = if class == Class::Elf64 { 8 } else { 4 };
+    let entries = contents(dynamic)?;
+    if entries.len() % (word * 2) != 0 {
+        return err("truncated dynamic table entry");
+    }
+    let mut needed = Vec::new();
+    for entry in entries.chunks_exact(word * 2) {
+        let read_word = |at| match class {
+            Class::Elf64 => rd_u64(entry, at),
+            Class::Elf32 => rd_u32(entry, at).map(u64::from),
+        };
+        match read_word(0)? {
+            0 => break, // DT_NULL
+            1 => {
+                // DT_NEEDED
+                let offset = usize::try_from(read_word(word)?)
+                    .map_err(|_| ElfError("dependency name offset out of range".into()))?;
+                let tail = strings.get(offset..)
+                    .ok_or_else(|| ElfError("dependency name outside string table".into()))?;
+                let name = std::ffi::CStr::from_bytes_until_nul(tail)
+                    .map_err(|_| ElfError("unterminated dependency name".into()))?;
+                needed.push(name.to_string_lossy().into_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(needed)
+}
+
 /// Parse an ELF file from disk.
 pub fn read_file(path: &str) -> Result<ElfInfo> {
     let data = std::fs::read(path).map_err(|e| ElfError(format!("cannot read {path}: {e}")))?;
@@ -265,8 +314,8 @@ pub fn machine_name(m: u16) -> &'static str {
 /// Android's packed-relocation section types and dynamic tags.
 const SHT_ANDROID_REL: u32 = 0x6000_0001;
 const SHT_ANDROID_RELA: u32 = 0x6000_0002;
-const SHT_DYNAMIC: u32 = 6;
 const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
 const SHT_REL: u32 = 9;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
@@ -285,6 +334,7 @@ const DT_ANDROID_RELRENT: i64 = 0x6fff_e003;
 const SHT_RELR: u32 = 0x13;
 const SHT_ANDROID_RELR: u32 = 0x6fff_ff00;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 
 /// `RELOCATION_GROUPED_BY_INFO_FLAG` — every relocation in the group shares one
 /// `r_info`.
@@ -347,16 +397,21 @@ fn decode_aps2(data: &[u8], with_addend: bool) -> Result<Vec<Reloc>> {
         return err("not an APS2 packed relocation stream");
     }
     let mut r = SlebReader { d: data, pos: 4 };
-    let num_relocs = r.read()? as usize;
+    let num_relocs = usize::try_from(r.read()?)
+        .map_err(|_| ElfError("invalid packed relocation count".into()))?;
     let mut reloc_offset = r.read()? as u64;
     let mut reloc_info: u64 = 0;
     let mut reloc_addend: i64 = 0;
 
-    let mut out = Vec::with_capacity(num_relocs);
-    let mut idx = 0usize;
-    while idx < num_relocs {
-        let group_size = r.read()? as usize;
+    let mut out = Vec::new();
+    while out.len() < num_relocs {
+        let group_size = usize::try_from(r.read()?)
+            .ok()
+            .filter(|&size| size > 0 && size <= num_relocs - out.len())
+            .ok_or_else(|| ElfError("invalid packed relocation group size".into()))?;
         let group_flags = r.read()?;
+        out.try_reserve(group_size)
+            .map_err(|_| ElfError("packed relocation group is too large".into()))?;
 
         let mut group_offset_delta: i64 = 0;
         if group_flags & GROUPED_BY_OFFSET_DELTA != 0 {
@@ -390,7 +445,6 @@ fn decode_aps2(data: &[u8], with_addend: bool) -> Result<Vec<Reloc>> {
             }
             out.push((reloc_offset, reloc_info, reloc_addend));
         }
-        idx += group_size;
     }
     Ok(out)
 }
@@ -444,48 +498,42 @@ pub fn unpack_android_relocations(d: &[u8]) -> Result<Option<Vec<u8>>> {
             rd_u16(d, 0x30)? as usize,
         )
     };
-    if shoff == 0 || shnum == 0 || shentsize == 0 {
-        return Ok(None);
-    }
-
-    // Locate the packed-relocation section and the dynamic section.
-    let mut packed: Option<(usize, usize, bool)> = None; // (offset, size, is_rela)
-    let mut dynamic: Option<(usize, usize)> = None;
-    for i in 0..shnum {
-        let base = shoff + i * shentsize;
-        let sh_type = rd_u32(d, base + 4)?;
-        let (off, size) = if is64 {
-            (
-                rd_u64(d, base + 24)? as usize,
-                rd_u64(d, base + 32)? as usize,
-            )
-        } else {
-            (
-                rd_u32(d, base + 16)? as usize,
-                rd_u32(d, base + 20)? as usize,
-            )
-        };
-        match sh_type {
-            SHT_ANDROID_RELA => packed = Some((off, size, true)),
-            SHT_ANDROID_REL => packed = Some((off, size, false)),
-            SHT_DYNAMIC => dynamic = Some((off, size)),
-            _ => {}
-        }
-    }
-    // Without a dynamic section there is nothing to retag.
+    // The dynamic linker uses PT_DYNAMIC, not the section headers. Recent
+    // Android libraries can label APS2 data SHT_RELA, or omit sections entirely.
+    let (segments, dynamic) = load_and_dynamic_segments(d, is64, phoff, phentsize, phnum)?;
     let Some((dyn_off, dyn_size)) = dynamic else {
         return Ok(None);
     };
-
-    // Decode the packed relocations, if this object has any.
-    let relocs = match packed {
-        Some((off, size, is_rela)) => {
-            let bytes = d
-                .get(off..off + size)
-                .ok_or_else(|| ElfError("packed relocation section out of range".into()))?;
-            Some((decode_aps2(bytes, is_rela)?, is_rela))
+    let dyn_ent = if is64 { 16 } else { 8 };
+    let mut entries = Vec::new();
+    for index in 0..dyn_size / dyn_ent {
+        let p = dyn_off + index * dyn_ent;
+        let (tag, val) = if is64 {
+            (rd_u64(d, p)? as i64, rd_u64(d, p + 8)?)
+        } else {
+            (rd_u32(d, p)? as i32 as i64, rd_u32(d, p + 4)? as u64)
+        };
+        if tag == 0 {
+            break;
         }
-        None => None,
+        entries.push((p, tag, val));
+    }
+    let value = |tag| entries.iter().find(|e| e.1 == tag).map(|e| e.2);
+    let packed = match (
+        (value(DT_ANDROID_RELA), value(DT_ANDROID_RELASZ)),
+        (value(DT_ANDROID_REL), value(DT_ANDROID_RELSZ)),
+    ) {
+        ((Some(addr), Some(size)), (None, None)) => Some((addr, size, true)),
+        ((None, None), (Some(addr), Some(size))) => Some((addr, size, false)),
+        ((None, None), (None, None)) => None,
+        _ => return err("invalid Android packed relocation tags"),
+    };
+    let relocs = if let Some((addr, size, is_rela)) = packed {
+        let off = segment_file_offset(d, &segments, addr, size)?;
+        let bytes = &d[off..off + size as usize];
+        Some((decode_aps2(bytes, is_rela)?, is_rela))
+    } else {
+        None
     };
 
     let mut out = d.to_vec();
@@ -504,24 +552,17 @@ pub fn unpack_android_relocations(d: &[u8]) -> Result<Option<Vec<u8>>> {
     if let Some((relocs, is_rela)) = &relocs {
         if !relocs.is_empty() {
             rela_is_rela = *is_rela;
-            rela_ent = if is64 { 24 } else { 8 };
+            rela_ent = match (is64, *is_rela) {
+                (true, true) => 24,
+                (true, false) => 16,
+                (false, true) => 12,
+                (false, false) => 8,
+            };
             rela_size = (relocs.len() * rela_ent) as u64;
 
             // Collect the loadable segments so the new one can be placed after
             // them.
-            let mut max_vaddr_end: u64 = 0;
-            for i in 0..phnum {
-                let base = phoff + i * phentsize;
-                if rd_u32(d, base)? != PT_LOAD {
-                    continue;
-                }
-                let (p_vaddr, p_memsz) = if is64 {
-                    (rd_u64(d, base + 16)?, rd_u64(d, base + 40)?)
-                } else {
-                    (rd_u32(d, base + 8)? as u64, rd_u32(d, base + 20)? as u64)
-                };
-                max_vaddr_end = max_vaddr_end.max(p_vaddr + p_memsz);
-            }
+            let max_vaddr_end = segments.iter().map(|s| s.mem_end).max().unwrap_or(0);
 
             // Lay out the appended data: [new PHDR table][RELA array].
             while out.len() % 8 != 0 {
@@ -578,10 +619,15 @@ pub fn unpack_android_relocations(d: &[u8]) -> Result<Option<Vec<u8>>> {
                 if is64 {
                     w_u64(&mut out, p, r_offset);
                     w_u64(&mut out, p + 8, r_info);
-                    w_u64(&mut out, p + 16, r_addend as u64);
+                    if *is_rela {
+                        w_u64(&mut out, p + 16, r_addend as u64);
+                    }
                 } else {
                     w_u32(&mut out, p, r_offset as u32);
                     w_u32(&mut out, p + 4, r_info as u32);
+                    if *is_rela {
+                        w_u32(&mut out, p + 8, r_addend as u32);
+                    }
                 }
             }
 
@@ -600,15 +646,7 @@ pub fn unpack_android_relocations(d: &[u8]) -> Result<Option<Vec<u8>>> {
     // Retag Android's relocation dynamic entries as the standard ones glibc
     // understands. `DT_ANDROID_RELR` carries the standard RELR payload, so only
     // the tag needs changing.
-    let dyn_ent = if is64 { 16 } else { 8 };
-    let mut i = 0usize;
-    while i + dyn_ent <= dyn_size {
-        let p = dyn_off + i;
-        let (tag, val) = if is64 {
-            (rd_u64(d, p)? as i64, rd_u64(d, p + 8)?)
-        } else {
-            (rd_u32(d, p)? as i32 as i64, rd_u32(d, p + 4)? as u64)
-        };
+    for (p, tag, val) in entries {
         let (new_tag, new_val) = match tag {
             DT_ANDROID_RELA => (DT_RELA, rela_vaddr),
             DT_ANDROID_RELASZ => (DT_RELASZ, rela_size),
@@ -629,33 +667,41 @@ pub fn unpack_android_relocations(d: &[u8]) -> Result<Option<Vec<u8>>> {
             }
             changed = true;
         }
-        i += dyn_ent;
     }
 
-    // Keep the section headers honest so `readelf` shows the real tables.
-    for i in 0..shnum {
-        let base = shoff + i * shentsize;
-        let sh_type = rd_u32(d, base + 4)?;
-        match sh_type {
-            SHT_ANDROID_RELA | SHT_ANDROID_REL if rela_size > 0 => {
+    // Update relocations' section metadata when present, without touching .rel[a].plt.
+    if shoff != 0 && shnum != 0 && shentsize != 0 {
+        for i in 0..shnum {
+            let base = shoff + i * shentsize;
+            let sh_type = rd_u32(d, base + 4)?;
+            let (addr, size) = if is64 {
+                (rd_u64(d, base + 16)?, rd_u64(d, base + 32)?)
+            } else {
+                (rd_u32(d, base + 12)? as u64, rd_u32(d, base + 20)? as u64)
+            };
+            if rela_size > 0
+                && matches!(
+                    sh_type,
+                    SHT_ANDROID_RELA | SHT_ANDROID_REL | SHT_RELA | SHT_REL
+                )
+                && packed.is_some_and(|(a, n, _)| a == addr && n == size)
+            {
                 let new_type = if rela_is_rela { SHT_RELA } else { SHT_REL };
                 w_u32(&mut out, base + 4, new_type);
                 if is64 {
+                    w_u64(&mut out, base + 16, rela_vaddr);
                     w_u64(&mut out, base + 24, rela_off as u64);
                     w_u64(&mut out, base + 32, rela_size);
-                    w_u64(&mut out, base + 48, rela_vaddr);
                     w_u64(&mut out, base + 56, rela_ent as u64);
                 } else {
+                    w_u32(&mut out, base + 12, rela_vaddr as u32);
                     w_u32(&mut out, base + 16, rela_off as u32);
                     w_u32(&mut out, base + 20, rela_size as u32);
-                    w_u32(&mut out, base + 12, rela_vaddr as u32);
                     w_u32(&mut out, base + 36, rela_ent as u32);
                 }
-            }
-            SHT_ANDROID_RELR => {
+            } else if sh_type == SHT_ANDROID_RELR {
                 w_u32(&mut out, base + 4, SHT_RELR);
             }
-            _ => {}
         }
     }
 
@@ -683,6 +729,73 @@ struct LoadSegment {
     offset: u64,
     vaddr: u64,
     filesz: u64,
+    mem_end: u64,
+}
+
+fn load_and_dynamic_segments(
+    data: &[u8],
+    is64: bool,
+    phoff: usize,
+    phentsize: usize,
+    phnum: usize,
+) -> Result<(Vec<LoadSegment>, Option<(usize, usize)>)> {
+    if phnum == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let expected_phentsize = if is64 { 56 } else { 32 };
+    if phoff == 0 || phentsize < expected_phentsize {
+        return err("invalid ELF program-header table");
+    }
+    if phoff
+        .checked_add(phentsize * phnum)
+        .is_none_or(|end| end > data.len())
+    {
+        return err("ELF program-header table out of range");
+    }
+    let mut segments = Vec::new();
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let base = phoff + i * phentsize;
+        let ty = rd_u32(data, base)?;
+        if ty != PT_LOAD && ty != PT_DYNAMIC {
+            continue;
+        }
+        let (offset, vaddr, filesz, memsz) = if is64 {
+            (
+                rd_u64(data, base + 8)?,
+                rd_u64(data, base + 16)?,
+                rd_u64(data, base + 32)?,
+                rd_u64(data, base + 40)?,
+            )
+        } else {
+            (
+                rd_u32(data, base + 4)? as u64,
+                rd_u32(data, base + 8)? as u64,
+                rd_u32(data, base + 16)? as u64,
+                rd_u32(data, base + 20)? as u64,
+            )
+        };
+        if ty == PT_LOAD {
+            let mem_end = vaddr
+                .checked_add(memsz)
+                .ok_or_else(|| ElfError("ELF load segment address overflow".into()))?;
+            segments.push(LoadSegment {
+                offset,
+                vaddr,
+                filesz,
+                mem_end,
+            });
+        } else {
+            if offset
+                .checked_add(filesz)
+                .is_none_or(|end| end > data.len() as u64)
+            {
+                return err("PT_DYNAMIC out of range");
+            }
+            dynamic = Some((offset as usize, filesz as usize));
+        }
+    }
+    Ok((segments, dynamic))
 }
 
 fn segment_file_offset(
@@ -723,74 +836,21 @@ fn segment_file_offset(
 fn trim_null_init_array_sentinels(out: &mut [u8], is64: bool) -> Result<usize> {
     let (phoff, phentsize, phnum) = if is64 {
         (
-            rd_u64(out, 0x20)?,
-            rd_u16(out, 0x36)? as u64,
-            rd_u16(out, 0x38)? as u64,
+            rd_u64(out, 0x20)? as usize,
+            rd_u16(out, 0x36)? as usize,
+            rd_u16(out, 0x38)? as usize,
         )
     } else {
         (
-            rd_u32(out, 0x1c)? as u64,
-            rd_u16(out, 0x2a)? as u64,
-            rd_u16(out, 0x2c)? as u64,
+            rd_u32(out, 0x1c)? as usize,
+            rd_u16(out, 0x2a)? as usize,
+            rd_u16(out, 0x2c)? as usize,
         )
     };
-    if phoff == 0 || phnum == 0 {
-        return Ok(0);
-    }
-    let expected_phentsize = if is64 { 56 } else { 32 };
-    if phentsize < expected_phentsize {
-        return err("invalid ELF program-header entry size");
-    }
-    let mut segments = Vec::new();
-    let mut dynamic = None;
-    for index in 0..phnum {
-        let base = phoff
-            .checked_add(index * phentsize)
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| ElfError("ELF program-header overflow".into()))?;
-        if rd_u32(out, base)? != 2 {
-            // PT_DYNAMIC
-            let (offset, vaddr, filesz) = if rd_u32(out, base)? == 1 {
-                // PT_LOAD
-                if is64 {
-                    (
-                        rd_u64(out, base + 8)?,
-                        rd_u64(out, base + 16)?,
-                        rd_u64(out, base + 32)?,
-                    )
-                } else {
-                    (
-                        rd_u32(out, base + 4)? as u64,
-                        rd_u32(out, base + 8)? as u64,
-                        rd_u32(out, base + 16)? as u64,
-                    )
-                }
-            } else {
-                continue;
-            };
-            segments.push(LoadSegment {
-                offset,
-                vaddr,
-                filesz,
-            });
-            continue;
-        }
-        dynamic = Some(if is64 {
-            (rd_u64(out, base + 8)?, rd_u64(out, base + 32)?)
-        } else {
-            (
-                rd_u32(out, base + 4)? as u64,
-                rd_u32(out, base + 16)? as u64,
-            )
-        });
-    }
+    let (segments, dynamic) = load_and_dynamic_segments(out, is64, phoff, phentsize, phnum)?;
     let Some((dynamic_offset, dynamic_size)) = dynamic else {
         return Ok(0);
     };
-    let dynamic_offset =
-        usize::try_from(dynamic_offset).map_err(|_| ElfError("PT_DYNAMIC overflow".into()))?;
-    let dynamic_size =
-        usize::try_from(dynamic_size).map_err(|_| ElfError("PT_DYNAMIC size overflow".into()))?;
     let entry_size = if is64 { 16 } else { 8 };
     let mut array_address = None;
     let mut array_size = None;
@@ -1109,6 +1169,15 @@ mod tests {
     }
 
     #[test]
+    fn reads_dynamic_dependencies_from_the_running_binary() {
+        let exe = std::env::current_exe().unwrap();
+        let data = std::fs::read(exe).unwrap();
+        let deps = needed_libraries(&data).unwrap();
+        assert!(deps.iter().any(|name| name.starts_with("libc.so")), "{deps:?}");
+        assert!(needed_libraries(&data[..64]).is_err());
+    }
+
+    #[test]
     fn reports_a_known_libc_import() {
         // Every Rust test binary imports something from libc/libgcc.
         let exe = std::env::current_exe().unwrap();
@@ -1207,6 +1276,71 @@ mod tests {
     #[test]
     fn decode_rejects_a_bad_magic() {
         assert!(decode_aps2(b"XXXX\x00", true).is_err());
+    }
+
+    fn packed_relocation_fixture(section_type: Option<u32>) -> Vec<u8> {
+        let mut elf = init_array_fixture(false);
+        // Use a non-zero load address so interpreting d_ptr as a file offset fails.
+        w_u64(&mut elf, 0x40 + 16, 0x10000);
+        w_u64(&mut elf, 0x40 + 40, 0x400);
+        w_u64(&mut elf, 0x78 + 16, 0x10200);
+        let mut stream = b"APS2".to_vec();
+        for value in [1, 0x10300, 1, HAS_ADDEND, 8, 1027, 0x10100] {
+            sleb(value, &mut stream);
+        }
+        elf[0x380..0x380 + stream.len()].copy_from_slice(&stream);
+        elf[0x200..0x280].fill(0);
+        for (index, tag, value) in [
+            (0, DT_ANDROID_RELA, 0x10380),
+            (1, DT_ANDROID_RELASZ, stream.len() as u64),
+            (2, 9, 24),
+        ] {
+            w_u64(&mut elf, 0x200 + index * 16, tag as u64);
+            w_u64(&mut elf, 0x208 + index * 16, value);
+        }
+        if let Some(ty) = section_type {
+            w_u64(&mut elf, 0x28, 0x100);
+            w_u16(&mut elf, 0x3a, 64);
+            w_u16(&mut elf, 0x3c, 2);
+            w_u32(&mut elf, 0x144, ty);
+            w_u64(&mut elf, 0x150, 0x10380);
+            w_u64(&mut elf, 0x158, 0x380);
+            w_u64(&mut elf, 0x160, stream.len() as u64);
+            w_u64(&mut elf, 0x170, 8); // sh_addralign
+        }
+        elf
+    }
+
+    #[test]
+    fn unpack_follows_dynamic_tags_even_if_the_section_is_standard_or_absent() {
+        for section_type in [Some(SHT_RELA), Some(SHT_ANDROID_RELA), None] {
+            let elf = packed_relocation_fixture(section_type);
+            let patched = unpack_android_relocations(&elf).unwrap().unwrap();
+            assert_eq!(rd_u64(&patched, 0x200).unwrap(), DT_RELA as u64);
+            assert_eq!(rd_u64(&patched, 0x210).unwrap(), DT_RELASZ as u64);
+            assert_eq!(rd_u64(&patched, 0x218).unwrap(), 24);
+            let address = rd_u64(&patched, 0x208).unwrap();
+            let phoff = rd_u64(&patched, 0x20).unwrap() as usize;
+            let (segments, _) = load_and_dynamic_segments(&patched, true, phoff, 56, 3).unwrap();
+            let p = segment_file_offset(&patched, &segments, address, 24).unwrap();
+            assert_eq!(rd_u64(&patched, p).unwrap(), 0x10308);
+            assert_eq!(rd_u64(&patched, p + 8).unwrap(), 1027);
+            assert_eq!(rd_u64(&patched, p + 16).unwrap(), 0x10100);
+            if section_type.is_some() {
+                assert_eq!(rd_u32(&patched, 0x144).unwrap(), SHT_RELA);
+                assert_eq!(rd_u64(&patched, 0x150).unwrap(), address);
+                assert_eq!(rd_u64(&patched, 0x158).unwrap(), p as u64);
+                assert_eq!(rd_u64(&patched, 0x170).unwrap(), 8);
+            }
+            assert!(unpack_android_relocations(&patched).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn unpack_rejects_an_invalid_packed_table_instead_of_writing_zero_relocations() {
+        let mut elf = packed_relocation_fixture(Some(SHT_RELA));
+        w_u64(&mut elf, 0x208, 0x10400); // beyond the file-backed PT_LOAD
+        assert!(unpack_android_relocations(&elf).is_err());
     }
 
     #[test]

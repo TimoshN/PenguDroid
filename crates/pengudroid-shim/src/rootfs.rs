@@ -157,6 +157,18 @@ fn map_data_with_root(data: &[u8], path: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The inverse of `map_data_with_root`, for a canonical name that is still
+/// inside the Android data mount. A sibling (or a link outside the mount) is
+/// not a guest data path and must keep its real name.
+fn virtual_data_realpath(data: &[u8], resolved: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data == b"/" || !under(resolved, data) {
+        return None;
+    }
+    let suffix = &resolved[data.len()..];
+    let virtual_path = [b"/data".as_slice(), suffix].concat();
+    (virtual_path.len() < libc::PATH_MAX as usize).then_some(virtual_path)
+}
+
 /// PSB compatibility: hide host/root-management artifacts from every path
 /// entry point, including Java File.exists, `which`, and native RootBeer.
 /// Mapping to a guaranteed-missing proc path preserves normal ENOENT handling.
@@ -943,23 +955,36 @@ pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) ->
     out
 }
 
-/// The next `realpath` through the rootfs mapping, with a result inside the
-/// runtime root rewritten into its virtual guest path.
+/// Resolve in the backing filesystem first: only successful lookups can
+/// have their canonical names mapped back into the guest namespace.
 unsafe fn realpath_through(
     f: RealpathFn,
     path: *const c_char,
     resolved: *mut c_char,
 ) -> *mut c_char {
+    // Host callers also canonicalize paths for their own I/O. Only an
+    // explicit /data lookup should get a virtual data path back.
+    let in_guest_data = !path.is_null() && under(CStr::from_ptr(path).to_bytes(), b"/data");
     let out = with_path(path, |p| f(p, resolved));
-    if !out.is_null() {
-        let host = CStr::from_ptr(out).to_bytes();
-        if let Some(virtual_path) = virtual_runtime_path(host) {
-            // The virtual path is the host path minus its root prefix, so it
-            // always fits where the host path was.
-            let len = virtual_path.len();
-            std::ptr::copy(virtual_path.as_ptr(), out.cast(), len);
-            *out.add(len) = 0;
+    if out.is_null() {
+        return out;
+    }
+    let host = CStr::from_ptr(out).to_bytes();
+    if in_guest_data {
+        if let Some(virtual_path) = data_root().and_then(|root| virtual_data_realpath(root, host)) {
+            // The caller provided a PATH_MAX buffer (or realpath allocated
+            // one on its stack before copying out the result).
+            std::ptr::copy_nonoverlapping(virtual_path.as_ptr(), out.cast(), virtual_path.len());
+            *out.add(virtual_path.len()) = 0;
+            return out;
         }
+    }
+    if let Some(virtual_path) = virtual_runtime_path(host) {
+        // The virtual path is the host path minus its root prefix, so it
+        // always fits where the host path was.
+        let len = virtual_path.len();
+        std::ptr::copy(virtual_path.as_ptr(), out.cast(), len);
+        *out.add(len) = 0;
     }
     out
 }
@@ -1027,6 +1052,21 @@ mod tests {
             Some(b"/home/user/android-data".to_vec())
         );
         assert!(map_data_with_root(b"/home/user/android-data", b"/database").is_none());
+    }
+
+    #[test]
+    fn canonical_guest_data_paths_round_trip_through_the_same_mount() {
+        let root = b"/home/user/android-data";
+        for (host, guest) in [
+            (root.as_slice(), b"/data".as_slice()),
+            (b"/home/user/android-data/cache/index", b"/data/cache/index"),
+        ] {
+            assert_eq!(virtual_data_realpath(root, host).as_deref(), Some(guest));
+            assert_eq!(map_data_with_root(root, guest).as_deref(), Some(host));
+        }
+        assert!(virtual_data_realpath(root, b"/home/user/android-data-other/cache").is_none());
+        assert!(virtual_data_realpath(root, b"/home/user/documents/cache").is_none());
+        assert!(virtual_data_realpath(b"/", b"/home/user/documents/cache").is_none());
     }
 
     #[test]

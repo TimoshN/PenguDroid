@@ -605,81 +605,9 @@ pub extern "C" fn __pengudroid_binder_set_service_manager_codes(
 
 /// `android.content.pm.IPackageManager` transaction code for `getPackageInfo`.
 ///
-/// Read off a live transaction (`PENGUDROID_TRACE_BINDER=1`): the app asks the
-/// `package` service with code 3 and the package name as the only argument.
+/// Read off a live transaction (`PENGUDROID_TRACE_BINDER=1`): code 3,
+/// with the package name as the first argument.
 const IPM_GET_PACKAGE_INFO: u32 = 3;
-
-/// Package names probed by PSB's bundled RootBeer and antifraud SDK. In a
-/// hosted process there is no real installed-package database, so returning
-/// the app's cached PackageInfo for these names creates a false positive.
-const PSB_ROOT_PACKAGES: &[&str] = &[
-    "com.noshufou.android.su",
-    "com.noshufou.android.su.elite",
-    "eu.chainfire.supersu",
-    "eu.chainfire.supersu.pro",
-    "com.koushikdutta.superuser",
-    "com.thirdparty.superuser",
-    "com.yellowes.su",
-    "com.topjohnwu.magisk",
-    "com.kingroot.kinguser",
-    "com.kingo.root",
-    "com.smedialink.oneclickroot",
-    "com.zhiqupk.root.global",
-    "com.alephzain.framaroot",
-    "com.koushikdutta.rommanager",
-    "com.koushikdutta.rommanager.license",
-    "com.dimonvideo.luckypatcher",
-    "com.chelpus.lackypatch",
-    "com.chelpus.luckypatcher",
-    "com.ramdroid.appquarantine",
-    "com.ramdroid.appquarantinepro",
-    "com.android.vending.billing.InAppBillingService.COIN",
-    "com.android.vending.billing.InAppBillingService.LUCK",
-    "com.blackmartalpha",
-    "org.blackmart.market",
-    "com.allinone.free",
-    "com.repodroid.app",
-    "org.creeplays.hack",
-    "com.baseappfull.fwd",
-    "com.zmapp",
-    "com.dv.marketmod.installer",
-    "org.mobilism.android",
-    "com.android.wp.net.log",
-    "com.android.camera.update",
-    "cc.madkite.freedom",
-    "com.solohsu.android.edxp.manager",
-    "org.meowcat.edxposed.manager",
-    "com.xmodgame",
-    "com.cih.game_cih",
-    "com.charles.lpoqasert",
-    "catch_.me_.if_.you_.can_",
-    "com.devadvance.rootcloak",
-    "com.devadvance.rootcloakplus",
-    "de.robv.android.xposed.installer",
-    "com.saurik.substrate",
-    "com.zachspong.temprootremovejb",
-    "com.amphoras.hidemyroot",
-    "com.amphoras.hidemyrootadfree",
-    "com.formyhm.hiderootPremium",
-    "com.formyhm.hideroot",
-    "david.lahuta.superuser.free.pro",
-    "david.lahuta.superuser",
-    "com.bitcubate.android.su.installer",
-    "com.bitcubate.superuser.pro",
-];
-
-fn psb_package_hidden_with_enabled(enabled: bool, data: &[u8]) -> bool {
-    enabled
-        && PSB_ROOT_PACKAGES
-            .iter()
-            .any(|package| parcel_contains_string16(data, package))
-}
-
-fn psb_package_hidden(data: &[u8]) -> bool {
-    let enabled = std::env::var_os("PENGUDROID_PSB_ROOT_COMPAT").is_some()
-        && std::env::var_os("PENGUDROID_PSB_ROOT_ENV_DISABLE").is_none();
-    psb_package_hidden_with_enabled(enabled, data)
-}
 
 /// `IPackageManager` transaction code for `getApplicationInfo`.
 ///
@@ -5348,41 +5276,44 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("package") && tr.code == IPM_GET_PACKAGE_INFO {
-        let webview = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
-        let cached_app = PACKAGE_INFO.lock().unwrap_or_else(|e| e.into_inner());
-        let data = if tr.data_ptr != 0 {
+        let data = if tr.data_size > 0 && tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
         } else {
             &[]
         };
-        let cached = if !webview.package.is_empty()
-            && parcel_contains_string16(data, "com.android.webview")
-        {
-            &webview.package
-        } else {
-            &*cached_app
+        let Some((package, _)) = after_interface_token(data, "android.content.pm.IPackageManager")
+            .and_then(|args| read_string16(args, 0))
+        else {
+            return Reply::unknown_transaction(tr, "invalid getPackageInfo arguments");
         };
-        if psb_package_hidden(data) {
-            // Typed null makes ApplicationPackageManager throw the normal
-            // NameNotFoundException instead of falsely reporting the hosted
-            // app's PackageInfo under a root package's name.
-            parcel.extend_from_slice(&0u32.to_ne_bytes());
-            if trace_enabled() {
-                diag("[binder]   -> PSB root package hidden (typed null)\n");
-            }
-        } else if !cached.is_empty() {
-            // `IPackageManager$Stub$Proxy.getPackageInfo` reads the result with
-            // `Parcel.readTypedObject`, which first reads a presence int and
-            // only then hands the parcel to `PackageInfo.CREATOR`. Without the
-            // `1` the reader starts four bytes late and misreads every field.
-            parcel.extend_from_slice(&1u32.to_ne_bytes());
-            parcel.extend_from_slice(&cached);
-            if trace_enabled() {
-                diag(&format!(
-                    "[binder]   -> PackageInfo ({} bytes)\n",
-                    cached.len()
-                ));
-            }
+        let is_hosted = package.as_deref().is_some_and(|name| {
+            HOSTED_PACKAGE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(name)
+        });
+        let hosted_info;
+        let webview_info;
+        let info = if is_hosted {
+            hosted_info = PACKAGE_INFO.lock().unwrap_or_else(|e| e.into_inner());
+            hosted_info.as_slice()
+        } else if package.as_deref() == Some("com.android.webview") {
+            webview_info = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
+            webview_info.package.as_slice()
+        } else {
+            &[]
+        };
+        // AIDL readTypedObject expects a presence word even when no metadata
+        // is published for this name. Android maps typed null to
+        // NameNotFoundException.
+        parcel.extend_from_slice(&u32::from(!info.is_empty()).to_ne_bytes());
+        parcel.extend_from_slice(info);
+        if trace_enabled() {
+            diag(&format!(
+                "[binder]   -> PackageInfo {package:?} ({} bytes)\n",
+                info.len()
+            ));
         }
     }
     if tr.target_handle == handle_for("surface_composer_client") {
@@ -9120,24 +9051,25 @@ mod tests {
     }
 
     #[test]
-    fn psb_root_package_filter_is_exact_and_opt_in() {
-        let magisk = service_request("android.content.pm.IPackageManager", "com.topjohnwu.magisk");
-        let suffix = service_request(
-            "android.content.pm.IPackageManager",
-            "com.topjohnwu.magisk.fake",
-        );
-        let ordinary = service_request("android.content.pm.IPackageManager", "host.app");
-        assert!(psb_package_hidden_with_enabled(true, &magisk));
-        assert!(!psb_package_hidden_with_enabled(false, &magisk));
-        assert!(!psb_package_hidden_with_enabled(true, &suffix));
-        assert!(!psb_package_hidden_with_enabled(true, &ordinary));
-    }
-
-    #[test]
     fn webview_routes_verified_provider_metadata_without_replacing_host_package() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = reset_table(&WEBVIEW_REPLIES, WebViewReplies::default());
+        let _hosted = reset_table(&HOSTED_PACKAGE, Some("host.app".into()));
         let _package_restore = reset_table(&PACKAGE_INFO, 0x11111111u32.to_ne_bytes().to_vec());
+        let query = |name| {
+            let mut request = aidl_interface_token("android.content.pm.IPackageManager");
+            write_string16(&mut request, name);
+            request.extend_from_slice(&0u64.to_ne_bytes()); // flags
+            request.extend_from_slice(&0u32.to_ne_bytes()); // userId
+            unsafe {
+                make_reply(
+                    &transaction(handle_for("package"), IPM_GET_PACKAGE_INFO, &request),
+                    1,
+                )
+            }
+        };
+        let typed_null = [0; 8]; // status, presence
+        assert_eq!(query(Some("com.android.webview")).parcel, typed_null);
         let codes = [1001, 1002, 1003, 1004];
         let package = 0x22222222u32.to_ne_bytes();
         let application = 0x33333333u32.to_ne_bytes();
@@ -9156,17 +9088,22 @@ mod tests {
         for (name, expected) in [
             ("com.android.webview", package),
             ("host.app", 0x11111111u32.to_ne_bytes()),
-            ("com.android.webview.fake", 0x11111111u32.to_ne_bytes()),
         ] {
-            let request = service_request("android.content.pm.IPackageManager", name);
-            let reply = unsafe {
-                make_reply(
-                    &transaction(handle_for("package"), IPM_GET_PACKAGE_INFO, &request),
-                    1,
-                )
-            };
+            let reply = query(Some(name));
+            assert_eq!(&reply.parcel[..4], &[0; 4]);
             assert_eq!(&reply.parcel[4..8], &1u32.to_ne_bytes());
             assert_eq!(&reply.parcel[8..12], &expected);
+            assert_eq!(&reply.parcel[12..], &[0; 4]); // 8-byte parcel alignment
+        }
+        for name in [
+            None,
+            Some(""),
+            Some("android"), // no platform PackageInfo is registered
+            Some("host.app.other"),
+            Some("com.android.webview.other"),
+            Some("other.package"),
+        ] {
+            assert_eq!(query(name).parcel, typed_null, "package: {name:?}");
         }
         for (name, expected) in [
             ("android.software.webview", 1u32),

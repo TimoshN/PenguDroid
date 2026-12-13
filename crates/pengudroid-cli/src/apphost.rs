@@ -1402,6 +1402,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
                         spec.package,
                         spec.version_name,
                         crate::apk::runtime_dex_class_path(),
+                        ApkLoaderParent::System,
                     ) {
                         return false;
                     }
@@ -1450,6 +1451,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     );
     let wants_webview = std::env::var_os("PENGUDROID_WEBVIEW").is_some_and(|value| value != "0");
     let mut webview_job = wants_webview.then(|| webview::ArchiveJob::start(env, thread)).flatten();
+    report_runtime_environment(env);
     let bind_started = std::time::Instant::now();
     let bind_trace = crate::bind_trace::BindTrace::start(env, bind_started, spec.providers);
     let ok = {
@@ -3955,6 +3957,35 @@ fn report_output_bytes(env: &JniEnv, mc_class: JClass, codec: JObject, round: i3
     );
     let head: Vec<String> = bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
     println!("media: frame[{round}] head={}", head.join(" "));
+}
+
+/// Report a fixed set of runtime signals before app code runs. This does not
+/// load guest classes, execute integrity checks, or modify any property.
+fn report_runtime_environment(env: &JniEnv) {
+    if std::env::var_os("PENGUDROID_ENV_DIAGNOSTICS").is_some_and(|value| value == "0") {
+        return;
+    }
+    let flags = (|| {
+        let _frame = env.local_frame(12)?;
+        let properties = env.find_class_quiet("android/os/SystemProperties")?;
+        let get = env.static_method_id_quiet(
+            properties,
+            "get",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        )?;
+        let read = |key| {
+            let arg = env.new_string(key);
+            env.call_static_object(properties, get, &[JValue { l: arg }])
+                .and_then(|value| env.get_string(value))
+                .filter(|value| !value.is_empty())
+        };
+        Some([read("ro.debuggable"), read("ro.secure"), read("ro.build.tags")])
+    })();
+    let [debuggable, secure, tags] = flags.unwrap_or_default();
+    let host_euid_is_root = unsafe { libc::geteuid() } == 0;
+    println!(
+        "runtime-env: host_euid_is_root={host_euid_is_root} ro.debuggable={debuggable:?} ro.secure={secure:?} ro.build.tags={tags:?}"
+    );
 }
 
 /// Print the display metrics the app sees.
@@ -13245,6 +13276,11 @@ fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: 
     ok
 }
 
+enum ApkLoaderParent {
+    System,
+    Boot,
+}
+
 /// Point the app's `LoadedApk` at a class loader that actually has the APK.
 ///
 /// The loader the framework builds here comes out with an empty dex path
@@ -13260,6 +13296,7 @@ fn install_class_loader_on(
     package: &str,
     version_name: Option<&str>,
     unpacked_dex: Option<&str>,
+    parent: ApkLoaderParent,
 ) -> bool {
     if loaded_apk.is_null() {
         return false;
@@ -13290,8 +13327,23 @@ fn install_class_loader_on(
     ) else {
         return false;
     };
-    let Some(parent) = env.call_static_object(cl_class, get_system, &[]) else {
+    let Some(system) = env.call_static_object(cl_class, get_system, &[]) else {
         return false;
+    };
+    let parent = match parent {
+        ApkLoaderParent::System => system,
+        ApkLoaderParent::Boot => {
+            // In hosted ART the system loader can see the guest APK. WebView
+            // must resolve Chromium classes from its own provider instead.
+            let Some(get_parent) = env.method_id(cl_class, "getParent", "()Ljava/lang/ClassLoader;")
+            else {
+                return false;
+            };
+            let Some(boot) = env.call_object(system, get_parent, &[]) else {
+                return false;
+            };
+            boot
+        }
     };
     let original_class_path = match crate::psb_compat::class_path(apk, package, version_name) {
         Ok(Some(path)) => path,
@@ -15936,13 +15988,8 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
             None => (None, None),
         }
     };
-    // NewPipe's `PackageValidator` (the media3 `MediaBrowserServiceCompat`
-    // caller check) reads `PackageInfo.signatures` for the `"android"` package
-    // while its `PlayerService` is being created and throws "Platform signature
-    // not found" when the array is null; `PlayerService` then never starts.
-    // There is no signing certificate here, so install one fixed placeholder.
-    // The validator only compares this signature with the caller's, and both
-    // answers come from this same reply, so their SHA-256 hashes match.
+    // Keep the legacy signatures field populated for unsigned fixtures.
+    // This metadata belongs to the hosted package, not the Android platform.
     if let Some(array) = real_signatures {
         if let Some(id) = env.field_id(pi_class, "signatures", "[Landroid/content/pm/Signature;") {
             env.set_object_field(pi, id, array);

@@ -582,15 +582,10 @@ pub use dmabuf::{export_surface_dmabuf, DmabufExport};
 /// companion. The host DSO's shared table contains process-lifetime glibc
 /// wrappers and counters, so no glibc object needs to be loaded by Bionic.
 ///
-/// This remains an explicit experiment until coverage is verified on every
-/// supported vendor stack. The old glibc namespace bridge and the explicit
-/// rekey fallback are unaffected when the switch is absent.
-/// Whether the Bionic pthread preload is loaded into Hybris' namespace.
-///
-/// The launcher opts AArch64 MAX in with `PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`.
-/// ARM32 defaults to the preload because Bionic's `pthread_getspecific` can
-/// misread a glibc thread's TLS at the asynchronous presenter's first EGL
-/// call. `PENGUDROID_HYBRIS_BIONIC_PRELOAD=0` restores the plain bridge.
+/// Packaged Aurora launches on Hybris opt in on ARMv7 and AArch64 when both
+/// bridge libraries are installed. Outside the launcher, ARM32 still defaults
+/// to the preload: Bionic can misread TLS on the asynchronous presenter's
+/// glibc thread. `PENGUDROID_HYBRIS_BIONIC_PRELOAD=0` restores the plain bridge.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 fn bionic_preload_enabled() -> bool {
     match std::env::var("PENGUDROID_HYBRIS_BIONIC_PRELOAD") {

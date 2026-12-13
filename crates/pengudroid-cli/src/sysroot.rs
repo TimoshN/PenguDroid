@@ -1498,6 +1498,10 @@ pub fn art_test(args: &[String]) -> i32 {
         // inside the guest, where a bare name only finds host Mesa.
         cmd.env("PENGUDROID_GLESHIM", g);
     }
+    // realpath(3) resolves symlinks before the shim projects /data paths
+    // back into the guest. Pass the canonical backing directory to it.
+    let android_data = android_data_dir(&layout);
+    let android_data = std::fs::canonicalize(&android_data).unwrap_or(android_data);
     if crate::psb_compat::runtime_environment_enabled() {
         // The native shim is already loaded when __art starts, so this must be
         // present in the helper's initial environment rather than set later
@@ -1511,7 +1515,7 @@ pub fn art_test(args: &[String]) -> i32 {
         )
         .env("ANDROID_ROOT", &layout.android_root)
         .env("ANDROID_ART_ROOT", &layout.art_root)
-        .env("ANDROID_DATA", android_data_dir(&layout))
+        .env("ANDROID_DATA", android_data)
         .env(
             "ANDROID_TZDATA_ROOT",
             layout.root.join("system/apex/com.android.tzdata"),

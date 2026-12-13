@@ -1036,6 +1036,52 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper16getTransportSizeEPK13
     0
 }
 
+/// API-37 HWUI's hardware-backed `Bitmap` queries this through the libui
+/// PLT. The stock wrapper calls a metadata slot our hosted mapper does not
+/// implement. Report the actual size of our single-fd software allocation
+/// without dereferencing the uninitialized HAL backend or consuming the fd.
+unsafe fn mapper_allocation_size(handle: *const NativeHandle, out: *mut u64) -> i32 {
+    if handle.is_null() || out.is_null() {
+        return -libc::EINVAL;
+    }
+    let owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
+    if !owned.contains(&(handle as usize)) || (*handle).num_fds != 1 {
+        return -libc::ENOTSUP;
+    }
+
+    // On ARM32 the guest fstat writes a Bionic struct, not libc::stat.
+    type HostFstat = unsafe extern "C" fn(i32, *mut libc::stat) -> i32;
+    static FSTAT: std::sync::OnceLock<Option<HostFstat>> = std::sync::OnceLock::new();
+    let Some(fstat) = *FSTAT.get_or_init(|| crate::dlsym_next(b"fstat\0")) else {
+        return -libc::ENOSYS;
+    };
+    let mut stat: libc::stat = std::mem::zeroed();
+    if fstat((*handle).data[0], &mut stat) != 0 {
+        return -*libc::__errno_location();
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_size <= 0 {
+        return -libc::ENOTSUP;
+    }
+    *out = stat.st_size as u64;
+    0
+}
+
+#[cfg_attr(
+    target_pointer_width = "32",
+    export_name = "_ZN7android19GraphicBufferMapper17getAllocationSizeEPK13native_handlePy"
+)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    export_name = "_ZN7android19GraphicBufferMapper17getAllocationSizeEPK13native_handlePm"
+)]
+pub unsafe extern "C" fn graphic_buffer_mapper_get_allocation_size(
+    _this: *mut c_void,
+    handle: *const NativeHandle,
+    size: *mut u64,
+) -> i32 {
+    mapper_allocation_size(handle, size)
+}
+
 /// `android::GraphicBufferMapper::freeBuffer(handle)`.
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
@@ -2336,6 +2382,37 @@ mod plane_layout_tests {
 
         let f16 = plane_layout(&desc(4, 2, FORMAT_RGBA_F16, 4));
         assert_eq!((f16.total, f16.planes[0].pixel_stride), (64, 8));
+    }
+
+    #[test]
+    fn mapper_reports_the_owned_buffer_size_without_changing_the_fd_offset() {
+        unsafe {
+            let mut handle = std::ptr::null();
+            assert_eq!(
+                allocate_buffer(8, 4, FORMAT_RGBA_F16 as i32, 2, 0, &mut handle, std::ptr::null_mut()),
+                0
+            );
+            let fd = (*handle).data[0];
+            assert_eq!(libc::lseek(fd, 7, libc::SEEK_SET), 7);
+            let mut size = 0;
+            assert_eq!(
+                graphic_buffer_mapper_get_allocation_size(std::ptr::null_mut(), handle, &mut size),
+                0
+            );
+            assert_eq!(size, 8 * 4 * 8 * 2);
+            assert_eq!(libc::lseek(fd, 0, libc::SEEK_CUR), 7);
+            let foreign = std::ptr::NonNull::<NativeHandle>::dangling().as_ptr();
+            assert_eq!(mapper_allocation_size(foreign, &mut size), -libc::ENOTSUP);
+            assert_eq!(
+                mapper_allocation_size(handle, std::ptr::null_mut()),
+                -libc::EINVAL
+            );
+            assert_eq!(size, 8 * 4 * 8 * 2);
+            assert_eq!(
+                _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(std::ptr::null_mut(), handle),
+                0
+            );
+        }
     }
 
     #[test]

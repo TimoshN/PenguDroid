@@ -37,11 +37,13 @@ the forwarded host allocator. `__pengudroid_hybris_pthread_preload_loads()`
 proves that the Bionic constructor reached shared state, while the create/get/
 set counters measure actual relocated calls.
 
-## Experimental integration
+## Aurora integration
 
-The Aurora launcher defaults to the Bionic preload on ARMv7 and for AArch64
-MAX (`ru.oneme.app`) on Hybris. Other AArch64 guests can opt in with
-`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`; `0` restores the plain bridge.
+The Aurora launcher defaults to the Bionic preload for all packaged ARMv7
+and AArch64 apps on Hybris when both bridge libraries are installed. The
+selection does not depend on the Android package name. Standalone runs can
+opt in with `PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`; `0` restores the plain bridge.
+Explicit preload and linker path settings take precedence over launcher defaults.
 `PENGUDROID_HYBRIS_TLS_BRIDGE=1` enables bridge diagnostics and bypasses the
 HIDL rekey. `PENGUDROID_HYBRIS_DISABLE_REKEY=1` is a separate test-only switch
 which disables every legacy Binder/EGL/HIDL rekey.

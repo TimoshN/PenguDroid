@@ -1012,6 +1012,27 @@ fn aurora_qt_runtime_data_dir(sidecar: &Path) -> Option<&Path> {
         .then_some(data)
 }
 
+/// Keep the signed provider separate from libraries supplied by an arbitrary APK.
+/// Older MaxNext packages bundled the provider beside the APK's own libraries.
+pub(crate) fn aurora_webview_provider_dir(app_lib: &Path) -> Option<PathBuf> {
+    let dedicated = app_lib.with_file_name("webview-provider");
+    if [
+        "libwebviewchromium.so",
+        "libwebviewchromium_plat_support.so",
+        "libwebviewchromium_loader.so",
+        "libcrashpad_handler_trampoline.so",
+    ]
+    .iter()
+    .all(|name| dedicated.join(name).is_file())
+    {
+        return Some(dedicated);
+    }
+    app_lib
+        .join("libwebviewchromium.so")
+        .is_file()
+        .then(|| app_lib.to_path_buf())
+}
+
 fn aurora_package_name() -> Option<String> {
     // data -> version -> package
     Some(
@@ -1394,14 +1415,25 @@ fn ensure_hybris_static_tls_surplus() {
     unsafe { std::env::set_var("GLIBC_TUNABLES", merged) };
 }
 
-/// Use the shared allocator on ARMv7 and on AArch64 MAX, where the VoIP
-/// EGL thread has crashed in Android Binder's TLS destructor.
-fn aurora_hybris_pthread_libdir(arch: &str, package: &str) -> Option<&'static str> {
-    match (arch, package) {
-        ("arm", _) => Some("lib"),
-        ("aarch64", "ru.oneme.app") => Some("lib64"),
-        _ => None,
+/// Shared pthread TLS is an ABI requirement of the Hybris graphics stack,
+/// not a property of the guest APK. Older packages may lack either DSO.
+fn aurora_hybris_pthread_search_path(arch: &str, lib: &Path) -> Option<String> {
+    let libdir = match arch {
+        "arm" => "lib",
+        "aarch64" => "lib64",
+        _ => return None,
+    };
+    if !lib.join("libpengudroid_hybris_pthread.so").is_file() {
+        return None;
     }
+    let preload = lib.join("libpengudroid_hybris_pthread_bionic.so").canonicalize().ok()?;
+    if !preload.is_file() {
+        return None;
+    }
+    Some(format!(
+        "/usr/libexec/droid-hybris/system/{libdir}:/system/{libdir}:/odm/{libdir}:/vendor/{libdir}:{}",
+        preload.parent()?.display(),
+    ))
 }
 
 fn apply_aurora_package_env(
@@ -1481,21 +1513,13 @@ fn apply_aurora_package_env(
             let enabled = if package == "ru.oneme.app" { "0" } else { "1" };
             cmd.env("PENGUDROID_CLEAR_FOCUS_ON_OUTSIDE", enabled);
         }
-        if let Some(libdir) = aurora_hybris_pthread_libdir(std::env::consts::ARCH, package) {
-            // Route Hybris' pthread relocations to the same glibc key allocator
-            // as Android Binder. The internal linker needs the canonical RPM
-            // payload directory on its path before loading EGL.
+        if let Some(paths) = aurora_hybris_pthread_search_path(std::env::consts::ARCH, &lib) {
+            // Route Hybris pthread relocations to Android Binder's glibc key
+            // allocator. The linker needs the RPM payload path before EGL.
             if !overridden("PENGUDROID_HYBRIS_BIONIC_PRELOAD") {
                 cmd.env("PENGUDROID_HYBRIS_BIONIC_PRELOAD", "1");
             }
             if !overridden("HYBRIS_LD_LIBRARY_PATH") {
-                let preload = lib.join("libpengudroid_hybris_pthread_bionic.so");
-                let payload = preload.canonicalize().ok();
-                let package_lib = payload.as_deref().and_then(Path::parent).unwrap_or(&lib);
-                let paths = format!(
-                    "/usr/libexec/droid-hybris/system/{libdir}:/system/{libdir}:/odm/{libdir}:/vendor/{libdir}:{}",
-                    package_lib.display()
-                );
                 println!("pengudroid launch: HYBRIS_LD_LIBRARY_PATH={paths}");
                 cmd.env("HYBRIS_LD_LIBRARY_PATH", paths);
             }
@@ -1604,7 +1628,7 @@ fn apply_aurora_package_env(
         }
     }
     if qt_host
-        && app_lib.join("libwebviewchromium.so").is_file()
+        && aurora_webview_provider_dir(&app_lib).is_some()
         && lib.parent().is_some_and(|share| {
             share
                 .join("runtime")
@@ -2262,6 +2286,29 @@ mod tests {
     }
 
     #[test]
+    fn packaged_webview_prefers_the_complete_dedicated_provider() {
+        let root = std::env::temp_dir().join(format!("pd-webview-provider-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("com.example");
+        let provider = root.join("webview-provider");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&provider).unwrap();
+        std::fs::write(app.join("libwebviewchromium.so"), []).unwrap();
+        std::fs::write(provider.join("libwebviewchromium.so"), []).unwrap();
+        assert_eq!(aurora_webview_provider_dir(&app), Some(app.clone()));
+        for name in [
+            "libwebviewchromium_plat_support.so",
+            "libwebviewchromium_loader.so",
+            "libcrashpad_handler_trampoline.so",
+        ] {
+            std::fs::write(provider.join(name), []).unwrap();
+        }
+        assert_eq!(aurora_webview_provider_dir(&app), Some(provider.clone()));
+        assert_eq!(aurora_webview_provider_dir(&root.join("no-native-libs")), Some(provider));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn default_prefix_is_per_package() {
         let p = default_prefix("com.example.game");
         assert!(p.ends_with("com.example.game"));
@@ -2269,14 +2316,29 @@ mod tests {
     }
 
     #[test]
-    fn hybris_pthread_preload_defaults_are_scoped_by_architecture_and_app() {
-        assert_eq!(aurora_hybris_pthread_libdir("arm", "com.example"), Some("lib"));
-        assert_eq!(
-            aurora_hybris_pthread_libdir("aarch64", "ru.oneme.app"),
-            Some("lib64")
-        );
-        assert_eq!(aurora_hybris_pthread_libdir("aarch64", "com.example"), None);
-        assert_eq!(aurora_hybris_pthread_libdir("x86_64", "ru.oneme.app"), None);
+    fn hybris_pthread_preload_defaults_require_a_supported_abi_and_both_libraries() {
+        let root = std::env::temp_dir().join(format!("pd-hybris-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib = root.join("lib");
+        let payload = root.join("payload/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&payload).unwrap();
+        let preload = "libpengudroid_hybris_pthread_bionic.so";
+        let bridge = "libpengudroid_hybris_pthread.so";
+        assert!(aurora_hybris_pthread_search_path("aarch64", &lib).is_none());
+        std::fs::write(lib.join(bridge), []).unwrap();
+        std::os::unix::fs::symlink(payload.join(preload), lib.join(preload)).unwrap();
+        assert!(aurora_hybris_pthread_search_path("aarch64", &lib).is_none());
+        std::fs::write(payload.join(preload), []).unwrap();
+        for (arch, dir) in [("arm", "lib"), ("aarch64", "lib64")] {
+            let path = aurora_hybris_pthread_search_path(arch, &lib).unwrap();
+            assert!(path.starts_with(&format!("/usr/libexec/droid-hybris/system/{dir}:")));
+            assert_eq!(path.rsplit(':').next(), payload.canonicalize().unwrap().to_str());
+        }
+        assert!(aurora_hybris_pthread_search_path("x86_64", &lib).is_none());
+        std::fs::remove_file(lib.join(bridge)).unwrap();
+        assert!(aurora_hybris_pthread_search_path("aarch64", &lib).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

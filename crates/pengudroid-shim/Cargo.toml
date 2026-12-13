@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 pengudroid-audio.workspace = true
 pengudroid-proto.workspace = true
 pengudroid-device.workspace = true
+pengudroid-elf.workspace = true
 pengudroid-socket.workspace = true
 libc.workspace = true
 miniz_oxide.workspace = true

@@ -158,14 +158,15 @@ activity class 1.1 → 0.13 s. What remains is the imageless boot class path
 8.9 s unpack of the DEX files; a warm launch with the odex reaches the resumed
 activity in 15.2 s.
 
-On ARM32 the Bionic pthread preload is on by default. Bionic's ARM32
+The launcher enables the Bionic pthread preload for packaged ARMv7 and
+AArch64 apps on Hybris when both bridge libraries are installed. Bionic's ARM32
 `pthread_getspecific` reads its TLS slot through the thread pointer, which is
 meaningless on a glibc thread: the gleshim's asynchronous presenter (a plain
 Rust thread that calls `eglClientWaitSyncKHR` and `eglDestroySyncKHR`) died at
 its first EGL call in `android::egl_tls_t::getError+30` with `tls = 0x1`, while
 the same package rendered and reached the login screen on AArch64. With
-`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1` (the ARM32 default; `0` restores the plain
-bridge) every pthread key operation in Hybris' namespace reaches base glibc
+`PENGUDROID_HYBRIS_BIONIC_PRELOAD=1` (`0` restores the plain bridge) every
+pthread key operation in Hybris' namespace reaches base glibc
 through the relocation hooks, and the launcher puts the droid-hybris system
 directories and the package library directory on `HYBRIS_LD_LIBRARY_PATH`
 itself (the preload is only loaded when the package library directory is on
@@ -174,6 +175,12 @@ it; the system directories must come first, or Hybris picks up the gleshim's
 Release 477 on `.50` (MT6762, eight Cortex-A53, so nothing to pin to) draws its
 first frame, presents through `android_wlegl`, reaches the login screen about
 38 s after launch (interpreter and JIT only, no odex) and stays up.
+
+Hosted ART launches log one `runtime-env` line before application binding:
+whether the host process runs as UID 0, and the guest's `ro.debuggable`,
+`ro.secure`, and `ro.build.tags` values. This read-only report does not call
+app-specific root checks and is not an integrity verdict. Disable it in the
+app's `pengudroid.env` with `PENGUDROID_ENV_DIAGNOSTICS=0`.
 
 ## Build
 

@@ -467,15 +467,18 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         )?,
     );
     let ai = env.find_class("android/content/pm/ApplicationInfo")?;
-    // Sailjail mounts the home prefix noexec. Development RPMs carry prepared
-    // provider libraries in the app's executable native library directory;
-    // generic desktop builds retain the existing cache/extraction path.
-    let packaged = spec.native_lib_dir.starts_with("/opt/app/");
-    let libdir = if packaged {
-        spec.native_lib_dir.to_path_buf()
-    } else {
-        spec.data_dir.join("webview-provider/lib")
-    };
+    // Sailjail mounts the home prefix noexec. Keep using installed, prepared
+    // libraries, preferring the provider directory over anything in the APK.
+    // Standalone desktop builds retain the existing cache/extraction path.
+    let packaged_libdir = crate::launcher::aurora_package_data_dir()
+        .and_then(|data| crate::launcher::aurora_webview_provider_dir(&data.join("lib").join(spec.package)))
+        .or_else(|| {
+            spec.native_lib_dir
+                .starts_with("/opt/app/")
+                .then(|| spec.native_lib_dir.to_path_buf())
+        });
+    let packaged = packaged_libdir.is_some();
+    let libdir = packaged_libdir.unwrap_or_else(|| spec.data_dir.join("webview-provider/lib"));
     let native = libdir.join("libwebviewchromium.so");
     let metadata = std::fs::metadata(&apk).ok()?;
     let identity = format!(
@@ -616,9 +619,18 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         get,
         &[JValue { l: application }, JValue { l: compat }],
     )?;
-    // The guest's unpacked DEX belongs to the guest APK, not the WebView
-    // provider. Load the provider's classes from its own signed APK.
-    if !install_class_loader_on(env, loaded, &apk, &libdir, &name, None, None) {
+    // Use only the verified provider's APK and the boot class path. The
+    // hosted application's Chromium classes are not WebView dependencies.
+    if !install_class_loader_on(
+        env,
+        loaded,
+        &apk,
+        &libdir,
+        &name,
+        None,
+        None,
+        ApkLoaderParent::Boot,
+    ) {
         return None;
     }
     let loader_class = env.find_class("android/webkit/WebViewLibraryLoader")?;

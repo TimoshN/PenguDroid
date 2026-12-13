@@ -2158,10 +2158,7 @@ pub unsafe extern "C" fn android_dlopen_ext(
             }
         }
     }
-    let Ok(cpath) = CString::new(path) else {
-        return std::ptr::null_mut();
-    };
-    libc::dlopen(cpath.as_ptr(), flags)
+    open_android_library(path, flags)
 }
 
 /// `android_create_namespace(...)` — always succeeds with a stateless handle.
@@ -2622,11 +2619,52 @@ pub unsafe extern "C" fn __loader_android_update_LD_LIBRARY_PATH(ld_library_path
 /// `__loader_dlopen(filename, flags)` — see `dlopen(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
-    let path = resolve_app_library_path(cstr_lossy(filename));
+    open_android_library(resolve_app_library_path(cstr_lossy(filename)), flags)
+}
+
+/// Approximate Android's app-local crypto dependency lookup without changing
+/// the scope of framework libraries or unrelated JNI loads. The same process
+/// also has Android's BoringSSL in its global lookup order; OpenSSL's opaque
+/// objects are not ABI-compatible with BoringSSL's similarly named functions.
+unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
+    let prefer_private = flags & libc::RTLD_NOLOAD == 0
+        && std::env::var_os("PENGUDROID_NATIVE_LIB_DIRS")
+            .is_some_and(|dirs| prefers_private_openssl(std::path::Path::new(&path), &dirs));
+    let flags = if prefer_private {
+        if std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {
+            eprintln!("[pengudroid:dlopen] prefer private OpenSSL dependencies for {path}");
+        }
+        flags | libc::RTLD_DEEPBIND
+    } else {
+        flags
+    };
     let Ok(path) = CString::new(path) else {
         return std::ptr::null_mut();
     };
     libc::dlopen(path.as_ptr(), flags)
+}
+
+fn prefers_private_openssl(path: &std::path::Path, dirs: &std::ffi::OsStr) -> bool {
+    const OPENSSL: [&str; 2] = ["libcrypto-1.1.so", "libssl-1.1.so"];
+    let Some(parent) = path.parent().filter(|_| path.is_absolute()) else {
+        return false;
+    };
+    if !std::env::split_paths(dirs).any(|dir| dir == parent)
+        || !OPENSSL.iter().all(|name| parent.join(name).is_file())
+    {
+        return false;
+    }
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| OPENSSL.contains(&name))
+    {
+        return true;
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|image| pengudroid_elf::needed_libraries(&image).ok())
+        .is_some_and(|needs| needs.iter().any(|name| OPENSSL.contains(&name.as_str())))
 }
 
 fn resolve_app_library_path(name: String) -> String {
