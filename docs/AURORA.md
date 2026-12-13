@@ -717,6 +717,25 @@ on `.108` survived and released its PulseAudio capture stream after each
 call. See `target/aurora/call-test/108-r123-caller-hangup.log` and
 `target/aurora/call-test/108-r123-present-trace.log`.
 
+The caller on `.110` had a separate vsync stall: the call screen stopped
+updating and stayed visible after `.108` hung up. In the r124 diagnostic run,
+Android's main thread was asleep in `MessageQueue.nativePollOnce`, not stuck
+rendering. Sending a DisplayEvent without any input advanced the frozen timer
+from `00:08` to `00:18`. After the remote hang-up, a second standalone event
+returned the caller to Calls and stopped its PulseAudio capture and playback.
+See `target/aurora/call-test/110-r124-pulse-only.log`.
+
+The Binder broker used to publish a delayed vsync and clear its pending flag
+in separate steps. A follow-up request after delivery could still see the
+old pending flag and be silently coalesced into an event the guest had already
+consumed. The r125 fix serializes delivery and clearing that flag against
+new requests and paces each connection from its last send. It does not add
+periodic pulses or depend on touch. In repeated `.110` → `.108` audio calls
+with r125 on the caller, the timer advanced without touch, remote hang-up
+returned `.110` to Calls, and both devices released their audio streams without
+restarting. See `target/aurora/call-test/110-r125-paced-3-remote-hangup.png`
+and the matching `.log` and `.state` files.
+
 Launch the package normally:
 
 ```sh

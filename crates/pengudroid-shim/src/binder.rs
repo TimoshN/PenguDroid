@@ -3078,84 +3078,90 @@ fn send_requested_vsync() -> Result<(), String> {
     send_vsync_impl(false, None)
 }
 
+#[derive(Default)]
+struct VsyncRequest {
+    last_send: Option<i64>,
+    pending: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VsyncDelivery {
+    Now,
+    At(i64),
+    Pending,
+}
+
+impl VsyncRequest {
+    fn schedule(&mut self, now: i64, minimum: i64) -> VsyncDelivery {
+        if self.pending {
+            return VsyncDelivery::Pending;
+        }
+        if let Some(deadline) = self.last_send.map(|sent| sent + minimum) {
+            if now < deadline {
+                self.pending = true;
+                return VsyncDelivery::At(deadline);
+            }
+        }
+        VsyncDelivery::Now
+    }
+
+    fn complete(&mut self, sent_at: i64) {
+        self.last_send = Some(sent_at);
+        self.pending = false;
+    }
+}
+
 fn send_requested_vsync_to(connection: u32) -> Result<(), String> {
-    static LAST_REQUEST: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, i64>>> =
+    static REQUESTS: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, VsyncRequest>>> =
         std::sync::LazyLock::new(Default::default);
-    static LAST_SEND: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, i64>>> =
-        std::sync::LazyLock::new(Default::default);
-    static DELAYED: std::sync::LazyLock<Mutex<std::collections::HashSet<u32>>> =
-        std::sync::LazyLock::new(Default::default);
-    // The compositor clock, when present, defines the minimum spacing too:
-    // never answer two requests inside one display frame.
     let clock_interval = compositor_clock()
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .1;
-    let now = monotonic_ns();
-    let previous = LAST_REQUEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&connection)
-        .copied();
-    if let Some(previous) = previous {
-        let elapsed = now.saturating_sub(previous);
-        let minimum = (clock_interval.max(frame_interval_ns())) / 2;
-        if elapsed < minimum {
-            // DisplayEventReceiver requests the next event while dispatching
-            // the current one. An immediate answer would recurse as fast as
-            // Binder allows. Delay this request to the next short frame edge,
-            // but never drop it: after idle the first request above is always
-            // immediate, and every duplicate gets its own targeted fallback.
-            let deliver_at = now + minimum - elapsed;
-            let mut delayed = DELAYED.lock().unwrap_or_else(|e| e.into_inner());
-            if delayed.insert(connection) {
-                drop(delayed);
-                std::thread::spawn(move || {
-                    let remaining = deliver_at.saturating_sub(monotonic_ns());
-                    if remaining > 0 {
-                        std::thread::sleep(std::time::Duration::from_nanos(remaining as u64));
-                    }
-                    let covered = LAST_SEND
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&connection)
-                        .is_some_and(|sent| *sent >= deliver_at);
-                    if !covered {
-                        if let Err(error) = send_vsync_impl(false, Some(connection)) {
-                            unsafe {
-                                diag(&format!(
-                                    "[binder] delayed targeted display request failed: {error}\n"
-                                ))
-                            };
-                        } else {
-                            LAST_SEND
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(connection, monotonic_ns());
-                        }
-                    }
-                    DELAYED
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&connection);
-                });
+    let minimum = clock_interval.max(frame_interval_ns()) / 2;
+    let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let request = requests.entry(connection).or_default();
+    match request.schedule(monotonic_ns(), minimum) {
+        VsyncDelivery::Now => {
+            let result = send_vsync_impl(false, Some(connection));
+            request.complete(monotonic_ns());
+            result
+        }
+        VsyncDelivery::Pending => Ok(()),
+        VsyncDelivery::At(deadline) => {
+            drop(requests);
+            let worker = std::thread::Builder::new().spawn(move || {
+                let remaining = deadline.saturating_sub(monotonic_ns());
+                if remaining > 0 {
+                    std::thread::sleep(std::time::Duration::from_nanos(remaining as u64));
+                }
+                // Keep delivery and clearing `pending` in the same critical
+                // section. The client can read the pulse and immediately
+                // request another on a different thread. Treating that request
+                // as already covered would leave it waiting indefinitely.
+                let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+                let result = send_vsync_impl(false, Some(connection));
+                requests.entry(connection).or_default().complete(monotonic_ns());
+                drop(requests);
+                if let Err(error) = result {
+                    unsafe {
+                        diag(&format!(
+                            "[binder] delayed targeted display request failed: {error}\n"
+                        ))
+                    };
+                }
+            });
+            if worker.is_err() {
+                // Do not leave an outstanding request without a producer.
+                let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+                let result = send_vsync_impl(false, Some(connection));
+                requests.entry(connection).or_default().complete(monotonic_ns());
+                return result;
             }
-            return Ok(());
+            Ok(())
         }
     }
-    LAST_REQUEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(connection, now);
-    let result = send_vsync_impl(false, Some(connection));
-    if result.is_ok() {
-        LAST_SEND
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(connection, monotonic_ns());
-    }
-    result
 }
 
 fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<(), String> {
@@ -7641,6 +7647,21 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn request_after_deferred_vsync_schedules_another_event() {
+        let mut request = VsyncRequest::default();
+        assert_eq!(request.schedule(100, 10), VsyncDelivery::Now);
+        request.complete(100);
+        assert_eq!(request.schedule(104, 10), VsyncDelivery::At(110));
+        assert_eq!(request.schedule(109, 10), VsyncDelivery::Pending);
+        // A request made by the consumer of the deferred pulse belongs to
+        // the next frame, even when it arrives in the same clock tick.
+        request.complete(111);
+        assert_eq!(request.schedule(111, 10), VsyncDelivery::At(121));
+        request.complete(121);
+        assert_eq!(request.schedule(150, 10), VsyncDelivery::Now);
     }
 
     #[test]
