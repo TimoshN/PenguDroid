@@ -22,6 +22,8 @@ QT += core gui dbus
 
 QMAKE_LFLAGS += -Wl,--as-needed
 
+# The host uses EGL on Wayland; older SDK headers otherwise pull in Xlib.
+DEFINES += EGL_NO_X11
 # The frame path dlopen()s libgralloc.so.1 and resolves EGL extensions at
 # runtime; no direct hybris linkage is needed.
 LIBS += -lEGL -lGLESv2 -ldl
@@ -42,6 +44,7 @@ HEADERS += \
     src/androidsurface.h \
     src/gralloc.h \
     src/dmabuf.h \
+    src/cameraimport.h \
     src/guestcamera.h \
     src/hostlink.h \
     src/guestnotifications.h \

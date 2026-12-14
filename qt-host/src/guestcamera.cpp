@@ -1,13 +1,24 @@
 #include "guestcamera.h"
+#include "cameraimport.h"
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <QDir>
 #include <QLibrary>
-#include <QPainter>
+#include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLFunctions>
+#include <QOpenGLShaderProgram>
+#include <QQuickWindow>
+#include <QSGSimpleTextureNode>
+#include <QSGTexture>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QTransform>
-#include <utility>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <utility>
 
 namespace {
 // The subset of streamcamera-compat.h common to Aurora StreamCamera 1.6
@@ -26,6 +37,13 @@ struct YuvData {
     uint16_t yStride, cStride, step, width, height;
     uint64_t timestamp;
 };
+struct GraphicData {
+    uint16_t width, height;
+    uint64_t timestamp;
+    int format;
+    const void *handle;
+    int handleType;
+};
 struct Callbacks {
     void (*frame)(Buffer *, void *);
     void (*error)(const char *, void *);
@@ -34,6 +52,11 @@ struct Callbacks {
 
 constexpr int Front = 1;
 constexpr int Rear = 2;
+constexpr int HandleTypeEgl = 1; // SC_HANDLE_TYPE_EGL (ANativeWindowBuffer)
+constexpr int HandleTypeGbm = 2; // SC_HANDLE_TYPE_GBM_IMPORT_DATA, since the newer compat ABI
+constexpr EGLenum NativeBufferAndroid = 0x3140;
+constexpr GLenum TextureExternal = 0x8d65;
+using ImageTarget = void (*)(GLenum, EGLImageKHR);
 
 QImage toImage(const YuvData &f)
 {
@@ -59,7 +82,183 @@ QImage toImage(const YuvData &f)
     }
     return image;
 }
+
+// Owns a host RGB texture, not the camera buffer. One GPU draw converts
+// external YUV and applies the mount angle; the capture slot can then be
+// returned even if Qt redraws this item without receiving another frame.
+class CameraNode : public QSGSimpleTextureNode
+{
+public:
+    explicit CameraNode(unsigned generation) : generation(generation) { setFiltering(QSGTexture::Linear); }
+
+    bool setImage(QQuickWindow *window, const QImage &image)
+    {
+        std::unique_ptr<QSGTexture> texture(window->createTextureFromImage(image));
+        if (!texture)
+            return false;
+        setTexture(texture.get());
+        m_texture = std::move(texture);
+        m_fbo.reset();
+        setTextureCoordinatesTransform(NoTransform);
+        return true;
+    }
+
+    bool copyFromEgl(QQuickWindow *window, const GraphicData &data, int angle)
+    {
+        auto *context = QOpenGLContext::currentContext();
+        const auto display = eglGetCurrentDisplay();
+        if (!context || !context->isOpenGLES() || display == EGL_NO_DISPLAY ||
+            !context->hasExtension(QByteArrayLiteral("GL_OES_EGL_image_external")))
+            return false;
+        const auto create = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+        const auto destroy = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+        const auto bindImage = reinterpret_cast<ImageTarget>(context->getProcAddress("glEGLImageTargetTexture2DOES"));
+        if (!create || !destroy || !bindImage || !prepareShader())
+            return false;
+        EGLImageKHR image = EGL_NO_IMAGE_KHR;
+        if (data.handleType == HandleTypeGbm) {
+            const auto extensions = QByteArray(eglQueryString(display, EGL_EXTENSIONS)).split(' ');
+            if (!extensions.contains("EGL_EXT_image_dma_buf_import"))
+                return false;
+            cameraImport::GbmImportData gbm;
+            std::memcpy(&gbm, data.handle, sizeof(gbm));
+            const auto attributes = cameraImport::dmaBufAttributes(gbm, data.width, data.height,
+                    extensions.contains("EGL_EXT_image_dma_buf_import_modifiers"));
+            if (!attributes.empty())
+                image = create(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes.data());
+        } else if (data.handleType == HandleTypeEgl) {
+            image = create(display, EGL_NO_CONTEXT, NativeBufferAndroid,
+                           const_cast<void *>(data.handle), nullptr);
+        }
+        if (image == EGL_NO_IMAGE_KHR)
+            return false;
+
+        auto *gl = context->functions();
+        GLint previousFbo = 0, viewport[4] = {};
+        gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFbo);
+        gl->glGetIntegerv(GL_VIEWPORT, viewport);
+        const QSize size = angle % 180 ? QSize(data.height, data.width) : QSize(data.width, data.height);
+        std::unique_ptr<QOpenGLFramebufferObject> replacement;
+        auto *fbo = m_fbo.get();
+        if (!fbo || size != fbo->size()) {
+            replacement.reset(new QOpenGLFramebufferObject(size));
+            fbo = replacement.get();
+        }
+        gl->glGetError(); // Do not attribute an earlier Qt error to this import.
+        const bool ok = fbo->isValid() && fbo->bind() && draw(gl, image, bindImage, size, angle);
+        destroy(display, image);
+        window->resetOpenGLState();
+        gl->glBindFramebuffer(GL_FRAMEBUFFER, GLuint(previousFbo));
+        gl->glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        if (!ok)
+            return false;
+        if (replacement) {
+            std::unique_ptr<QSGTexture> texture(window->createTextureFromId(fbo->texture(), size));
+            if (!texture)
+                return false;
+            setTexture(texture.get());
+            m_texture = std::move(texture);
+            m_fbo = std::move(replacement);
+        }
+        setTextureCoordinatesTransform(MirrorVertically);
+        markDirty(QSGNode::DirtyMaterial);
+        return true;
+    }
+
+    QSize frameSize() const { return m_texture ? m_texture->textureSize() : QSize(); }
+    QImage snapshot() const { return m_fbo ? m_fbo->toImage() : QImage(); }
+    const unsigned generation;
+
+private:
+    bool prepareShader()
+    {
+        if (m_shader)
+            return true;
+        std::unique_ptr<QOpenGLShaderProgram> shader(new QOpenGLShaderProgram);
+        if (!shader->addShaderFromSourceCode(QOpenGLShader::Vertex,
+                "attribute vec2 pos; attribute vec2 uv; varying mediump vec2 tc;"
+                "void main() { gl_Position = vec4(pos, 0.0, 1.0); tc = uv; }") ||
+            !shader->addShaderFromSourceCode(QOpenGLShader::Fragment,
+                "#extension GL_OES_EGL_image_external : require\n"
+                "varying mediump vec2 tc; uniform lowp samplerExternalOES frame;"
+                "void main() { gl_FragColor = vec4(texture2D(frame, tc).rgb, 1.0); }"))
+            return false;
+        shader->bindAttributeLocation("pos", 0);
+        shader->bindAttributeLocation("uv", 1);
+        if (!shader->link())
+            return false;
+        m_shader = std::move(shader);
+        return true;
+    }
+
+    bool draw(QOpenGLFunctions *gl, EGLImageKHR image, ImageTarget bindImage, QSize size, int angle)
+    {
+        if (!m_shader->bind())
+            return false;
+        const auto rotate = QTransform().rotate(-angle);
+        GLfloat vertices[16];
+        for (int i = 0; i < 4; ++i) {
+            const GLfloat x = i & 1 ? 1 : -1;
+            const GLfloat y = i & 2 ? 1 : -1;
+            const QPointF uv = rotate.map(QPointF(x * 0.5, -y * 0.5));
+            vertices[i * 4] = x;
+            vertices[i * 4 + 1] = y;
+            vertices[i * 4 + 2] = uv.x() + 0.5;
+            vertices[i * 4 + 3] = uv.y() + 0.5;
+        }
+        GLuint external = 0, vbo = 0;
+        gl->glGenTextures(1, &external);
+        gl->glGenBuffers(1, &vbo);
+        if (external && vbo) {
+            gl->glActiveTexture(GL_TEXTURE0);
+            gl->glBindTexture(TextureExternal, external);
+            bindImage(TextureExternal, image);
+            gl->glTexParameteri(TextureExternal, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl->glTexParameteri(TextureExternal, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl->glTexParameteri(TextureExternal, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl->glTexParameteri(TextureExternal, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            m_shader->setUniformValue("frame", 0);
+            gl->glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            gl->glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STREAM_DRAW);
+            gl->glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), nullptr);
+            gl->glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
+                                      reinterpret_cast<const void *>(2 * sizeof(GLfloat)));
+            gl->glEnableVertexAttribArray(0);
+            gl->glEnableVertexAttribArray(1);
+            gl->glDisable(GL_BLEND);
+            gl->glDisable(GL_SCISSOR_TEST);
+            gl->glDisable(GL_DEPTH_TEST);
+            gl->glDisable(GL_STENCIL_TEST);
+            gl->glDisable(GL_CULL_FACE);
+            gl->glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            gl->glViewport(0, 0, size.width(), size.height());
+            gl->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            // No camera acquire/release fence is exposed by this API. Never
+            // return the capture slot while it can still be sampled by GL.
+            gl->glFinish();
+            gl->glDisableVertexAttribArray(0);
+            gl->glDisableVertexAttribArray(1);
+            gl->glBindTexture(TextureExternal, 0);
+            gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+        }
+        gl->glDeleteBuffers(1, &vbo);
+        gl->glDeleteTextures(1, &external);
+        m_shader->release();
+        const GLenum error = gl->glGetError();
+        return external && vbo && error == GL_NO_ERROR;
+    }
+
+    std::unique_ptr<QOpenGLShaderProgram> m_shader;
+    std::unique_ptr<QOpenGLFramebufferObject> m_fbo;
+    std::unique_ptr<QSGTexture> m_texture;
+};
 }
+
+struct GuestCamera::Frame {
+    QImage image;
+    GraphicData graphic{};
+    std::unique_ptr<Buffer, void (*)(Buffer *)> native{nullptr, nullptr};
+};
 
 struct GuestCamera::Stream {
     explicit Stream(GuestCamera *item) : item(item) {}
@@ -81,6 +280,8 @@ struct GuestCamera::Stream {
     Listener *listener = nullptr;
     bool started = false;
     int angle = 0;
+    std::atomic<bool> useEgl{qgetenv("PENGUDROID_CAMERA_EGL") == "1"};
+    std::atomic<bool> loggedType{false};
 
     Manager *(*sc_camera_manager_get)();
     int (*sc_camera_manager_get_number_of_cameras)(Manager *);
@@ -100,6 +301,7 @@ struct GuestCamera::Stream {
     void (*sc_camera_unref)(Camera *);
     Yuv *(*sc_graphic_buffer_map_ycbcr)(Buffer *);
     void (*sc_graphic_buffer_unref)(Buffer *);
+    void (*sc_graphic_buffer_get_data)(Buffer *, GraphicData *) = nullptr;
     void (*sc_ycbcr_frame_get_data)(Yuv *, YuvData *);
     void (*sc_ycbcr_frame_unref)(Yuv *);
 
@@ -131,6 +333,8 @@ struct GuestCamera::Stream {
         RESOLVE(sc_ycbcr_frame_get_data);
         RESOLVE(sc_ycbcr_frame_unref);
 #undef RESOLVE
+        sc_graphic_buffer_get_data = reinterpret_cast<decltype(sc_graphic_buffer_get_data)>(
+                library.resolve("sc_graphic_buffer_get_data"));
         auto *manager = sc_camera_manager_get();
         if (!manager)
             return false;
@@ -184,25 +388,42 @@ struct GuestCamera::Stream {
         return started;
     }
 
+    QImage mapImage(Buffer *buffer) const
+    {
+        auto *mapped = sc_graphic_buffer_map_ycbcr(buffer);
+        if (!mapped)
+            return {};
+        YuvData data{};
+        sc_ycbcr_frame_get_data(mapped, &data);
+        auto image = toImage(data);
+        sc_ycbcr_frame_unref(mapped);
+        return angle && !image.isNull() ? image.transformed(QTransform().rotate(angle)) : image;
+    }
+
     static void frame(Buffer *buffer, void *context)
     {
+        if (!buffer)
+            return;
         auto &stream = *static_cast<Stream *>(context);
-        auto *mapped = stream.sc_graphic_buffer_map_ycbcr(buffer);
-        QImage image;
-        if (mapped) {
-            YuvData data{};
-            stream.sc_ycbcr_frame_get_data(mapped, &data);
-            image = toImage(data);
-            stream.sc_ycbcr_frame_unref(mapped);
+        auto frame = std::make_unique<Frame>();
+        frame->native = decltype(frame->native)(buffer, stream.sc_graphic_buffer_unref);
+        if (stream.useEgl.load(std::memory_order_relaxed) && stream.sc_graphic_buffer_get_data) {
+            stream.sc_graphic_buffer_get_data(buffer, &frame->graphic);
+            const auto &data = frame->graphic;
+            if (!stream.loggedType.exchange(true, std::memory_order_relaxed))
+                qInfo("StreamCamera photo: capture handle type=%d format=%d", data.handleType, data.format);
+            if ((data.handleType == HandleTypeEgl || data.handleType == HandleTypeGbm) &&
+                    data.handle && stream.angle % 90 == 0 &&
+                    data.width && data.width <= 1920 && data.height && data.height <= 1920) {
+                stream.item->receiveFrame(std::move(frame));
+                return;
+            }
         }
-        // StreamCamera transfers a reference to each callback. Keeping even
-        // three of them exhausts the droid driver's ARMv7 capture pool.
-        stream.sc_graphic_buffer_unref(buffer);
-        if (!image.isNull()) {
-            if (stream.angle)
-                image = image.transformed(QTransform().rotate(stream.angle));
-            stream.item->receiveImage(std::move(image));
-        }
+        // No usable handle (or opt-in off): copy while the map is live.
+        frame->image = stream.mapImage(buffer);
+        frame->native.reset();
+        if (!frame->image.isNull())
+            stream.item->receiveFrame(std::move(frame));
     }
 
     static void error(const char *error, void *context)
@@ -213,12 +434,19 @@ struct GuestCamera::Stream {
     }
 };
 
-GuestCamera::GuestCamera(QQuickItem *parent) : QQuickPaintedItem(parent) {}
+GuestCamera::GuestCamera(QQuickItem *parent) : QQuickItem(parent)
+{
+    setFlag(ItemHasContents, true);
+}
 GuestCamera::~GuestCamera() { releaseStream(); }
 
 bool GuestCamera::start(bool front)
 {
     stop();
+    {
+        QMutexLocker lock(&m_imageMutex);
+        m_acceptFrames = true;
+    }
     m_stream.reset(new Stream(this));
     if (m_stream->open(front))
         return true;
@@ -226,42 +454,74 @@ bool GuestCamera::start(bool front)
     return false;
 }
 
-void GuestCamera::releaseStream() { m_stream.reset(); }
+void GuestCamera::releaseStream()
+{
+    std::unique_ptr<Frame> pending;
+    {
+        QMutexLocker lock(&m_imageMutex);
+        m_acceptFrames = false;
+        pending = std::move(m_pending);
+    }
+    pending.reset();
+    m_stream.reset();
+}
 
 void GuestCamera::stop()
 {
     releaseStream();
     {
         QMutexLocker lock(&m_imageMutex);
+        ++m_generation;
         m_image = QImage();
-        m_frozen = false;
+        m_presented = m_freezeRequested = m_frozen = false;
     }
     setReady(false);
     update();
 }
 
-void GuestCamera::receiveImage(QImage image)
+void GuestCamera::receiveFrame(std::unique_ptr<Frame> frame)
 {
-    QMutexLocker lock(&m_imageMutex);
-    if (m_frozen)
-        return;
-    m_image = std::move(image);
-    if (m_updateQueued)
-        return;
-    m_updateQueued = true;
-    QMetaObject::invokeMethod(this, "publishImage", Qt::QueuedConnection);
+    {
+        QMutexLocker lock(&m_imageMutex);
+        if (!m_acceptFrames || m_freezeRequested || m_frozen)
+            return;
+        // Latest-only mailbox. Release a superseded slot outside the mutex.
+        m_pending.swap(frame);
+        if (!m_updateQueued) {
+            m_updateQueued = true;
+            QMetaObject::invokeMethod(this, "requestUpdate", Qt::QueuedConnection);
+        }
+    }
 }
 
-void GuestCamera::publishImage()
+void GuestCamera::requestUpdate()
+{
+    {
+        QMutexLocker lock(&m_imageMutex);
+        m_updateQueued = false;
+    }
+    update();
+}
+
+void GuestCamera::publishReady()
 {
     bool ready;
     {
         QMutexLocker lock(&m_imageMutex);
-        m_updateQueued = false;
-        ready = !m_image.isNull();
+        ready = m_presented;
     }
     setReady(ready);
-    update();
+}
+
+void GuestCamera::finishFreeze()
+{
+    {
+        QMutexLocker lock(&m_imageMutex);
+        if (!m_frozen || !m_stream)
+            return;
+    }
+    releaseStream();
+    emit photoFrozen();
 }
 
 void GuestCamera::setReady(bool ready)
@@ -272,27 +532,82 @@ void GuestCamera::setReady(bool ready)
     }
 }
 
-void GuestCamera::paint(QPainter *painter)
+QSGNode *GuestCamera::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 {
-    QImage image;
+    // Qt blocks the GUI thread during sync. The stream can be stopped on the
+    // GUI thread only after we have dropped the current capture reference.
+    std::unique_ptr<CameraNode> node(static_cast<CameraNode *>(oldNode));
+    if (!node || node->generation != m_generation)
+        node.reset(new CameraNode(m_generation));
+    std::unique_ptr<Frame> frame;
+    QImage previous;
+    bool freeze;
     {
         QMutexLocker lock(&m_imageMutex);
-        image = m_image;
+        frame = std::move(m_pending);
+        previous = m_image;
+        freeze = m_freezeRequested;
     }
-    if (!image.isNull()) {
-        const QSizeF size = image.size().scaled(boundingRect().size().toSize(), Qt::KeepAspectRatio);
-        QRectF target(QPointF(), size);
-        target.moveCenter(boundingRect().center());
-        painter->drawImage(target, image);
+    if (freeze) {
+        frame.reset();
+        auto image = node->snapshot(); // The only GPU readback, on Take Photo.
+        QMutexLocker lock(&m_imageMutex);
+        m_freezeRequested = false;
+        if (!image.isNull()) {
+            m_image = std::move(image);
+            m_frozen = true;
+            QMetaObject::invokeMethod(this, "finishFreeze", Qt::QueuedConnection);
+        } else {
+            qWarning("StreamCamera photo: EGL preview snapshot failed");
+        }
+    } else if (frame) {
+        bool rendered = false;
+        if (frame->native) {
+            rendered = node->copyFromEgl(window(), frame->graphic, m_stream->angle);
+            if (!rendered) {
+                if (m_stream->useEgl.exchange(false, std::memory_order_relaxed))
+                    qWarning("StreamCamera photo: EGL import failed; falling back to CPU mapping");
+                frame->image = m_stream->mapImage(frame->native.get());
+            }
+            frame->native.reset();
+        }
+        if (!rendered && !frame->image.isNull())
+            rendered = node->setImage(window(), frame->image);
+        if (rendered) {
+            QMutexLocker lock(&m_imageMutex);
+            m_image = std::move(frame->image);
+        }
     }
+    if (node->frameSize().isEmpty() && !previous.isNull())
+        node->setImage(window(), previous);
+    const QSize size = node->frameSize();
+    {
+        QMutexLocker lock(&m_imageMutex);
+        if (m_presented != !size.isEmpty()) {
+            m_presented = !size.isEmpty();
+            QMetaObject::invokeMethod(this, "publishReady", Qt::QueuedConnection);
+        }
+    }
+    if (size.isEmpty())
+        return nullptr;
+    const QSizeF fitted = size.scaled(boundingRect().size().toSize(), Qt::KeepAspectRatio);
+    QRectF target(QPointF(), fitted);
+    target.moveCenter(boundingRect().center());
+    node->setRect(target);
+    return node.release();
 }
 
 bool GuestCamera::freeze()
 {
     {
         QMutexLocker lock(&m_imageMutex);
-        if (m_image.isNull())
+        if (m_frozen || !m_presented || m_freezeRequested)
             return false;
+        if (m_image.isNull()) {
+            m_freezeRequested = true;
+            update();
+            return false;
+        }
         m_frozen = true;
     }
     releaseStream();

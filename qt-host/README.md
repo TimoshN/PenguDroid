@@ -32,6 +32,28 @@ Arguments after the options are forwarded verbatim to
 `pengudroid --cli launch …`. `--selftest` runs the internal gralloc
 pattern producer with no daemon and no guest.
 
+## Host camera preview
+
+The photo picker uses StreamCamera's C API loaded at runtime. By default it
+maps YCbCr on the CPU, including on Aurora 5.1.5. To try GPU import, set
+`PENGUDROID_CAMERA_EGL=1` in the Qt host's environment. The capture log reports
+the handle type. The GPU path supports 5.1.5's `EGL` (`EGLClientBuffer`) and,
+only when returned by a newer StreamCamera library, `GBMImportData` (dma-buf
+planes and modifier). Missing metadata, a plain image, or a rejected EGL
+import falls back to CPU mapping. There is no libgbm dependency.
+
+The preview draws one GPU copy into a host-owned RGB texture and returns the
+camera slot after GPU completion. It does not read pixels back until the user
+captures a still. This is separate from the Camera2 bridge and does not change
+its I420 transport.
+
+On a development machine, the GBM descriptor tests run with:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -Werror qt-host/tests/cameraimport_test.cpp -o /tmp/cameraimport-test
+/tmp/cameraimport-test
+```
+
 ## Build
 
 Inside the Platform SDK target (as `tools/build-aurora-qt-host.sh` does):

@@ -44,6 +44,7 @@ Page {
         id: camera
         anchors.fill: parent
         anchors.bottomMargin: controls.height
+        onPhotoFrozen: page.review = true
         onCameraError: {
             if (!page.review && page.status === PageStatus.Active) {
                 startupTimeout.stop()
