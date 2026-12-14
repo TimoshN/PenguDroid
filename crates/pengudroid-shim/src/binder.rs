@@ -685,6 +685,44 @@ pub extern "C" fn __pengudroid_binder_set_application_transactions(
     true
 }
 
+/// The hosted app only has its sandbox and user-selected files, never Android's
+/// all-files access. Scope the denial to that permission/op, not photo access.
+#[derive(Clone, Copy)]
+struct AllFilesAccess {
+    appops: [u32; 4],
+    activity: [u32; 2],
+    manage_op: u32,
+}
+
+static ALL_FILES_ACCESS: Mutex<Option<AllFilesAccess>> = Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_binder_set_all_files_access_transactions(
+    op: u32,
+    check: u32,
+    check_raw: u32,
+    check_device: u32,
+    check_raw_device: u32,
+    permission: u32,
+    permission_device: u32,
+) -> bool {
+    let appops = [check, check_raw, check_device, check_raw_device];
+    let activity = [permission, permission_device];
+    if appops
+        .iter()
+        .chain(&activity)
+        .any(|&code| code == 0 || code >= 0x00ff_fffe)
+    {
+        return false;
+    }
+    *ALL_FILES_ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(AllFilesAccess {
+        appops,
+        activity,
+        manage_op: op,
+    });
+    true
+}
+
 /// `IStorageManager.getVolumeList` and its reply body: a typed
 /// `StorageVolume[]` marshalled by the framework's own `Parcel`. With no
 /// answer the list is empty, `Context.getExternalFilesDir()` returns null and
@@ -4164,6 +4202,41 @@ fn clipboard_transaction(tr: &TransactionData) -> Option<Reply> {
     }
 }
 
+/// Answer only the all-files access checks used by Environment. Returning an
+/// empty success parcel otherwise defaults to MODE_ALLOWED/PERMISSION_GRANTED.
+unsafe fn all_files_access_reply(tr: &TransactionData) -> Option<Reply> {
+    let config = (*ALL_FILES_ACCESS.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let data = || {
+        (tr.data_ptr != 0 && tr.data_size > 0)
+            .then(|| std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize))
+    };
+    let result: i32 =
+        if config.appops.contains(&tr.code) && tr.target_handle == handle_for("appops") {
+            let args = after_interface_token(data()?, "com.android.internal.app.IAppOpsService")?;
+            if u32_at(args, 0)? != config.manage_op {
+                return None;
+            }
+            1 // AppOpsManager.MODE_IGNORED
+        } else if config.activity.contains(&tr.code) && tr.target_handle == handle_for("activity") {
+            let args = after_interface_token(data()?, "android.app.IActivityManager")?;
+            if read_string16(args, 0)?.0.as_deref()
+                != Some("android.permission.MANAGE_EXTERNAL_STORAGE")
+            {
+                return None;
+            }
+            -1 // PackageManager.PERMISSION_DENIED
+        } else {
+            return None;
+        };
+    let mut parcel = 0i32.to_ne_bytes().to_vec(); // no AIDL exception
+    parcel.extend_from_slice(&result.to_ne_bytes());
+    Some(Reply {
+        parcel,
+        objects: Vec::new(),
+        flags: 0,
+    })
+}
+
 /// Build the reply parcel for a transaction.
 ///
 /// AIDL replies start with a status word; unavailable contracts in the
@@ -4205,6 +4278,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if let Some(reply) = clipboard_transaction(tr) {
+        return reply;
+    }
+    if let Some(reply) = all_files_access_reply(tr) {
         return reply;
     }
     let mut parcel = Vec::new();
@@ -8022,6 +8098,48 @@ mod tests {
             assert_eq!(service_query(&other), None);
         }
         assert_eq!(service_query(&data[..flags]), None);
+    }
+
+    #[test]
+    fn all_files_access_is_denied_without_changing_other_ops_or_permissions() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _config = reset_table(&ALL_FILES_ACCESS, None);
+        assert!(!__pengudroid_binder_set_all_files_access_transactions(
+            92, 0, 23, 55, 54, 18, 264
+        ));
+        assert!(__pengudroid_binder_set_all_files_access_transactions(
+            92, 1, 23, 55, 54, 18, 264
+        ));
+        let appops = handle_for("appops");
+        let activity = handle_for("activity");
+        let mut op = aidl_interface_token("com.android.internal.app.IAppOpsService");
+        let op_at = op.len();
+        op.extend_from_slice(&92u32.to_ne_bytes());
+        op.extend_from_slice(&10000u32.to_ne_bytes());
+        write_string16(&mut op, Some("com.example.app"));
+        write_string16(&mut op, None);
+        op.extend_from_slice(&0u32.to_ne_bytes());
+        for code in [1, 23, 55, 54] {
+            let reply = unsafe { make_reply(&transaction(appops, code, &op), 1) };
+            assert_eq!(reply.parcel, [0i32, 1].map(i32::to_ne_bytes).concat());
+        }
+        assert!(unsafe { all_files_access_reply(&transaction(activity, 55, &op)) }.is_none());
+        assert!(unsafe { all_files_access_reply(&transaction(appops, 55, &op[..op_at])) }.is_none());
+        op[op_at..op_at + 4].copy_from_slice(&59u32.to_ne_bytes());
+        assert!(unsafe { all_files_access_reply(&transaction(appops, 55, &op)) }.is_none());
+        let permission = |name| {
+            let mut data = aidl_interface_token("android.app.IActivityManager");
+            write_string16(&mut data, Some(name));
+            data.extend_from_slice(&[0; 12]);
+            data
+        };
+        let access = permission("android.permission.MANAGE_EXTERNAL_STORAGE");
+        for code in [18, 264] {
+            let reply = unsafe { make_reply(&transaction(activity, code, &access), 1) };
+            assert_eq!(reply.parcel, [0i32, -1].map(i32::to_ne_bytes).concat());
+        }
+        let photos = permission("android.permission.READ_MEDIA_IMAGES");
+        assert!(unsafe { all_files_access_reply(&transaction(activity, 264, &photos)) }.is_none());
     }
 
     #[test]

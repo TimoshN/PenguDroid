@@ -1213,6 +1213,10 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot resolve Android 17 user/thermal service transactions");
         return false;
     }
+    if install_all_files_access_transactions(env).is_none() {
+        env.exception_check();
+        eprintln!("apphost: cannot install Android all-files access checks");
+    }
     if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
         if power::install(env, spec.package, spec.declares_wake_lock).is_none() {
             eprintln!("apphost: Aurora power bridge unavailable");
@@ -15266,6 +15270,31 @@ pub(super) fn publish_sticky_broadcast(
             action.len(),
             body.as_ptr(),
             body.len(),
+        )
+    }
+    .then_some(())
+}
+
+fn install_all_files_access_transactions(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(12)?;
+    let appops_stub = env.find_class("com/android/internal/app/IAppOpsService$Stub")?;
+    let activity_stub = env.find_class("android/app/IActivityManager$Stub")?;
+    let appops = env.find_class("android/app/AppOpsManager")?;
+    let constant = |class, name| {
+        u32::try_from(env.static_int_field(class, env.static_field_id(class, name, "I")?)).ok()
+    };
+    let setter = shim_symbol("__pengudroid_binder_set_all_files_access_transactions")?;
+    let setter: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, u32) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    unsafe {
+        setter(
+            constant(appops, "OP_MANAGE_EXTERNAL_STORAGE")?,
+            constant(appops_stub, "TRANSACTION_checkOperation")?,
+            constant(appops_stub, "TRANSACTION_checkOperationRaw")?,
+            constant(appops_stub, "TRANSACTION_checkOperationForDevice")?,
+            constant(appops_stub, "TRANSACTION_checkOperationRawForDevice")?,
+            constant(activity_stub, "TRANSACTION_checkPermission")?,
+            constant(activity_stub, "TRANSACTION_checkPermissionForDevice")?,
         )
     }
     .then_some(())

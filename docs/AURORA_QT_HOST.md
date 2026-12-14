@@ -1812,7 +1812,10 @@ activity or fragment. A successful selection returns `RESULT_OK` (`-1`) with
 a file URI; leaving without a selection returns `RESULT_CANCELED` (`0`).
 Opening a folder does not cancel the request. Unfiltered requests offer the
 native Aurora photo gallery or file manager; `image/*` uses the photo gallery
-directly.
+directly. PenguDroid reports Android's all-files access as denied rather
+than using the generic success reply. This lets Telegram use `GET_CONTENT`
+for **File → Internal storage** instead of browsing the app's emulated volume.
+Photo permissions and the Pictures catalog are separate from that check.
 
 In `0.3.0-19.aurora`, imports live under
 `$XDG_DATA_HOME/pengudroid/attachments/<guest package>/`, outside the guest's
@@ -1843,6 +1846,14 @@ camera tile plus the image thumbnails, without using the File tab. The
 saved profile and media permissions were unchanged. Evidence:
 `target/aurora/qthost-110/r94-gallery/{catalog-after-gallery,max-media-repository}.log`
 and `target/aurora/qthost-110/r95-gallery/{provider-order.log,max-media-repository.log,gallery.png,gallery-repeat.png}`.
+
+Telegram 13.4.6 build 74219 checks `MediaStore.getVersion` and
+`getGeneration` before querying its attachment gallery. On API 37 a direct
+image query could succeed while Telegram aborted at the missing version
+reply. The provider reports a version for the current Pictures snapshot
+and generation zero, rather than advertising a change journal that it does
+not maintain. A changed snapshot therefore triggers a full image query.
+This does not add a video catalog.
 
 Release 95 also installed with saved profiles unchanged on `.50` (ARMv7)
 and `.108` (AArch64). On `.50`, the provider published 178 pictures and

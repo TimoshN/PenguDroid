@@ -3,15 +3,22 @@ package org.pengudroid.runtime;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.webkit.MimeTypeMap;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -31,6 +38,7 @@ public final class AttachmentProvider extends ContentProvider {
     private File pictures;
     private final Map<Long, File> images = new HashMap<>();
     private long refreshedAt = -1;
+    private String version;
 
     public void setDirectories(String pickedPath, String picturesPath) throws IOException {
         picked = new File(pickedPath).getCanonicalFile();
@@ -109,8 +117,49 @@ public final class AttachmentProvider extends ContentProvider {
         int previousCount = images.size();
         images.clear();
         if (pictures != null && pictures.isDirectory()) scan(pictures, 8);
+        version = null;
         if (previousCount != images.size()) {
             android.util.Log.i("PenguDroidAttachments", "Published " + images.size() + " pictures");
+        }
+    }
+
+    // A directory scan has no persistent per-row change journal. Treat each
+    // catalog snapshot as a version and require a full read when it changes.
+    private synchronized String catalogVersion() {
+        refreshImages();
+        if (version == null) {
+            MessageDigest digest;
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new AssertionError(e); // SHA-256 is mandatory on Android.
+            }
+            ArrayList<File> files = new ArrayList<>(images.values());
+            Collections.sort(files);
+            for (File file : files) {
+                String stamp = file.getPath() + '\0' + file.length() + '\0' + file.lastModified() + '\0';
+                digest.update(stamp.getBytes(StandardCharsets.UTF_8));
+            }
+            version = "pengudroid-pictures-1:" + Base64.encodeToString(digest.digest(), Base64.NO_WRAP);
+        }
+        return version;
+    }
+
+    @Override public Bundle call(String authority, String method, String arg, Bundle extras) {
+        String volume = extras == null ? null : extras.getString(Intent.EXTRA_TEXT);
+        if (!MediaStore.AUTHORITY.equals(authority) || !MediaStore.VOLUME_EXTERNAL_PRIMARY.equals(volume)) {
+            return super.call(authority, method, arg, extras);
+        }
+        Bundle result = new Bundle();
+        switch (method) {
+            case "get_version":
+                result.putString(Intent.EXTRA_TEXT, catalogVersion());
+                return result;
+            case "get_generation":
+                result.putLong(Intent.EXTRA_INDEX, 0L);
+                return result;
+            default:
+                return super.call(authority, method, arg, extras);
         }
     }
 
@@ -154,6 +203,7 @@ public final class AttachmentProvider extends ContentProvider {
                 case "bucket_id": out[i] = file.getParent().toLowerCase(Locale.ROOT).hashCode(); break;
                 case "bucket_display_name": out[i] = file.getParentFile().getName(); break;
                 case "volume_name": out[i] = "external_primary"; break;
+                case "generation_added": case "generation_modified": out[i] = 0L; break;
                 case "orientation": case "duration": case "is_pending": case "is_trashed": out[i] = 0; break;
                 case "width": case "height":
                     if (bounds == null) {
@@ -174,6 +224,12 @@ public final class AttachmentProvider extends ContentProvider {
         boolean media = "media".equals(uri.getAuthority());
         String[] columns = projection != null ? projection : media ? IMAGE_COLUMNS : FILE_COLUMNS;
         MatrixCursor cursor = new MatrixCursor(columns);
+        if (externalMedia(uri) && "generation_modified > ?".equals(selection)
+                && selectionArgs != null && selectionArgs.length == 1) {
+            try {
+                if (Long.parseLong(selectionArgs[0]) >= 0) return cursor;
+            } catch (NumberFormatException ignored) { }
+        }
         File file = resolve(uri);
         if (file != null) {
             cursor.addRow(row(file, columns));
