@@ -219,6 +219,8 @@ pub struct Daemon {
     /// Guests waiting for a file selection, keyed by surface id.
     file_pick_sinks: Mutex<std::collections::HashMap<u32, (i32, u64, Sender<Message>)>>,
     telecom_sinks: Mutex<HashMap<i32, TelecomSink>>,
+    // One power lease per guest PID, owned by a specific open connection.
+    power_leases: Mutex<HashMap<i32, (u64, u8)>>,
 }
 
 pub(crate) struct SpawnedRun {
@@ -297,6 +299,7 @@ impl Daemon {
             qt_host,
             file_pick_sinks: Mutex::new(std::collections::HashMap::new()),
             telecom_sinks: Mutex::new(HashMap::new()),
+            power_leases: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1332,6 +1335,13 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
 
 /// Release everything bound to a connection that is closing.
 fn forget_peer(daemon: &Arc<Daemon>, peer: &Peer) {
+    if let Some(link) = &daemon.qt_host {
+        let mut leases = daemon.power_leases.lock().unwrap();
+        if leases.get(&peer.pid).is_some_and(|(id, _)| *id == peer.connection_id) {
+            leases.remove(&peer.pid);
+            link.set_power_state(combined_power_state(&leases));
+        }
+    }
     {
         let mut sinks = daemon.telecom_sinks.lock().unwrap();
         if sinks.get(&peer.pid).is_some_and(|sink| sink.connection_id == peer.connection_id) {
@@ -1401,6 +1411,37 @@ fn same_process_or_descendant(pid: i32, ancestor: i32) -> bool {
         current = parent;
     }
     false
+}
+
+fn combined_power_state(leases: &HashMap<i32, (u64, u8)>) -> u8 {
+    leases.values().fold(0, |all, (_, flags)| all | flags)
+}
+
+fn set_guest_power(daemon: &Daemon, peer: &Peer, surface: u32, flags: u8) -> Result<(), &'static str> {
+    let link = daemon.qt_host.as_ref().ok_or("no Qt host for Android power requests")?;
+    if !peer.pid_verified || flags & !pengudroid_proto::POWER_MASK != 0 {
+        return Err("invalid Android power request");
+    }
+    let mut leases = daemon.power_leases.lock().unwrap();
+    match leases.get(&peer.pid) {
+        Some((id, _)) if *id != peer.connection_id => return Err("guest already has a power lease"),
+        None if flags != 0 => {
+            // Application.onCreate can take a lock before EGL takes over the
+            // loading surface. Authorize its verified launcher descendant too.
+            let owner = daemon.surface_owner.lock().unwrap().get(&surface).copied();
+            if !owner.is_some_and(|owner| same_process_or_descendant(peer.pid, owner)) {
+                return Err("Android power request requires a guest surface");
+            }
+        }
+        _ => {}
+    }
+    if flags == 0 {
+        leases.remove(&peer.pid);
+    } else {
+        leases.insert(peer.pid, (peer.connection_id, flags));
+    }
+    link.set_power_state(combined_power_state(&leases));
+    Ok(())
 }
 
 /// Dispatch one message. Returns `(reply, fds_to_send, should_close)`.
@@ -2160,6 +2201,14 @@ fn handle(
             }
         }
 
+        Message::GuestPower { surface_id, flags } => {
+            let reply = match set_guest_power(daemon, peer, surface_id, flags) {
+                Ok(()) => Message::Ack,
+                Err(message) => Message::Error { code: -22, message: message.into() },
+            };
+            (Some(reply), vec![], false)
+        }
+
         Message::TelecomWatch { surface_id } => {
             let owner = daemon.surface_owner.lock().unwrap().get(&surface_id).copied();
             let allowed = peer.pid_verified
@@ -2798,6 +2847,45 @@ mod tests {
     ) -> (Option<Message>, Vec<OwnedFd>, bool) {
         let (tx, _rx) = std::sync::mpsc::channel();
         handle(daemon, peer, &tx, m)
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn guest_power_is_verified_combined_and_released_by_its_connection() {
+        use pengudroid_proto::{POWER_KEEP_SCREEN_ON, POWER_MASK, POWER_PARTIAL_WAKE_LOCK};
+
+        let mut daemon = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        Arc::get_mut(&mut daemon).unwrap().qt_host = Some(link);
+        let (mut owner, _) = peer(pengudroid_proto::Role::Guest);
+        let (other_conn, _) = peer(pengudroid_proto::Role::Guest);
+        let (mut other_pid, _) = peer(pengudroid_proto::Role::Guest);
+        other_pid.pid = i32::MAX; // synthetic credentials for this handler test
+        let request = |surface_id, flags| Message::GuestPower { surface_id, flags };
+
+        assert!(matches!(call(&daemon, &owner, request(12, POWER_PARTIAL_WAKE_LOCK)).0, Some(Message::Error { .. })));
+        daemon.remember_surface_owner(12, owner.pid);
+        daemon.remember_surface_owner(13, other_pid.pid);
+        owner.pid_verified = false;
+        assert!(matches!(call(&daemon, &owner, request(12, POWER_PARTIAL_WAKE_LOCK)).0, Some(Message::Error { .. })));
+        owner.pid_verified = true;
+        assert!(matches!(call(&daemon, &owner, request(12, 0x80)).0, Some(Message::Error { .. })));
+        assert_eq!(call(&daemon, &owner, request(12, POWER_PARTIAL_WAKE_LOCK)).0, Some(Message::Ack));
+        assert_eq!(host.recv_frame().unwrap().0, [0x0f, POWER_PARTIAL_WAKE_LOCK]);
+        assert!(matches!(call(&daemon, &other_conn, request(12, 0)).0, Some(Message::Error { .. })));
+        forget_peer(&daemon, &other_conn);
+
+        assert_eq!(call(&daemon, &other_pid, request(13, POWER_KEEP_SCREEN_ON)).0, Some(Message::Ack));
+        assert_eq!(host.recv_frame().unwrap().0, [0x0f, POWER_MASK]);
+        assert_eq!(call(&daemon, &owner, request(12, 0)).0, Some(Message::Ack));
+        assert_eq!(host.recv_frame().unwrap().0, [0x0f, POWER_KEEP_SCREEN_ON]);
+        assert_eq!(call(&daemon, &owner, request(12, POWER_PARTIAL_WAKE_LOCK)).0, Some(Message::Ack));
+        assert_eq!(host.recv_frame().unwrap().0, [0x0f, POWER_MASK]);
+        forget_peer(&daemon, &other_pid);
+        assert_eq!(host.recv_frame().unwrap().0, [0x0f, POWER_PARTIAL_WAKE_LOCK]);
+        forget_peer(&daemon, &owner);
+        assert_eq!(host.recv_frame().unwrap().0, [0x0f, 0]);
+        assert!(daemon.power_leases.lock().unwrap().is_empty());
     }
 
     #[cfg(feature = "wayland")]

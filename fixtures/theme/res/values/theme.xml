@@ -1,0 +1,5 @@
+<resources>
+    <string name="scheme">LIGHT</string>
+    <color name="foreground">#ff1a1a1a</color>
+    <color name="background">#fff5f5ec</color>
+</resources>

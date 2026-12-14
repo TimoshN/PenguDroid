@@ -12,6 +12,7 @@
 
 mod apk;
 mod apphost;
+mod aurora_settings;
 mod battery;
 mod audio;
 mod bind_trace;

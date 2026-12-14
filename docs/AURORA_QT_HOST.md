@@ -121,8 +121,45 @@ the system's default phone account. No call-log/redial URI is exported.
 The APK and Qt host must be running; this does not add background push/wake,
 cellular calls, DTMF, or synchronization of audio devices with Aurora's
 Phone UI. The bridge does not carry microphone or video frames. Update the
-guest/runtime and daemon together (main IPC v20). For a synthetic call
-without real numbers or network signalling, see [the Telecom probe](../fixtures/telecom/README.md).
+guest/runtime and daemon together. For a synthetic call without real numbers
+or network signalling, see [the Telecom probe](../fixtures/telecom/README.md).
+
+## Android power requests
+
+Guests declaring `android.permission.WAKE_LOCK` can hold
+`PowerManager.PARTIAL_WAKE_LOCK`. The bridge aggregates their Binder tokens
+into a request to Aurora's [`Nemo.KeepAlive.KeepAlive`](https://developer.auroraos.ru/doc/5.2.1/software_development/reference/system_utils/keepalive/all-types/keepalive).
+Android's WakeLock still handles refcounts and timed releases. This prevents
+suspend under Aurora policy even while the host is in the background,
+without forcing the display on. Tags and work attribution stay in the guest.
+
+A visible Android window with `FLAG_KEEP_SCREEN_ON` (including flags from
+`View.setKeepScreenOn`) separately requests
+[`DisplayBlanking.preventBlanking`](https://developer.auroraos.ru/doc/5.2.1/software_development/reference/system_utils/keepalive/all-types/displayblanking).
+Qt applies it only while the guest page is active and rendering in the
+foreground, not while a file picker, cover, or another app is shown. Neither
+operation wakes a stopped guest or bypasses Aurora power policy. Proximity,
+legacy display WakeLocks and the direct Wayland path are unchanged.
+
+The daemon drops both requests on guest disconnect (including process death),
+and the Qt host drops them if the daemon link breaks. Use matching runtime,
+shims, and daemon (main IPC v21). See the [power probe](../fixtures/power/README.md).
+
+## Android light and dark mode
+
+The Qt-host launcher reads `/desktop/jolla/theme/color_scheme` with libdconf:
+Silica's `0` (light on dark, the default) maps to Android `UI_MODE_NIGHT_YES`,
+and `1` (dark on light) to `UI_MODE_NIGHT_NO`. The first value is applied
+before `Application.onCreate`. A dconf subscription then forwards changes
+over the existing launcher-to-ART settings pipe, independently of status-bar
+inset overrides. No new daemon protocol is required.
+
+The Android main Looper preserves the other configuration fields, refreshes
+resources (including `values-night`), and dispatches configuration changes
+to running components and views. Hosted activities receive the change in
+place, not through an activity relaunch; layouts that only read their colors
+at creation may need a restart. Apps that override their theme keep that
+choice. See the [theme probe](../fixtures/theme/README.md).
 
 ## Orientation
 

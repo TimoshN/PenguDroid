@@ -26,10 +26,14 @@ use crate::camera_discovery;
 mod max_camera;
 #[path = "notifications.rs"]
 mod notifications;
+#[path = "power.rs"]
+mod power;
 #[path = "telecom.rs"]
 mod telecom;
 #[path = "text_menu.rs"]
 mod text_menu;
+#[path = "theme.rs"]
+mod theme;
 
 /// The PenguDroid surface geometry, in pixels.
 ///
@@ -122,6 +126,7 @@ pub struct AppSpec<'a> {
     pub min_sdk: i32,
     pub declares_nfc: bool,
     pub declares_calls: bool,
+    pub declares_wake_lock: bool,
     /// `android:name` of the `<application>` element, if the manifest has one.
     ///
     /// `LoadedApk.makeApplicationInner` reads it from
@@ -365,6 +370,9 @@ fn new_configuration(env: &JniEnv) -> Option<JObject> {
         }
     };
     set_int("densityDpi", density_dpi());
+    if let Some((mode, field)) = theme::configured().zip(env.field_id(class, "uiMode", "I")) {
+        env.set_int_field(config, field, mode.apply(env.int_field(config, field)));
+    }
     // Derived from the surface so the two can never disagree again.
     set_int("screenWidthDp", surface_w_dp());
     set_int("screenHeightDp", surface_h_dp());
@@ -1206,6 +1214,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         return false;
     }
     if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        if power::install(env, spec.package, spec.declares_wake_lock).is_none() {
+            eprintln!("apphost: Aurora power bridge unavailable");
+        }
         if notifications::install(env, spec.package).is_some() {
             println!("apphost: Aurora local notifications installed");
         } else {
@@ -4455,7 +4466,7 @@ pub fn loop_forever(env: &JniEnv) {
         eprintln!("apphost: cannot start the activity-host main-queue waker");
         return;
     };
-    spawn_dconf_statusbar_listener();
+    spawn_dconf_settings_listener();
     let mut scratch = vec![0u8; ACTIVITY_REQUEST_SCRATCH];
     let mut consecutive_looper_exceptions = 0u32;
     let webview_probe_thread = if std::env::var_os("PENGUDROID_PROBE_WEBVIEW").is_some() {
@@ -4466,6 +4477,7 @@ pub fn loop_forever(env: &JniEnv) {
     let webview_software = webview::software_enabled();
     let mut next_webview_scan = std::time::Instant::now();
     loop {
+        theme::sync(env);
         drain_activity_requests(env, &mut scratch);
         show_webview_stub_toast(env);
         if MEMORY_GC_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -4484,6 +4496,7 @@ pub fn loop_forever(env: &JniEnv) {
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);
         text_menu::drain(env);
+        power::sync_windows(env);
         match env.call_static_boolean(
             looper_class,
             once,
@@ -4590,6 +4603,7 @@ impl ActivityHostWaker {
                         .unwrap_or_else(|e| e.into_inner())
                         .is_empty()
                         || STATUSBAR_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
+                        || theme::pending()
                         || IME_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || STATUSBAR_LAYOUT_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || CLIPBOARD_SMOKE_PENDING.load(std::sync::atomic::Ordering::Acquire)
@@ -8127,16 +8141,12 @@ fn current_statusbar_height() -> i32 {
         .unwrap_or(0)
 }
 
-/// Receive host-recalculated insets from the launcher's dconf listener. Only
-/// the final i32 crosses into ART; no host GLib/DConf calls run in the guest.
-fn spawn_dconf_statusbar_listener() {
+/// Receive derived settings from the launcher's dconf listener. No host
+/// GLib/DConf calls run in ART, and JNI callbacks run only on its main Looper.
+fn spawn_dconf_settings_listener() {
+    use crate::aurora_settings::{Setting, WATCH_FD_ENV};
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if std::env::var_os("PENGUDROID_DCONF_STATUSBAR_WATCH").as_deref()
-        == Some(std::ffi::OsStr::new("0"))
-    {
-        return;
-    }
-    let Some(fd) = std::env::var("PENGUDROID_DCONF_INSET_FD")
+    let Some(fd) = std::env::var(WATCH_FD_ENV)
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
         .filter(|fd| *fd >= 0)
@@ -8155,14 +8165,16 @@ fn spawn_dconf_statusbar_listener() {
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(_) => break,
                 }
-                let height = i32::from_le_bytes(bytes);
-                if !(0..=4096).contains(&height) {
-                    continue;
-                }
-                let old = DCONF_STATUSBAR_HEIGHT.swap(height, std::sync::atomic::Ordering::AcqRel);
-                if old != height {
-                    STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
-                    println!("apphost: dconf status-bar inset changed {old}px -> {height}px");
+                match Setting::decode(bytes) {
+                    Some(Setting::NightMode(mode)) => theme::request(mode),
+                    Some(Setting::TopInset(height)) => {
+                        let old = DCONF_STATUSBAR_HEIGHT.swap(height, std::sync::atomic::Ordering::AcqRel);
+                        if old != height {
+                            STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                            println!("apphost: dconf status-bar inset changed {old}px -> {height}px");
+                        }
+                    }
+                    None => {}
                 }
             }
         });

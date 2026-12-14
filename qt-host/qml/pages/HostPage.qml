@@ -5,6 +5,7 @@
  */
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Nemo.KeepAlive 1.2 as Power
 import PenguDroid.QtHost 1.0
 
 Page {
@@ -81,6 +82,12 @@ Page {
     }
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)
+
+    Power.DisplayBlanking {
+        preventBlanking: hostLink.keepScreenOn && hostPage.visible && androidSurface.hasFrame
+                         && hostPage.status === PageStatus.Active
+                         && Qt.application.state === Qt.ApplicationActive
+    }
 
     // Fallback only: the guest keeps its selection and focus. A standalone
     // overlay avoids moving the full-screen surface or closing the keyboard.

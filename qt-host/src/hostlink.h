@@ -21,10 +21,14 @@ class HostLink : public QObject
     /** Test hook: when non-empty, a guest file request is answered with this
      *  path directly instead of opening the system picker. */
     Q_PROPERTY(QString autoPickPath READ autoPickPath CONSTANT)
+    Q_PROPERTY(bool partialWakeLock READ partialWakeLock NOTIFY powerStateChanged)
+    Q_PROPERTY(bool keepScreenOn READ keepScreenOn NOTIFY powerStateChanged)
 public:
     explicit HostLink(QObject *parent = nullptr);
 
     QString autoPickPath() const { return m_autoPickPath; }
+    bool partialWakeLock() const { return m_powerState & 1; }
+    bool keepScreenOn() const { return m_powerState & 2; }
 
     /** Blocking (with timeout) connect used during startup. */
     bool connectToDaemon(const QString &socketPath, int timeoutMs);
@@ -61,10 +65,12 @@ signals:
     void notificationReceived(const QByteArray &update);
     void telecomUpdateReceived(const QByteArray &update);
     void textMenuState(quint32 surface, quint32 request, int actions, quint32 toolbar);
+    void powerStateChanged();
     void linkBroken();
 
 private:
     void readReady();
+    void setPowerState(quint8 flags);
     bool sendFrame(const QByteArray &body, const QList<int> &fds);
     void handleBody(const QByteArray &body, QList<int> *fds);
     void handleClipboard(quint32 request, int operation, const QByteArray &text);
@@ -74,6 +80,7 @@ private:
     bool m_hasPendingFrame = false;
 
     int m_fd = -1;
+    quint8 m_powerState = 0;
     QByteArray m_readBuffer;
     QSocketNotifier *m_notifier = nullptr;
     QString m_autoPickPath;

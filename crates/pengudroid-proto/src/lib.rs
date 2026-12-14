@@ -49,7 +49,12 @@ use std::fmt;
 /// v18 adds requests to open web links through the Qt host.
 /// v19 forwards local Android notifications to the Qt host.
 /// v20 adds the self-managed Android Telecom ↔ Aurora Call API bridge.
-pub const PROTO_VERSION: u16 = 20;
+/// v21 adds connection-scoped Android power requests.
+pub const PROTO_VERSION: u16 = 21;
+
+pub const POWER_PARTIAL_WAKE_LOCK: u8 = 1;
+pub const POWER_KEEP_SCREEN_ON: u8 = 2;
+pub const POWER_MASK: u8 = POWER_PARTIAL_WAKE_LOCK | POWER_KEEP_SCREEN_ON;
 
 pub const MAX_WEB_URL_BYTES: usize = 4096;
 
@@ -201,6 +206,7 @@ pub enum MsgKind {
     TelecomWatch = 127,
     TelecomUpdate = 128,
     TelecomAction = 129,
+    GuestPower = 130,
 }
 
 impl MsgKind {
@@ -264,6 +270,7 @@ impl MsgKind {
             127 => TelecomWatch,
             128 => TelecomUpdate,
             129 => TelecomAction,
+            130 => GuestPower,
             111 => RegisterWindowLayer,
             112 => ResolveWindowLayer,
             113 => WindowLayer,
@@ -946,6 +953,9 @@ pub enum Message {
     TelecomWatch { surface_id: u32 },
     TelecomUpdate { call: CallUpdate },
     TelecomAction { id: u32, action: CallAction },
+    /// Replace the power requirements held by this guest connection.
+    /// Non-zero requests are authorized against the guest's loading/root surface.
+    GuestPower { surface_id: u32, flags: u8 },
 
     /// Generic acknowledgement for fire-and-forget requests.
     Ack,
@@ -1052,6 +1062,7 @@ impl Message {
             TelecomWatch { .. } => MsgKind::TelecomWatch,
             TelecomUpdate { .. } => MsgKind::TelecomUpdate,
             TelecomAction { .. } => MsgKind::TelecomAction,
+            GuestPower { .. } => MsgKind::GuestPower,
             Ack => MsgKind::Ack,
             Shutdown => MsgKind::Shutdown,
             Goodbye => MsgKind::Goodbye,
@@ -1528,6 +1539,10 @@ impl Message {
                 e.u32(*surface_id);
                 e.str(text);
             }
+            GuestPower { surface_id, flags } => {
+                e.u32(*surface_id);
+                e.u8(*flags);
+            }
             TelecomWatch { surface_id } => e.u32(*surface_id),
             TelecomUpdate { call } => call.encode(&mut e),
             TelecomAction { id, action } => {
@@ -1959,6 +1974,7 @@ impl Message {
                 surface_id: d.u32()?,
             },
             K::ClipboardText => ClipboardText { text: d.str()? },
+            K::GuestPower => GuestPower { surface_id: d.u32()?, flags: d.u8()? },
             K::TelecomWatch => TelecomWatch { surface_id: d.u32()? },
             K::TelecomUpdate => TelecomUpdate { call: CallUpdate::decode(&mut d)? },
             K::TelecomAction => TelecomAction {
@@ -2530,6 +2546,13 @@ mod tests {
         });
         assert_eq!(text_menu_flag(TEXT_MENU_PROBE), 0);
         assert_eq!(text_menu_flag(TEXT_MENU_PASTE), 4);
+    }
+
+    #[test]
+    fn guest_power_roundtrips_independent_cpu_and_display_bits() {
+        for flags in [0, POWER_PARTIAL_WAKE_LOCK, POWER_KEEP_SCREEN_ON, POWER_MASK] {
+            roundtrip(Message::GuestPower { surface_id: 7, flags });
+        }
     }
 
     #[test]

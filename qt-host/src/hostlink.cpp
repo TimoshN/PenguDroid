@@ -131,6 +131,15 @@ HostLink::HostLink(QObject *parent)
     : QObject(parent)
     , m_autoPickPath(QString::fromLocal8Bit(qgetenv("PENGUDROID_QT_HOST_PICK")))
 {
+    connect(this, &HostLink::linkBroken, this, [this] { setPowerState(0); });
+}
+
+void HostLink::setPowerState(quint8 flags)
+{
+    if (m_powerState == flags)
+        return;
+    m_powerState = flags;
+    emit powerStateChanged();
 }
 
 bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
@@ -303,6 +312,10 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         break;
     case Protocol::TagTelecomUpdate:
         emit telecomUpdateReceived(body.mid(1));
+        break;
+    case Protocol::TagPowerState:
+        if (size == 2 && uchar(data[1]) <= 3)
+            setPowerState(uchar(data[1]));
         break;
     case Protocol::TagNotification:
         emit notificationReceived(body.mid(1));

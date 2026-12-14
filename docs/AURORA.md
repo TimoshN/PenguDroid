@@ -1307,7 +1307,8 @@ redispatches WindowInsets and adjusts tracked fallback padding in both
 directions. A device test without an app restart produced 0 → 96 → 0 px and
 matching top padding 0 → 96 → 0. Evidence:
 `target/aurora/armv7hl/dconf-watch-57-changes.log`. The separate IME inset and
-bottom-padding lifecycle are unchanged.
+bottom-padding lifecycle are unchanged. In Qt-host mode the same settings
+pipe also carries [Aurora's light/dark theme](AURORA_QT_HOST.md#android-light-and-dark-mode).
 
 The phone logs `qt_surface_extension enabled`, `surface 1 has
 qt_extended_surface`, and `onscreen visibility=true`; MAX remains visible and

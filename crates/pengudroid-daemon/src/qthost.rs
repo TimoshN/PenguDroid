@@ -90,6 +90,7 @@ const TAG_OPEN_WEB_URL: u8 = 0x0c;
 /// `0x0d { i32 verified guest pid, NotificationUpdate }`
 const TAG_NOTIFICATION: u8 = 0x0d;
 const TAG_TELECOM_UPDATE: u8 = 0x0e;
+const TAG_POWER_STATE: u8 = 0x0f;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const TAG_READY: u8 = 0x81;
@@ -300,6 +301,8 @@ pub struct QtHostLink {
     dispatcher: OnceLock<Thread>,
     clipboard: ClipboardRequests,
     telecom_ready: AtomicBool,
+    // Take this before the writer lock so a newly connected host gets the latest state.
+    power_state: Mutex<u8>,
 }
 
 impl QtHostLink {
@@ -353,6 +356,7 @@ impl QtHostLink {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            power_state: Mutex::new(0),
         });
         let accept_link = Arc::clone(&link);
         std::thread::Builder::new()
@@ -372,6 +376,7 @@ impl QtHostLink {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            power_state: Mutex::new(0),
         });
         let reader = Connection::from_stream(reader);
         reader.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
@@ -559,6 +564,14 @@ impl QtHostLink {
         self.send_payload(wire.body())
     }
 
+    pub(crate) fn set_power_state(&self, flags: u8) {
+        let mut state = self.power_state.lock().unwrap();
+        if *state != flags {
+            *state = flags;
+            let _ = self.send_payload(&[TAG_POWER_STATE, flags]);
+        }
+    }
+
     pub(crate) fn send_notification(
         &self, pid: i32, update: &pengudroid_proto::NotificationUpdate,
     ) -> Result<(), String> {
@@ -679,7 +692,13 @@ fn accept_loop(link: Arc<QtHostLink>, listener: Listener) {
             continue;
         }
         info!("Qt host connected");
-        *link.writer.lock().unwrap() = Some(conn);
+        {
+            let flags = link.power_state.lock().unwrap();
+            if *flags != 0 && conn.send_frame(&[TAG_POWER_STATE, *flags], &[]).is_err() {
+                continue;
+            }
+            *link.writer.lock().unwrap() = Some(conn);
+        }
         serve_connection(&link);
         *link.writer.lock().unwrap() = None;
         link.clipboard.pending.lock().unwrap().clear();
@@ -938,6 +957,7 @@ mod tests {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            power_state: Mutex::new(0),
         }));
         for _ in 0..2 {
             ime.set_visible(true).unwrap();
@@ -1009,6 +1029,7 @@ mod tests {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            power_state: Mutex::new(0),
         };
         let phases = [TOUCH_DOWN, TOUCH_MOTION, TOUCH_MOTION, TOUCH_UP];
         for (i, phase) in phases.into_iter().enumerate() {

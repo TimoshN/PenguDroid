@@ -30,6 +30,7 @@ enum HostTags {
     TagOpenWebUrl = 0x0c,
     TagNotification = 0x0d,
     TagTelecomUpdate = 0x0e,
+    TagPowerState = 0x0f,
 
     TagReady = 0x81,
     TagTouch = 0x82,

@@ -16,6 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::apk::{self, ApkInfo};
+use crate::aurora_settings::{NightMode, Setting, COLOR_SCHEME_KEY, NIGHT_MODE_ENV, WATCH_FD_ENV};
 
 /// Which runtime to use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1147,13 +1148,17 @@ fn embedder_statusbar_height(height: Option<i32>, icon_size_small: Option<i32>, 
     2 * (padding_medium + padding_small) + icon_size_small
 }
 
-/// Read the Lipstick status-bar/cutout heights the way aurora_embedder does.
-/// A missing `statusbar/height` falls back to the Silica theme formula in
-/// `embedder_statusbar_height`; a missing cutout contributes zero. There is no
-/// device-specific constant. The extended app surface requests a visible
-/// status bar; an explicit boolean visibility key, when present, takes
-/// precedence.
-fn aurora_top_inset_from_dconf_using(client: *mut std::ffi::c_void) -> Option<i32> {
+#[derive(Clone, Copy, Default)]
+struct DconfValues {
+    top_inset: Option<i32>,
+    night: Option<NightMode>,
+}
+
+fn read_aurora_settings(
+    client: *mut std::ffi::c_void,
+    read_inset: bool,
+    read_theme: bool,
+) -> Option<DconfValues> {
     use std::ffi::{c_char, c_void, CString};
     type DconfClientNew = unsafe extern "C" fn() -> *mut c_void;
     type DconfClientRead = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
@@ -1219,59 +1224,89 @@ fn aurora_top_inset_from_dconf_using(client: *mut std::ffi::c_void) -> Option<i3
             variant_unref(value);
             Some(result)
         };
-        let configured_height = read_int("/desktop/sailfish/silica/statusbar/height");
-        let statusbar_height = embedder_statusbar_height(
-            configured_height,
-            read_int("/desktop/sailfish/silica/icon_size_small"),
-            read_int("/desktop/sailfish/silica/padding_small"),
-        );
-        let as_inset =
-            read_bool("/desktop/sailfish/silica/statusbar/statusbarAsInset").unwrap_or(false);
-        let statusbar = if as_inset { statusbar_height } else { 0 };
-        let cutout = read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0);
-        let visible = read_bool("/desktop/sailfish/silica/statusbar/visible").unwrap_or(true);
+        // Match aurora_embedder's Silica fallback instead of a device-specific
+        // inset. The extended app surface requests a visible status bar unless
+        // dconf explicitly says otherwise.
+        let top_inset = read_inset.then(|| {
+            let configured_height = read_int("/desktop/sailfish/silica/statusbar/height");
+            let statusbar_height = embedder_statusbar_height(
+                configured_height,
+                read_int("/desktop/sailfish/silica/icon_size_small"),
+                read_int("/desktop/sailfish/silica/padding_small"),
+            );
+            let as_inset =
+                read_bool("/desktop/sailfish/silica/statusbar/statusbarAsInset").unwrap_or(false);
+            let statusbar = if as_inset { statusbar_height } else { 0 };
+            let cutout = read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0);
+            let visible = read_bool("/desktop/sailfish/silica/statusbar/visible").unwrap_or(true);
+            let inset = visible_statusbar_inset(visible, statusbar, cutout);
+            if owned {
+                println!(
+                    "pengudroid launch: dconf statusbarAsInset={as_inset} statusbar={statusbar}px (height key: {}) cutout={cutout}px visible={visible} -> top inset={inset}px",
+                    configured_height.map_or("unset".to_string(), |value| value.to_string())
+                );
+            }
+            inset
+        });
+        let night = if read_theme {
+            NightMode::from_dconf(read_int(COLOR_SCHEME_KEY).unwrap_or(0))
+        } else {
+            None
+        };
         if owned {
             object_unref(client);
         }
-        let inset = visible_statusbar_inset(visible, statusbar, cutout);
-        println!(
-            "pengudroid launch: dconf statusbarAsInset={as_inset} statusbar={statusbar}px (height key: {}) cutout={cutout}px visible={visible} -> top inset={inset}px",
-            configured_height.map_or("unset".to_string(), |value| value.to_string())
-        );
-        Some(inset)
+        Some(DconfValues { top_inset, night })
     }
 }
 
-pub(crate) fn aurora_top_inset_from_dconf() -> Option<i32> {
-    aurora_top_inset_from_dconf_using(std::ptr::null_mut())
+struct DconfWatch {
+    fd: i32,
+    inset: bool,
+    theme: bool,
+    last: DconfValues,
 }
 
-pub(crate) fn aurora_top_inset_from_dconf_client(client: *mut std::ffi::c_void) -> Option<i32> {
-    aurora_top_inset_from_dconf_using(client)
+impl DconfWatch {
+    fn refresh(&mut self, client: *mut std::ffi::c_void) {
+        let Some(next) = read_aurora_settings(client, self.inset, self.theme) else {
+            return;
+        };
+        let send = |event: Setting| {
+            let bytes = event.encode();
+            unsafe { libc::write(self.fd, bytes.as_ptr().cast(), bytes.len()) == 4 }
+        };
+        if let Some(inset) = next.top_inset.filter(|h| Some(*h) != self.last.top_inset) {
+            if send(Setting::TopInset(inset)) {
+                self.last.top_inset = Some(inset);
+                println!("pengudroid launch: forwarded changed dconf top inset={inset}px");
+            }
+        }
+        if let Some(mode) = next.night.filter(|m| Some(*m) != self.last.night) {
+            if send(Setting::NightMode(mode)) {
+                self.last.night = Some(mode);
+                println!("pengudroid launch: forwarded changed dconf theme={}", mode.as_str());
+            }
+        }
+    }
 }
 
-unsafe extern "C" fn dconf_inset_changed(
+unsafe extern "C" fn dconf_settings_changed(
     client: *mut std::ffi::c_void,
     _prefix: *const std::ffi::c_char,
     _changes: *const *const std::ffi::c_char,
     _tag: *const std::ffi::c_char,
     user_data: *mut std::ffi::c_void,
 ) {
-    let Some(height) = aurora_top_inset_from_dconf_client(client) else {
-        return;
-    };
-    let fd = user_data as usize as i32;
-    let bytes = height.to_le_bytes();
-    if libc::write(fd, bytes.as_ptr() as *const std::ffi::c_void, bytes.len()) == 4 {
-        println!("pengudroid launch: forwarded changed dconf top inset={height}px");
-    }
+    // The DConfClient and callbacks run on this one GLib main context.
+    (&mut *user_data.cast::<DconfWatch>()).refresh(client);
 }
 
-/// Run DConfClient's changed signal in the launcher, where host dconf access is
-/// known to work, and forward only the computed integer to the ART child.
-fn spawn_aurora_dconf_inset_listener(write_fd: i32) {
+/// Run DConfClient in the host launcher, and pass only the derived settings
+/// to the ART child (which must not load host GLib/DConf).
+fn spawn_aurora_dconf_settings_listener(mut state: DconfWatch) {
     std::thread::spawn(move || {
-        let run = || -> Option<()> {
+        let mut run = || -> Option<()> {
             use std::ffi::{c_char, c_void, CString};
             type New = unsafe extern "C" fn() -> *mut c_void;
             type Watch = unsafe extern "C" fn(*mut c_void, *const c_char);
@@ -1309,8 +1344,8 @@ fn spawn_aurora_dconf_inset_listener(write_fd: i32) {
                 if connect(
                     client,
                     signal.as_ptr(),
-                    dconf_inset_changed as *mut c_void,
-                    write_fd as usize as *mut c_void,
+                    dconf_settings_changed as *mut c_void,
+                    (&mut state as *mut DconfWatch).cast(),
                     std::ptr::null_mut(),
                     0,
                 ) == 0
@@ -1320,19 +1355,28 @@ fn spawn_aurora_dconf_inset_listener(write_fd: i32) {
                 // The silica directory itself holds icon_size_small and
                 // padding_small, the two theme keys behind the embedder's
                 // status-bar height fallback.
-                for path in [
-                    "/desktop/sailfish/silica/",
-                    "/desktop/sailfish/silica/statusbar/",
-                    "/desktop/sailfish/silica/cutout_area/",
-                ] {
-                    let path = CString::new(path).ok()?;
+                if state.inset {
+                    for path in [
+                        c"/desktop/sailfish/silica/",
+                        c"/desktop/sailfish/silica/statusbar/",
+                        c"/desktop/sailfish/silica/cutout_area/",
+                    ] {
+                        watch(client, path.as_ptr());
+                    }
+                }
+                if state.theme {
+                    let path = CString::new(COLOR_SCHEME_KEY).ok()?;
                     watch(client, path.as_ptr());
                 }
+                // A setting can change between the pre-launch read and
+                // subscribing. Re-read now so that update cannot be lost.
+                state.refresh(client);
                 let main_loop = loop_new(std::ptr::null_mut(), 0);
                 if main_loop.is_null() {
                     return None;
                 }
-                println!("pengudroid launch: listening for dconf status-bar/cutout changes");
+                println!("pengudroid launch: listening for dconf settings (inset={}, theme={})",
+                         state.inset, state.theme);
                 loop_run(main_loop);
             }
             Some(())
@@ -1593,22 +1637,38 @@ fn apply_aurora_package_env(
     {
         cmd.env("PENGUDROID_NO_CODEC2_SERVICE", "1");
     }
-    if !overridden("PENGUDROID_STATUSBAR_HEIGHT") {
-        let height = aurora_top_inset_from_dconf().unwrap_or(0);
-        cmd.env("PENGUDROID_STATUSBAR_HEIGHT", height.to_string());
-        let watch_disabled = std::env::var_os("PENGUDROID_DCONF_STATUSBAR_WATCH").as_deref()
+    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+    let read_inset = !overridden("PENGUDROID_STATUSBAR_HEIGHT");
+    let read_theme = qt_host && !overridden(NIGHT_MODE_ENV);
+    if read_inset || read_theme {
+        let values = read_aurora_settings(std::ptr::null_mut(), read_inset, read_theme);
+        let initial = values.unwrap_or_default();
+        if read_inset {
+            cmd.env("PENGUDROID_STATUSBAR_HEIGHT", initial.top_inset.unwrap_or(0).to_string());
+        }
+        if let Some(mode) = initial.night {
+            cmd.env(NIGHT_MODE_ENV, mode.as_str());
+            println!("pengudroid launch: initial dconf theme={}", mode.as_str());
+        }
+        let inset_disabled = std::env::var_os("PENGUDROID_DCONF_STATUSBAR_WATCH").as_deref()
             == Some(std::ffi::OsStr::new("0"))
             || configured_env
                 .iter()
                 .any(|(key, value)| key == "PENGUDROID_DCONF_STATUSBAR_WATCH" && value == "0");
-        if !watch_disabled {
+        let watch_inset = read_inset && !inset_disabled;
+        if values.is_some() && (watch_inset || read_theme) {
             let mut fds = [0; 2];
             if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-                cmd.env("PENGUDROID_DCONF_INSET_FD", fds[0].to_string());
-                spawn_aurora_dconf_inset_listener(fds[1]);
+                cmd.env(WATCH_FD_ENV, fds[0].to_string());
+                spawn_aurora_dconf_settings_listener(DconfWatch {
+                    fd: fds[1],
+                    inset: watch_inset,
+                    theme: read_theme,
+                    last: initial,
+                });
             } else {
                 eprintln!(
-                    "pengudroid launch: cannot create dconf inset pipe: {}",
+                    "pengudroid launch: cannot create dconf settings pipe: {}",
                     std::io::Error::last_os_error()
                 );
             }
@@ -1619,7 +1679,6 @@ fn apply_aurora_package_env(
         cmd.env("PENGUDROID_NATIVE_LIB_DIR", &app_lib);
         cmd.env("PENGUDROID_NATIVE_LIB_DIRS", &app_lib);
     }
-    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
     if qt_host && !overridden("PENGUDROID_GLESHIM") {
         let egl = lib.join("libEGL.so");
         if egl.is_file() {

@@ -5,6 +5,7 @@
  */
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Nemo.KeepAlive 1.2 as Power
 import "pages"
 
 ApplicationWindow {
@@ -12,6 +13,10 @@ ApplicationWindow {
 
     initialPage: Component { HostPage { } }
     cover: Qt.resolvedUrl("cover/CoverPage.qml")
+
+    // Partial WakeLock is independent of window focus and never asks to
+    // light up the display. The QML object releases it with the host.
+    Power.KeepAlive { enabled: hostLink.partialWakeLock }
 
     Connections {
         target: hostLink
