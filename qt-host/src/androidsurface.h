@@ -89,6 +89,7 @@ signals:
     void hasFrameChanged();
     void flipYChanged();
     void selfTestMessage(const QString &message);
+    void dmabufResult(quint32 frame, int result);
     void keyboardVisibleChanged();
     void textMenuChanged();
     void frameProfileReport(int received, int replaced, const QByteArray &samples);
@@ -153,6 +154,8 @@ private:
         unsigned textureGlId = 0;
         QSize textureSize;
         bool isCpu = false;
+        bool isDmabuf = false;
+        bool dmabufTopDown = false;
         bool hasFrame = false;
         // Popup geometry in parent buffer pixels (parent == 0 for a root).
         quint32 parent = 0;
@@ -161,6 +164,8 @@ private:
 
     /** Import a layer's pending frame on the render thread. */
     bool importPending(Layer &layer);
+    void discardPending(Layer &layer);
+    void invalidateDmabufTextures();
     unsigned importGralloc(const GuestFrame &frame);
     QSGTexture *importCpu(const GuestFrame &frame);
 
@@ -172,6 +177,8 @@ private:
 
     HostLink *m_link = nullptr;
     GrallocImporter m_gralloc;
+    bool m_loggedDmabuf = false;
+    QMetaObject::Connection m_dmabufInvalidation;
 
     QMap<quint32, Layer> m_layers;
     // Bottom to top, in order of first frame.

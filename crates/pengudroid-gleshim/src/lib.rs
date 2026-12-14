@@ -140,6 +140,7 @@ type GlClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
 type GlFinish = unsafe extern "C" fn();
 type GlFlush = unsafe extern "C" fn();
 type GlReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+type GlCopyTexImage2D = unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32);
 type GlPixelStorei = unsafe extern "C" fn(u32, i32);
 type GlBindBuffer = unsafe extern "C" fn(u32, u32);
 type GlEGLImageTargetTexture2D = unsafe extern "C" fn(u32, EGLImageKHR);
@@ -209,6 +210,7 @@ struct Host {
     gl_gen_textures: Option<GlGenTextures>,
     gl_bind_texture: Option<GlBindTexture>,
     gl_tex_image_2d: Option<GlTexImage2D>,
+    gl_copy_tex_image_2d: Option<GlCopyTexImage2D>,
     gl_tex_parameter_i: Option<GlTexParameteri>,
     gl_gen_framebuffers: Option<GlGenFramebuffers>,
     gl_bind_framebuffer: Option<GlBindFramebuffer>,
@@ -424,6 +426,7 @@ impl Host {
             gl_gen_textures: gl_proc("glGenTextures").and_then(cast_fn),
             gl_bind_texture: gl_proc("glBindTexture").and_then(cast_fn),
             gl_tex_image_2d: gl_proc("glTexImage2D").and_then(cast_fn),
+            gl_copy_tex_image_2d: gl_proc("glCopyTexImage2D").and_then(cast_fn),
             gl_tex_parameter_i: gl_proc("glTexParameteri").and_then(cast_fn),
             gl_gen_framebuffers: gl_proc("glGenFramebuffers").and_then(cast_fn),
             gl_bind_framebuffer: gl_proc("glBindFramebuffer").and_then(cast_fn),
@@ -5626,9 +5629,15 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     // active Linux/Hybris driver's dma-buf export path.
     let gralloc_active =
         std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none() && gralloc::has_target(surface, host);
-    let async_gralloc = gralloc_active
-        && gralloc::async_requested()
-        && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some();
+    let gralloc_transport = gralloc_active && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some();
+    let qt_snapshot = !gralloc_transport && env_truthy("PENGUDROID_QT_HOST");
+    let force_shm = std::env::var_os("PENGUDROID_FORCE_SHM").is_some()
+        && std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none();
+    let try_qt_export = qt_snapshot
+        && !force_shm
+        && !dmabuf::qt_import_rejected()
+        && dmabuf::display_supports_export(host);
+    let async_gralloc = gralloc_transport && gralloc::async_requested();
     let slot_started = std::time::Instant::now();
     let mid_elapsed = slot_started - hud_started - hud_elapsed;
     if async_gralloc {
@@ -5639,8 +5648,8 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     let slot_elapsed = slot_started.elapsed();
     let finish_started = std::time::Instant::now();
     // Diagnostic readback still requires synchronous source pixels. Normal
-    // async swaps instead use a real host fence after the output flip.
-    if !async_gralloc
+    // async gralloc swaps use a fence, and Qt snapshots wait after the GPU copy.
+    if (!async_gralloc && !try_qt_export)
         || std::env::var_os("PENGUDROID_TRACE_CONTENT").is_some()
         || std::env::var_os("PENGUDROID_DUMP_FRAME").is_some()
     {
@@ -5657,7 +5666,7 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     dump_root_frames(surface, host);
     trace_presents(surface);
 
-    if gralloc_active && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some() {
+    if gralloc_transport {
         let present_started = std::time::Instant::now();
         let presented = if async_gralloc {
             match gralloc::queue_gralloc_async(surface, host) {
@@ -5754,12 +5763,13 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         return outcome;
     }
 
-    let dmabuf_supported = dmabuf::is_supported(host);
-    if (std::env::var_os("PENGUDROID_FORCE_SHM").is_some()
-        && std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none())
-        || !dmabuf_supported
-    {
-        if !dmabuf_supported {
+    let dmabuf_supported = if qt_snapshot {
+        try_qt_export
+    } else {
+        dmabuf::is_supported(host)
+    };
+    if force_shm || !dmabuf_supported {
+        if !force_shm && !dmabuf_supported && !dmabuf::qt_import_rejected() {
             log_once(format_args!(
                 "active host EGL has no complete dma-buf export API; using SHM"
             ));
@@ -5778,7 +5788,12 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         };
     }
 
-    let exported = match export_surface_dmabuf(surface) {
+    let export = if qt_snapshot {
+        dmabuf::export_qt_snapshot(surface, host)
+    } else {
+        export_surface_dmabuf(surface)
+    };
+    let exported = match export {
         Ok(exported) => {
             static LOGGED_EXPORT: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -5828,6 +5843,7 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         exported.fourcc,
         exported.modifier,
         exported.offset,
+        qt_snapshot,
         fd.as_raw_fd(),
     ) {
         Ok(()) => {
@@ -5837,11 +5853,11 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         }
         Err(e) => {
             log_once(format_args!("eglSwapBuffers: {e}"));
-            if std::env::var_os("PENGUDROID_GRALLOC").is_some() {
+            if qt_snapshot || std::env::var_os("PENGUDROID_GRALLOC").is_some() {
                 static LOGGED_GRALLOC_FALLBACK: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED_GRALLOC_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!("[gleshim:gralloc] dma-buf present failed, using SHM fallback: {e}");
+                    eprintln!("[gleshim] dma-buf present failed, using SHM fallback: {e}");
                 }
                 if let Err(shm_error) = present_shm(surface) {
                     eprintln!("[gleshim:gralloc] SHM fallback failed: {shm_error}");
@@ -6425,18 +6441,25 @@ mod tests {
             clear_color(1.0, 0.0, 0.0, 1.0);
             clear(0x4000); // GL_COLOR_BUFFER_BIT
 
-            let exported = export_surface_dmabuf(surface).expect("dmabuf export must succeed");
-            assert!(exported.fd >= 0, "export returned an invalid fd");
+            let host = host().unwrap();
             let rec = &*(surface as *const SurfaceRec);
-            assert_eq!(exported.width, 64, "export width must match the surface");
-            assert_eq!(exported.height, 48, "export height must match the surface");
             assert_eq!(rec.w, 64);
             assert_eq!(rec.h, 48);
-            assert_eq!(exported.stride % 4, 0, "stride is not pixel aligned");
-            assert!(exported.fourcc != 0, "export returned no fourcc");
-
-            // We own the fd from the export.
-            libc::close(exported.fd);
+            if dmabuf::display_supports_export(host) {
+                for exported in [
+                    export_surface_dmabuf(surface).expect("dma-buf export must succeed"),
+                    dmabuf::export_qt_snapshot(surface, host).expect("Qt snapshot export must succeed"),
+                ] {
+                    assert!(exported.fd >= 0, "export returned an invalid fd");
+                    assert_eq!(exported.width, 64, "export width must match the surface");
+                    assert_eq!(exported.height, 48, "export height must match the surface");
+                    assert_eq!(exported.stride % 4, 0, "stride is not pixel aligned");
+                    assert!(exported.fourcc != 0, "export returned no fourcc");
+                    libc::close(exported.fd);
+                }
+            } else {
+                eprintln!("skip hardware export: active EGL display lacks dma-buf export");
+            }
 
             assert_eq!(eglDestroySurface(dpy, surface), EGL_TRUE);
             assert_eq!(eglDestroyContext(dpy, ctx), EGL_TRUE);

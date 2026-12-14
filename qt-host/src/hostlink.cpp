@@ -22,6 +22,7 @@
 namespace {
 
 const quint32 kMaxFrame = 4 * 1024 * 1024;
+const quint16 kQtProtocolVersion = 2;
 const int kMaxClipboardBytes = 1024 * 1024;
 const int kMaxWebUrlBytes = 4096; // pengudroid_proto::MAX_WEB_URL_BYTES
 
@@ -68,7 +69,7 @@ qint64 recvOnce(int fd, char *buffer, int length, QList<int> *fds)
     iovec iov;
     iov.iov_base = buffer;
     iov.iov_len = size_t(length);
-    char control[CMSG_SPACE(64 * sizeof(int))];
+    alignas(cmsghdr) char control[CMSG_SPACE(64 * sizeof(int))];
     msghdr message;
     memset(&message, 0, sizeof(message));
     message.msg_iov = &iov;
@@ -76,7 +77,7 @@ qint64 recvOnce(int fd, char *buffer, int length, QList<int> *fds)
     message.msg_control = control;
     message.msg_controllen = sizeof(control);
 
-    const qint64 n = ::recvmsg(fd, &message, MSG_DONTWAIT);
+    const qint64 n = ::recvmsg(fd, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
     if (n <= 0)
         return n;
     for (cmsghdr *cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
@@ -86,6 +87,10 @@ qint64 recvOnce(int fd, char *buffer, int length, QList<int> *fds)
             for (int i = 0; i < count; ++i)
                 fds->append(data[i]);
         }
+    }
+    if (message.msg_flags & MSG_CTRUNC) {
+        errno = EMSGSIZE;
+        return -1;
     }
     return n;
 }
@@ -99,7 +104,7 @@ bool sendAllWithFds(int fd, const char *data, int length, const QList<int> &fds)
         iovec iov;
         iov.iov_base = const_cast<char *>(data + offset);
         iov.iov_len = size_t(length - offset);
-        char control[CMSG_SPACE(64 * sizeof(int))];
+        alignas(cmsghdr) char control[CMSG_SPACE(64 * sizeof(int))];
         msghdr message;
         memset(&message, 0, sizeof(message));
         message.msg_iov = &iov;
@@ -132,6 +137,26 @@ HostLink::HostLink(QObject *parent)
     , m_autoPickPath(QString::fromLocal8Bit(qgetenv("PENGUDROID_QT_HOST_PICK")))
 {
     connect(this, &HostLink::linkBroken, this, [this] { setPowerState(0); });
+}
+
+HostLink::~HostLink()
+{
+    closeSocket();
+    for (int fd : m_pendingFrame.fds)
+        ::close(fd);
+}
+
+void HostLink::closeSocket()
+{
+    if (m_notifier)
+        m_notifier->setEnabled(false);
+    if (m_fd >= 0)
+        ::close(m_fd);
+    m_fd = -1;
+    for (int fd : m_readFds)
+        ::close(fd);
+    m_readFds.clear();
+    m_readBuffer.clear();
 }
 
 void HostLink::setPowerState(quint8 flags)
@@ -189,53 +214,52 @@ bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
 
 void HostLink::readReady()
 {
-    forever {
-        QList<int> fds;
-        char chunk[64 * 1024];
-        const qint64 n = recvOnce(m_fd, chunk, sizeof(chunk), &fds);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-                return;
-            qWarning("HostLink: recvmsg failed: %s; dropping the link", strerror(errno));
-            for (int fd : fds)
-                ::close(fd);
-            m_notifier->setEnabled(false);
-            emit linkBroken();
-            return;
-        }
-        if (n == 0) {
-            qWarning("HostLink: daemon closed the link");
-            for (int fd : fds)
-                ::close(fd);
-            m_notifier->setEnabled(false);
-            emit linkBroken();
-            return;
-        }
-        m_readBuffer.append(chunk, int(n));
-        // Frames that had their fds in an earlier chunk cannot be decoded
-        // anymore; the daemon always sends header+fds together, so only
-        // complete in-order frames are handled.
-        forever {
-            if (m_readBuffer.size() < 4)
-                break;
+    // Do not read across message boundaries: an SCM_RIGHTS bundle at the
+    // start of one frame must never be attached to a preceding frame. Keep
+    // the bundle with the partial frame if the body arrives on a later read.
+    while (m_fd >= 0) {
+        int target = 4;
+        if (m_readBuffer.size() >= 4) {
             const quint32 length = take<quint32>(m_readBuffer.constData());
             if (length == 0 || length > kMaxFrame) {
                 qWarning("HostLink: invalid frame length %u", length);
+                break;
+            }
+            target += int(length);
+            if (m_readBuffer.size() == target) {
+                const QByteArray body = m_readBuffer.mid(4);
+                m_readBuffer.clear();
+                QList<int> fds;
+                fds.swap(m_readFds);
+                handleBody(body, &fds);
                 for (int fd : fds)
                     ::close(fd);
-                m_notifier->setEnabled(false);
-                emit linkBroken();
-                return;
+                continue;
             }
-            if (quint32(m_readBuffer.size()) < 4 + length)
-                break;
-            QByteArray body = m_readBuffer.mid(4, int(length));
-            m_readBuffer.remove(0, 4 + int(length));
-            handleBody(body, &fds);
         }
-        if (n < qint64(sizeof(chunk)))
+        char chunk[64 * 1024];
+        const int remaining = qMin(target - m_readBuffer.size(), int(sizeof(chunk)));
+        const qint64 n = recvOnce(m_fd, chunk, remaining, &m_readFds);
+        if (m_readFds.size() > 64) {
+            qWarning("HostLink: too many descriptors for one message");
+            break;
+        }
+        if (n > 0) {
+            m_readBuffer.append(chunk, int(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
             return;
+        if (n == 0)
+            qWarning("HostLink: daemon closed the link");
+        else
+            qWarning("HostLink: recvmsg failed: %s", strerror(errno));
+        break;
     }
+    closeSocket();
+    emit linkBroken();
 }
 
 void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
@@ -246,7 +270,8 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
     const int size = body.size();
     switch (uchar(data[0])) {
     case Protocol::TagHello:
-        emit daemonHello(int(take<quint16>(data + 1)));
+        if (size == 3)
+            emit daemonHello(int(take<quint16>(data + 1)));
         break;
     case Protocol::TagStatus: {
         if (size < 8)
@@ -278,17 +303,29 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
             return;
         for (int i = 0; i < intCount; ++i)
             frame.ints.append(take<qint32>(data + 40 + i * 4));
-        frame.fds = *fds;
-        fds->clear();
-        // Only the newest frame matters: older ones are dropped and their
-        // descriptors closed, which also bounds memory under bursts.
-        if (m_hasPendingFrame) {
-            for (int fd : m_pendingFrame.fds)
-                ::close(fd);
+        frame.fds.swap(*fds);
+        publishFrame(frame);
+        break;
+    }
+    case Protocol::TagDmabufFrame: {
+        const quint32 id = size >= 5 ? take<quint32>(data + 1) : 0;
+        if (!id || size != 38 || fds->size() != 1 || uchar(data[37]) > 1) {
+            if (id)
+                sendDmabufResult(id, Protocol::DmabufFailed);
+            break;
         }
-        m_pendingFrame = frame;
-        m_hasPendingFrame = true;
-        emit frameReceived();
+        GuestFrame frame;
+        frame.dmabufId = id;
+        frame.surface = take<quint32>(data + 5);
+        frame.width = take<quint32>(data + 9);
+        frame.height = take<quint32>(data + 13);
+        frame.stride = take<quint32>(data + 17);
+        frame.format = take<quint32>(data + 21);
+        frame.offset = take<quint32>(data + 25);
+        frame.modifier = take<quint64>(data + 29);
+        frame.topDown = uchar(data[37]) != 0;
+        frame.fds.swap(*fds);
+        publishFrame(frame);
         break;
     }
     case Protocol::TagSurfaceClosed:
@@ -404,6 +441,19 @@ void HostLink::handleClipboard(quint32 request, int operation, const QByteArray 
     sendFrame(body, QList<int>());
 }
 
+void HostLink::publishFrame(const GuestFrame &frame)
+{
+    if (m_hasPendingFrame) {
+        for (int fd : m_pendingFrame.fds)
+            ::close(fd);
+        if (m_pendingFrame.dmabufId)
+            sendDmabufResult(m_pendingFrame.dmabufId, Protocol::DmabufDiscarded);
+    }
+    m_pendingFrame = frame;
+    m_hasPendingFrame = true;
+    emit frameReceived();
+}
+
 bool HostLink::takePendingFrame(GuestFrame *out)
 {
     if (!m_hasPendingFrame)
@@ -448,8 +498,16 @@ void HostLink::sendReady()
 {
     QByteArray body;
     body.append(char(Protocol::TagReady));
-    append<quint16>(&body, quint16(1));
-    sendFrame(body, QList<int>());
+    append<quint16>(&body, kQtProtocolVersion);
+    sendFrame(body, {});
+}
+
+void HostLink::sendDmabufResult(quint32 frame, int result)
+{
+    QByteArray body(1, char(Protocol::TagDmabufResult));
+    append<quint32>(&body, frame);
+    body.append(char(result));
+    sendFrame(body, {});
 }
 
 bool HostLink::sendTextMenuAction(quint32 surface, quint32 request, int action)

@@ -32,6 +32,7 @@ SOURCES += \
     src/guestnotifications.cpp \
     src/auroracalls.cpp \
     src/gralloc.cpp \
+    src/dmabuf.cpp \
     src/guestcamera.cpp \
     src/hostlink.cpp \
     ../native/camera-provider/streamcamera/streamcamera_backend.cpp \
@@ -40,6 +41,7 @@ SOURCES += \
 HEADERS += \
     src/androidsurface.h \
     src/gralloc.h \
+    src/dmabuf.h \
     src/guestcamera.h \
     src/hostlink.h \
     src/guestnotifications.h \

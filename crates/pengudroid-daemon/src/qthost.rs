@@ -24,6 +24,9 @@
 //!                     u32 format, u32 usage, u32 alloc_id, u8 cpu,
 //!                     i16 crop_l, i16 crop_t, i16 crop_r, i16 crop_b,
 //!                     u16 int_count, i32 ints[..] } + fds
+//!     0x10 DMABUF_FRAME { u32 frame_id, u32 surface, u32 width, u32 height,
+//!                         u32 stride, u32 fourcc, u32 offset, u64 modifier,
+//!                         u8 top_down } + one fd (immutable single-plane RGB)
 //!     0x04 SURFACE_CLOSED { u32 surface }
 //!     0x05 SHUTDOWN { }
 //!     0x06 FILE_PICK   { u32 surface, u16 action_len, u16 mime_len, action, mime }
@@ -34,6 +37,8 @@
 //!     0x0b CLIPBOARD { u32 request, u8 operation, utf8 text to end of frame }
 //!   host -> daemon:
 //!     0x81 READY    { u16 proto }
+//!     0x8e DMABUF_RESULT { u32 frame_id, u8 result }
+//!          (0=imported, 1=failed, 2=discarded)
 //!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
 //!                   (x/y are local to the Qt item; the daemon scales them
 //!                   from its display size to the guest buffer size)
@@ -67,7 +72,11 @@ use pengudroid_socket::{Connection, Listener};
 
 use crate::{debug, info, warn};
 
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
+const DMABUF_PROTOCOL_VERSION: u16 = 2;
+const MAX_PENDING_DMABUF: usize = 16;
+const DMABUF_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const DMABUF_UNAVAILABLE: &str = "Qt host dma-buf import unavailable; use SHM";
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_STATUS: u8 = 0x02;
@@ -91,6 +100,7 @@ const TAG_OPEN_WEB_URL: u8 = 0x0c;
 const TAG_NOTIFICATION: u8 = 0x0d;
 const TAG_TELECOM_UPDATE: u8 = 0x0e;
 const TAG_POWER_STATE: u8 = 0x0f;
+const TAG_DMABUF_FRAME: u8 = 0x10;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const TAG_READY: u8 = 0x81;
@@ -107,6 +117,7 @@ const TAG_TEXT_MENU_ACTION: u8 = 0x8a;
 const TAG_CLIPBOARD_REPLY: u8 = 0x8b;
 const TAG_TELECOM_READY: u8 = 0x8c;
 const TAG_TELECOM_ACTION: u8 = 0x8d;
+const TAG_DMABUF_RESULT: u8 = 0x8e;
 
 pub(crate) enum ClipboardOp<'a> {
     Set(&'a str),
@@ -199,6 +210,77 @@ pub struct HostFrame<'a> {
     pub crop: (i16, i16, i16, i16),
     pub ints: &'a [i32],
     pub fds: &'a [RawFd],
+}
+
+/// An immutable single-plane DMA-BUF, synchronized by its producer.
+#[derive(Debug)]
+pub struct HostDmabufFrame {
+    pub surface_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub fourcc: u32,
+    pub offset: u32,
+    pub modifier: u64,
+    pub top_down: bool,
+}
+
+impl HostDmabufFrame {
+    fn encode(&self, id: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(38);
+        body.push(TAG_DMABUF_FRAME);
+        for value in [
+            id, self.surface_id, self.width, self.height, self.stride, self.fourcc, self.offset,
+        ] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&self.modifier.to_le_bytes());
+        body.push(u8::from(self.top_down));
+        body
+    }
+
+    fn valid(&self) -> bool {
+        let max = i32::MAX as u32;
+        self.surface_id != 0
+            && (1..=max).contains(&self.width)
+            && (1..=max).contains(&self.height)
+            && (1..=max).contains(&self.stride)
+            && self.offset <= max
+            && self.fourcc != 0
+    }
+}
+
+type DmabufFormat = (u32, u64);
+
+struct PendingDmabuf {
+    surface_id: u32,
+    format: DmabufFormat,
+    probe: Option<std::sync::mpsc::Sender<u8>>,
+}
+
+#[derive(Default)]
+struct DmabufLink {
+    enabled: bool,
+    next_id: u32,
+    pending: std::collections::HashMap<u32, PendingDmabuf>,
+    imported: std::collections::HashSet<DmabufFormat>,
+}
+
+pub struct DmabufSubmission(Option<std::sync::mpsc::Receiver<u8>>);
+
+impl DmabufSubmission {
+    /// Wait only on the first import of a format/modifier, outside the
+    /// graphics lock. This lets a static single-swap guest fall back too.
+    pub fn check_first_import(self) -> Result<(), String> {
+        let Some(probe) = self.0 else {
+            return Ok(());
+        };
+        match probe.recv_timeout(DMABUF_PROBE_TIMEOUT) {
+            Ok(0 | 2) => Ok(()),
+            Ok(_) => Err(DMABUF_UNAVAILABLE.into()),
+            Err(_) => Err("Qt host did not report the first dma-buf import in time".into()),
+        }
+    }
 }
 
 /// The keyboard as implemented by the presentation host.
@@ -301,6 +383,8 @@ pub struct QtHostLink {
     dispatcher: OnceLock<Thread>,
     clipboard: ClipboardRequests,
     telecom_ready: AtomicBool,
+    // Take after the writer lock when both are needed.
+    dmabuf: Mutex<DmabufLink>,
     // Take this before the writer lock so a newly connected host gets the latest state.
     power_state: Mutex<u8>,
 }
@@ -356,6 +440,7 @@ impl QtHostLink {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            dmabuf: Mutex::default(),
             power_state: Mutex::new(0),
         });
         let accept_link = Arc::clone(&link);
@@ -376,6 +461,7 @@ impl QtHostLink {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            dmabuf: Mutex::default(),
             power_state: Mutex::new(0),
         });
         let reader = Connection::from_stream(reader);
@@ -418,6 +504,68 @@ impl QtHostLink {
         }
         conn.send_frame(&body, frame.fds)
             .map_err(|e| format!("Qt host frame send failed: {e}"))
+    }
+
+    /// Bound outstanding snapshots even when the Qt scene graph is suspended.
+    /// `Ok(None)` is a drop, not a reason to run the CPU fallback.
+    pub fn send_dmabuf(
+        &self,
+        frame: &HostDmabufFrame,
+        fd: RawFd,
+    ) -> Result<Option<DmabufSubmission>, String> {
+        if !frame.valid() {
+            return Err("invalid Qt host dma-buf metadata".into());
+        }
+        let writer = self.writer.lock().unwrap();
+        let Some(conn) = writer.as_ref() else {
+            return Ok(None);
+        };
+        let mut state = self.dmabuf.lock().unwrap();
+        if !state.enabled {
+            return Err(DMABUF_UNAVAILABLE.into());
+        }
+        if state.pending.len() >= MAX_PENDING_DMABUF
+            || state.pending.values().filter(|entry| entry.surface_id == frame.surface_id).count() >= 2
+        {
+            return Ok(None);
+        }
+        let id = loop {
+            state.next_id = state.next_id.wrapping_add(1);
+            if state.next_id != 0 && !state.pending.contains_key(&state.next_id) {
+                break state.next_id;
+            }
+        };
+        conn.send_frame(&frame.encode(id), &[fd])
+            .map_err(|e| format!("Qt host dma-buf send failed: {e}"))?;
+        let format = (frame.fourcc, frame.modifier);
+        let (sender, receiver) = if state.imported.contains(&format) {
+            (None, None)
+        } else {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            (Some(sender), Some(receiver))
+        };
+        state.pending.insert(id, PendingDmabuf {
+            surface_id: frame.surface_id,
+            format,
+            probe: sender,
+        });
+        Ok(Some(DmabufSubmission(receiver)))
+    }
+
+    fn complete_dmabuf(&self, id: u32, result: u8) {
+        let mut state = self.dmabuf.lock().unwrap();
+        let Some(entry) = state.pending.remove(&id) else {
+            return;
+        };
+        if result == 0 {
+            state.imported.insert(entry.format);
+        } else if result == 1 && state.enabled {
+            state.enabled = false;
+            warn!("Qt host dma-buf import failed; falling back to SHM");
+        }
+        if let Some(probe) = entry.probe {
+            let _ = probe.send(result);
+        }
     }
 
     /// Loading or error text for the host's overlay.
@@ -701,6 +849,7 @@ fn accept_loop(link: Arc<QtHostLink>, listener: Listener) {
         }
         serve_connection(&link);
         *link.writer.lock().unwrap() = None;
+        *link.dmabuf.lock().unwrap() = DmabufLink::default();
         link.clipboard.pending.lock().unwrap().clear();
         link.telecom_ready.store(false, Ordering::Release);
         info!("Qt host disconnected; accepting a new connection");
@@ -743,7 +892,15 @@ fn serve_connection(link: &Arc<QtHostLink>) {
                     link.telecom_ready.store(*ready != 0, Ordering::Release);
                     continue;
                 }
+                if let [TAG_DMABUF_RESULT, a, b, c, d, result @ (0..=2)] = body.as_slice() {
+                    link.complete_dmabuf(u32::from_le_bytes([*a, *b, *c, *d]), *result);
+                    continue;
+                }
                 match parse_event(&body) {
+                    Ok(HostEvent::Ready { version }) => {
+                        link.dmabuf.lock().unwrap().enabled = version >= DMABUF_PROTOCOL_VERSION;
+                        link.enqueue(HostEvent::Ready { version });
+                    }
                     Ok(event) => link.enqueue(event),
                     Err(e) => warn!("Qt host sent a malformed frame: {e}"),
                 }
@@ -884,6 +1041,45 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn dmabuf_frame_wire_backpressure_and_import_result() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let (link, reader) = QtHostLink::test_pair();
+        let source = std::fs::File::open("/dev/null").unwrap(); // Exercise fd transport, not EGL.
+        let frame = HostDmabufFrame {
+            surface_id: 7, width: 128, height: 64, stride: 640,
+            fourcc: 0x3432_4241, offset: 4096, modifier: 0x0102_0304_0506_0708, top_down: true,
+        };
+        let send = || link.send_dmabuf(&frame, source.as_raw_fd());
+        assert_eq!(send().err().as_deref(), Some(DMABUF_UNAVAILABLE));
+        link.dmabuf.lock().unwrap().enabled = true;
+        let probe = send().unwrap().unwrap();
+        let (body, fds) = reader.recv_frame().unwrap();
+        let fds: Vec<_> = fds.into_iter().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }).collect();
+        assert_eq!(fds.len(), 1);
+        assert_eq!(body, [0x10, 1, 0, 0, 0, 7, 0, 0, 0, 128, 0, 0, 0, 64, 0, 0, 0,
+                          128, 2, 0, 0, b'A', b'B', b'2', b'4', 0, 16, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1, 1]);
+        let pending = send().unwrap().unwrap();
+        assert!(send().unwrap().is_none());
+        let (_, fds) = reader.recv_frame().unwrap();
+        for fd in fds {
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        link.complete_dmabuf(1, 0);
+        assert!(probe.check_first_import().is_ok());
+        let queued = send().unwrap().unwrap();
+        assert!(queued.0.is_none(), "known formats do not block on Qt");
+        let (_, fds) = reader.recv_frame().unwrap();
+        for fd in fds {
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        link.complete_dmabuf(2, 1);
+        assert_eq!(pending.check_first_import().unwrap_err(), DMABUF_UNAVAILABLE);
+        assert_eq!(send().err().as_deref(), Some(DMABUF_UNAVAILABLE));
+    }
+
     #[test]
     fn frame_layout_roundtrips() {
         let body = encode_frame_for_test(7, 1080, 2460, 1088, 5, 0x303, 41, false, (0, 0, 1079, 2459), &[1, -2]);
@@ -957,6 +1153,7 @@ mod tests {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            dmabuf: Mutex::default(),
             power_state: Mutex::new(0),
         }));
         for _ in 0..2 {
@@ -1029,6 +1226,7 @@ mod tests {
             dispatcher: OnceLock::new(),
             clipboard: ClipboardRequests::default(),
             telecom_ready: AtomicBool::new(false),
+            dmabuf: Mutex::default(),
             power_state: Mutex::new(0),
         };
         let phases = [TOUCH_DOWN, TOUCH_MOTION, TOUCH_MOTION, TOUCH_UP];

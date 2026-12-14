@@ -4,6 +4,7 @@
  * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
  */
 #include "androidsurface.h"
+#include "dmabuf.h"
 
 #include <sys/mman.h>
 #include <time.h>
@@ -12,6 +13,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QMimeData>
+#include <QOpenGLContext>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -117,6 +119,13 @@ AndroidSurfaceItem::AndroidSurfaceItem(QQuickItem *parent)
                 inputPanelDismissed();
         });
     }
+    connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
+        disconnect(m_dmabufInvalidation);
+        if (window) {
+            m_dmabufInvalidation = connect(window, &QQuickWindow::sceneGraphInvalidated,
+                    this, &AndroidSurfaceItem::invalidateDmabufTextures, Qt::DirectConnection);
+        }
+    });
     setFocus(true);
 }
 
@@ -125,6 +134,8 @@ AndroidSurfaceItem::~AndroidSurfaceItem()
     // GL objects are released with the scene graph through invalidateItems;
     // the imports' gralloc references live for the process lifetime by
     // design (Mali may still sample them).
+    for (Layer &layer : m_layers)
+        discardPending(layer);
     if (m_selfTestTimer)
         m_gralloc.releaseSelfTestBuffer();
 }
@@ -217,10 +228,7 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
         if (layer.pendingValid)
             ++m_profileReplaced;
     }
-    if (layer.pendingValid) {
-        for (int fd : layer.pending.fds)
-            ::close(fd);
-    }
+    discardPending(layer);
     layer.pending = frame;
     layer.pendingValid = true;
     if (!m_hasFrame) {
@@ -262,6 +270,9 @@ void AndroidSurfaceItem::forgetSurface(quint32 surface)
     if (!m_layers.contains(surface) && m_surface != surface)
         return;
     m_layerOrder.removeAll(surface);
+    auto closed = m_layers.find(surface);
+    if (closed != m_layers.end())
+        discardPending(*closed);
     // The QSGTexture belongs to the render thread; freed at the next sync.
     m_pendingClose.append(surface);
     if (m_surface == surface) {
@@ -712,8 +723,9 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
             node = new LayerNode(root->firstChild() == nullptr);
             root->appendChildNode(node);
         }
-        // Gralloc/HWUI is bottom-up; CPU snapshots are top-down.
-        node->setFrame(layer.texture, rect, !layer.isCpu && m_flipY);
+        // CPU snapshots are top-down. DMA-BUF orientation is explicit.
+        const bool flip = layer.isDmabuf ? !layer.dmabufTopDown : !layer.isCpu && m_flipY;
+        node->setFrame(layer.texture, rect, flip);
     }
     while (next) {
         QSGNode *unused = next;
@@ -729,11 +741,61 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
     return root;
 }
 
+void AndroidSurfaceItem::discardPending(Layer &layer)
+{
+    if (!layer.pendingValid)
+        return;
+    for (int fd : layer.pending.fds)
+        ::close(fd);
+    if (layer.pending.dmabufId)
+        emit dmabufResult(layer.pending.dmabufId, Protocol::DmabufDiscarded);
+    layer.pending = GuestFrame();
+    layer.pendingValid = false;
+}
+
+void AndroidSurfaceItem::invalidateDmabufTextures()
+{
+    for (Layer &layer : m_layers) {
+        if (layer.isDmabuf) {
+            delete layer.texture;
+            layer.texture = nullptr;
+            layer.hasFrame = false;
+        }
+    }
+}
+
 bool AndroidSurfaceItem::importPending(Layer &layer)
 {
     const GuestFrame frame = layer.pending;
     layer.pending = GuestFrame();
 
+    if (frame.dmabufId) {
+        const unsigned id = importDmabufTexture(frame);
+        for (int fd : frame.fds)
+            ::close(fd);
+        QSGTexture *texture = id ? window()->createTextureFromId(id, frame.size(),
+                QQuickWindow::CreateTextureOptions(QQuickWindow::TextureOwnsGLTexture)
+                    | QQuickWindow::TextureHasAlphaChannel) : nullptr;
+        if (id && !texture)
+            QOpenGLContext::currentContext()->functions()->glDeleteTextures(1, &id);
+        emit dmabufResult(frame.dmabufId, texture ? Protocol::DmabufImported : Protocol::DmabufFailed);
+        if (!texture)
+            return false;
+        delete layer.texture;
+        layer.texture = texture;
+        layer.textureGlId = 0;
+        layer.textureSize = frame.size();
+        layer.isCpu = false;
+        layer.isDmabuf = true;
+        layer.dmabufTopDown = frame.topDown;
+        layer.hasFrame = true;
+        if (!m_loggedDmabuf) {
+            qInfo("AndroidSurface: imported dma-buf %ux%u fourcc=0x%x modifier=0x%llx",
+                  frame.width, frame.height, frame.format, static_cast<unsigned long long>(frame.modifier));
+            m_loggedDmabuf = true;
+        }
+        return true;
+    }
     if (frame.cpu) {
         QSGTexture *texture = importCpu(frame);
         if (texture) {
@@ -742,6 +804,7 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
             layer.textureGlId = 0;
             layer.textureSize = frame.size();
             layer.isCpu = true;
+            layer.isDmabuf = false;
             layer.hasFrame = true;
         } else {
             qWarning("AndroidSurface: CPU frame import failed");
@@ -760,7 +823,7 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
         return false;
     }
 
-    if (layer.texture && layer.isCpu) {
+    if (layer.texture && (layer.isCpu || layer.isDmabuf)) {
         delete layer.texture;
         layer.texture = nullptr;
         layer.textureGlId = 0;
@@ -774,6 +837,7 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
         layer.textureGlId = layer.texture ? texture : 0;
         layer.textureSize = frame.size();
         layer.isCpu = false;
+        layer.isDmabuf = false;
     }
     layer.hasFrame = layer.texture != nullptr;
     return layer.hasFrame;

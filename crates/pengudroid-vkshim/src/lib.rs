@@ -677,6 +677,7 @@ fn present_dmabuf_to_daemon(
             modifier,
             offset,
             top_down: true,
+            immutable: false,
         };
         conn.send_message(&msg, &[fd]).map_err(|e| {
             io_fail = true;

@@ -1,6 +1,6 @@
 /*
  * Shared wire-protocol constants and the decoded frame descriptor.
- * Mirrors crates/pengudroid-daemon/src/qthost.rs (protocol version 1).
+ * Mirrors crates/pengudroid-daemon/src/qthost.rs (protocol version 2).
  *
  * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
  */
@@ -31,6 +31,7 @@ enum HostTags {
     TagNotification = 0x0d,
     TagTelecomUpdate = 0x0e,
     TagPowerState = 0x0f,
+    TagDmabufFrame = 0x10,
 
     TagReady = 0x81,
     TagTouch = 0x82,
@@ -44,13 +45,16 @@ enum HostTags {
     TagTextMenuAction = 0x8a,
     TagClipboardReply = 0x8b,
     TagTelecomReady = 0x8c,
-    TagTelecomAction = 0x8d
+    TagTelecomAction = 0x8d,
+    TagDmabufResult = 0x8e
 };
 
 // Mirrors the guest's TEXT_MENU_* constants. Actions 1-4 map to bits 0-3.
 enum TextMenuAction {
     MenuProbe, MenuCopy, MenuCut, MenuPaste, MenuSelectAll
 };
+
+enum DmabufResult { DmabufImported, DmabufFailed, DmabufDiscarded };
 
 enum ClipboardOperation {
     ClipboardSet, ClipboardGet, ClipboardClear
@@ -94,12 +98,16 @@ struct GuestFrame
     quint32 surface;
     quint32 width;
     quint32 height;
-    /** Bytes per row for CPU frames, pixels per row for gralloc frames. */
+    /** Bytes per row for CPU/dma-buf frames, pixels per row for gralloc. */
     quint32 stride;
     quint32 format;
     quint32 usage;
     quint32 allocId;
     bool cpu;
+    quint32 dmabufId = 0; // Nonzero only for immutable dma-buf snapshots.
+    quint32 offset = 0;
+    quint64 modifier = 0;
+    bool topDown = false;
     QList<qint32> ints;
     /** Raw descriptors; the receiver owns them and must close every one. */
     QList<int> fds;

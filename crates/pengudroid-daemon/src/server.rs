@@ -1265,6 +1265,7 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                 modifier,
                 offset,
                 top_down,
+                immutable,
             } => {
                 // SAFETY: these fds arrived via SCM_RIGHTS and are now ours.
                 let in_fds: Vec<OwnedFd> = raw_fds
@@ -1273,7 +1274,7 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                     .collect();
                 handle_present_dmabuf(
                     &daemon, surface_id, width, height, stride, fourcc, modifier, offset, top_down,
-                    in_fds,
+                    immutable, in_fds,
                 )
             }
             other => {
@@ -2762,14 +2763,14 @@ fn handle_present_dmabuf(
     modifier: u64,
     offset: u32,
     top_down: bool,
+    immutable: bool,
     in_fds: Vec<OwnedFd>,
 ) -> (Option<Message>, Vec<OwnedFd>, bool) {
-    let mut fds = in_fds.into_iter();
-    let Some(fd) = fds.next() else {
+    let Ok([fd]) = <[OwnedFd; 1]>::try_from(in_fds) else {
         return (
             Some(Message::Error {
-                code: -22,
-                message: "PresentDmabuf: no fd attached".into(),
+                code: -libc::EINVAL,
+                message: "PresentDmabuf: expected exactly one fd".into(),
             }),
             vec![],
             false,
@@ -2786,16 +2787,25 @@ fn handle_present_dmabuf(
             false,
         );
     };
-    match gfx.present_dmabuf(
-        surface_id, fd, width, height, stride, fourcc, modifier, offset, top_down,
-    ) {
+    let result = gfx.present_dmabuf(
+        surface_id, fd, width, height, stride, fourcc, modifier, offset, top_down, immutable,
+    );
+    drop(guard);
+    match result.and_then(|submission| match submission {
+        Some(submission) => submission.check_first_import(),
+        None => Ok(()),
+    }) {
         Ok(()) => {
             crate::debug!("presented dmabuf on surface {surface_id} ({width}x{height})");
             (Some(Message::Ack), vec![], false)
         }
         Err(e) => (
             Some(Message::Error {
-                code: -5,
+                code: if e == crate::qthost::DMABUF_UNAVAILABLE {
+                    -libc::EOPNOTSUPP
+                } else {
+                    -libc::EIO
+                },
                 message: e,
             }),
             vec![],

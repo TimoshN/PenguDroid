@@ -20,7 +20,7 @@ guest HWUI ──gralloc──▶ daemon (PENGUDROID_QT_HOST=1) ──native han
   lifecycle, cover page, task switcher, input method and window management
   come from Qt instead of the hand-written `wl_shell` +
   `qt_extended_surface` + Maliit clients in the daemon.
-- The frame path is zero-copy on the GPU: the gralloc buffer the guest
+- The gralloc frame path is zero-copy on the GPU: the buffer the guest
   rendered into is imported as an `EGLImage` texture in the Qt scene
   graph — the same `hybris_gralloc_import_buffer` →
   `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` →
@@ -57,6 +57,11 @@ top of `qthost.rs`.
 - `FRAME` (cpu=1): one memfd of packed little-endian XRGB8888 pixels
   produced by the daemon's existing `software::snapshot` (crop, YUV→RGB,
   resize), `stride` in **bytes**. Used by the video/BLAST software path.
+- `DMABUF_FRAME` (Qt link v2): one immutable, single-plane GLES RGB dma-buf
+  with DRM fourcc, byte pitch, offset, modifier and row orientation. Qt
+  imports it as `EGL_LINUX_DMA_BUF_EXT` in the scene graph's context, without
+  Hybris/gralloc or a `zwp_linux_dmabuf_v1` buffer. `DMABUF_RESULT` reports
+  import, failure or discard and bounds the number of frames in flight.
 - `STATUS`: loading/error text for the overlay.
 - `SURFACE_LAYOUT`: parent surface ID and popup rectangle (signed x/y,
   unsigned width/height in parent-buffer pixels). `SURFACE_CLOSED` drops
@@ -2575,9 +2580,16 @@ Artifacts: `target/aurora/qthost-50/ui-perf/report.md`.
 - `SurfaceView` video child layers (`wl_subsurface`) are not forwarded to
   the host; the CPU snapshot path covers software video but has not been
   separately measured on this device.
-- The dma-buf paths (`PresentDmabuf`, hardware video decode output) are
-  rejected with a clear error in qt-host mode instead of being silently
-  attached to the unmapped surface.
+- Without gralloc, Qt-host GLES presentation tries dma-buf export and direct
+  Qt EGL import. The GLES shim makes one GPU-side snapshot because it reuses
+  its render target immediately and Qt can still sample the previous frame.
+  There is no CPU readback on success. A rejected import falls back to SHM;
+  use `PENGUDROID_FORCE_SHM=1` to select it explicitly. Look for
+  `AndroidSurface: imported dma-buf` in the Qt log. The EGL drivers must
+  support both producer export and Qt texture import of the actual format
+  and modifier. Rebuild the guest shim, daemon and Qt host together.
+  Reusable Vulkan images and the Wayland hardware video dma-buf path are
+  not forwarded to Qt.
 - Maliit/IME keeps running through the daemon's own input-context client;
   a follow-up could move it to Qt's input-method framework.
 - ARMv7hl packaging is available for MaxNext. The experimental Android

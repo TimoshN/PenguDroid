@@ -3335,6 +3335,9 @@ mod imp {
             id: u32,
             frame: pengudroid_hostgpu::video::ExportedFrame,
         ) -> Result<Option<Arc<std::sync::atomic::AtomicBool>>, String> {
+            if self.state.qt_host.is_some() {
+                return Err("multi-plane hardware video dma-buf is not supported by Qt host".into());
+            }
             frame.validate()?;
             if !self.frame_slot_available(id)? {
                 return Ok(None);
@@ -3422,9 +3425,30 @@ mod imp {
             modifier: u64,
             offset: u32,
             top_down: bool,
-        ) -> Result<(), String> {
+            immutable: bool,
+        ) -> Result<Option<crate::qthost::DmabufSubmission>, String> {
+            if let Some(link) = self.state.qt_host.clone() {
+                if !immutable {
+                    return Err("Qt host requires an immutable dma-buf snapshot".into());
+                }
+                if !self.state.surfaces.get(&id).is_some_and(|s| !s.closed) {
+                    return Ok(None);
+                }
+                let frame = crate::qthost::HostDmabufFrame {
+                    surface_id: id, width, height, stride, fourcc, offset, modifier, top_down,
+                };
+                let submission = link.send_dmabuf(&frame, fd.as_raw_fd())?;
+                if submission.is_some() {
+                    if let Some(surface) = self.state.surfaces.get_mut(&id) {
+                        surface.loading = false;
+                    }
+                    self.record_frame(id);
+                    self.host_vsync_pulse(id);
+                }
+                return Ok(submission);
+            }
             if !self.frame_slot_available(id)? {
-                return Ok(());
+                return Ok(None);
             }
             let advertised = self.state.dmabuf_supported.contains(&(fourcc, modifier));
             if !advertised {
@@ -3506,7 +3530,7 @@ mod imp {
             let _ = self.conn.flush();
 
             self.record_frame(id);
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -4934,7 +4958,8 @@ mod imp {
             _modifier: u64,
             _offset: u32,
             _top_down: bool,
-        ) -> Result<(), String> {
+            _immutable: bool,
+        ) -> Result<Option<crate::qthost::DmabufSubmission>, String> {
             Err("graphics built without the `wayland` feature".into())
         }
     }

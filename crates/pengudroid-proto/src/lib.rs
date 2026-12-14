@@ -50,7 +50,8 @@ use std::fmt;
 /// v19 forwards local Android notifications to the Qt host.
 /// v20 adds the self-managed Android Telecom ↔ Aurora Call API bridge.
 /// v21 adds connection-scoped Android power requests.
-pub const PROTO_VERSION: u16 = 21;
+/// v22 distinguishes immutable dma-buf snapshots from reusable render targets.
+pub const PROTO_VERSION: u16 = 22;
 
 pub const POWER_PARTIAL_WAKE_LOCK: u8 = 1;
 pub const POWER_KEEP_SCREEN_ON: u8 = 2;
@@ -720,6 +721,9 @@ pub enum Message {
         modifier: u64,
         offset: u32,
         top_down: bool,
+        /// The producer will never write to this allocation again. The receiver
+        /// may hold it after Ack; mutable render targets do not have this guarantee.
+        immutable: bool,
     },
 
     /// One hardware decoder per connection, bound to an owned video surface.
@@ -1312,6 +1316,7 @@ impl Message {
                 modifier,
                 offset,
                 top_down,
+                immutable,
             } => {
                 e.u32(*surface_id);
                 e.u32(*width);
@@ -1321,6 +1326,7 @@ impl Message {
                 e.u64(*modifier);
                 e.u32(*offset);
                 e.u8(u8::from(*top_down));
+                e.u8(u8::from(*immutable));
             }
             VideoDecoderOpen {
                 surface_id,
@@ -1807,6 +1813,7 @@ impl Message {
                 modifier: d.u64()?,
                 offset: d.u32()?,
                 top_down: d.u8()? != 0,
+                immutable: d.u8()? != 0,
             },
             K::VideoDecoderOpen => VideoDecoderOpen {
                 surface_id: d.u32()?,
@@ -3041,6 +3048,23 @@ mod tests {
             flags: 3,
             data: vec![1, 2, 3, 4],
         });
+    }
+
+    #[test]
+    fn dmabuf_snapshot_roundtrip() {
+        for immutable in [false, true] {
+            roundtrip(Message::PresentDmabuf {
+                surface_id: 1,
+                width: 320,
+                height: 200,
+                stride: 1280,
+                fourcc: 0x3432_4241,
+                modifier: 0x0102_0304_0506_0708,
+                offset: 4096,
+                top_down: true,
+                immutable,
+            });
+        }
     }
 
     #[test]

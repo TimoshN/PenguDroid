@@ -25,6 +25,7 @@ class HostLink : public QObject
     Q_PROPERTY(bool keepScreenOn READ keepScreenOn NOTIFY powerStateChanged)
 public:
     explicit HostLink(QObject *parent = nullptr);
+    ~HostLink();
 
     QString autoPickPath() const { return m_autoPickPath; }
     bool partialWakeLock() const { return m_powerState & 1; }
@@ -35,6 +36,7 @@ public:
     bool isConnected() const { return m_fd >= 0; }
 
     void sendReady();
+    void sendDmabufResult(quint32 frame, int result);
     void sendTelecomReady(bool ready);
     bool sendTelecomAction(qint32 pid, quint32 id, quint8 action);
     void sendTouch(quint32 surface, int phase, quint32 slot, float x, float y);
@@ -73,6 +75,8 @@ private:
     void setPowerState(quint8 flags);
     bool sendFrame(const QByteArray &body, const QList<int> &fds);
     void handleBody(const QByteArray &body, QList<int> *fds);
+    void publishFrame(const GuestFrame &frame);
+    void closeSocket();
     void handleClipboard(quint32 request, int operation, const QByteArray &text);
 
     /** Parsed frame awaiting pickup by the surface item. */
@@ -82,6 +86,7 @@ private:
     int m_fd = -1;
     quint8 m_powerState = 0;
     QByteArray m_readBuffer;
+    QList<int> m_readFds;
     QSocketNotifier *m_notifier = nullptr;
     QString m_autoPickPath;
 
