@@ -94,8 +94,13 @@ entry; the host does not need to be in the foreground. Applications can
 create and query notification channels within the current Android process.
 A channel with importance `NONE` suppresses posting; low-priority channels
 do not request sound. Aurora's own notification permissions and settings
-still apply. Private notifications use a generic banner; secret
-notifications never forward the guest title or body.
+still apply. Private notifications carry a single-line sender and text preview
+and are marked private for Aurora's lock-screen policy. Secret notifications
+never forward the guest title or body. Player notifications marked
+`CATEGORY_TRANSPORT` are not forwarded, regardless of the guest package.
+Set `PENGUDROID_NOTIFICATIONS_MESSAGES_ONLY=1` in a guest's `pengudroid.env`
+to also suppress all other non-message posts. Neither policy changes the
+separate Aurora Call API.
 
 Only plain-text title/body are bridged. Custom Android layouts, images,
 action buttons, `PendingIntent`, foreground-service notification hooks

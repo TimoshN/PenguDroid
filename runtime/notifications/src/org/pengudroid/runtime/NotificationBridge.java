@@ -27,6 +27,7 @@ public final class NotificationBridge implements InvocationHandler {
                                     int visibility, boolean silent);
 
     private final String appPackage;
+    private final boolean messagesOnly;
     private final Object original;
     private final Field extras = Notification.class.getField("extras");
     private final Field visibility = Notification.class.getField("visibility");
@@ -41,19 +42,21 @@ public final class NotificationBridge implements InvocationHandler {
     private final Method sliceList = slice.getMethod("getList");
     private final Map<String, Parcelable> channels = new LinkedHashMap<>();
 
-    private NotificationBridge(String appPackage, Object original) throws ReflectiveOperationException {
+    private NotificationBridge(String appPackage, boolean messagesOnly, Object original)
+            throws ReflectiveOperationException {
         this.appPackage = appPackage;
+        this.messagesOnly = messagesOnly;
         this.original = original;
     }
 
-    public static void install(String appPackage) throws ReflectiveOperationException {
+    public static void install(String appPackage, boolean messagesOnly) throws ReflectiveOperationException {
         Class<?> api = Class.forName("android.app.INotificationManager");
         Object original = NotificationManager.class.getMethod("getService").invoke(null);
         if (original == null) throw new IllegalStateException("missing hosted NotificationManager");
         Field service = NotificationManager.class.getDeclaredField("sService");
         service.setAccessible(true);
         service.set(null, Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[] { api },
-                new NotificationBridge(appPackage, original)));
+                new NotificationBridge(appPackage, messagesOnly, original)));
     }
 
     private Parcelable copy(Parcelable channel) {
@@ -119,6 +122,13 @@ public final class NotificationBridge implements InvocationHandler {
 
     private void post(int id, String tag, Notification notification) throws ReflectiveOperationException {
         if (notification == null) return;
+        if (Notification.CATEGORY_TRANSPORT.equals(notification.category)
+                || (messagesOnly && !Notification.CATEGORY_MESSAGE.equals(notification.category))) {
+            // A filtered update can replace a previously forwarded message
+            // with the same key. Remove that entry instead of leaving it stale.
+            send(CANCEL, id, tag, null, null, PRIVATE, true);
+            return;
+        }
         Parcelable channel = channels.get(notificationChannel.invoke(notification));
         int level = channel == null ? 3 : (int) importance.invoke(channel);
         if (level == 0) return;

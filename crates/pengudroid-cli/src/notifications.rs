@@ -29,13 +29,20 @@ pub(super) fn install(env: &JniEnv, package: &str) -> Option<()> {
     {
         return None;
     }
-    let install = env.static_method_id(class, "install", "(Ljava/lang/String;)V")?;
+    let install = env.static_method_id(class, "install", "(Ljava/lang/String;Z)V")?;
+    let messages_only = std::env::var_os("PENGUDROID_NOTIFICATIONS_MESSAGES_ONLY")
+        .is_some_and(|value| value == "1");
     env.call_static_void(
         class,
         install,
-        &[JValue {
-            l: env.new_string(package),
-        }],
+        &[
+            JValue {
+                l: env.new_string(package),
+            },
+            JValue {
+                z: u8::from(messages_only),
+            },
+        ],
     )
     .then_some(())
 }

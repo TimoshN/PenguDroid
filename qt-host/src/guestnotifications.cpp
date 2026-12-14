@@ -118,8 +118,20 @@ void GuestNotifications::drain()
             hints.insert(QStringLiteral("x-nemo-preview-summary"), title);
             hints.insert(QStringLiteral("x-nemo-preview-body"), body);
         } else if (!secret) {
-            hints.insert(QStringLiteral("x-nemo-preview-summary"), m_appName);
-            hints.insert(QStringLiteral("x-nemo-preview-body"), generic);
+            // Aurora's preview presenter checks device lock and visibility.
+            // Keep this a normal private banner, not a public or wake-display one.
+            hints.insert(QStringLiteral("x-nemo-visibility"), QStringLiteral("private"));
+            hints.insert(QStringLiteral("x-nemo-display-on"), false);
+            // A summary-only banner needs no action. The Aurora shell logs
+            // both preview fields when a two-field pop-up has no action.
+            const QString sender = update.title.simplified();
+            const QString excerpt = body.simplified();
+            const QString preview = sender.isEmpty()
+                ? (excerpt.isEmpty() ? generic : excerpt)
+                : (excerpt.isEmpty() ? sender : tr("%1: %2").arg(sender, excerpt));
+            hints.insert(QStringLiteral("x-nemo-preview-summary"), preview);
+            // An absent preview body falls back to the full event body.
+            hints.insert(QStringLiteral("x-nemo-preview-body"), QStringLiteral(""));
         }
 
         QDBusMessage msg = QDBusMessage::createMethodCall(service, path, service, QStringLiteral("Notify"));
