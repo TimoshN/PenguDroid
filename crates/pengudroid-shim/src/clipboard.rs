@@ -79,7 +79,8 @@ impl<'a> ParcelReader<'a> {
         Ok(i32::from_ne_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn i64(&mut self) -> Result<i64, String> {
-        self.align(8)?;
+        // Binder Parcel aligns values to four bytes, including writeLong.
+        self.align(4)?;
         Ok(i64::from_ne_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn string8(&mut self) -> Result<Option<String>, String> {
@@ -125,13 +126,13 @@ impl<'a> ParcelReader<'a> {
 
 pub struct ParsedClipData {
     pub text: Option<String>,
-    /// Exact bytes accepted by ClipData(Parcel), without the interface token
-    /// or its outer readTypedObject presence word.
+    /// Encoded reply ClipData, either the original single plain-text item or
+    /// a new plain-text ClipData with no embedded spans or other objects.
     pub raw: Vec<u8>,
 }
 
-/// Parse Android 17 ClipData and retain its exact byte representation. Only
-/// plain CharSequence items with null optional payloads are accepted.
+/// Project the first item's text from Android 17 ClipData. Span payloads
+/// are never parsed, returned to another process, or sent to the host.
 pub fn parse_clip_data(data: &[u8]) -> Result<ParsedClipData, String> {
     let mut p = ParcelReader::new(data);
     // libbinder prefixes the interface token with a native header (16 bytes in
@@ -184,20 +185,32 @@ pub fn parse_clip_data(data: &[u8]) -> Result<ParsedClipData, String> {
     }
     let raw_start = descriptor_end + 4;
     let text_kind = p.i32()?;
-    if text_kind != 1 {
-        return Err("spanned clipboard items are unsupported".into());
-    }
     let text = p.string8()?;
+    match text_kind {
+        0 => {
+            // TextUtils serializes Spanned as kind 0, then the same String8
+            // as for kind 1. EditText can produce kind 0 even for unstyled
+            // selection. Ignore the span list rather than decoding arbitrary
+            // Parcelables or allowing them through to the host clipboard.
+            let value = text.as_deref().ok_or("spanned clipboard text is null")?;
+            p.i32()?; // First span type (or zero terminator).
+            return Ok(ParsedClipData { raw: clip_data_parcel(value), text });
+        }
+        1 => {}
+        _ => return Err("unsupported clipboard CharSequence kind".into()),
+    }
     let _html = p.string8()?;
     for _ in 0..5 {
         if p.i32()? != 0 {
             return Err("non-null optional clipboard item payload is unsupported".into());
         }
     }
-    let raw = data
-        .get(raw_start..p.position)
-        .ok_or("invalid ClipData bounds")?
-        .to_vec();
+    let raw = if items == 1 {
+        data.get(raw_start..p.position).ok_or("invalid ClipData bounds")?.to_vec()
+    } else {
+        // Do not return a parcel that advertises extra items we did not read.
+        clip_data_parcel(text.as_deref().unwrap_or_default())
+    };
     Ok(ParsedClipData { text, raw })
 }
 
@@ -206,12 +219,6 @@ pub fn clip_data_text(data: &[u8]) -> Result<Option<String>, String> {
 }
 
 fn write_i32(out: &mut Vec<u8>, value: i32) {
-    out.extend_from_slice(&value.to_ne_bytes());
-}
-fn write_i64(out: &mut Vec<u8>, value: i64) {
-    while out.len() % 8 != 0 {
-        out.push(0);
-    }
     out.extend_from_slice(&value.to_ne_bytes());
 }
 fn write_string8(out: &mut Vec<u8>, value: Option<&str>) {
@@ -245,7 +252,7 @@ pub fn description_parcel() -> Vec<u8> {
     write_i32(&mut out, 1); // one MIME
     write_string16(&mut out, "text/plain");
     write_i32(&mut out, -1); // no PersistableBundle extras
-    write_i64(&mut out, 0); // timestamp
+    out.extend_from_slice(&0i64.to_ne_bytes()); // timestamp, no 8-byte alignment padding
     write_i32(&mut out, 0); // not styled
     write_i32(&mut out, 0); // classification status
     write_i32(&mut out, 0); // empty confidence Bundle, matching Android 17
@@ -311,6 +318,62 @@ mod tests {
         let mut prefixed = vec![0u8; 16];
         prefixed.extend_from_slice(&request);
         assert_eq!(clip_data_text(&prefixed).unwrap().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn reads_android_clip_with_four_byte_aligned_timestamp() {
+        // ClipData with null label, MIME text/plain, nonzero timestamp, no
+        // icon and one plain-text item. Keep the fixture independent of our
+        // encoder: the old encoder and decoder agreed on incorrect padding.
+        #[rustfmt::skip]
+        let payload = [
+            1, 0, 0, 0, 255, 255, 255, 255, // null label CharSequence
+            1, 0, 0, 0, 10, 0, 0, 0, b't', 0, b'e', 0, b'x', 0, b't', 0,
+            b'/', 0, b'p', 0, b'l', 0, b'a', 0, b'i', 0, b'n', 0, 0, 0, 0, 0,
+            255, 255, 255, 255, // null extras
+            8, 7, 6, 5, 4, 3, 2, 1, // timestamp at ClipData offset 44 (44 mod 8 = 4)
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // style, classification, confidence
+            0, 0, 0, 0, 1, 0, 0, 0, // null icon, one item
+            1, 0, 0, 0, 3, 0, 0, 0, b'c', b'a', b't', 0, // plain text
+            255, 255, 255, 255, // null HTML
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut request = vec![0; 16];
+        write_string16(&mut request, "android.content.IClipboard");
+        write_i32(&mut request, 1); // non-null ClipData
+        request.extend_from_slice(&payload);
+        let parsed = parse_clip_data(&request).unwrap();
+        assert_eq!(parsed.text.as_deref(), Some("cat"));
+        assert_eq!(parsed.raw, payload);
+
+        let mut expected = payload;
+        expected[44..52].fill(0);
+        assert_eq!(clip_data_parcel("cat"), expected);
+        assert_eq!(description_parcel(), expected[..64]);
+    }
+
+    #[test]
+    fn clipboard_projects_spanned_unicode_without_forwarding_spans() {
+        let plain = clip_data_parcel("Пингвин 🐧");
+        let text_kind = description_parcel().len() + 8; // icon + number of items
+        let mut spanned = plain.clone();
+        spanned[text_kind..text_kind + 4].copy_from_slice(&0i32.to_ne_bytes());
+        let mut p = ParcelReader { data: &spanned, position: text_kind + 4 };
+        assert_eq!(p.string8().unwrap().as_deref(), Some("Пингвин 🐧"));
+        let text_end = p.position;
+        // ForegroundColorSpan (2), its color, range, flags and terminator.
+        let mut spans = Vec::new();
+        for value in [2, -1, 0, 7, 33, 0] {
+            write_i32(&mut spans, value);
+        }
+        spanned.splice(text_end..text_end, spans);
+        let mut request = vec![0; 16];
+        write_string16(&mut request, "android.content.IClipboard");
+        write_i32(&mut request, 1);
+        request.extend_from_slice(&spanned);
+        let parsed = parse_clip_data(&request).unwrap();
+        assert_eq!(parsed.text.as_deref(), Some("Пингвин 🐧"));
+        assert_eq!(parsed.raw, plain);
     }
 
     #[test]

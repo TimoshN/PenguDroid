@@ -4087,9 +4087,9 @@ fn push_dynamic_display_info(parcel: &mut Vec<u8>) {
     });
 }
 
-/// Android 17 IClipboard transaction order (IClipboard.java). The clipboard
-/// codec accepts plain text; unsupported payloads fail instead of being
-/// misdecoded. No clipboard contents are logged.
+/// Android 17 IClipboard transaction order (IClipboard.java). The bridge
+/// exports only text, not spans or attached objects. No clipboard contents
+/// are logged.
 static LAST_CLIP: std::sync::Mutex<Option<(String, Vec<u8>)>> = std::sync::Mutex::new(None);
 
 fn clipboard_transaction(tr: &TransactionData) -> Option<Reply> {
