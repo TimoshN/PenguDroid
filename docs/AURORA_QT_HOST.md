@@ -129,6 +129,28 @@ Phone UI. The bridge does not carry microphone or video frames. Update the
 guest/runtime and daemon together. For a synthetic call without real numbers
 or network signalling, see [the Telecom probe](../fixtures/telecom/README.md).
 
+## Isolated Android services
+
+PenguDroid hosts ordinary Android services inside the app's ART process. It
+rejects start and bind requests for services declared `android:isolatedProcess`
+instead of running them with the app's identity. This also applies to the
+Aurora Telecom bridge. PackageManager still exposes their manifest metadata;
+there is no separate Android isolated-process runtime. Features requiring one
+(such as Telegram's widget engine) are unavailable.
+
+On Dialog-S (`.110`), Telegram 13.4.6 from telegram.org previously exited
+when its widget engine applied its process-wide seccomp filter inside the
+main guest. With both isolated widget service binds rejected, the original
+APK reached the phone-number screen through Qt-host (RPM release `2`).
+Account sign-in and messaging were not tested. The [Aurora isolation
+probe](../fixtures/isolated-service/README.md) verifies private Binder RPC
+between two ART processes. It also starts the original `WidgetEngineService`
+in a restricted companion. The stock filter rejects syscalls needed by Binder
+RPC, but a separate Unix-stream fixture using `read`/`write` after `onBind`
+passed a descriptor query and relayed metadata from the real engine's `record()`
+callback for a fixed HTML widget session. It does not expose a remote Binder or
+render a widget in the Telegram UI.
+
 ## Android power requests
 
 Guests declaring `android.permission.WAKE_LOCK` can hold

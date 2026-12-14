@@ -1868,9 +1868,16 @@ static APPLICATION_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
 static ACTIVITY_INFO: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
-type PackageServiceTable = (u32, std::collections::BTreeMap<String, Vec<u8>>);
-static SERVICE_ENTRIES: Mutex<PackageServiceTable> = Mutex::new((0, std::collections::BTreeMap::new()));
-static SERVICE_QUERIES: Mutex<PackageServiceTable> = Mutex::new((0, std::collections::BTreeMap::new()));
+struct PackageServiceEntry {
+    bytes: Vec<u8>,
+    isolated_process: bool,
+}
+
+type PackageServiceTable<T> = (u32, std::collections::BTreeMap<String, T>);
+static SERVICE_ENTRIES: Mutex<PackageServiceTable<PackageServiceEntry>> =
+    Mutex::new((0, std::collections::BTreeMap::new()));
+static SERVICE_QUERIES: Mutex<PackageServiceTable<Vec<u8>>> =
+    Mutex::new((0, std::collections::BTreeMap::new()));
 
 /// Install a framework-marshalled ResolveInfo list for an action in the hosted package.
 #[no_mangle]
@@ -3567,12 +3574,18 @@ fn service_component(data: &[u8], bind: bool) -> Option<(String, String, usize)>
     at += 4;
     let (package, class, _) = intent_component_at(data, at)?;
     let host = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    if host.as_deref() == Some(package.as_str()) && entries.1.contains_key(&class) {
-        Some((package, class, at))
-    } else {
-        None
+    if host.as_deref() != Some(package.as_str()) {
+        return None;
     }
+    let entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.1.get(&class)?.isolated_process {
+        // ServiceHost can only create services inside the app's ART process.
+        // Synchronous rejection lets the caller handle the missing service
+        // without ever running its code under the app's identity.
+        unsafe { diag(&format!("[binder] isolated service not hosted: {package}/{class}\n")) };
+        return None;
+    }
+    Some((package, class, at))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -5708,13 +5721,13 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         let entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         if entries.0 != 0 && tr.code == entries.0 && tr.data_size > 0 && tr.data_ptr != 0 {
             let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
-            if let Some((_, bytes)) = entries
+            if let Some((_, entry)) = entries
                 .1
                 .iter()
                 .find(|(name, _)| parcel_contains_string16(data, name))
             {
                 parcel.extend_from_slice(&1u32.to_ne_bytes());
-                parcel.extend_from_slice(bytes);
+                parcel.extend_from_slice(&entry.bytes);
             }
         }
     }
@@ -6688,24 +6701,28 @@ pub unsafe extern "C" fn __pengudroid_binder_set_provider_entry(
 /// # Safety
 /// Both pointers must be readable for their stated lengths.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_set_service_entry(
+pub unsafe extern "C" fn __pengudroid_binder_set_service_entry_v2(
     code: u32,
     name: *const u8,
     name_len: usize,
     bytes: *const u8,
     len: usize,
+    isolated_process: bool,
 ) {
     if code == 0 || name.is_null() || bytes.is_null() || name_len == 0 || len == 0 {
         return;
     }
     let key = String::from_utf8_lossy(std::slice::from_raw_parts(name, name_len)).into_owned();
-    let value = std::slice::from_raw_parts(bytes, len).to_vec();
+    let entry = PackageServiceEntry {
+        bytes: std::slice::from_raw_parts(bytes, len).to_vec(),
+        isolated_process,
+    };
     let mut entries = SERVICE_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     if entries.0 != code {
         entries.1.clear();
     }
     entries.0 = code;
-    entries.1.insert(key, value);
+    entries.1.insert(key, entry);
 }
 
 /// Install replies built from a framework-verified WebView provider APK.
@@ -8008,12 +8025,16 @@ mod tests {
     }
 
     #[test]
-    fn hosted_service_class_can_be_outside_the_apk_package() {
+    fn hosted_services_must_be_declared_and_must_not_require_isolation() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let package = "com.example.app";
         let class = "org.example.player.SessionService";
+        let isolated = "com.example.app.IsolatedService";
         let _host = reset_table(&HOSTED_PACKAGE, Some(package.into()));
-        let _services = reset_table(&SERVICE_ENTRIES, (1, [(class.into(), vec![])].into()));
+        let entries = [(class, false), (isolated, true)].map(|(name, isolated_process)| {
+            (name.into(), PackageServiceEntry { bytes: Vec::new(), isolated_process })
+        });
+        let _services = reset_table(&SERVICE_ENTRIES, (1, entries.into()));
         let parcel = |bind, pkg, cls| {
             let mut data = vec![0; 8];
             data.extend_from_slice(b"TSYS");
@@ -8033,7 +8054,18 @@ mod tests {
             assert_eq!(service_component(&data, bind), Some((package.into(), class.into(), at)));
             assert!(service_component(&parcel(bind, "com.other.app", class).0, bind).is_none());
             assert!(service_component(&parcel(bind, package, "com.example.app.Undeclared").0, bind).is_none());
+            assert!(service_component(&parcel(bind, package, isolated).0, bind).is_none());
         }
+
+        let _codes = reset_table(&APPLICATION_TRANSACTION_CODES, [101, 203, 307, 409, 503]);
+        let _queue = reset_table(&SERVICE_REQUESTS, Vec::new());
+        for (code, bind) in [(307, false), (409, true), (503, true)] {
+            let (data, _) = parcel(bind, package, isolated);
+            let reply = unsafe { make_reply(&transaction(handle_for("activity"), code, &data), 1) };
+            // No exception, followed by null ComponentName (start) or zero (bind).
+            assert_eq!(reply.parcel.as_slice(), &[0u8; 8]);
+        }
+        assert!(SERVICE_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 
     fn api37_start_activity(package: &str, class: &str) -> Vec<u8> {
@@ -9200,12 +9232,13 @@ mod tests {
             .flat_map(u32::to_ne_bytes)
             .collect::<Vec<_>>();
         unsafe {
-            __pengudroid_binder_set_service_entry(
+            __pengudroid_binder_set_service_entry_v2(
                 123,
                 name.as_ptr(),
                 name.len(),
                 bytes.as_ptr(),
                 bytes.len(),
+                true,
             )
         };
         let request = service_request("android.content.pm.IPackageManager", name);

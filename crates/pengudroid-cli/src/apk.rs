@@ -45,6 +45,8 @@ pub struct Component {
     pub authority: Option<String>,
     /// `android:grantUriPermissions` of a `<provider>`.
     pub grant_uri_permissions: bool,
+    /// Whether a service must not run inside the app's process.
+    pub isolated_process: bool,
     /// Actions from service filters that do not require data or a MIME type.
     pub service_actions: Vec<String>,
     /// The component's `<meta-data>` children.
@@ -1369,6 +1371,12 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                             authority: attr_str(&pool, &attrs, "authorities"),
                             grant_uri_permissions: attr_bool(&attrs, "grantUriPermissions")
                                 .unwrap_or(false),
+                            // If an explicit value is a resource we cannot resolve here,
+                            // do not assume that it is safe to host in-process.
+                            isolated_process: kind == CompKind::Service
+                                && attr_bool(&attrs, "isolatedProcess").unwrap_or_else(|| {
+                                    attrs.iter().any(|a| a.name == "isolatedProcess")
+                                }),
                             service_actions: Vec::new(),
                             meta: Vec::new(),
                             screen_orientation: attr_int(&pool, &attrs, "screenOrientation")
@@ -1421,6 +1429,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                                 theme: attr_ref(&attrs, "theme"),
                                 authority: None,
                                 grant_uri_permissions: false,
+                                isolated_process: false,
                                 service_actions: Vec::new(),
                                 meta: Vec::new(),
                                 // An alias has no orientation of its own; the
@@ -2180,6 +2189,31 @@ mod tests {
         // A receiver with no intent-filter defaults to not exported.
         assert_eq!(info.receivers.len(), 1);
         assert!(!info.receivers[0].exported);
+    }
+
+    #[test]
+    fn service_process_isolation_is_preserved() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.app"))]);
+        b.start("application", &[]);
+        for (name, value) in [
+            (".Default", None),
+            (".Local", Some(A::Bool(false))),
+            (".Isolated", Some(A::Bool(true))),
+            (".Resource", Some(A::Ref(0x7f01_0000))),
+        ] {
+            let mut attrs = vec![("name", A::Str(name))];
+            if let Some(value) = value {
+                attrs.push(("isolatedProcess", value));
+            }
+            b.start("service", &attrs);
+            b.end("service");
+        }
+        b.end("application");
+        b.end("manifest");
+        let info = parse_axml(&b.finish()).expect("parse_axml");
+        let isolation: Vec<_> = info.services.iter().map(|s| s.isolated_process).collect();
+        assert_eq!(isolation, [false, false, true, true]);
     }
 
     #[test]

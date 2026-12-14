@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=PenguDroid isolation probe
+Name[ru]=Проверка изоляции PenguDroid
+Icon=io.github.denizomer10.PenguDroidIsolationProbe
+Exec=/usr/bin/io.github.denizomer10.PenguDroidIsolationProbe
+X-Nemo-Application-Type=silica-qt5
+X-Nemo-Single-Instance=yes
+Categories=Development;
+
+[X-Application]
+OrganizationName=io.github.denizomer10
+ApplicationName=PenguDroidIsolationProbe
+Permissions=Internet;
+
+[X-Task IsolationWorker]
+Type=worker

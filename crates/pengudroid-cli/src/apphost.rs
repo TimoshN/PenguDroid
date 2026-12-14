@@ -1226,7 +1226,10 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     }
     if spec.declares_calls && std::env::var_os("PENGUDROID_QT_HOST").is_some() {
         let services = spec.services.iter()
-            .filter(|s| s.enabled && s.service_actions.iter().any(|a| a == "android.telecom.ConnectionService"))
+            .filter(|s| {
+                s.enabled && !s.isolated_process
+                    && s.service_actions.iter().any(|a| a == "android.telecom.ConnectionService")
+            })
             .map(|s| s.name.as_str()).collect::<Vec<_>>().join("\n");
         if telecom::install(env, spec.package, &services).is_some() {
             println!("apphost: Aurora Telecom bridge installed");
@@ -16181,8 +16184,8 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
     let stub = env.find_class("android/content/pm/IPackageManager$Stub")?;
     let field = env.static_field_id(stub, "TRANSACTION_getServiceInfo", "I")?;
     let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
-    let symbol = shim_symbol("__pengudroid_binder_set_service_entry")?;
-    let publish: unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize) =
+    let symbol = shim_symbol("__pengudroid_binder_set_service_entry_v2")?;
+    let publish: unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize, bool) =
         unsafe { std::mem::transmute(symbol) };
     for service in spec.services {
         let _frame = env.local_frame(32)?;
@@ -16195,6 +16198,7 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
                 service.name.len(),
                 bytes.as_ptr(),
                 bytes.len(),
+                service.isolated_process,
             )
         };
     }
@@ -16220,6 +16224,10 @@ fn manifest_service_info(
     env.set_object_field(info, field, app_info);
     for (name, value) in [("enabled", service.enabled), ("exported", service.exported)] {
         env.set_boolean_field(info, env.field_id(class, name, "Z")?, value);
+    }
+    if service.isolated_process {
+        let flag = env.static_field_id(class, "FLAG_ISOLATED_PROCESS", "I")?;
+        env.set_int_field(info, env.field_id(class, "flags", "I")?, env.static_int_field(class, flag));
     }
     if let Some(bundle) = build_meta_bundle(env, &service.meta) {
         let field = env.field_id(class, "metaData", "Landroid/os/Bundle;")?;

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=PenguDroid isolation companion
+Name[ru]=Изолированный процесс PenguDroid (проверка)
+Icon=io.github.denizomer10.PenguDroidIsolationCompanion
+Exec=/usr/bin/io.github.denizomer10.PenguDroidIsolationCompanion
+X-Nemo-Application-Type=silica-qt5
+X-Nemo-Single-Instance=yes
+Categories=Development;
+
+[X-Application]
+OrganizationName=io.github.denizomer10
+ApplicationName=PenguDroidIsolationCompanion
+Permissions=
+Intents=X-PenguDroidIsolationProbe;
