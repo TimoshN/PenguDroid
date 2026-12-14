@@ -244,6 +244,7 @@ int __vfprintf_chk(__pd_FILE *stream, int flags, const char *fmt, __pd_va_list a
 /// shim would silently fail to export them.
 #[allow(dead_code)]
 pub const C_SYMBOLS: &[&str] = &[
+    "fprintf",
     "__android_log_print",
     "__android_log_assert",
     "__android_log_buf_print",
