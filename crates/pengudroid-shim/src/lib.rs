@@ -123,6 +123,7 @@ mod codec2_arm32;
 mod video_handoff;
 mod font_io_trace;
 mod gralloc_buffer;
+mod host_surface;
 mod mediasession;
 mod netdb;
 mod pathshim;

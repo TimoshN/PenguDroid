@@ -61,7 +61,68 @@ top of `qthost.rs`.
 - `SURFACE_LAYOUT`: parent surface ID and popup rectangle (signed x/y,
   unsigned width/height in parent-buffer pixels). `SURFACE_CLOSED` drops
   the popup layer without closing the activity beneath it.
+- `OPEN_WEB_URL`: UTF-8 URL for the system browser (no extras or FDs).
+- `NOTIFICATION`: a verified guest's local notification operation (post, cancel, or cancel all).
+- `TELECOM_UPDATE`, `TELECOM_READY`, `TELECOM_ACTION`: VoIP lifecycle and controls between the guest bridge and the Aurora Call API.
 - Touch/key/text/geometry/vsync/close/visibility travel back the same way.
+
+## Web links
+
+An Android app can call `startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))`
+to open an absolute HTTP(S) URL. PenguDroid forwards an implicit browser
+intent from the guest that owns the surface to the active Qt host, which
+calls QML's `Qt.openUrlExternally()`. No Android browser or content provider
+is needed. The guest gets a start result when PenguDroid dispatches the
+request, not when the browser finishes opening or loading the page.
+
+This does not intercept links an app handles in its own WebView, or
+intents addressed to a specific Android component/package, custom URI
+schemes, or Custom Tabs. The direct Wayland path is unchanged. This
+requires matching guest/shim and daemon binaries.
+
+## Local Android notifications
+
+The Qt-host runtime bridges standard `NotificationManager.notify()`,
+`cancel()` and `cancelAll()` operations to Aurora's system notification
+service. Posting with the same Android tag and id updates the existing
+entry; the host does not need to be in the foreground. Applications can
+create and query notification channels within the current Android process.
+A channel with importance `NONE` suppresses posting; low-priority channels
+do not request sound. Aurora's own notification permissions and settings
+still apply. Private notifications use a generic banner; secret
+notifications never forward the guest title or body.
+
+Only plain-text title/body are bridged. Custom Android layouts, images,
+action buttons, `PendingIntent`, foreground-service notification hooks
+and active-notification queries are not mirrored. This does not deliver push
+notifications to an Android process that is not running. Use matching
+guest/runtime and daemon binaries.
+
+## Android VoIP and the Aurora Call API
+
+In Qt-host mode a guest declaring `android.permission.MANAGE_OWN_CALLS`
+can register its own VoIP `PhoneAccount`. `--calls` and the Aurora
+`Call` permission enable the host side (both are set in the MaxNext
+desktop entry). The bridge is available to the guest only once Qt has
+successfully registered with `org.nemomobile.voicecall`. If Aurora
+rejects that registration, legacy `isIncomingCallPermitted` and
+`isOutgoingCallPermitted` return false so an app like MAX can use
+its non-Telecom path.
+
+The Android bridge binds a declared in-app `ConnectionService` for
+`addNewIncomingCall` and `placeCall`, or accepts a transactional `addCall`.
+Qt exports the live call through
+[Call API](https://developer.auroraos.ru/doc/software_development/reference/communication/call_api).
+Aurora presents its system call UI. Answer, reject/hang up and hold controls
+return to the guest through the same call session; the Android app still
+owns the actual VoIP connection. No call is dialled through the SIM or
+the system's default phone account. No call-log/redial URI is exported.
+
+The APK and Qt host must be running; this does not add background push/wake,
+cellular calls, DTMF, or synchronization of audio devices with Aurora's
+Phone UI. The bridge does not carry microphone or video frames. Update the
+guest/runtime and daemon together (main IPC v20). For a synthetic call
+without real numbers or network signalling, see [the Telecom probe](../fixtures/telecom/README.md).
 
 ## Orientation
 
@@ -1642,6 +1703,26 @@ For the visible flag tap this produced `local=(100,548)` →
 Belarus and returned to the phone screen with `+375`. Evidence:
 `target/aurora/qthost-110/trace9-country.png` and
 `trace9-country-selected.png`.
+
+## Fallback text selection menu
+
+Qt forwards a press-and-hold to Android unchanged. After release it asks
+apphost about the focused `TextView` at the press location. A rendered Android
+floating toolbar takes precedence; if Android selected text but did not
+render a toolbar, Qt shows the applicable Copy, Cut, Paste and Select all
+actions. An editable field can also offer Paste without a selection. The
+guest checks the focused view and selection again before making any change.
+Widgets that don't expose a focused Android `TextView` (for example a
+Compose or WebView editor) aren't covered by the fallback.
+
+In Qt-host mode the existing Android clipboard broker forwards plain text
+(up to 1 MiB) to Qt's `QClipboard` while the host is active. The direct Wayland
+mode continues to use its own `wl_data_device`. The selection menu exchanges
+only action flags and window identity, not text; clipboard text is never
+logged by the Qt host.
+
+[Text-menu probe](../fixtures/text-menu/README.md) provides a standard Android
+editor and an editor with its native toolbar deliberately disabled.
 
 ## File selection for the Android guest (SAF-style picker)
 

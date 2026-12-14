@@ -68,6 +68,7 @@ mod slot {
     pub const DELETE_LOCAL_REF: usize = 23;
     pub const IS_SAME_OBJECT: usize = 24;
     pub const GET_OBJECT_CLASS: usize = 31;
+    pub const IS_INSTANCE_OF: usize = 32;
     pub const GET_METHOD_ID: usize = 33;
     pub const CALL_OBJECT_METHOD_A: usize = 36;
     pub const CALL_INT_METHOD_A: usize = 51;
@@ -106,6 +107,10 @@ mod slot {
     pub const CALL_STATIC_VOID_METHOD_A: usize = 143;
     pub const CALL_STATIC_VOID_METHOD: usize = 141;
     pub const GET_STATIC_INT_FIELD: usize = 150;
+    pub const NEW_STRING: usize = 163;
+    pub const GET_STRING_LENGTH: usize = 164;
+    pub const GET_STRING_CHARS: usize = 165;
+    pub const RELEASE_STRING_CHARS: usize = 166;
     pub const NEW_STRING_UTF: usize = 167;
     pub const GET_STRING_UTF_CHARS: usize = 169;
     pub const RELEASE_STRING_UTF_CHARS: usize = 170;
@@ -146,6 +151,46 @@ impl Drop for Monitor {
 }
 
 impl JniEnv {
+    /// Load a bundled helper through a child of the system class loader.
+    pub fn load_embedded_class(&self, dex: &[u8], name: &str) -> Option<JClass> {
+        let class_loader = self.find_class("java/lang/ClassLoader")?;
+        let system = self.static_method_id(
+            class_loader,
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+        )?;
+        let parent = self.call_static_object(class_loader, system, &[])?;
+        let bytes = self.new_byte_array(dex.len() as i32)?;
+        self.set_byte_array_region(bytes, 0, dex);
+        let buffer_class = self.find_class("java/nio/ByteBuffer")?;
+        let wrap = self.static_method_id(buffer_class, "wrap", "([B)Ljava/nio/ByteBuffer;")?;
+        let buffer = self.call_static_object(buffer_class, wrap, &[JValue { l: bytes }])?;
+        let dex_loader = self.find_class("dalvik/system/InMemoryDexClassLoader")?;
+        let ctor = self.method_id(
+            dex_loader,
+            "<init>",
+            "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
+        )?;
+        let loader = self.new_object(
+            dex_loader,
+            ctor,
+            &[JValue { l: buffer }, JValue { l: parent }],
+        )?;
+        let load = self.method_id(
+            class_loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+        )?;
+        let class = self.call_object(
+            loader,
+            load,
+            &[JValue {
+                l: self.new_string(name),
+            }],
+        )?;
+        (!class.is_null()).then_some(class)
+    }
+
     pub fn register_natives(&self, class: JClass, methods: &[JNativeMethod]) -> bool {
         let register: unsafe extern "C" fn(*mut c_void, JClass, *const JNativeMethod, i32) -> i32 =
             unsafe { self.func(slot::REGISTER_NATIVES) };
@@ -223,6 +268,12 @@ impl JniEnv {
         let same: unsafe extern "C" fn(*mut c_void, JObject, JObject) -> u8 =
             unsafe { self.func(slot::IS_SAME_OBJECT) };
         unsafe { same(self.0, left, right) != 0 }
+    }
+
+    pub fn is_instance_of(&self, obj: JObject, class: JClass) -> bool {
+        let f: unsafe extern "C" fn(*mut c_void, JObject, JClass) -> u8 =
+            unsafe { self.func(slot::IS_INSTANCE_OF) };
+        !obj.is_null() && unsafe { f(self.0, obj, class) != 0 }
     }
 
     /// `GetVersion()` — used to validate the table layout.
@@ -798,6 +849,45 @@ impl JniEnv {
         match result {
             Some(c) if !c.is_null() => Some(c),
             _ => None,
+        }
+    }
+
+    /// Construct a Java string without encoding it as JNI modified UTF-8.
+    pub fn new_string_utf16(&self, value: &str) -> Option<JObject> {
+        let units: Vec<u16> = value.encode_utf16().collect();
+        let length = i32::try_from(units.len()).ok()?;
+        let new_string: unsafe extern "C" fn(*mut c_void, *const u16, i32) -> JObject =
+            unsafe { self.func(slot::NEW_STRING) };
+        let string = unsafe { new_string(self.0, units.as_ptr(), length) };
+        if string.is_null() {
+            self.describe_exception();
+            return None;
+        }
+        Some(string)
+    }
+
+    /// Read a Java string through UTF-16, so clipboard text never passes
+    /// through JNI's modified UTF-8 (which may encode surrogate pairs).
+    pub fn get_string_utf16(&self, s: JObject) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let length: unsafe extern "C" fn(*mut c_void, JObject) -> i32 =
+            unsafe { self.func(slot::GET_STRING_LENGTH) };
+        let get: unsafe extern "C" fn(*mut c_void, JObject, *mut u8) -> *const u16 =
+            unsafe { self.func(slot::GET_STRING_CHARS) };
+        let release: unsafe extern "C" fn(*mut c_void, JObject, *const u16) =
+            unsafe { self.func(slot::RELEASE_STRING_CHARS) };
+        unsafe {
+            let len = length(self.0, s) as usize;
+            let chars = get(self.0, s, std::ptr::null_mut());
+            if chars.is_null() {
+                self.describe_exception();
+                return None;
+            }
+            let out = String::from_utf16_lossy(std::slice::from_raw_parts(chars, len));
+            release(self.0, s, chars);
+            Some(out)
         }
     }
 

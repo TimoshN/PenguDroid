@@ -314,6 +314,8 @@ int selftest()
     const QStringList requested{QStringLiteral("android.permission.CAMERA"),
                                 QStringLiteral("android.permission.RECORD_AUDIO")};
     const QStringList allowed{QStringLiteral("Camera"), QStringLiteral("Microphone")};
+    const QStringList voip{QStringLiteral("android.permission.MANAGE_OWN_CALLS")};
+    const QStringList callPermission{QStringLiteral("Call")};
     using Packager::qtLaunchArguments;
     const bool profilesOk = qtLaunchArguments(requested, allowed, true)
                              == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--microphone"),
@@ -323,7 +325,10 @@ int selftest()
                          && qtLaunchArguments(requested, {QStringLiteral("Camera")}, true)
                              == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--camera2-photo")})
                          && qtLaunchArguments({}, allowed, false).isEmpty()
-                         && qtLaunchArguments(requested, {}, false).isEmpty();
+                         && qtLaunchArguments(requested, {}, false).isEmpty()
+                         && qtLaunchArguments(voip, callPermission, false) == QStringList({QStringLiteral("--calls")})
+                         && qtLaunchArguments(voip, allowed, false).isEmpty()
+                         && qtLaunchArguments(requested, callPermission, false).isEmpty();
     out.insert(QStringLiteral("qtProfilesOk"), profilesOk);
     const bool headerOk = !out.contains(QStringLiteral("encodeError")) && !out.contains(QStringLiteral("parseError"));
     emitJson(out);

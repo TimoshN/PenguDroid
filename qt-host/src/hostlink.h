@@ -11,6 +11,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QUrl>
 
 class QSocketNotifier;
 
@@ -30,6 +31,8 @@ public:
     bool isConnected() const { return m_fd >= 0; }
 
     void sendReady();
+    void sendTelecomReady(bool ready);
+    bool sendTelecomAction(qint32 pid, quint32 id, quint8 action);
     void sendTouch(quint32 surface, int phase, quint32 slot, float x, float y);
     void sendKey(quint32 surface, quint32 keycode, bool pressed);
     void sendText(quint32 surface, int kind, const QString &text);
@@ -41,6 +44,7 @@ public:
     void sendVisibility(quint32 surface, bool visible);
     /** Report the picker's outcome; an empty path means it was cancelled. */
     void sendFilePicked(quint32 surface, const QString &path);
+    bool sendTextMenuAction(quint32 surface, quint32 request, int action);
 
 signals:
     void daemonHello(int protocolVersion);
@@ -53,12 +57,17 @@ signals:
     void filePickRequested(quint32 surface, const QString &action, const QString &mime);
     /** The daemon wants the on-screen keyboard shown or hidden. */
     void imeVisibilityRequested(quint32 surface, bool visible);
+    void openWebUrlRequested(const QUrl &url);
+    void notificationReceived(const QByteArray &update);
+    void telecomUpdateReceived(const QByteArray &update);
+    void textMenuState(quint32 surface, quint32 request, int actions, quint32 toolbar);
     void linkBroken();
 
 private:
     void readReady();
     bool sendFrame(const QByteArray &body, const QList<int> &fds);
     void handleBody(const QByteArray &body, QList<int> *fds);
+    void handleClipboard(quint32 request, int operation, const QByteArray &text);
 
     /** Parsed frame awaiting pickup by the surface item. */
     GuestFrame m_pendingFrame;

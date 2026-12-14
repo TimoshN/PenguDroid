@@ -3175,6 +3175,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         target_sdk: app_target_sdk(info.target_sdk),
         min_sdk: info.min_sdk.map(|v| v as i32).unwrap_or(23),
         declares_nfc: info.permissions.iter().any(|name| name == "android.permission.NFC"),
+        declares_calls: info.permissions.iter().any(|name| name == "android.permission.MANAGE_OWN_CALLS"),
         app_class: info.application_class.as_deref(),
         providers: &usable_providers,
         // A hosted `startActivity` builds the target `ActivityInfo` from the

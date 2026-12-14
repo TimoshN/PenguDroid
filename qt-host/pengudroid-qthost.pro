@@ -18,7 +18,7 @@ DEFINES += PENGUDROID_VERSION=\\\"$$PENGUDROID_VERSION\\\"
 CONFIG += auroraapp auroraapp_no_deploy_qml c++17
 CONFIG -= app_bundle
 
-QT += core gui
+QT += core gui dbus
 
 QMAKE_LFLAGS += -Wl,--as-needed
 
@@ -29,6 +29,8 @@ LIBS += -lEGL -lGLESv2 -ldl
 SOURCES += \
     src/main.cpp \
     src/androidsurface.cpp \
+    src/guestnotifications.cpp \
+    src/auroracalls.cpp \
     src/gralloc.cpp \
     src/guestcamera.cpp \
     src/hostlink.cpp \
@@ -40,6 +42,8 @@ HEADERS += \
     src/gralloc.h \
     src/guestcamera.h \
     src/hostlink.h \
+    src/guestnotifications.h \
+    src/auroracalls.h \
     src/qthostprotocol.h
 
 RESOURCES += qml/qml.qrc

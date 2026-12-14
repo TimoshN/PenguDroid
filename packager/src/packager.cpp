@@ -686,6 +686,9 @@ QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStri
     const bool camera = androidPermissions.contains(QStringLiteral("android.permission.CAMERA"))
                      && auroraPermissions.contains(QStringLiteral("Camera"));
     QStringList flags;
+    if (androidPermissions.contains(QStringLiteral("android.permission.MANAGE_OWN_CALLS"))
+            && auroraPermissions.contains(QStringLiteral("Call")))
+        flags.append(QStringLiteral("--calls"));
     if (codec2)
         flags.append(QStringLiteral("--media-codec2"));
     if (microphone)

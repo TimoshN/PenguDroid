@@ -82,6 +82,60 @@ Page {
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)
 
+    // Fallback only: the guest keeps its selection and focus. A standalone
+    // overlay avoids moving the full-screen surface or closing the keyboard.
+    Item {
+        id: textMenuOverlay
+        anchors.fill: parent
+        z: 10
+        visible: androidSurface.textMenuActions !== 0
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: androidSurface.dismissTextMenu()
+        }
+
+        Rectangle {
+            id: textMenu
+            property real margin: Theme.paddingMedium
+            readonly property point anchor: androidSurface.textMenuAnchor
+            // Aurora intercepts touches near the top edge of the fullscreen
+            // guest. Keep the menu (not just its labels) out of that zone.
+            readonly property real topLimit: Math.max(margin, Math.min(2 * Theme.itemSizeSmall,
+                                                                       parent.height - height - margin))
+            width: Math.min(Theme.itemSizeHuge * 1.65, parent.width - 2 * margin)
+            height: menuItems.height + 2 * Theme.paddingSmall
+            x: Math.max(margin, Math.min(parent.width - width - margin, anchor.x - width / 2))
+            y: Math.max(topLimit, Math.min(parent.height - height - margin,
+                                           anchor.y >= topLimit + height + margin
+                                           ? anchor.y - height - margin : anchor.y + margin))
+            radius: Theme.paddingSmall
+            color: "#26313c"
+            border.color: "#607181"
+
+            Column {
+                id: menuItems
+                anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: Theme.paddingSmall }
+                Repeater {
+                    model: [qsTr("Copy"), qsTr("Cut"), qsTr("Paste"), qsTr("Select all")]
+                    delegate: BackgroundItem {
+                        width: menuItems.width
+                        visible: (androidSurface.textMenuActions & (1 << index)) !== 0
+                        height: visible ? Theme.itemSizeSmall : 0
+                        onClicked: androidSurface.invokeTextMenuAction(index + 1)
+
+                        Label {
+                            anchors { left: parent.left; leftMargin: Theme.horizontalPageMargin; verticalCenter: parent.verticalCenter }
+                            color: "#f2f5f7"
+                            font.pixelSize: Theme.fontSizeSmall
+                            text: modelData
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Silica loading placeholder. It is above the scene-graph surface from
     // the moment QML is constructed, while the daemon/ART are still starting,
     // and fades out only after the first guest frame reaches the item.

@@ -2081,6 +2081,10 @@ without selecting an underlying country row:
 
 ## Wayland clipboard
 
+This section covers direct Wayland mode. The
+[Qt host](AURORA_QT_HOST.md#fallback-text-selection-menu) uses `QClipboard`
+instead.
+
 Plain-text clipboard support connects Android `IClipboard` to Lipstick through
 `wl_data_device`. Copy creates a `wl_data_source` offering `text/plain`,
 `text/plain;charset=utf-8`, `UTF8_STRING` and `pid/<pid>`; selection serials are

@@ -29,6 +29,9 @@
 //!     0x06 FILE_PICK   { u32 surface, u16 action_len, u16 mime_len, action, mime }
 //!     0x07 IME_SHOW    { u32 surface }
 //!     0x08 IME_HIDE    { u32 surface }
+//!     0x09 SURFACE_LAYOUT { u32 surface, u32 parent, i32 x, i32 y, u32 w, u32 h }
+//!     0x0a TEXT_MENU_STATE { u32 surface, u32 request, u8 actions, u32 toolbar_surface }
+//!     0x0b CLIPBOARD { u32 request, u8 operation, utf8 text to end of frame }
 //!   host -> daemon:
 //!     0x81 READY    { u16 proto }
 //!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
@@ -42,13 +45,17 @@
 //!     0x86 VSYNC    { }
 //!     0x87 CLOSE_REQUEST { u32 surface }
 //!     0x88 VISIBILITY    { u32 surface, u8 visible }
+//!     0x8a TEXT_MENU_ACTION { u32 surface, u32 request, u8 action }
+//!     0x8b CLIPBOARD_REPLY { u32 request, u8 ok, utf8 text to end of frame }
 //!
 //! `stride` is bytes per row for CPU frames (`cpu = 1`, one fd, HAL pixel
 //! format, rows already cropped top-first) and pixels per row for gralloc
 //! frames (`cpu = 0`, the full native handle as fds + int words, exactly what
 //! `PresentShm` with `WLEGL_FD_FLAG` carries).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::io;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -76,6 +83,14 @@ const TAG_IME_HIDE: u8 = 0x08;
 /// An Android popup/subsurface appeared or moved: the host composites it as
 /// its own layer at this position (guest display coordinates).
 const TAG_SURFACE_LAYOUT: u8 = 0x09;
+const TAG_TEXT_MENU_STATE: u8 = 0x0a;
+const TAG_CLIPBOARD: u8 = 0x0b;
+/// `0x0c { UTF-8 web URL }`; the packet length delimits the URL.
+const TAG_OPEN_WEB_URL: u8 = 0x0c;
+/// `0x0d { i32 verified guest pid, NotificationUpdate }`
+const TAG_NOTIFICATION: u8 = 0x0d;
+const TAG_TELECOM_UPDATE: u8 = 0x0e;
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const TAG_READY: u8 = 0x81;
 const TAG_TOUCH: u8 = 0x82;
@@ -87,6 +102,16 @@ const TAG_CLOSE_REQUEST: u8 = 0x87;
 const TAG_VISIBILITY: u8 = 0x88;
 /// The picker finished. `0x89 { u32 surface, u8 cancelled, u16 len, path }`.
 const TAG_FILE_PICKED: u8 = 0x89;
+const TAG_TEXT_MENU_ACTION: u8 = 0x8a;
+const TAG_CLIPBOARD_REPLY: u8 = 0x8b;
+const TAG_TELECOM_READY: u8 = 0x8c;
+const TAG_TELECOM_ACTION: u8 = 0x8d;
+
+pub(crate) enum ClipboardOp<'a> {
+    Set(&'a str),
+    Get,
+    Clear,
+}
 
 /// Touch phases, mirrored on the C++ side.
 pub const TOUCH_DOWN: u8 = 0;
@@ -140,6 +165,12 @@ pub enum HostEvent {
         surface_id: u32,
         visible: bool,
     },
+    TextMenuAction {
+        surface_id: u32,
+        request: u32,
+        action: u8,
+    },
+    TelecomAction { pid: i32, id: u32, action: pengudroid_proto::CallAction },
     /// The system file picker closed. `path` is empty when cancelled.
     FilePicked {
         surface_id: u32,
@@ -248,6 +279,14 @@ pub fn take_ime_events(events: &mut Vec<HostEvent>) {
     });
 }
 
+type ClipboardReply = Result<String, String>;
+
+#[derive(Default)]
+struct ClipboardRequests {
+    next_id: AtomicU32,
+    pending: Mutex<HashMap<u32, mpsc::SyncSender<ClipboardReply>>>,
+}
+
 /// The link between the daemon and the Qt host application.
 ///
 /// The listener thread accepts one connection at a time (the Qt host
@@ -259,6 +298,8 @@ pub struct QtHostLink {
     writer: Mutex<Option<Connection>>,
     events: Mutex<VecDeque<HostEvent>>,
     dispatcher: OnceLock<Thread>,
+    clipboard: ClipboardRequests,
+    telecom_ready: AtomicBool,
 }
 
 impl QtHostLink {
@@ -310,6 +351,8 @@ impl QtHostLink {
             writer: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
             dispatcher: OnceLock::new(),
+            clipboard: ClipboardRequests::default(),
+            telecom_ready: AtomicBool::new(false),
         });
         let accept_link = Arc::clone(&link);
         std::thread::Builder::new()
@@ -327,6 +370,8 @@ impl QtHostLink {
             writer: Mutex::new(Some(Connection::from_stream(writer))),
             events: Mutex::new(VecDeque::new()),
             dispatcher: OnceLock::new(),
+            clipboard: ClipboardRequests::default(),
+            telecom_ready: AtomicBool::new(false),
         });
         let reader = Connection::from_stream(reader);
         reader.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
@@ -469,6 +514,110 @@ impl QtHostLink {
             .map_err(|e| format!("Qt host file-pick send failed: {e}"))
     }
 
+    fn send_payload(&self, body: &[u8]) -> Result<(), String> {
+        self.writer.lock().unwrap().as_ref()
+            .ok_or_else(|| "Qt host is not connected".to_string())?
+            .send_frame(body, &[])
+            .map_err(|e| format!("Qt host send failed: {e}"))
+    }
+
+    pub(crate) fn send_text_menu_state(
+        &self, surface: u32, request: u32, actions: u8, toolbar_surface: u32,
+    ) -> Result<(), String> {
+        let mut body = vec![TAG_TEXT_MENU_STATE];
+        body.extend_from_slice(&surface.to_le_bytes());
+        body.extend_from_slice(&request.to_le_bytes());
+        body.push(actions);
+        body.extend_from_slice(&toolbar_surface.to_le_bytes());
+        self.send_payload(&body)
+    }
+
+    pub(crate) fn send_open_web_url(&self, url: &str) -> Result<(), String> {
+        if !pengudroid_proto::is_web_url(url) {
+            return Err("unsupported web URL".into());
+        }
+        let mut body = Vec::with_capacity(1 + url.len());
+        body.push(TAG_OPEN_WEB_URL);
+        body.extend_from_slice(url.as_bytes());
+        self.send_payload(&body)
+    }
+
+    #[cfg(all(test, feature = "wayland"))]
+    pub(crate) fn test_enable_telecom(&self) {
+        self.telecom_ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn telecom_ready(&self) -> bool {
+        self.telecom_ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn send_telecom_update(&self, pid: i32, call: &pengudroid_proto::CallUpdate) -> Result<(), String> {
+        let mut wire = pengudroid_proto::Encoder::default();
+        wire.u8(TAG_TELECOM_UPDATE);
+        wire.i32(pid);
+        call.encode(&mut wire);
+        self.send_payload(wire.body())
+    }
+
+    pub(crate) fn send_notification(
+        &self, pid: i32, update: &pengudroid_proto::NotificationUpdate,
+    ) -> Result<(), String> {
+        if !update.is_valid() {
+            return Err("invalid or oversized notification".into());
+        }
+        let mut wire = pengudroid_proto::Encoder::default();
+        wire.u8(TAG_NOTIFICATION);
+        wire.i32(pid);
+        update.encode(&mut wire);
+        self.send_payload(wire.body())
+    }
+
+    pub(crate) fn clipboard(&self, operation: ClipboardOp<'_>) -> Result<String, String> {
+        let (op, text) = match operation {
+            ClipboardOp::Set(text) => (0, text),
+            ClipboardOp::Get => (1, ""),
+            ClipboardOp::Clear => (2, ""),
+        };
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err("Qt clipboard text exceeds 1 MiB".into());
+        }
+        let request = self.clipboard.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = self.clipboard.pending.lock().unwrap();
+            if pending.len() >= 16 {
+                return Err("Qt clipboard is busy".into());
+            }
+            pending.insert(request, tx);
+        }
+        let mut body = vec![TAG_CLIPBOARD];
+        body.extend_from_slice(&request.to_le_bytes());
+        body.push(op);
+        body.extend_from_slice(text.as_bytes());
+        // Never hold the graphics or link writer lock while waiting. The link's
+        // reader completes this directly, even while the daemon handles input.
+        let result = self.send_payload(&body).and_then(|_| {
+            rx.recv_timeout(Duration::from_millis(500))
+                .map_err(|e| format!("Qt clipboard reply: {e}"))?
+        });
+        self.clipboard.pending.lock().unwrap().remove(&request);
+        result
+    }
+
+    fn complete_clipboard_request(&self, body: &[u8]) {
+        let Some(id) = body.get(1..5) else { return };
+        let request = u32::from_le_bytes(id.try_into().unwrap());
+        let result = match body.get(5..) {
+            Some([1, text @ ..]) if text.len() <= MAX_CLIPBOARD_BYTES => {
+                String::from_utf8(text.to_vec()).map_err(|_| "invalid Qt clipboard UTF-8".into())
+            }
+            _ => Err("Qt clipboard unavailable".into()),
+        };
+        if let Some(tx) = self.clipboard.pending.lock().unwrap().remove(&request) {
+            let _ = tx.send(result);
+        }
+    }
+
     pub(crate) fn wake_current_thread_on_input(&self) {
         let _ = self.dispatcher.set(std::thread::current());
     }
@@ -533,6 +682,8 @@ fn accept_loop(link: Arc<QtHostLink>, listener: Listener) {
         *link.writer.lock().unwrap() = Some(conn);
         serve_connection(&link);
         *link.writer.lock().unwrap() = None;
+        link.clipboard.pending.lock().unwrap().clear();
+        link.telecom_ready.store(false, Ordering::Release);
         info!("Qt host disconnected; accepting a new connection");
     }
 }
@@ -564,6 +715,14 @@ fn serve_connection(link: &Arc<QtHostLink>) {
                     }
                     // Host -> daemon frames never carry fds today.
                     debug!("Qt host sent unexpected ancillary fds; closed");
+                }
+                if body.first() == Some(&TAG_CLIPBOARD_REPLY) {
+                    link.complete_clipboard_request(&body);
+                    continue;
+                }
+                if let [TAG_TELECOM_READY, ready @ (0 | 1)] = body.as_slice() {
+                    link.telecom_ready.store(*ready != 0, Ordering::Release);
+                    continue;
                 }
                 match parse_event(&body) {
                     Ok(event) => link.enqueue(event),
@@ -620,6 +779,18 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
         String::from_utf8(bytes.to_vec()).map_err(|_| "invalid utf-8".to_string())
     };
     match tag {
+        TAG_TELECOM_ACTION => {
+            if rest.len() != 9 {
+                return Err("invalid Telecom action length".into());
+            }
+            let pid = i32::from_le_bytes(rest[..4].try_into().unwrap());
+            let id = u32::from_le_bytes(rest[4..8].try_into().unwrap());
+            let action = pengudroid_proto::CallAction::try_from(rest[8]).map_err(|e| e.to_string())?;
+            if pid <= 0 || id == 0 {
+                return Err("invalid Telecom call identity".into());
+            }
+            Ok(HostEvent::TelecomAction { pid, id, action })
+        }
         TAG_READY => Ok(HostEvent::Ready {
             version: take_u16(0)?,
         }),
@@ -667,6 +838,17 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             surface_id: take_u32(0)?,
             visible: take_u8(4)? != 0,
         }),
+        TAG_TEXT_MENU_ACTION if rest.len() == 9 => {
+            let action = take_u8(8)?;
+            if action > pengudroid_proto::TEXT_MENU_SELECT_ALL {
+                return Err("invalid text menu action".into());
+            }
+            Ok(HostEvent::TextMenuAction {
+                surface_id: take_u32(0)?,
+                request: take_u32(4)?,
+                action,
+            })
+        }
         TAG_FILE_PICKED => {
             let len = take_u16(5)? as usize;
             Ok(HostEvent::FilePicked {
@@ -754,6 +936,8 @@ mod tests {
             writer: Mutex::new(Some(Connection::from_stream(daemon))),
             events: Mutex::new(VecDeque::new()),
             dispatcher: OnceLock::new(),
+            clipboard: ClipboardRequests::default(),
+            telecom_ready: AtomicBool::new(false),
         }));
         for _ in 0..2 {
             ime.set_visible(true).unwrap();
@@ -764,12 +948,67 @@ mod tests {
     }
 
     #[test]
+    fn telecom_control_decodes_pid_and_local_call_id() {
+        let wire = [TAG_TELECOM_ACTION, 31, 0, 0, 0, 7, 0, 0, 0, 4];
+        assert!(matches!(parse_event(&wire), Ok(HostEvent::TelecomAction {
+            pid: 31, id: 7, action: pengudroid_proto::CallAction::Resume,
+        })));
+        assert!(parse_event(&wire[..9]).is_err());
+        let mut bad = wire;
+        bad[9] = 0xff;
+        assert!(parse_event(&bad).is_err());
+        bad = wire;
+        bad[1] = 0;
+        assert!(parse_event(&bad).is_err());
+    }
+
+    #[test]
+    fn text_menu_action_keeps_request_id_and_rejects_bad_packets() {
+        let wire = [TAG_TEXT_MENU_ACTION, 7, 0, 0, 0, 254, 255, 255, 255, 3];
+        assert!(matches!(parse_event(&wire), Ok(HostEvent::TextMenuAction {
+            surface_id: 7, request: 0xffff_fffe, action: pengudroid_proto::TEXT_MENU_PASTE,
+        })));
+        assert!(parse_event(&wire[..9]).is_err());
+        let mut bad = wire;
+        bad[9] = 5;
+        assert!(parse_event(&bad).is_err());
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn clipboard_qt_reply_matches_request_and_rejects_invalid_utf8() {
+        let (link, host) = QtHostLink::test_pair();
+        let other = Arc::clone(&link);
+        let host_thread = std::thread::spawn(move || {
+            for text in ["Привет 🐧".as_bytes(), &[0xff]] {
+                let (packet, fds) = host.recv_frame().unwrap();
+                assert!(fds.is_empty());
+                assert_eq!(packet[0], TAG_CLIPBOARD);
+                assert_eq!(packet[5], 1); // get
+                let mut reply = vec![TAG_CLIPBOARD_REPLY];
+                reply.extend_from_slice(&packet[1..5]);
+                reply.push(1);
+                reply.extend_from_slice(text);
+                let mut stale = reply.clone();
+                stale[1] ^= 0x80;
+                other.complete_clipboard_request(&stale);
+                other.complete_clipboard_request(&reply);
+            }
+        });
+        assert_eq!(link.clipboard(ClipboardOp::Get).unwrap(), "Привет 🐧");
+        assert!(link.clipboard(ClipboardOp::Get).unwrap_err().contains("UTF-8"));
+        host_thread.join().unwrap();
+    }
+
+    #[test]
     fn queued_touch_preserves_boundaries_and_slot_order() {
         let link = QtHostLink {
             path: PathBuf::new(),
             writer: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
             dispatcher: OnceLock::new(),
+            clipboard: ClipboardRequests::default(),
+            telecom_ready: AtomicBool::new(false),
         };
         let phases = [TOUCH_DOWN, TOUCH_MOTION, TOUCH_MOTION, TOUCH_UP];
         for (i, phase) in phases.into_iter().enumerate() {

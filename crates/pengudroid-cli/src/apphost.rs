@@ -24,6 +24,12 @@ mod attachment_provider;
 use crate::camera_discovery;
 #[path = "max_camera.rs"]
 mod max_camera;
+#[path = "notifications.rs"]
+mod notifications;
+#[path = "telecom.rs"]
+mod telecom;
+#[path = "text_menu.rs"]
+mod text_menu;
 
 /// The PenguDroid surface geometry, in pixels.
 ///
@@ -115,6 +121,7 @@ pub struct AppSpec<'a> {
     pub target_sdk: i32,
     pub min_sdk: i32,
     pub declares_nfc: bool,
+    pub declares_calls: bool,
     /// `android:name` of the `<application>` element, if the manifest has one.
     ///
     /// `LoadedApk.makeApplicationInner` reads it from
@@ -1197,6 +1204,25 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     if install_user_thermal_transactions(env).is_none() {
         eprintln!("apphost: cannot resolve Android 17 user/thermal service transactions");
         return false;
+    }
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        if notifications::install(env, spec.package).is_some() {
+            println!("apphost: Aurora local notifications installed");
+        } else {
+            env.describe_exception();
+            eprintln!("apphost: Aurora notifications unavailable; using notification stubs");
+        }
+    }
+    if spec.declares_calls && std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        let services = spec.services.iter()
+            .filter(|s| s.enabled && s.service_actions.iter().any(|a| a == "android.telecom.ConnectionService"))
+            .map(|s| s.name.as_str()).collect::<Vec<_>>().join("\n");
+        if telecom::install(env, spec.package, &services).is_some() {
+            println!("apphost: Aurora Telecom bridge installed");
+        } else {
+            env.describe_exception();
+            eprintln!("apphost: Aurora Telecom bridge unavailable");
+        }
     }
     // Non-fatal: without it BillingClient retries its bind forever, but a
     // framework revision without the broker symbols must not block the launch.
@@ -4457,6 +4483,7 @@ pub fn loop_forever(env: &JniEnv) {
         register_window_layers(env);
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);
+        text_menu::drain(env);
         match env.call_static_boolean(
             looper_class,
             once,
@@ -5522,6 +5549,30 @@ impl ServiceHost {
         }
     }
 
+    /// Bind one Telecom service without posting to unrelated ServiceDispatchers.
+    fn bind_telecom(&mut self, class: String) {
+        let name = class.clone();
+        let binder = (|| {
+            let request = ServiceRequest {
+                package: APP_PACKAGE.get()?.to_string(),
+                class,
+                op: ServiceOp::Bind,
+                parcel: Vec::new(),
+                intent_offset: 0,
+            };
+            let intent = self.component_intent(&request)?;
+            let intent_class = self.env.find_class("android/content/Intent")?;
+            let set_action = self.env.method_id(intent_class, "setAction", "(Ljava/lang/String;)Landroid/content/Intent;")?;
+            let action = self.env.new_string("android.telecom.ConnectionService");
+            self.env.call_object(intent, set_action, &[JValue { l: action }])?;
+            let (service, _) = self.ensure_service(&request, intent)?;
+            let service_class = self.env.find_class("android/app/Service")?;
+            let bind = self.env.method_id(service_class, "onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;")?;
+            self.env.call_object(service, bind, &[JValue { l: intent }])
+        })().unwrap_or(std::ptr::null_mut());
+        telecom::bind_complete(&self.env, &name, binder);
+    }
+
     /// The `Intent` the app sent with the request, unmarshalled from the
     /// transaction's own bytes.
     ///
@@ -6040,6 +6091,9 @@ fn spawn_service_host(env: &JniEnv) {
         };
         println!("service: watching the binder broker for startService/bindService");
         loop {
+            while let Some(class) = telecom::take_bind() {
+                host.bind_telecom(class);
+            }
             while let Some(request) = host.take_request() {
                 host.dispatch(request);
             }
@@ -7305,6 +7359,15 @@ fn spawn_input_pump(env: &JniEnv) {
             }
             if tag == 12 {
                 crate::nfc::set_host_active(a != 0.0);
+                continue;
+            }
+            if tag == 14 {
+                text_menu::enqueue(
+                    u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+                    a.to_bits(),
+                    b as u8,
+                    last,
+                );
                 continue;
             }
             if tag == 8 || tag == 10 || tag == 11 {
@@ -8967,9 +9030,9 @@ fn deliver_input_connection_text(env: &JniEnv, root: JObject, text: &str, mode: 
         ("commitText", "(Ljava/lang/CharSequence;I)Z")
     };
     let method = env.method_id(connection_class, method, signature)?;
-    let text = env.new_string(text);
-    env.call_boolean(connection, method, &[JValue { l: text }, JValue { i: 1 }])?;
-    Some(())
+    let text = env.new_string_utf16(text)?;
+    env.call_boolean(connection, method, &[JValue { l: text }, JValue { i: 1 }])?
+        .then_some(())
 }
 
 /// Opt-in network diagnostic using the app's real Android context and runtime.
@@ -9193,7 +9256,9 @@ fn handle_clipboard_action(env: &JniEnv, root: JObject, action: u8) -> Option<()
             return None;
         }
         let text = String::from_utf8(bytes).ok()?;
-        return deliver_input_connection_text(env, root, &text, 0);
+        deliver_input_connection_text(env, root, &text, 0)?;
+        println!("apphost: clipboard paste ({} bytes)", text.len());
+        return Some(());
     }
     if action > 1 {
         return None;
@@ -9225,7 +9290,7 @@ fn handle_clipboard_action(env: &JniEnv, root: JObject, action: u8) -> Option<()
     )?;
     let to_string = env.method_id(char_sequence, "toString", "()Ljava/lang/String;")?;
     let selected = env.call_object(selected, to_string, &[])?;
-    let selected = env.get_string(selected)?;
+    let selected = env.get_string_utf16(selected)?;
     let set = shim_symbol("pengudroid_clipboard_set_text")?;
     let set: unsafe extern "C" fn(*const u8, usize) -> i32 = unsafe { std::mem::transmute(set) };
     if unsafe { set(selected.as_ptr(), selected.len()) } != 1 {
@@ -9438,10 +9503,9 @@ fn request_editor_focus_on_main(env: &JniEnv) {
 fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
     let _frame = env.local_frame(32)?;
     let root = current_keyboard_root(env)?;
-    let (root_class, view_class, rect_class) = (
+    let (root_class, view_class) = (
         env.find_class("android/view/ViewRootImpl")?,
         env.find_class("android/view/View")?,
-        env.find_class("android/graphics/Rect")?,
     );
     let (view_field, find_focus, is_editor) = (
         env.field_id(root_class, "mView", "Landroid/view/View;")?,
@@ -9456,6 +9520,13 @@ fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
     if focused.is_null() || env.call_boolean(focused, is_editor, &[]) != Some(true) {
         return None;
     }
+    text_view_contains(env, root, focused, x, y).map(|contains| !contains)
+}
+
+fn text_view_contains(env: &JniEnv, root: JObject, view: JObject, x: f32, y: f32) -> Option<bool> {
+    let root_class = env.find_class("android/view/ViewRootImpl")?;
+    let view_class = env.find_class("android/view/View")?;
+    let rect_class = env.find_class("android/graphics/Rect")?;
     let (ctor, get_rect, contains) = (
         env.method_id(rect_class, "<init>", "()V")?,
         env.method_id(
@@ -9466,7 +9537,7 @@ fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
         env.method_id(rect_class, "contains", "(II)Z")?,
     );
     let rect = env.new_object(rect_class, ctor, &[])?;
-    if env.call_boolean(focused, get_rect, &[JValue { l: rect }]) != Some(true) {
+    if env.call_boolean(view, get_rect, &[JValue { l: rect }]) != Some(true) {
         return None;
     }
     let (left, top) = window_origin(env, root_class, root);
@@ -9478,7 +9549,6 @@ fn text_focus_hit(env: &JniEnv, x: f32, y: f32) -> Option<bool> {
             JValue { i: (y - top).round() as i32 },
         ],
     )
-    .map(|contains| !contains)
 }
 
 fn clear_outside_text_focus_on_main(env: &JniEnv) {

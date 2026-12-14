@@ -9,7 +9,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <QClipboard>
 #include <QDateTime>
+#include <QMimeData>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -20,6 +22,7 @@
 #include <QSGTexture>
 #include <QSGTextureMaterial>
 #include <QTimer>
+#include <QStyleHints>
 #include <QTouchEvent>
 #include <QQuickWindow>
 #include <QGuiApplication>
@@ -199,11 +202,15 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
         // subscriber. The activity receives display coordinates and Android
         // dispatches them to the appropriate ViewRootImpl.
         if (layer.parent == 0) {
+            if (m_surface != frame.surface)
+                dismissTextMenu();
             m_surface = frame.surface;
             sendGeometryNow();
             sendWindowVisibility(isVisible());
         }
     }
+    if (frame.surface == m_textMenuToolbar)
+        dismissTextMenu(); // A late Android toolbar takes precedence.
     if (m_profileFrames && frame.surface == m_surface) {
         layer.pendingNs = profileNs();
         ++m_profileReceived;
@@ -258,6 +265,7 @@ void AndroidSurfaceItem::forgetSurface(quint32 surface)
     // The QSGTexture belongs to the render thread; freed at the next sync.
     m_pendingClose.append(surface);
     if (m_surface == surface) {
+        dismissTextMenu();
         m_surface = 0;
         for (int i = m_layerOrder.size() - 1; i >= 0; --i) {
             const quint32 id = m_layerOrder.at(i);
@@ -283,12 +291,16 @@ void AndroidSurfaceItem::requestClose()
 
 void AndroidSurfaceItem::sendWindowVisibility(bool visible)
 {
+    visible = visible && QGuiApplication::applicationState() == Qt::ApplicationActive;
+    if (!visible)
+        dismissTextMenu();
     if (m_link && m_surface != 0)
-        m_link->sendVisibility(m_surface, visible && QGuiApplication::applicationState() == Qt::ApplicationActive);
+        m_link->sendVisibility(m_surface, visible);
 }
 
 void AndroidSurfaceItem::requestFilePick(quint32 surface, const QString &action, const QString &mime)
 {
+    dismissTextMenu();
     m_pickerSurface = surface;
     qInfo("guest requested a file pick (action=%s mime=%s)", qPrintable(action), qPrintable(mime));
     emit filePickRequested(action, mime);
@@ -388,6 +400,10 @@ QVariant AndroidSurfaceItem::inputMethodQuery(Qt::InputMethodQuery query) const
 
 void AndroidSurfaceItem::sendBackKey()
 {
+    if (m_textMenuActions || m_textMenuPending) {
+        dismissTextMenu();
+        return;
+    }
     if (!m_link || m_surface == 0)
         return;
     // Linux KEY_BACK, which the daemon maps to Android KEYCODE_BACK. Sent as a
@@ -431,6 +447,7 @@ void AndroidSurfaceItem::pushTouch(int phase, int slot, const QPointF &position)
 {
     if (!m_link || m_surface == 0)
         return;
+    trackTextMenuPress(phase, slot, position);
     const bool boundary = phase != Protocol::TouchMotion;
     const qint64 touchUs = boundary && m_profileFrames ? profileNs() / 1000 : 0;
     // The daemon scales item-local positions to guest buffer coordinates.
@@ -450,10 +467,115 @@ void AndroidSurfaceItem::pushTouch(int phase, int slot, const QPointF &position)
     }
 }
 
+void AndroidSurfaceItem::dismissTextMenu()
+{
+    m_textPressTime.invalidate();
+    m_textMenuPending = false;
+    m_textMenuToolbar = 0;
+    if (m_textMenuActions) {
+        m_textMenuActions = 0;
+        emit textMenuChanged();
+    }
+}
+
+void AndroidSurfaceItem::trackTextMenuPress(int phase, int slot, const QPointF &position)
+{
+    if (phase == Protocol::TouchDown) {
+        dismissTextMenu();
+        if (m_hasFrame) {
+            m_textPressStart = position;
+            m_textPressSlot = slot;
+            m_textPressSurface = m_surface;
+            m_textPressTime.start();
+        }
+    } else if (phase == Protocol::TouchCancel) {
+        dismissTextMenu();
+    } else if (slot == m_textPressSlot && m_textPressTime.isValid()) {
+        const QPointF delta = position - m_textPressStart;
+        const int slop = QGuiApplication::styleHints()->startDragDistance();
+        if (delta.manhattanLength() > slop || m_textPressSurface != m_surface) {
+            m_textPressTime.invalidate();
+        } else if (phase == Protocol::TouchUp) {
+            const bool held = m_textPressTime.elapsed()
+                >= QGuiApplication::styleHints()->mousePressAndHoldInterval();
+            m_textPressTime.invalidate();
+            if (held)
+                scheduleTextMenuProbe(position);
+        }
+    }
+}
+
+void AndroidSurfaceItem::scheduleTextMenuProbe(const QPointF &position)
+{
+    const quint32 request = ++m_textMenuRequest;
+    const quint32 surface = m_surface;
+    m_textMenuPending = true;
+    m_textMenuAnchor = position;
+    // Leave the gesture in Android and give its ActionMode a chance to draw
+    // before checking for a fallback. No guest input is intercepted here.
+    QTimer::singleShot(180, this, [this, request, surface]() {
+        if (!m_textMenuPending || request != m_textMenuRequest || surface != m_surface)
+            return;
+        if (!m_link || !m_link->sendTextMenuAction(surface, request, Protocol::MenuProbe))
+            dismissTextMenu();
+    });
+    QTimer::singleShot(2000, this, [this, request]() {
+        if (m_textMenuPending && request == m_textMenuRequest)
+            dismissTextMenu();
+    });
+}
+
+void AndroidSurfaceItem::applyTextMenuState(quint32 surface, quint32 request, int actions,
+                                           quint32 toolbar)
+{
+    if (!m_textMenuPending || surface != m_surface || request != m_textMenuRequest)
+        return;
+    m_textMenuPending = false;
+    if (toolbar && m_layerOrder.contains(toolbar)) {
+        qInfo("text menu: using Android toolbar");
+        return;
+    }
+    if (!isVisible() || QGuiApplication::applicationState() != Qt::ApplicationActive)
+        return;
+    const int paste = 1 << (Protocol::MenuPaste - 1);
+    if (actions & paste) {
+        const QMimeData *clip = QGuiApplication::clipboard()->mimeData();
+        if (!clip || !clip->hasText())
+            actions &= ~paste;
+    }
+    if (!actions)
+        return;
+    m_textMenuToolbar = toolbar;
+    m_textMenuActions = actions;
+    qInfo("text menu: showing Qt fallback (actions=%#x)", actions);
+    emit textMenuChanged();
+    QTimer::singleShot(15000, this, [this, request]() {
+        if (m_textMenuActions && request == m_textMenuRequest)
+            dismissTextMenu();
+    });
+}
+
+void AndroidSurfaceItem::invokeTextMenuAction(int action)
+{
+    if (!m_link || action < Protocol::MenuCopy || action > Protocol::MenuSelectAll
+        || !(m_textMenuActions & (1 << (action - 1))))
+        return;
+    const bool sent = m_link->sendTextMenuAction(m_surface, m_textMenuRequest, action);
+    dismissTextMenu();
+    if (sent && action == Protocol::MenuSelectAll)
+        scheduleTextMenuProbe(m_textMenuAnchor);
+}
+
 void AndroidSurfaceItem::touchEvent(QTouchEvent *event)
 {
     event->accept();
+    if (event->type() == QEvent::TouchCancel) {
+        pushTouch(Protocol::TouchCancel, 0, QPointF());
+        return;
+    }
     const QList<QTouchEvent::TouchPoint> points = event->touchPoints();
+    if (points.size() != 1)
+        m_textPressTime.invalidate();
     for (const QTouchEvent::TouchPoint &point : points) {
         switch (point.state()) {
         case Qt::TouchPointPressed:
@@ -469,6 +591,8 @@ void AndroidSurfaceItem::touchEvent(QTouchEvent *event)
             break;
         }
     }
+    if (points.size() != 1)
+        m_textPressTime.invalidate();
 }
 
 void AndroidSurfaceItem::mousePressEvent(QMouseEvent *event)

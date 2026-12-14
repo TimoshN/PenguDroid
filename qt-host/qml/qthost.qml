@@ -12,6 +12,14 @@ ApplicationWindow {
 
     initialPage: Component { HostPage { } }
     cover: Qt.resolvedUrl("cover/CoverPage.qml")
+
+    Connections {
+        target: hostLink
+        onOpenWebUrlRequested: {
+            if (!Qt.openUrlExternally(url))
+                console.warn("Could not open the guest's web link in the system browser")
+        }
+    }
     allowedOrientations: Orientation.All
 
     // Full-screen content with the system status bar kept on top: the clock

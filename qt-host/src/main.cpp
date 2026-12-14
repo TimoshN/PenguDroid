@@ -8,6 +8,8 @@
 #include "androidsurface.h"
 #include "guestcamera.h"
 #include "hostlink.h"
+#include "guestnotifications.h"
+#include "auroracalls.h"
 #include "../../native/camera-provider/streamcamera/bridge.h"
 
 #include <QCryptographicHash>
@@ -129,6 +131,7 @@ struct Options
     bool cameraPhoto = false;
     bool cameraVideo = false;
     bool microphone = false;
+    bool calls = false;
     bool mediaCodec2 = false;
     bool startDaemon = true;
     bool launchGuest = true;
@@ -171,6 +174,8 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
             options.cameraPreview = true;
             options.cameraVideo = argument == QStringLiteral("--camera2-video");
             options.cameraPhoto = options.cameraVideo || argument == QStringLiteral("--camera2-photo");
+        } else if (argument == QStringLiteral("--calls")) {
+            options.calls = true;
         } else if (argument == QStringLiteral("--microphone")) {
             options.microphone = true;
         } else if (argument == QStringLiteral("--media-codec2")) {
@@ -469,7 +474,9 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                      [surface](quint32 id, const QString &action, const QString &mime) {
                          surface->requestFilePick(id, action, mime);
                      });
+    QObject::connect(link, &HostLink::textMenuState, surface, &AndroidSurfaceItem::applyTextMenuState);
     QObject::connect(link, &HostLink::linkBroken, surface, [surface]() {
+        surface->dismissTextMenu();
         surface->applyStatus(0, true, QStringLiteral("DAEMON LINK LOST"));
     });
     QObject::connect(surface, &AndroidSurfaceItem::selfTestMessage,
@@ -503,6 +510,11 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     CameraGrant grant;
     HostLink link;
+    AuroraCalls calls(&link, application->applicationDisplayName());
+    const QString notificationIcon = applicationIcon().toLocalFile();
+    GuestNotifications notifications(application->applicationDisplayName(),
+                                     notificationIcon.isEmpty() ? packageName() : notificationIcon);
+    QObject::connect(&link, &HostLink::notificationReceived, &notifications, &GuestNotifications::receive);
     AndroidSurfaceItem *surface = nullptr;
     qunsetenv("PENGUDROID_CAMERA2_PREVIEW_FD");
     qunsetenv("PENGUDROID_CAMERA2_PHOTO");
@@ -552,13 +564,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     } else {
         if (options.startDaemon)
             ensureDaemon(options);
-        QTimer::singleShot(0, [&link, &options, &view, &surface, &startup, &grant, previewConfigured]() {
+        QTimer::singleShot(0, [&link, &options, &view, &surface, &startup, &grant, &calls, previewConfigured]() {
             if (!link.connectToDaemon(options.socketPath, 15000)) {
                 qWarning("qthost: cannot connect to %s",
                          qPrintable(options.socketPath));
                 return;
             }
             qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
+            if (options.calls)
+                calls.start();
             surface = qobject_cast<AndroidSurfaceItem *>(
                 view->rootObject()->findChild<QQuickItem *>(QStringLiteral("androidSurface")));
             if (surface) {

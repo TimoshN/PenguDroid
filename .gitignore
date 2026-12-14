@@ -5,6 +5,7 @@
 *.log
 fixtures/*/lib/
 fixtures/*/*.apk
+fixtures/text-menu/build/
 fixtures/egl-app/egl-app
 fixtures/opensl-app/opensl-app
 

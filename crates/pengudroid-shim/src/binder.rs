@@ -3704,6 +3704,11 @@ mod sticky_broadcast_tests {
 
 /// Read one `Parcel.writeString8` field.
 fn read_string8(data: &[u8], at: usize) -> Option<(Option<String>, usize)> {
+    let (bytes, next) = string8_bytes(data, at)?;
+    Some((bytes.map(|bytes| String::from_utf8_lossy(bytes).into_owned()), next))
+}
+
+fn string8_bytes(data: &[u8], at: usize) -> Option<(Option<&[u8]>, usize)> {
     let len = u32_at(data, at)?;
     if len == u32::MAX {
         return Some((None, at + 4));
@@ -3717,7 +3722,7 @@ fn read_string8(data: &[u8], at: usize) -> Option<(Option<String>, usize)> {
     if next > data.len() {
         return None;
     }
-    Some((Some(String::from_utf8_lossy(payload).into_owned()), next))
+    Some((Some(payload), next))
 }
 
 /// Read a typed `ComponentName` argument from an IPackageManager transaction.
@@ -3814,49 +3819,13 @@ fn intent_component_at(data: &[u8], at: usize) -> Option<(String, String, usize)
 /// Parsing forward keeps `callingPackage` from being mistaken for the
 /// component package. Only the loaded platform's wire format is accepted.
 fn activity_intent(data: &[u8]) -> Option<(usize, String, String)> {
-    if data.get(8..12)? != b"TSYS" {
-        return None;
-    }
-    let (descriptor, mut at) = read_string16(data, 12)?;
-    let descriptor = descriptor?;
-    let task_manager = match descriptor.as_str() {
-        "android.app.IActivityTaskManager" => true,
-        "android.app.IActivityManager" => false,
-        _ => return None,
-    };
-    let ty = u32_at(data, at)?;
-    if ty != BINDER_TYPE_BINDER && ty != BINDER_TYPE_HANDLE {
-        return None;
-    }
-    // `flat_binder_object` is type/flags/binder-or-handle/cookie (24 bytes) and
-    // then the stability word libbinder writes in `finishFlattenBinder`.
-    at = at.checked_add(24)?;
-    if !matches!(u32_at(data, at)?, 3 | 0xc | 0x3f) {
-        return None;
-    }
-    at += 4;
-    let (_, next) = read_string16(data, at)?;
-    at = next;
-    if task_manager {
-        let (_, next) = read_string16(data, at)?;
-        at = next;
-    }
-    // AIDL's writeTypedObject adds a presence word before Intent.writeToParcel.
-    // Skipping it is mandatory: treating `1` as an action string length can
-    // make a hand-written fixture pass while every real start is rejected.
-    if u32_at(data, at)? != 1 {
-        return None;
-    }
-    at += 4;
+    let at = start_activity_intent_at(data)?;
     let (package, class, _) = intent_component_at(data, at)?;
     Some((at, package, class))
 }
 
-/// Offset of the typed `Intent` argument of a `startActivity` transaction,
-/// regardless of whether it carries a component.
-///
-/// Mirrors [`activity_intent`] up to the `writeTypedObject` presence word.
-fn implicit_intent_at(data: &[u8]) -> Option<usize> {
+/// Offset of the typed `Intent` argument, with or without a component.
+fn start_activity_intent_at(data: &[u8]) -> Option<usize> {
     if data.get(8..12)? != b"TSYS" {
         return None;
     }
@@ -3885,6 +3854,45 @@ fn implicit_intent_at(data: &[u8]) -> Option<usize> {
         return None;
     }
     Some(at + 4)
+}
+
+/// Decode an implicit browser launch, not a component/package-targeted Intent
+/// or one whose selector asks Android to resolve something else.
+fn web_view_intent(data: &[u8], at: usize) -> Option<&str> {
+    let (action, uri) = string8_bytes(data, at)?;
+    if action? != b"android.intent.action.VIEW" || !matches!(u32_at(data, uri)?, 1 | 3) {
+        return None; // API-37 StringUri and HierarchicalUri
+    }
+    let (url, after_uri) = string8_bytes(data, uri + 4)?;
+    let url = std::str::from_utf8(url?).ok()?;
+    if !pengudroid_proto::is_web_url(url) {
+        return None;
+    }
+    let (mime, next) = string8_bytes(data, after_uri)?;
+    let (_, flags) = string8_bytes(data, next)?; // identifier
+    const FLAG_ACTIVITY_REQUIRE_NON_BROWSER: u32 = 0x400;
+    let (package, component) = string8_bytes(data, flags + 8)?;
+    if mime.is_some() || u32_at(data, flags)? & FLAG_ACTIVITY_REQUIRE_NON_BROWSER != 0
+        || package.is_some() || u32_at(data, component)? != u32::MAX
+    {
+        return None;
+    }
+    let bounds = component + 4;
+    let count = match u32_at(data, bounds)? {
+        0 => bounds + 4,
+        1 => bounds + 20, // Rect: four ints after the presence word
+        _ => return None,
+    };
+    let mut at = count + 4;
+    for _ in 0..u32_at(data, count)? {
+        let (category, next) = string8_bytes(data, at)?;
+        match category? {
+            b"android.intent.category.BROWSABLE" | b"android.intent.category.DEFAULT" => {}
+            _ => return None,
+        }
+        at = next;
+    }
+    (u32_at(data, at)? == 0).then_some(url) // no selector
 }
 
 /// Decode only finishes for a registered local token, without result Intent or
@@ -4797,8 +4805,10 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         } else {
             &[][..]
         };
-        match activity_intent(data) {
-            Some((intent_offset, pkg, cls))
+        let intent = start_activity_intent_at(data);
+        let web_url = intent.and_then(|at| web_view_intent(data, at));
+        match (activity_intent(data), web_url) {
+            (Some((intent_offset, pkg, cls)), _)
                 if note_activity_start(&pkg, &cls, data, intent_offset) =>
             {
                 // `ActivityManager.START_SUCCESS`. The request is now owned by
@@ -4812,7 +4822,17 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     ));
                 }
             }
-            _ if implicit_intent_at(data).is_some_and(|at| {
+            (_, Some(url)) => {
+                let result = match crate::host_surface::open_web_url(url) {
+                    Ok(()) => results[0],
+                    Err(error) => {
+                        diag(&format!("[binder] web link could not be handed to the Qt host: {error}\n"));
+                        results[1]
+                    }
+                };
+                parcel.extend_from_slice(&result.to_ne_bytes());
+            }
+            _ if intent.is_some_and(|at| {
                 let offsets = if tr.offsets_ptr == 0 || tr.offsets_size == 0 {
                     &[][..]
                 } else {
@@ -4828,7 +4848,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 // to the original caller.
                 parcel.extend_from_slice(&results[0].to_ne_bytes());
             }
-            other => {
+            (other, _) => {
                 let reason = match other {
                     Some((_, ref pkg, ref cls)) => format!(
                         "startActivity for {pkg}/{cls} was not admitted (manifest, package, queue or size limit)"
@@ -8066,6 +8086,56 @@ mod tests {
     }
 
     #[test]
+    fn api37_web_views_are_implicit_browser_intents() {
+        let make = |action, uri_kind: u32, uri, mime, flags: u32, package, component,
+                    category: Option<&str>, selector: u32| {
+            let mut data = api37_start_activity("unused", "unused.Activity");
+            let at = start_activity_intent_at(&data).unwrap();
+            data.truncate(at);
+            write_string8(&mut data, Some(action));
+            data.extend_from_slice(&uri_kind.to_ne_bytes());
+            write_string8(&mut data, Some(uri));
+            write_string8(&mut data, mime);
+            write_string8(&mut data, None); // identifier
+            data.extend_from_slice(&flags.to_ne_bytes());
+            data.extend_from_slice(&0u32.to_ne_bytes()); // extended flags
+            write_string8(&mut data, package);
+            write_string16(&mut data, component);
+            if component.is_some() {
+                write_string16(&mut data, Some("test.Activity"));
+            }
+            data.extend_from_slice(&0u32.to_ne_bytes()); // source bounds
+            data.extend_from_slice(&u32::from(category.is_some()).to_ne_bytes());
+            if let Some(category) = category {
+                write_string8(&mut data, Some(category));
+            }
+            data.extend_from_slice(&selector.to_ne_bytes());
+            (data, at)
+        };
+        let view = "android.intent.action.VIEW";
+        let browsable = Some("android.intent.category.BROWSABLE");
+        let url = "https://example.org/путь?a=%2F&b=1#test";
+        for kind in [1, 3] {
+            let (data, at) = make(view, kind, url, None, 0, None, None, browsable, 0);
+            assert_eq!(activity_intent(&data), None);
+            assert_eq!(web_view_intent(&data, at), Some(url));
+            assert_eq!(web_view_intent(&data[..data.len() - 1], at), None);
+        }
+        for (data, at) in [
+            make(view, 1, "content://example.org/page", None, 0, None, None, None, 0),
+            make(view, 1, url, Some("application/pdf"), 0, None, None, None, 0),
+            make(view, 1, url, None, 0x400, None, None, None, 0),
+            make(view, 1, url, None, 0, Some("test"), None, None, 0),
+            make(view, 1, url, None, 0, None, Some("test"), None, 0),
+            make(view, 1, url, None, 0, None, None, Some("test.category"), 0),
+            make(view, 1, url, None, 0, None, None, browsable, 1),
+            make("android.intent.action.SEND", 1, url, None, 0, None, None, None, 0),
+        ] {
+            assert_eq!(web_view_intent(&data, at), None);
+        }
+    }
+
+    #[test]
     fn string8_length_divisible_by_four_keeps_the_intent_aligned() {
         // Eight-byte action: `writeString8` advances by the padded length of
         // `len + 1`, which the old `align(len)` rule got wrong by four bytes.
@@ -8144,7 +8214,7 @@ mod tests {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _tokens = reset_table(&ACTIVITY_TOKENS, [((7, 9), 23)].into_iter().collect());
         let mut data = api37_start_activity("org.schabi.newpipe", "org.schabi.newpipe.PlayerActivity");
-        let at = implicit_intent_at(&data).unwrap();
+        let at = start_activity_intent_at(&data).unwrap();
         data.truncate(at);
         write_string8(&mut data, Some("android.intent.action.GET_CONTENT"));
         data.extend_from_slice(&0u32.to_ne_bytes()); // null data URI

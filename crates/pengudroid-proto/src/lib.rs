@@ -45,7 +45,42 @@ use std::fmt;
 /// so stale-root rejection also covers asynchronous native-buffer presents.
 /// v15 adds a per-EGLSurface presenter serial: Android may reuse native_window
 /// addresses, so pointer identity alone cannot reject late destroyed-root frames.
-pub const PROTO_VERSION: u16 = 16;
+/// v17 adds the Qt host's fallback text selection menu.
+/// v18 adds requests to open web links through the Qt host.
+/// v19 forwards local Android notifications to the Qt host.
+/// v20 adds the self-managed Android Telecom ↔ Aurora Call API bridge.
+pub const PROTO_VERSION: u16 = 20;
+
+pub const MAX_WEB_URL_BYTES: usize = 4096;
+
+/// The host handles only absolute HTTP(S) links. Qt checks full URL syntax
+/// before handing anything to the system browser.
+pub fn is_web_url(url: &str) -> bool {
+    if url.len() > MAX_WEB_URL_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && rest.split(['/', '?', '#']).next().is_some_and(|host| !host.is_empty())
+}
+
+pub const TEXT_MENU_PROBE: u8 = 0;
+pub const TEXT_MENU_COPY: u8 = 1;
+pub const TEXT_MENU_CUT: u8 = 2;
+pub const TEXT_MENU_PASTE: u8 = 3;
+pub const TEXT_MENU_SELECT_ALL: u8 = 4;
+pub const TEXT_MENU_MASK: u8 = 0x0f;
+pub const fn text_menu_flag(action: u8) -> u8 {
+    if action >= TEXT_MENU_COPY && action <= TEXT_MENU_SELECT_ALL {
+        1 << (action - 1)
+    } else {
+        0
+    }
+}
 
 /// Marker used by the daemon's pid/heartbeat file.
 pub const PROTO_MAGIC: u32 = 0x5044_5247; // "PDRG"
@@ -160,6 +195,12 @@ pub enum MsgKind {
     StreamCameraNativeOpen = 121,
     StreamCameraNativeFrame = 122,
     StreamCameraRelease = 123,
+    TextMenuState = 124,
+    OpenWebUrl = 125,
+    GuestNotification = 126,
+    TelecomWatch = 127,
+    TelecomUpdate = 128,
+    TelecomAction = 129,
 }
 
 impl MsgKind {
@@ -217,6 +258,12 @@ impl MsgKind {
             108 => ClipboardGet,
             109 => ClipboardClear,
             110 => ClipboardText,
+            124 => TextMenuState,
+            125 => OpenWebUrl,
+            126 => GuestNotification,
+            127 => TelecomWatch,
+            128 => TelecomUpdate,
+            129 => TelecomAction,
             111 => RegisterWindowLayer,
             112 => ResolveWindowLayer,
             113 => WindowLayer,
@@ -335,6 +382,11 @@ pub enum InputKind {
     ClipboardAction {
         action: u8,
     },
+    /// Probe or invoke the Qt host's fallback editor menu.
+    TextMenu {
+        request: u32,
+        action: u8,
+    },
     /// Actual compositor visibility for a mapped Android window.
     WindowVisibility {
         visible: bool,
@@ -364,6 +416,7 @@ impl InputKind {
             InputKind::ClipboardAction { .. } => 11,
             InputKind::WindowVisibility { .. } => 12,
             InputKind::Vsync { .. } => 13,
+            InputKind::TextMenu { .. } => 14,
         }
     }
 }
@@ -868,6 +921,31 @@ pub enum Message {
     ClipboardText {
         text: String,
     },
+    TextMenuState {
+        surface_id: u32,
+        request: u32,
+        actions: u8,
+        /// The guest toolbar's popup, if Android created one.
+        toolbar_window: u64,
+    },
+
+    /// Hand off an implicit Android web intent to the Qt host.
+    OpenWebUrl {
+        surface_id: u32,
+        url: String,
+    },
+
+    /// Local NotificationManager operation from the guest that owns the surface.
+    GuestNotification {
+        surface_id: u32,
+        update: NotificationUpdate,
+    },
+
+    /// Dedicated subscription for system call controls. The peer must own an
+    /// Android surface; closing this connection retires all of its calls.
+    TelecomWatch { surface_id: u32 },
+    TelecomUpdate { call: CallUpdate },
+    TelecomAction { id: u32, action: CallAction },
 
     /// Generic acknowledgement for fire-and-forget requests.
     Ack,
@@ -968,6 +1046,12 @@ impl Message {
             ClipboardGet { .. } => MsgKind::ClipboardGet,
             ClipboardClear { .. } => MsgKind::ClipboardClear,
             ClipboardText { .. } => MsgKind::ClipboardText,
+            TextMenuState { .. } => MsgKind::TextMenuState,
+            OpenWebUrl { .. } => MsgKind::OpenWebUrl,
+            GuestNotification { .. } => MsgKind::GuestNotification,
+            TelecomWatch { .. } => MsgKind::TelecomWatch,
+            TelecomUpdate { .. } => MsgKind::TelecomUpdate,
+            TelecomAction { .. } => MsgKind::TelecomAction,
             Ack => MsgKind::Ack,
             Shutdown => MsgKind::Shutdown,
             Goodbye => MsgKind::Goodbye,
@@ -1444,8 +1528,28 @@ impl Message {
                 e.u32(*surface_id);
                 e.str(text);
             }
+            TelecomWatch { surface_id } => e.u32(*surface_id),
+            TelecomUpdate { call } => call.encode(&mut e),
+            TelecomAction { id, action } => {
+                e.u32(*id);
+                e.u8(*action as u8);
+            }
+            GuestNotification { surface_id, update } => {
+                e.u32(*surface_id);
+                update.encode(&mut e);
+            }
+            OpenWebUrl { surface_id, url } => {
+                e.u32(*surface_id);
+                e.str(url);
+            }
             ClipboardGet { surface_id } | ClipboardClear { surface_id } => e.u32(*surface_id),
             ClipboardText { text } => e.str(text),
+            TextMenuState { surface_id, request, actions, toolbar_window } => {
+                e.u32(*surface_id);
+                e.u32(*request);
+                e.u8(*actions);
+                e.u64(*toolbar_window);
+            }
             InputEvent { surface_id, event } => {
                 e.u32(*surface_id);
                 e.u8(event.tag());
@@ -1474,6 +1578,10 @@ impl Message {
                     InputKind::CommitText { text } | InputKind::PreeditText { text } => e.str(text),
                     InputKind::FinishComposing => {}
                     InputKind::ClipboardAction { action } => e.u8(*action),
+                    InputKind::TextMenu { request, action } => {
+                        e.u32(*request);
+                        e.u8(*action);
+                    }
                     InputKind::WindowVisibility { visible } => e.u8(u8::from(*visible)),
                     InputKind::Vsync {
                         vsync_time_ns,
@@ -1851,6 +1959,26 @@ impl Message {
                 surface_id: d.u32()?,
             },
             K::ClipboardText => ClipboardText { text: d.str()? },
+            K::TelecomWatch => TelecomWatch { surface_id: d.u32()? },
+            K::TelecomUpdate => TelecomUpdate { call: CallUpdate::decode(&mut d)? },
+            K::TelecomAction => TelecomAction {
+                id: d.u32()?,
+                action: CallAction::try_from(d.u8()?)?,
+            },
+            K::GuestNotification => GuestNotification {
+                surface_id: d.u32()?,
+                update: NotificationUpdate::decode(&mut d)?,
+            },
+            K::OpenWebUrl => OpenWebUrl {
+                surface_id: d.u32()?,
+                url: d.str()?,
+            },
+            K::TextMenuState => TextMenuState {
+                surface_id: d.u32()?,
+                request: d.u32()?,
+                actions: d.u8()?,
+                toolbar_window: d.u64()?,
+            },
             K::InputEvent => {
                 let surface_id = d.u32()?;
                 let event = match d.u8()? {
@@ -1883,6 +2011,7 @@ impl Message {
                     9 => InputKind::PreeditText { text: d.str()? },
                     10 => InputKind::FinishComposing,
                     11 => InputKind::ClipboardAction { action: d.u8()? },
+                    14 => InputKind::TextMenu { request: d.u32()?, action: d.u8()? },
                     12 => InputKind::WindowVisibility {
                         visible: d.u8()? != 0,
                     },
@@ -2000,6 +2129,190 @@ impl<'a> Decoder<'a> {
     pub fn str(&mut self) -> Result<String, ProtoError> {
         let b = self.bytes()?;
         String::from_utf8(b).map_err(|_| ProtoError::BadUtf8)
+    }
+}
+
+pub const MAX_GUEST_CALLS: usize = 4;
+pub const MAX_CALL_NAME_BYTES: usize = 512;
+
+/// Values from Aurora's Call.Call1 status property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CallState {
+    Disconnected = 1,
+    Dialing = 2,
+    Ringing = 3,
+    Rejecting = 4,
+    Accepting = 5,
+    Active = 6,
+    Held = 7,
+}
+
+impl TryFrom<u8> for CallState {
+    type Error = ProtoError;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Ok(match value {
+            1 => Self::Disconnected, 2 => Self::Dialing, 3 => Self::Ringing,
+            4 => Self::Rejecting, 5 => Self::Accepting, 6 => Self::Active, 7 => Self::Held,
+            other => return Err(ProtoError::BadKind(other)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CallAction {
+    Answer = 1,
+    End = 2,
+    Hold = 3,
+    Resume = 4,
+}
+
+impl TryFrom<u8> for CallAction {
+    type Error = ProtoError;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Ok(match value {
+            1 => Self::Answer, 2 => Self::End, 3 => Self::Hold, 4 => Self::Resume,
+            other => return Err(ProtoError::BadKind(other)),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallUpdate {
+    pub id: u32,
+    pub state: CallState,
+    pub incoming: bool,
+    pub holdable: bool,
+    /// Display only: never a dial command or a URI for redial.
+    pub name: String,
+}
+
+impl CallUpdate {
+    pub fn disconnected(id: u32) -> Self {
+        Self { id, state: CallState::Disconnected, incoming: false, holdable: false, name: String::new() }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.id != 0 && self.name.len() <= MAX_CALL_NAME_BYTES
+            && !self.name.chars().any(char::is_control)
+            && (self.state != CallState::Ringing || self.incoming)
+    }
+
+    pub fn encode(&self, e: &mut Encoder) {
+        e.u32(self.id);
+        e.u8(self.state as u8);
+        e.u8(u8::from(self.incoming));
+        e.u8(u8::from(self.holdable));
+        e.str(&self.name);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        Ok(Self {
+            id: d.u32()?, state: CallState::try_from(d.u8()?)?,
+            incoming: d.u8()? != 0, holdable: d.u8()? != 0, name: d.str()?,
+        })
+    }
+}
+
+pub const MAX_NOTIFICATION_TAG_BYTES: usize = 1024;
+pub const MAX_NOTIFICATION_TITLE_BYTES: usize = 512;
+pub const MAX_NOTIFICATION_BODY_BYTES: usize = 4096;
+
+pub const NOTIFICATION_PRIVATE: u8 = 0;
+pub const NOTIFICATION_PUBLIC: u8 = 1;
+pub const NOTIFICATION_SECRET: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationKey {
+    pub id: i32,
+    /// Android distinguishes a null tag from the empty tag.
+    pub tag: Option<String>,
+}
+
+impl NotificationKey {
+    fn encode(&self, e: &mut Encoder) {
+        e.i32(self.id);
+        e.u8(u8::from(self.tag.is_some()));
+        if let Some(tag) = &self.tag {
+            e.str(tag);
+        }
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let id = d.i32()?;
+        let tag = match d.u8()? {
+            0 => None,
+            1 => Some(d.str()?),
+            other => return Err(ProtoError::BadKind(other)),
+        };
+        Ok(Self { id, tag })
+    }
+
+    fn is_valid(&self) -> bool {
+        self.tag.as_ref().is_none_or(|tag| tag.len() <= MAX_NOTIFICATION_TAG_BYTES && !tag.contains('\0'))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationUpdate {
+    Post {
+        key: NotificationKey,
+        title: String,
+        body: String,
+        visibility: u8,
+        silent: bool,
+    },
+    Cancel(NotificationKey),
+    CancelAll,
+}
+
+impl NotificationUpdate {
+    pub fn encode(&self, e: &mut Encoder) {
+        match self {
+            Self::Post { key, title, body, visibility, silent } => {
+                e.u8(0);
+                key.encode(e);
+                e.str(title);
+                e.str(body);
+                e.u8(*visibility);
+                e.u8(u8::from(*silent));
+            }
+            Self::Cancel(key) => {
+                e.u8(1);
+                key.encode(e);
+            }
+            Self::CancelAll => e.u8(2),
+        }
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        Ok(match d.u8()? {
+            0 => Self::Post {
+                key: NotificationKey::decode(d)?,
+                title: d.str()?,
+                body: d.str()?,
+                visibility: d.u8()?,
+                silent: d.u8()? != 0,
+            },
+            1 => Self::Cancel(NotificationKey::decode(d)?),
+            2 => Self::CancelAll,
+            other => return Err(ProtoError::BadKind(other)),
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Post { key, title, body, visibility, .. } => key.is_valid()
+                && *visibility <= NOTIFICATION_SECRET
+                && title.len() <= MAX_NOTIFICATION_TITLE_BYTES
+                && body.len() <= MAX_NOTIFICATION_BODY_BYTES
+                && !title.contains('\0')
+                && !body.contains('\0')
+                && (*visibility != NOTIFICATION_SECRET || (title.is_empty() && body.is_empty())),
+            Self::Cancel(key) => key.is_valid(),
+            Self::CancelAll => true,
+        }
     }
 }
 
@@ -2201,6 +2514,91 @@ mod tests {
                 event,
             });
         }
+    }
+
+    #[test]
+    fn text_menu_roundtrips_actions_and_popup_identity() {
+        roundtrip(Message::InputEvent {
+            surface_id: 7,
+            event: InputKind::TextMenu { request: u32::MAX, action: TEXT_MENU_PASTE },
+        });
+        roundtrip(Message::TextMenuState {
+            surface_id: 7,
+            request: u32::MAX,
+            actions: text_menu_flag(TEXT_MENU_PASTE) | text_menu_flag(TEXT_MENU_SELECT_ALL),
+            toolbar_window: 0x7f_0123_4567,
+        });
+        assert_eq!(text_menu_flag(TEXT_MENU_PROBE), 0);
+        assert_eq!(text_menu_flag(TEXT_MENU_PASTE), 4);
+    }
+
+    #[test]
+    fn telecom_lifecycle_messages_roundtrip() {
+        roundtrip(Message::TelecomWatch { surface_id: 7 });
+        let call = CallUpdate {
+            id: 8, state: CallState::Ringing, incoming: true, holdable: false, name: "Тест 🐧".into(),
+        };
+        assert!(call.is_valid());
+        assert!(!CallUpdate { incoming: false, ..call.clone() }.is_valid());
+        assert!(!CallUpdate { name: "bad\0name".into(), ..call.clone() }.is_valid());
+        roundtrip(Message::TelecomUpdate { call });
+        roundtrip(Message::TelecomUpdate { call: CallUpdate::disconnected(8) });
+        roundtrip(Message::TelecomAction { id: 8, action: CallAction::Answer });
+        assert!(CallAction::try_from(0).is_err());
+    }
+
+    #[test]
+    fn notifications_roundtrip_with_distinct_tags_and_bounded_content() {
+        for tag in [None, Some(String::new()), Some("💬".into())] {
+            let key = NotificationKey { id: -7, tag };
+            for update in [
+                NotificationUpdate::Post {
+                    key: key.clone(),
+                    title: "Заголовок".into(),
+                    body: "<body> 🐧".into(),
+                    visibility: NOTIFICATION_PRIVATE,
+                    silent: true,
+                },
+                NotificationUpdate::Cancel(key),
+                NotificationUpdate::CancelAll,
+            ] {
+                assert!(update.is_valid());
+                roundtrip(Message::GuestNotification { surface_id: 17, update });
+            }
+        }
+        let key = NotificationKey { id: 1, tag: None };
+        assert!(!NotificationUpdate::Post {
+            key: key.clone(), title: "secret".into(), body: "".into(),
+            visibility: NOTIFICATION_SECRET, silent: true,
+        }.is_valid());
+        assert!(!NotificationUpdate::Post {
+            key, title: "".into(), body: "a".repeat(MAX_NOTIFICATION_BODY_BYTES + 1),
+            visibility: NOTIFICATION_PUBLIC, silent: false,
+        }.is_valid());
+    }
+
+    #[test]
+    fn web_url_roundtrips_and_excludes_non_browser_schemes() {
+        let url = "HTTPS://example.org/путь?q=%2F#test";
+        assert!(is_web_url(url));
+        assert!(is_web_url("http://[::1]:8080/"));
+        roundtrip(Message::OpenWebUrl { surface_id: 7, url: url.into() });
+        for invalid in [
+            "file:///tmp/pengudroid",
+            "intent://example.org",
+            "javascript:alert(1)",
+            "mailto:me@example.org",
+            "//example.org",
+            "https:/example.org",
+            "https:///example.org",
+            "https://?q=1",
+            "https://example.org/\0",
+            "https://example.org/ x",
+            "https://example.org\\path",
+        ] {
+            assert!(!is_web_url(invalid), "{invalid:?}");
+        }
+        assert!(!is_web_url(&format!("https://example.org/{}", "x".repeat(MAX_WEB_URL_BYTES))));
     }
 
     #[test]

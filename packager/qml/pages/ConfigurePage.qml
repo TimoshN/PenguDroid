@@ -25,7 +25,7 @@ Page {
                                            qsTr("Медиа"), qsTr("Финансы"), qsTr("Графика"), qsTr("Образование"),
                                            qsTr("Разработка"), qsTr("Система"), qsTr("Настройки")]
     readonly property var permissionValues: ["Internet", "Audio", "Downloads", "Documents", "Pictures", "Music",
-                                             "Videos", "Microphone", "Camera", "Location", "Contacts", "NFC"]
+                                             "Videos", "Microphone", "Camera", "Location", "Contacts", "NFC", "Call"]
     readonly property var permissionLabels: [qsTr("Интернет"), qsTr("Звук"), qsTr("Загрузки"), qsTr("Документы"),
                                              qsTr("Изображения"), qsTr("Музыка"), qsTr("Видео"), qsTr("Микрофон"),
                                              qsTr("Камера"), qsTr("Геолокация"), qsTr("Контакты"), qsTr("NFC")]

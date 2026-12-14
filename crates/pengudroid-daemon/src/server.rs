@@ -15,6 +15,7 @@
 //! registered. The serving thread selects between the socket and the inbox, so
 //! nested calls work without two threads deadlocking on each other's socket.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
@@ -217,6 +218,7 @@ pub struct Daemon {
     qt_host: Option<Arc<crate::qthost::QtHostLink>>,
     /// Guests waiting for a file selection, keyed by surface id.
     file_pick_sinks: Mutex<std::collections::HashMap<u32, (i32, u64, Sender<Message>)>>,
+    telecom_sinks: Mutex<HashMap<i32, TelecomSink>>,
 }
 
 pub(crate) struct SpawnedRun {
@@ -294,6 +296,7 @@ impl Daemon {
             vsync_sinks: Mutex::new(std::collections::HashMap::new()),
             qt_host,
             file_pick_sinks: Mutex::new(std::collections::HashMap::new()),
+            telecom_sinks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -401,6 +404,13 @@ impl Daemon {
         // graphics handler.
         crate::qthost::take_ime_events(&mut events);
         for event in events {
+            if let crate::qthost::HostEvent::TelecomAction { pid, id, action } = event {
+                let sinks = self.telecom_sinks.lock().unwrap();
+                if let Some(sink) = sinks.get(&pid).filter(|sink| sink.calls.contains(&id)) {
+                    let _ = sink.tx.send(Message::TelecomAction { id, action });
+                }
+                continue;
+            }
             // A completed file selection goes straight back to the guest that
             // asked; it is not a graphics/input event.
             if let crate::qthost::HostEvent::FilePicked {
@@ -437,6 +447,10 @@ impl Daemon {
                 gfx.apply_qt_host_event(event);
             }
         }
+    }
+
+    fn owns_surface(&self, surface: u32, pid: i32) -> bool {
+        self.surface_owner.lock().unwrap().get(&surface).copied() == Some(pid)
     }
 
     fn remember_surface_owner(&self, surface: u32, pid: i32) {
@@ -827,15 +841,38 @@ fn find_cli_binary() -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
+struct TelecomSink {
+    connection_id: u64,
+    tx: Sender<Message>,
+    calls: std::collections::HashSet<u32>,
+}
+
 /// State a single connection needs while it is being served.
 struct Peer {
     pid: i32,
+    pid_verified: bool,
     connection_id: u64,
     /// Server-initiated messages (forwarded `GuestCall`s) for this peer.
     inbox: Receiver<Message>,
     input_wake: OnceLock<Option<Arc<InputWake>>>,
     /// Replies to calls this connection forwarded to other guests.
     pending: Arc<Mutex<Vec<Message>>>,
+}
+
+fn socket_peer_pid(fd: RawFd) -> Option<i32> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    };
+    (rc == 0 && size as usize == std::mem::size_of::<libc::ucred>())
+        .then_some(credentials.pid)
 }
 
 /// Perform the handshake and then serve requests until the peer leaves.
@@ -894,6 +931,7 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
     let pending: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
     let peer = Peer {
         pid,
+        pid_verified: pid > 0 && socket_peer_pid(conn.as_raw_fd()) == Some(pid),
         connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
         inbox,
         input_wake: OnceLock::new(),
@@ -1294,6 +1332,17 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
 
 /// Release everything bound to a connection that is closing.
 fn forget_peer(daemon: &Arc<Daemon>, peer: &Peer) {
+    {
+        let mut sinks = daemon.telecom_sinks.lock().unwrap();
+        if sinks.get(&peer.pid).is_some_and(|sink| sink.connection_id == peer.connection_id) {
+            let sink = sinks.remove(&peer.pid).unwrap();
+            if let Some(link) = &daemon.qt_host {
+                for id in sink.calls {
+                    let _ = link.send_telecom_update(peer.pid, &pengudroid_proto::CallUpdate::disconnected(id));
+                }
+            }
+        }
+    }
     let removed = daemon.services.lock().unwrap().remove_owned_by(peer.pid);
     if !removed.is_empty() {
         crate::info!(
@@ -2111,22 +2160,112 @@ fn handle(
             }
         }
 
+        Message::TelecomWatch { surface_id } => {
+            let owner = daemon.surface_owner.lock().unwrap().get(&surface_id).copied();
+            let allowed = peer.pid_verified
+                && owner.is_some_and(|owner| same_process_or_descendant(peer.pid, owner))
+                && daemon.qt_host.as_ref().is_some_and(|link| link.telecom_ready());
+            let mut sinks = daemon.telecom_sinks.lock().unwrap();
+            if allowed && !sinks.contains_key(&peer.pid) {
+                sinks.insert(peer.pid, TelecomSink {
+                    connection_id: peer.connection_id,
+                    tx: inbox.clone(),
+                    calls: Default::default(),
+                });
+                (Some(Message::Ack), vec![], false)
+            } else {
+                (Some(Message::Error { code: -19, message: "Aurora Call API unavailable for this guest".into() }), vec![], false)
+            }
+        }
+
+        // Updates and system actions share the dedicated watch connection.
+        // Updates are one-way so actions never interleave with an Ack.
+        Message::TelecomUpdate { call } => {
+            let mut sinks = daemon.telecom_sinks.lock().unwrap();
+            if let Some(sink) = sinks.get_mut(&peer.pid).filter(|sink| sink.connection_id == peer.connection_id) {
+                if call.is_valid() {
+                    if call.state == pengudroid_proto::CallState::Disconnected {
+                        if sink.calls.remove(&call.id) {
+                            if let Some(link) = &daemon.qt_host {
+                                let _ = link.send_telecom_update(peer.pid, &call);
+                            }
+                        }
+                    } else if sink.calls.contains(&call.id) || sink.calls.len() < pengudroid_proto::MAX_GUEST_CALLS {
+                        sink.calls.insert(call.id);
+                        if let Some(link) = &daemon.qt_host {
+                            let _ = link.send_telecom_update(peer.pid, &call);
+                        }
+                    }
+                }
+            }
+            (None, vec![], false)
+        }
+
+        Message::TelecomAction { .. } => (None, vec![], false),
+
+        Message::GuestNotification { surface_id, update } => {
+            // Posting from Application.onCreate precedes EGL attaching the
+            // pre-created surface, which still belongs to the guest's launcher.
+            let owner = daemon.surface_owner.lock().unwrap().get(&surface_id).copied();
+            let allowed = peer.pid_verified
+                && owner.is_some_and(|owner| same_process_or_descendant(peer.pid, owner));
+            let result = if !allowed {
+                Err("notification request requires a guest surface".into())
+            } else if let Some(link) = daemon.qt_host.as_ref() {
+                link.send_notification(peer.pid, &update)
+            } else {
+                Err("no Qt host for local notifications".into())
+            };
+            match result {
+                Ok(()) => (Some(Message::Ack), vec![], false),
+                Err(message) => (Some(Message::Error { code: -22, message }), vec![], false),
+            }
+        }
+
+        Message::OpenWebUrl { surface_id, url } => {
+            let result = if !peer.pid_verified || !daemon.owns_surface(surface_id, peer.pid) {
+                Err("web link request requires an owned surface".into())
+            } else if let Some(link) = daemon.qt_host.as_ref() {
+                link.send_open_web_url(&url)
+            } else {
+                Err("no Qt host for web link request".into())
+            };
+            match result {
+                Ok(()) => (Some(Message::Ack), vec![], false),
+                Err(message) => (Some(Message::Error { code: -22, message }), vec![], false),
+            }
+        }
+
+        Message::TextMenuState { surface_id, request, actions, toolbar_window } => {
+            let owned = peer.pid_verified && daemon.owns_surface(surface_id, peer.pid);
+            let result = if !owned || actions & !pengudroid_proto::TEXT_MENU_MASK != 0 {
+                Err("invalid or unowned text menu".into())
+            } else if let Some(link) = daemon.qt_host.as_ref() {
+                let toolbar_surface = daemon.window_layers.lock().unwrap()
+                    .get(&toolbar_window)
+                    .filter(|layer| layer.visible && layer.pid == peer.pid)
+                    .map_or(0, |layer| layer.surface_id);
+                link.send_text_menu_state(surface_id, request, actions, toolbar_surface)
+            } else {
+                Err("no Qt host for text menu".into())
+            };
+            match result {
+                Ok(()) => (Some(Message::Ack), vec![], false),
+                Err(message) => (Some(Message::Error { code: -19, message }), vec![], false),
+            }
+        }
+
         Message::ClipboardSet { surface_id, text } => {
-            let owned = daemon
-                .surface_owner
-                .lock()
-                .unwrap()
-                .get(&surface_id)
-                .copied()
-                == Some(peer.pid);
+            let owned = (daemon.qt_host.is_none() || peer.pid_verified)
+                && daemon.owns_surface(surface_id, peer.pid);
             let result = if owned {
-                daemon
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .ok_or_else(|| "graphics unavailable".to_string())
-                    .and_then(|gfx| gfx.clipboard_set(text))
+                if let Some(link) = daemon.qt_host.as_ref() {
+                    link.clipboard(crate::qthost::ClipboardOp::Set(&text)).map(|_| ())
+                } else {
+                    daemon.graphics.lock().unwrap().as_mut()
+                        .ok_or_else(|| "graphics unavailable".to_string())
+                        .and_then(|gfx| gfx.clipboard_set(text))
+                }
             } else {
                 Err("clipboard write requested for another process's surface".into())
             };
@@ -2136,21 +2275,22 @@ fn handle(
             }
         }
         Message::ClipboardGet { surface_id } => {
-            let owned = daemon
-                .surface_owner
-                .lock()
-                .unwrap()
-                .get(&surface_id)
-                .copied()
-                == Some(peer.pid);
+            let owned = (daemon.qt_host.is_none() || peer.pid_verified)
+                && daemon.owns_surface(surface_id, peer.pid);
             let result = if owned {
-                daemon
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .ok_or_else(|| "graphics unavailable".to_string())
-                    .and_then(|gfx| gfx.clipboard_read())
+                if let Some(link) = daemon.qt_host.as_ref() {
+                    link.clipboard(crate::qthost::ClipboardOp::Get).and_then(|text| {
+                        if text.is_empty() {
+                            Err("clipboard is empty".into())
+                        } else {
+                            Ok(text)
+                        }
+                    })
+                } else {
+                    daemon.graphics.lock().unwrap().as_mut()
+                        .ok_or_else(|| "graphics unavailable".to_string())
+                        .and_then(|gfx| gfx.clipboard_read())
+                }
             } else {
                 Err("clipboard read requested for another process's surface".into())
             };
@@ -2160,21 +2300,16 @@ fn handle(
             }
         }
         Message::ClipboardClear { surface_id } => {
-            let owned = daemon
-                .surface_owner
-                .lock()
-                .unwrap()
-                .get(&surface_id)
-                .copied()
-                == Some(peer.pid);
+            let owned = (daemon.qt_host.is_none() || peer.pid_verified)
+                && daemon.owns_surface(surface_id, peer.pid);
             let result = if owned {
-                daemon
-                    .graphics
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .ok_or_else(|| "graphics unavailable".to_string())
-                    .and_then(|gfx| gfx.clipboard_clear())
+                if let Some(link) = daemon.qt_host.as_ref() {
+                    link.clipboard(crate::qthost::ClipboardOp::Clear).map(|_| ())
+                } else {
+                    daemon.graphics.lock().unwrap().as_mut()
+                        .ok_or_else(|| "graphics unavailable".to_string())
+                        .and_then(|gfx| gfx.clipboard_clear())
+                }
             } else {
                 Err("clipboard clear requested for another process's surface".into())
             };
@@ -2647,6 +2782,7 @@ mod tests {
         let (tx, inbox) = std::sync::mpsc::channel();
         let peer = Peer {
             pid: std::process::id() as i32,
+            pid_verified: true,
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             inbox,
             input_wake: OnceLock::new(),
@@ -2662,6 +2798,102 @@ mod tests {
     ) -> (Option<Message>, Vec<OwnedFd>, bool) {
         let (tx, _rx) = std::sync::mpsc::channel();
         handle(daemon, peer, &tx, m)
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn telecom_updates_require_the_watch_connection_and_close_with_it() {
+        use pengudroid_proto::{CallState, CallUpdate};
+        let mut daemon = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        link.test_enable_telecom();
+        Arc::get_mut(&mut daemon).unwrap().qt_host = Some(link);
+        let (mut owner, tx) = peer(pengudroid_proto::Role::Guest);
+        let watch = || Message::TelecomWatch { surface_id: 12 };
+        assert!(matches!(handle(&daemon, &owner, &tx, watch()).0, Some(Message::Error { .. })));
+        daemon.surface_owner.lock().unwrap().insert(12, owner.pid);
+        owner.pid_verified = false;
+        assert!(matches!(handle(&daemon, &owner, &tx, watch()).0, Some(Message::Error { .. })));
+        owner.pid_verified = true;
+        assert_eq!(handle(&daemon, &owner, &tx, watch()).0, Some(Message::Ack));
+
+        let (other, _) = peer(pengudroid_proto::Role::Guest);
+        let update = || Message::TelecomUpdate {
+            call: CallUpdate { id: 7, state: CallState::Ringing, incoming: true, holdable: false, name: "probe".into() }
+        };
+        assert_eq!(call(&daemon, &other, update()).0, None);
+        assert!(daemon.telecom_sinks.lock().unwrap()[&owner.pid].calls.is_empty());
+        assert_eq!(call(&daemon, &owner, update()).0, None);
+        let frame = host.recv_frame().unwrap().0;
+        assert_eq!(&frame[1..5], &owner.pid.to_le_bytes());
+        assert_eq!(frame[9], CallState::Ringing as u8);
+        forget_peer(&daemon, &owner);
+        let disconnected = host.recv_frame().unwrap().0;
+        assert_eq!(disconnected[9], CallState::Disconnected as u8);
+        assert!(daemon.telecom_sinks.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn notification_wire_uses_verified_pid_and_preserves_operations() {
+        use pengudroid_proto::{NotificationKey, NotificationUpdate, NOTIFICATION_PUBLIC};
+
+        let mut daemon = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        Arc::get_mut(&mut daemon).unwrap().qt_host = Some(link);
+        let (mut peer, _tx) = peer(pengudroid_proto::Role::Guest);
+        let request = |update| Message::GuestNotification { surface_id: 12, update };
+        assert!(matches!(call(&daemon, &peer, request(NotificationUpdate::CancelAll)).0,
+                         Some(Message::Error { .. })));
+        daemon.surface_owner.lock().unwrap().insert(12, peer.pid);
+        peer.pid_verified = false;
+        assert!(matches!(call(&daemon, &peer, request(NotificationUpdate::CancelAll)).0,
+                         Some(Message::Error { .. })));
+        peer.pid_verified = true;
+
+        let key = NotificationKey { id: -5, tag: Some("chat".into()) };
+        let updates = [
+            NotificationUpdate::Post {
+                key: key.clone(),
+                title: "hello".into(),
+                body: "сообщение".into(),
+                visibility: NOTIFICATION_PUBLIC,
+                silent: false,
+            },
+            NotificationUpdate::Cancel(key),
+            NotificationUpdate::CancelAll,
+        ];
+        for (opcode, update) in updates.into_iter().enumerate() {
+            assert_eq!(call(&daemon, &peer, request(update)).0, Some(Message::Ack));
+            let (wire, fds) = host.recv_frame().unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(wire[0], 0x0d);
+            assert_eq!(wire[1..5], peer.pid.to_le_bytes());
+            assert_eq!(wire[5], opcode as u8);
+        }
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn web_url_reaches_qt_only_for_the_verified_surface_owner() {
+        let mut daemon = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        Arc::get_mut(&mut daemon).unwrap().qt_host = Some(link);
+        let (mut peer, _tx) = peer(pengudroid_proto::Role::Shim);
+        let url = "https://example.org/путь?q=%2F#test";
+        let open = |url: &str| Message::OpenWebUrl { surface_id: 7, url: url.into() };
+        assert!(matches!(call(&daemon, &peer, open(url)).0, Some(Message::Error { .. })));
+        daemon.surface_owner.lock().unwrap().insert(7, peer.pid);
+        peer.pid_verified = false;
+        assert!(matches!(call(&daemon, &peer, open(url)).0, Some(Message::Error { .. })));
+        peer.pid_verified = true;
+        assert!(matches!(call(&daemon, &peer, open("file:///tmp/test")).0, Some(Message::Error { .. })));
+
+        assert_eq!(call(&daemon, &peer, open(url)).0, Some(Message::Ack));
+        let (packet, fds) = host.recv_frame().unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(packet[0], 0x0c);
+        assert_eq!(&packet[1..], url.as_bytes());
     }
 
     #[test]

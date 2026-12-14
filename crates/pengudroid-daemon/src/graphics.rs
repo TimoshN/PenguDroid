@@ -2287,6 +2287,13 @@ mod imp {
                     self.state.keyboard_key(keycode, pressed);
                     true
                 }
+                HostEvent::TextMenuAction { surface_id, request, action } => {
+                    if !self.is_toplevel(surface_id) {
+                        return false;
+                    }
+                    self.state.input.push((surface_id, InputKind::TextMenu { request, action }));
+                    true
+                }
                 // Text events are keyboard input: `take_ime_events` routes them
                 // through the ImeBackend before this handler runs.
                 HostEvent::Text { .. } => false,
@@ -2337,7 +2344,7 @@ mod imp {
                 }
                 // Handled in `Daemon::drain_qt_host_events` (routing to the
                 // waiting guest); reaching the graphics layer is a bug.
-                HostEvent::FilePicked { .. } => false,
+                HostEvent::FilePicked { .. } | HostEvent::TelecomAction { .. } => false,
             }
         }
 

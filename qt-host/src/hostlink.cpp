@@ -12,13 +12,18 @@
 #include <string.h>
 #include <errno.h>
 
+#include <QClipboard>
 #include <QDateTime>
+#include <QGuiApplication>
 #include <QDebug>
 #include <QSocketNotifier>
+#include <QTimer>
 
 namespace {
 
 const quint32 kMaxFrame = 4 * 1024 * 1024;
+const int kMaxClipboardBytes = 1024 * 1024;
+const int kMaxWebUrlBytes = 4096; // pengudroid_proto::MAX_WEB_URL_BYTES
 
 template<typename T>
 void append(QByteArray *out, const T &value)
@@ -296,6 +301,44 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         if (size >= 5)
             emit imeVisibilityRequested(take<quint32>(data + 1), false);
         break;
+    case Protocol::TagTelecomUpdate:
+        emit telecomUpdateReceived(body.mid(1));
+        break;
+    case Protocol::TagNotification:
+        emit notificationReceived(body.mid(1));
+        break;
+    case Protocol::TagOpenWebUrl: {
+        if (size <= 1 || size - 1 > kMaxWebUrlBytes
+                || QGuiApplication::applicationState() != Qt::ApplicationActive)
+            break;
+
+        const QByteArray bytes = body.mid(1);
+        const QString text = QString::fromUtf8(bytes);
+        if (text.toUtf8() != bytes || text.contains(QChar(0)))
+            break;
+        const QUrl url(text, QUrl::StrictMode);
+        if (url.isValid() && !url.host().isEmpty()
+                && (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https")))
+            emit openWebUrlRequested(url);
+        break;
+    }
+    case Protocol::TagTextMenuState:
+        if (size == 14)
+            emit textMenuState(take<quint32>(data + 1), take<quint32>(data + 5),
+                               uchar(data[9]) & 0x0f, take<quint32>(data + 10));
+        break;
+    case Protocol::TagClipboard:
+        if (size >= 6) {
+            const quint32 request = take<quint32>(data + 1);
+            const int operation = uchar(data[5]);
+            const QByteArray text = body.mid(6);
+            // Wayland clipboard reads can run a nested event loop. Finish
+            // decoding this batch of socket frames before entering it.
+            QTimer::singleShot(0, this, [this, request, operation, text]() {
+                handleClipboard(request, operation, text);
+            });
+        }
+        break;
     case Protocol::TagFilePick: {
         // 1 + 4 + 2 + 2 = 9 bytes before the action bytes.
         if (size < 9)
@@ -314,6 +357,38 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
     default:
         break;
     }
+}
+
+void HostLink::handleClipboard(quint32 request, int operation, const QByteArray &text)
+{
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    bool ok = clipboard && QGuiApplication::applicationState() == Qt::ApplicationActive;
+    QByteArray result;
+    if (ok) {
+        switch (operation) {
+        case Protocol::ClipboardSet:
+            ok = text.size() <= kMaxClipboardBytes;
+            if (ok)
+                clipboard->setText(QString::fromUtf8(text));
+            break;
+        case Protocol::ClipboardGet:
+            result = clipboard->text().toUtf8();
+            ok = result.size() <= kMaxClipboardBytes;
+            break;
+        case Protocol::ClipboardClear:
+            clipboard->clear();
+            break;
+        default:
+            ok = false;
+            break;
+        }
+    }
+    QByteArray body(1, char(Protocol::TagClipboardReply));
+    append<quint32>(&body, request);
+    body.append(char(ok));
+    if (ok)
+        body.append(result);
+    sendFrame(body, QList<int>());
 }
 
 bool HostLink::takePendingFrame(GuestFrame *out)
@@ -340,12 +415,37 @@ bool HostLink::sendFrame(const QByteArray &body, const QList<int> &fds)
     return true;
 }
 
+void HostLink::sendTelecomReady(bool ready)
+{
+    QByteArray body(1, char(Protocol::TagTelecomReady));
+    body.append(char(ready));
+    sendFrame(body, {});
+}
+
+bool HostLink::sendTelecomAction(qint32 pid, quint32 id, quint8 action)
+{
+    QByteArray body(1, char(Protocol::TagTelecomAction));
+    append<qint32>(&body, pid);
+    append<quint32>(&body, id);
+    body.append(char(action));
+    return sendFrame(body, {});
+}
+
 void HostLink::sendReady()
 {
     QByteArray body;
     body.append(char(Protocol::TagReady));
     append<quint16>(&body, quint16(1));
     sendFrame(body, QList<int>());
+}
+
+bool HostLink::sendTextMenuAction(quint32 surface, quint32 request, int action)
+{
+    QByteArray body(1, char(Protocol::TagTextMenuAction));
+    append<quint32>(&body, surface);
+    append<quint32>(&body, request);
+    body.append(char(action));
+    return sendFrame(body, QList<int>());
 }
 
 void HostLink::sendTouch(quint32 surface, int phase, quint32 slot, float x, float y)

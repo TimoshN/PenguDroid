@@ -1,42 +1,11 @@
 //! Plain-text Android IClipboard <-> daemon/Wayland clipboard support.
 
-use pengudroid_proto::{Message, Role, PROTO_VERSION};
-use pengudroid_socket::Connection;
+use pengudroid_proto::Message;
 
-fn surface_id() -> Result<u32, String> {
-    ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok()?.trim().parse::<u32>().ok())
-        .filter(|id| *id != 0)
-        .ok_or_else(|| "clipboard request has no surface id".to_string())
-}
+use crate::host_surface::{surface_id, request as host_request};
 
 fn request(message: Message) -> Result<Message, String> {
-    let conn = Connection::connect_endpoint(&pengudroid_proto::default_socket_path())
-        .map_err(|e| e.to_string())?;
-    conn.send_message(
-        &Message::Hello {
-            version: PROTO_VERSION,
-            role: Role::Shim,
-            pid: std::process::id() as i32,
-        },
-        &[],
-    )
-    .map_err(|e| e.to_string())?;
-    let (_, fds) = conn.recv_message().map_err(|e| e.to_string())?;
-    if !fds.is_empty() {
-        return Err("unexpected clipboard handshake fds".into());
-    }
-    conn.send_message(&message, &[])
-        .map_err(|e| e.to_string())?;
-    let (reply, fds) = conn.recv_message().map_err(|e| e.to_string())?;
-    if !fds.is_empty() {
-        return Err("unexpected clipboard reply fds".into());
-    }
-    match reply {
-        Message::Error { message, .. } => Err(message),
-        other => Ok(other),
-    }
+    host_request(message, None)
 }
 
 pub fn set(text: String) -> Result<(), String> {

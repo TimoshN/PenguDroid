@@ -25,6 +25,11 @@ enum HostTags {
     TagImeHide = 0x08,
     // A popup/subsurface appeared or moved: surface, parent, x, y, w, h.
     TagSurfaceLayout = 0x09,
+    TagTextMenuState = 0x0a,
+    TagClipboard = 0x0b,
+    TagOpenWebUrl = 0x0c,
+    TagNotification = 0x0d,
+    TagTelecomUpdate = 0x0e,
 
     TagReady = 0x81,
     TagTouch = 0x82,
@@ -34,7 +39,20 @@ enum HostTags {
     TagVsync = 0x86,
     TagCloseRequest = 0x87,
     TagVisibility = 0x88,
-    TagFilePicked = 0x89
+    TagFilePicked = 0x89,
+    TagTextMenuAction = 0x8a,
+    TagClipboardReply = 0x8b,
+    TagTelecomReady = 0x8c,
+    TagTelecomAction = 0x8d
+};
+
+// Mirrors the guest's TEXT_MENU_* constants. Actions 1-4 map to bits 0-3.
+enum TextMenuAction {
+    MenuProbe, MenuCopy, MenuCut, MenuPaste, MenuSelectAll
+};
+
+enum ClipboardOperation {
+    ClipboardSet, ClipboardGet, ClipboardClear
 };
 
 enum TouchPhase {

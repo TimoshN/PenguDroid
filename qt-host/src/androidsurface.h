@@ -18,6 +18,7 @@
 
 #include <QQuickItem>
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QMap>
 
 class QSGTexture;
@@ -31,12 +32,16 @@ class AndroidSurfaceItem : public QQuickItem
     Q_PROPERTY(bool flipY READ flipY WRITE setFlipY NOTIFY flipYChanged)
     Q_PROPERTY(bool keyboardVisible READ keyboardVisible WRITE setKeyboardVisible
                NOTIFY keyboardVisibleChanged)
+    Q_PROPERTY(int textMenuActions READ textMenuActions NOTIFY textMenuChanged)
+    Q_PROPERTY(QPointF textMenuAnchor READ textMenuAnchor NOTIFY textMenuChanged)
 public:
     explicit AndroidSurfaceItem(QQuickItem *parent = nullptr);
     ~AndroidSurfaceItem();
 
     QString status() const { return m_status; }
     bool hasFrame() const { return m_hasFrame; }
+    int textMenuActions() const { return m_textMenuActions; }
+    QPointF textMenuAnchor() const { return m_textMenuAnchor; }
     bool flipY() const { return m_flipY; }
     void setFlipY(bool flip);
 
@@ -58,6 +63,7 @@ public:
 
     /** The guest asked for a file with this MIME type (empty = any). */
     void requestFilePick(quint32 surface, const QString &action, const QString &mime);
+    void applyTextMenuState(quint32 surface, quint32 request, int actions, quint32 toolbar);
 
 public slots:
     // Android's Back: dismisses the guest's popup/menu, or navigates back.
@@ -75,6 +81,8 @@ public slots:
     void setKeyboardVisible(bool visible);
     /// Forward a key that the host's own input method did not consume.
     void sendKey(int qtKey, const QString &text);
+    void dismissTextMenu();
+    void invokeTextMenuAction(int action);
 
 signals:
     void statusChanged();
@@ -82,6 +90,7 @@ signals:
     void flipYChanged();
     void selfTestMessage(const QString &message);
     void keyboardVisibleChanged();
+    void textMenuChanged();
     void frameProfileReport(int received, int replaced, const QByteArray &samples);
     /** Forwarded from the daemon link: the guest wants a file picked. */
     void filePickRequested(const QString &action, const QString &mime);
@@ -116,6 +125,18 @@ private:
     void sendGeometryNow();
     void pushTouch(int phase, int slot, const QPointF &position);
     void pushKey(QKeyEvent *event, bool pressed);
+    void trackTextMenuPress(int phase, int slot, const QPointF &position);
+    void scheduleTextMenuProbe(const QPointF &position);
+
+    QElapsedTimer m_textPressTime;
+    QPointF m_textPressStart;
+    int m_textPressSlot = -1;
+    quint32 m_textPressSurface = 0;
+    quint32 m_textMenuRequest = 0;
+    bool m_textMenuPending = false;
+    int m_textMenuActions = 0;
+    QPointF m_textMenuAnchor;
+    quint32 m_textMenuToolbar = 0;
 
     // One Android window = one layer. The base window (the chat, the login
     // screen) is full-screen; popups/context menus are separate full-screen

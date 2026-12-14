@@ -178,6 +178,8 @@ QStringList suggestedPermissions(const QStringList &androidPermissions)
             out.insert(QStringLiteral("Audio"));
         if (name == QLatin1String("android.permission.record_audio"))
             out.insert(QStringLiteral("Microphone"));
+        if (name == QLatin1String("android.permission.manage_own_calls"))
+            out.insert(QStringLiteral("Call"));
         if (name == QLatin1String("android.permission.camera"))
             out.insert(QStringLiteral("Camera"));
         if (name == QLatin1String("android.permission.nfc"))
