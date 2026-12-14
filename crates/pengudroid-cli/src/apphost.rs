@@ -1218,6 +1218,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot install Android all-files access checks");
     }
     if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        install_popup_frame_resolver();
         if power::install(env, spec.package, spec.declares_wake_lock).is_none() {
             eprintln!("apphost: Aurora power bridge unavailable");
         }
@@ -6276,6 +6277,16 @@ fn spawn_input_pump(env: &JniEnv) {
             eprintln!("apphost: input pump: dispatchInputEvent not found");
             return;
         };
+        let offset_motion = env.method_id(motion_class, "offsetLocation", "(FF)V");
+        let localize_motion = |event, origin_x: f32, origin_y: f32| {
+            if let Some(method) = offset_motion {
+                // Shift local X/Y without changing getRawX/Y. Selection handles
+                // drag relative to their parent using the raw display coordinates.
+                if origin_x != 0.0 || origin_y != 0.0 {
+                    env.call_void(event, method, &[JValue { f: -origin_x }, JValue { f: -origin_y }]);
+                }
+            }
+        };
         let multi_touch = MultiTouchJni::resolve(&env, motion_class);
         let gamepad_jni = GamepadJni::resolve(&env);
         let Some(key_class) = env.find_class("android/view/KeyEvent") else {
@@ -6507,6 +6518,15 @@ fn spawn_input_pump(env: &JniEnv) {
         // gesture; selecting the current root independently for each event
         // splits clicks during exactly that replacement.
         let gesture_root = std::cell::Cell::new(0usize);
+        let gesture_starts_on_popup = std::cell::Cell::<JObject>::new(std::ptr::null_mut());
+        let popup_at = |x, y| {
+            let wmg = env.call_static_object(wmg_class, get_instance, &[])?;
+            let roots = env.object_field(wmg, roots_field);
+            let (rank, popup) = touchable_popup_at(&env, roots, root_class, size_m, get_m, [x, y])?;
+            // Do not route through a focusable popup layered above this one.
+            let (_, focused_rank) = keyboard_root_for_input(&env, roots, root_class, size_m, get_m)?;
+            (rank > focused_rank).then_some(popup)
+        };
 
         // Deliver a single-pointer event (`TOOL_TYPE_FINGER` for touch, `ACTION_HOVER_MOVE` via 6-arg).
         let inject = |action: i32, x: f32, y: f32, down_time: i64| {
@@ -6521,8 +6541,11 @@ fn spawn_input_pump(env: &JniEnv) {
             if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                 println!("input: synthetic action={action} at {x:.0},{y:.0} -> {count} root(s)");
             }
+            let pending_popup = gesture_starts_on_popup.replace(std::ptr::null_mut());
             let root = if matches!(action, ACTION_MOVE | ACTION_UP) && gesture_root.get() != 0 {
                 gesture_root.get() as JObject
+            } else if action == ACTION_DOWN && !pending_popup.is_null() {
+                pending_popup
             } else {
                 let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
                     return;
@@ -6540,13 +6563,12 @@ fn spawn_input_pump(env: &JniEnv) {
                 );
             }
             let (origin_x, origin_y) = window_origin(&env, root_class, root);
-            let x = x - origin_x;
-            let y = y - origin_y;
+            let (local_x, local_y) = (x - origin_x, y - origin_y);
             if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some()
                 || matches!(action, ACTION_DOWN | ACTION_UP)
             {
                 println!(
-                    "input: window origin {origin_x:.0},{origin_y:.0}; local {x:.0},{y:.0}"
+                    "input: window origin {origin_x:.0},{origin_y:.0}; local {local_x:.0},{local_y:.0}"
                 );
             }
             let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
@@ -6578,6 +6600,7 @@ fn spawn_input_pump(env: &JniEnv) {
             });
             if let Some(event) = event {
                 if !event.is_null() {
+                    localize_motion(event, origin_x, origin_y);
                     // `dispatchInputEvent` runs the input stage pipeline
                     // synchronously here on the main thread: the call's length
                     // is what the event cost the application.
@@ -6585,7 +6608,7 @@ fn spawn_input_pump(env: &JniEnv) {
                     let dispatched = env.call_void(root, dispatch, &[JValue { l: event }]);
                     let took_ms = started.elapsed().as_secs_f64() * 1000.0;
                     println!(
-                        "input: dispatch action={action} root={root:p} local={x:.0},{y:.0} ok={dispatched} took={took_ms:.1}ms"
+                        "input: dispatch action={action} root={root:p} local={local_x:.0},{local_y:.0} ok={dispatched} took={took_ms:.1}ms"
                     );
                 }
             }
@@ -6846,8 +6869,12 @@ fn spawn_input_pump(env: &JniEnv) {
                 }
             }
             match event {
-                TouchEvent::Down { x, y, .. } => {
-                    let hit = text_focus_hit(&env, x, y);
+                TouchEvent::Down { x, y, .. } if touch_state.borrow().is_idle() => {
+                    let popup = popup_at(x, y);
+                    gesture_starts_on_popup.set(popup.unwrap_or(std::ptr::null_mut()));
+                    // An accessory should not clear editor focus, dismiss its
+                    // own selection, or reopen the keyboard on ACTION_DOWN.
+                    let hit = if popup.is_none() { text_focus_hit(&env, x, y) } else { None };
                     if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                         println!("input: focused editor hit={hit:?}");
                     }
@@ -6855,7 +6882,7 @@ fn spawn_input_pump(env: &JniEnv) {
                     // but only clear focus after UP so the click stays intact.
                     // MAX disables this compatibility hide in the launcher.
                     outside_focus_armed.set(hit == Some(true) && outside_focus_enabled());
-                    if hit != Some(true) {
+                    if popup.is_none() && hit != Some(true) {
                         match text_editor_at_point(&env, x, y) {
                             Some(EditorTouchHit::Focused(show)) => {
                                 // Retapping an editor does not change framework
@@ -6910,7 +6937,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 }
                 return;
             };
-            let Some(mut frame) = touch_state.borrow_mut().apply(event) else {
+            let Some(frame) = touch_state.borrow_mut().apply(event) else {
                 return;
             };
             let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
@@ -6934,21 +6961,11 @@ fn spawn_input_pump(env: &JniEnv) {
             let Some(_frame_refs) = env.local_frame(64 + 2 * frame.pointers.len() as i32) else {
                 return;
             };
-            let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
-                return;
-            };
-            let roots = env.object_field(wmg, roots_field);
-            if roots.is_null() {
+            let root = gesture_root.get() as JObject;
+            if root.is_null() {
                 return;
             }
-            let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
-                return;
-            };
             let (origin_x, origin_y) = window_origin(&env, root_class, root);
-            for pointer in &mut frame.pointers {
-                pointer.x -= origin_x;
-                pointer.y -= origin_y;
-            }
             if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
                 println!(
                     "input: kernel touch action={:#x} pointers={:?}",
@@ -6956,6 +6973,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 );
             }
             if let Some(event) = multi.obtain(&env, motion_class, &frame, gesture_down.get(), now) {
+                localize_motion(event, origin_x, origin_y);
                 let dispatched = env.call_void(root, dispatch, &[JValue { l: event }]);
                 println!(
                     "input: kernel dispatch action={} root={root:p} pointers={:?} ok={dispatched}",
@@ -9750,6 +9768,16 @@ fn keyboard_root(
     size: JMethodId,
     get: JMethodId,
 ) -> Option<JObject> {
+    keyboard_root_for_input(env, roots, root_class, size, get).map(|(root, _)| root)
+}
+
+fn keyboard_root_for_input(
+    env: &JniEnv,
+    roots: JObject,
+    root_class: JClass,
+    size: JMethodId,
+    get: JMethodId,
+) -> Option<(JObject, (i32, i32))> {
     let view_class = env.find_class("android/view/View")?;
     let params_class = env.find_class("android/view/WindowManager$LayoutParams")?;
     let params_field = env.field_id(
@@ -9808,7 +9836,125 @@ fn keyboard_root(
             env.call_void(root, change_focus, &[JValue { z: focused as u8 }]);
         }
     }
-    Some(target)
+    Some((target, rank))
+}
+
+fn rect_contains([left, top, right, bottom]: [i32; 4], [x, y]: [f32; 2]) -> bool {
+    x >= left as f32 && y >= top as f32 && x < right as f32 && y < bottom as f32
+}
+
+// Snapshot the Java Region on the main Looper. The input thread must not
+// traverse the underlying native Region while Android is mutating it.
+fn popup_touch_regions() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Vec<[i32; 4]>>> {
+    static REGIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<[i32; 4]>>>> =
+        std::sync::OnceLock::new();
+    REGIONS.get_or_init(Default::default)
+}
+
+fn is_touchable_accessory(window_type: i32, flags: i32) -> bool {
+    const FLAG_NOT_FOCUSABLE: i32 = 0x8;
+    const FLAG_NOT_TOUCHABLE: i32 = 0x10;
+    (1000..=1999).contains(&window_type)
+        && flags & (FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE) == FLAG_NOT_FOCUSABLE
+}
+
+/// Selection handles and toolbars do not take keyboard focus, but still own
+/// pointer gestures that start in their actual touchable region. Never use
+/// the composition buffer size for this test: those buffers can be as large
+/// as the whole display even for a single handle.
+fn touchable_popup_at(
+    env: &JniEnv,
+    roots: JObject,
+    root_class: JClass,
+    size: JMethodId,
+    get: JMethodId,
+    [x, y]: [f32; 2],
+) -> Option<((i32, i32), JObject)> {
+    if std::env::var_os("PENGUDROID_QT_HOST").is_none() || roots.is_null() {
+        return None;
+    }
+    let params_class = env.find_class("android/view/WindowManager$LayoutParams")?;
+    let view_class = env.find_class("android/view/View")?;
+    let params_field = env.field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
+    let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
+    let type_field = env.field_id(params_class, "type", "I")?;
+    let flags_field = env.field_id(params_class, "flags", "I")?;
+    let visibility = env.method_id(view_class, "getVisibility", "()I")?;
+    let added = env.field_id(root_class, "mAdded", "Z")?;
+    let stopped = env.field_id(root_class, "mStopped", "Z")?;
+    let system = env.find_class("java/lang/System")?;
+    let identity = env.static_method_id(system, "identityHashCode", "(Ljava/lang/Object;)I")?;
+    let mut best = None;
+    for i in 0..env.call_int(roots, size, &[])? {
+        let Some(root) = env.call_object(roots, get, &[JValue { i }]).filter(|r| !r.is_null()) else {
+            continue;
+        };
+        let Some(_frame) = env.local_frame(48) else { continue };
+        let params = env.object_field(root, params_field);
+        if params.is_null() || !env.boolean_field(root, added) || env.boolean_field(root, stopped) {
+            continue;
+        }
+        let window_type = env.int_field(params, type_field);
+        if !is_touchable_accessory(window_type, env.int_field(params, flags_field)) {
+            continue;
+        }
+        let view = env.object_field(root, view_field);
+        if view.is_null() || env.call_int(view, visibility, &[]) != Some(0) {
+            continue;
+        }
+        let (ox, oy) = window_origin(env, root_class, root);
+        let point = [x - ox, y - oy];
+        let root_id = env.call_static_int(system, identity, &[JValue { l: root }])? as u32 as u64;
+        let region_hit = popup_touch_regions().lock().unwrap_or_else(|e| e.into_inner())
+            .get(&root_id).map(|rects| rects.iter().any(|rect| rect_contains(*rect, point)));
+        let hit = region_hit.or_else(|| {
+            let dimension = |getter, attr| {
+                let size = env.call_int(view, env.method_id(view_class, getter, "()I")?, &[])?;
+                let requested = env.int_field(params, env.field_id(params_class, attr, "I")?);
+                Some(if requested > 0 { size.min(requested) } else { size })
+            };
+            Some(rect_contains([0, 0, dimension("getWidth", "width")?, dimension("getHeight", "height")?], point))
+        });
+        let rank = (window_type, i);
+        if hit == Some(true) && best.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+            best = Some((rank, root));
+        }
+    }
+    best
+}
+
+fn snapshot_popup_touch_region(
+    env: &JniEnv,
+    root_class: JClass,
+    root: JObject,
+) -> Option<Vec<[i32; 4]>> {
+    let _frame = env.local_frame(32)?;
+    let insets = env.object_field(root, env.field_id(
+        root_class, "mLastGivenInsets", "Landroid/view/ViewTreeObserver$InternalInsetsInfo;",
+    )?);
+    if insets.is_null() {
+        return None;
+    }
+    let class = env.find_class("android/view/ViewTreeObserver$InternalInsetsInfo")?;
+    const TOUCHABLE_INSETS_REGION: i32 = 3;
+    if env.int_field(insets, env.field_id(class, "mTouchableInsets", "I")?) != TOUCHABLE_INSETS_REGION {
+        return None;
+    }
+    let region = env.object_field(insets, env.field_id(class, "touchableRegion", "Landroid/graphics/Region;")?);
+    let iterator_class = env.find_class("android/graphics/RegionIterator")?;
+    let ctor = env.method_id(iterator_class, "<init>", "(Landroid/graphics/Region;)V")?;
+    let iterator = env.new_object(iterator_class, ctor, &[JValue { l: region }])?;
+    let next = env.method_id(iterator_class, "next", "(Landroid/graphics/Rect;)Z")?;
+    let (rect_class, rect) = new_instance(env, "android/graphics/Rect")?;
+    let fields = [
+        env.field_id(rect_class, "left", "I")?, env.field_id(rect_class, "top", "I")?,
+        env.field_id(rect_class, "right", "I")?, env.field_id(rect_class, "bottom", "I")?,
+    ];
+    let mut rects = Vec::new();
+    while rects.len() < 128 && env.call_boolean(iterator, next, &[JValue { l: rect }])? {
+        rects.push(fields.map(|field| env.int_field(rect, field)));
+    }
+    Some(rects)
 }
 
 /// Convert compositor coordinates into the selected Android window's local
@@ -9826,41 +9972,60 @@ fn window_origin(env: &JniEnv, root_class: JClass, root: JObject) -> (f32, f32) 
     let Some(rect_class) = env.find_class("android/graphics/Rect") else {
         return (0.0, 0.0);
     };
-    let left = env
-        .field_id(rect_class, "left", "I")
-        .map(|field| env.int_field(frame, field))
-        .unwrap_or(0);
-    let top = env
-        .field_id(rect_class, "top", "I")
-        .map(|field| env.int_field(frame, field))
-        .unwrap_or(0);
-    let (translation_x, translation_y) = (|| {
-        let view_field = env.field_id(root_class, "mView", "Landroid/view/View;")?;
-        let view = env.object_field(root, view_field);
+    let edge = |name| {
+        env.field_id(rect_class, name, "I")
+            .map(|field| env.int_field(frame, field))
+            .unwrap_or(0)
+    };
+    let bounds = normalized_root_frame(
+        [edge("left"), edge("top"), edge("right"), edge("bottom")],
+        [surface_w(), surface_h()],
+    );
+    let [left, top, _, _] = bounds;
+    (|| {
+        let view = env.object_field(root, env.field_id(root_class, "mView", "Landroid/view/View;")?);
         if view.is_null() {
-            return Some((0.0, 0.0));
+            return None;
         }
         let view_class = env.find_class("android/view/View")?;
-        let x = env
-            .method_id(view_class, "getTranslationX", "()F")
-            .and_then(|method| env.call_float(view, method, &[]))
-            .unwrap_or(0.0);
-        let y = env
-            .method_id(view_class, "getTranslationY", "()F")
-            .and_then(|method| env.call_float(view, method, &[]))
-            .unwrap_or(0.0);
-        Some((x, y))
+        let view_offset = |method: &str| {
+            env.method_id(view_class, method, "()F")
+                .and_then(|id| env.call_float(view, id, &[]))
+                .unwrap_or(0.0)
+        };
+        let params = env
+            .field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")
+            .map(|id| env.object_field(root, id))
+            .unwrap_or(std::ptr::null_mut());
+        let [x, y] = fallback_popup_frame(env, params, view, bounds)
+            .map(|[x, y, _, _]| [x, y])
+            .unwrap_or([left, top]);
+        let [center_x, center_y] = (|| {
+            if bounds != [0, 0, surface_w(), surface_h()] || params.is_null() {
+                return None;
+            }
+            let class = env.find_class("android/view/WindowManager$LayoutParams")?;
+            let window_type = env.int_field(params, env.field_id(class, "type", "I")?);
+            let gravity = env.int_field(params, env.field_id(class, "gravity", "I")?);
+            Some(centered_application_dialog_axes(window_type, gravity))
+        })()
+        .unwrap_or([false, false]);
+        // getX/getY include the layout left/top as well as the translation.
+        // Legacy centering uses both to place the decor inside the buffer.
+        Some((
+            x as f32 + view_offset(if center_x { "getX" } else { "getTranslationX" }),
+            y as f32 + view_offset(if center_y { "getY" } else { "getTranslationY" }),
+        ))
     })()
-    .unwrap_or((0.0, 0.0));
-    let [x, y] = (|| -> Option<[i32; 2]> {
-        let attr = env.field_id(root_class, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
-        let view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
-        let rect = |name| Some(env.int_field(frame, env.field_id(rect_class, name, "I")?));
-        let bounds = [left, top, rect("right")?, rect("bottom")?];
-        fallback_popup_frame(env, env.object_field(root, attr), env.object_field(root, view), bounds)
-            .map(|r| [r[0], r[1]])
-    })().unwrap_or([left, top]);
-    (x as f32 + translation_x, y as f32 + translation_y)
+    .unwrap_or((left as f32, top as f32))
+}
+
+fn centered_application_dialog_axes(window_type: i32, gravity: i32) -> [bool; 2] {
+    const TYPE_APPLICATION: i32 = 2;
+    [
+        window_type == TYPE_APPLICATION && gravity & 0x7 == 0x1,
+        window_type == TYPE_APPLICATION && gravity & 0x70 == 0x10,
+    ]
 }
 
 /// Poll the first `ViewRootImpl` from a host thread and print what the draw
@@ -12554,10 +12719,9 @@ fn attach_new_windows(env: &JniEnv) {
     })();
 }
 
-/// Apply dialog gravity as a real ViewRoot frame. The compositor positions
-/// the popup at mWinFrame, and input subtracts the same origin. No root-view
-/// translation is used: translation alone moves pixels without providing a
-/// matching window/input geometry.
+/// Center a dialog decor drawn inside the emulated full-display frame.
+/// The decor is translated inside its buffer, so input must remove both the
+/// translation and the decor's layout offset; see `window_origin`.
 fn apply_full_frame_gravity(
     env: &JniEnv,
     root_class: JClass,
@@ -12667,8 +12831,44 @@ fn anchored_popup_frame(
     Some([x, y, x + display_width, y + display_height])
 }
 
+fn normalized_root_frame(frame: [i32; 4], [width, height]: [i32; 2]) -> [i32; 4] {
+    if frame[2] <= frame[0] || frame[3] <= frame[1] {
+        // During async relayout Android temporarily clears mWinFrame.
+        [0, 0, width, height]
+    } else {
+        frame
+    }
+}
+
+fn install_popup_frame_resolver() {
+    type Resolver = unsafe extern "C" fn(*mut c_void, JObject, JObject, *mut [i32; 4]) -> bool;
+    type SetResolver = unsafe extern "C" fn(Resolver);
+
+    unsafe extern "C" fn resolve(
+        env: *mut c_void,
+        params: JObject,
+        view: JObject,
+        frame: *mut [i32; 4],
+    ) -> bool {
+        let env = JniEnv(env);
+        let Some(_refs) = env.local_frame(32) else { return false };
+        if let Some(positioned) = fallback_popup_frame(&env, params, view, *frame) {
+            *frame = positioned;
+            true
+        } else {
+            false
+        }
+    }
+
+    if let Some(symbol) = shim_symbol("__pengudroid_set_popup_frame_resolver") {
+        let set: SetResolver = unsafe { std::mem::transmute(symbol) };
+        unsafe { set(resolve) };
+    }
+}
+
 /// Recover a subwindow's anchor when the emulated session returned a
-/// full-display placeholder. Use the same origin for composition and input.
+/// full-display placeholder. BLAST's first frame, later composition updates
+/// and input all use this origin.
 fn fallback_popup_frame(
     env: &JniEnv,
     params: JObject,
@@ -12677,7 +12877,7 @@ fn fallback_popup_frame(
 ) -> Option<[i32; 4]> {
     let display = [surface_w(), surface_h()];
     if std::env::var_os("PENGUDROID_QT_HOST").is_none()
-        || frame != [0, 0, display[0], display[1]]
+        || normalized_root_frame(frame, display) != [0, 0, display[0], display[1]]
         || params.is_null()
         || view.is_null()
     {
@@ -12694,8 +12894,8 @@ fn fallback_popup_frame(
     let query = |name| env.call_int(view, env.method_id(class, name, "()I")?, &[]);
     let rtl = gravity & 0x0080_0000 != 0 && query("getLayoutDirection")? == 1;
     let size = [
-        query("getWidth")?.max(attr("width")?),
-        query("getHeight")?.max(attr("height")?),
+        query("getWidth")?.max(query("getMeasuredWidth")?).max(attr("width")?),
+        query("getHeight")?.max(query("getMeasuredHeight")?).max(attr("height")?),
     ];
     anchored_popup_frame(display, size, offset, gravity, rtl)
 }
@@ -12805,6 +13005,8 @@ fn register_window_layers(env: &JniEnv) {
             ])
         };
         let mut current = Vec::new();
+        let mut regions = HashMap::new();
+        let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
         for i in 0..env.call_int(roots, size, &[])? {
             let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
                 continue;
@@ -12844,10 +13046,10 @@ fn register_window_layers(env: &JniEnv) {
             } else {
                 env.long_field(renderer, native_proxy_field) as u64
             };
-            let frame = frame_field
-                .and_then(|field| read_rect(env.object_field(root, field)))
-                .filter(|frame| frame[2] > frame[0] && frame[3] > frame[1])
-                .unwrap_or([0, 0, surface_w(), surface_h()]);
+            let frame = normalized_root_frame(
+                frame_field.and_then(|field| read_rect(env.object_field(root, field))).unwrap_or([0; 4]),
+                [surface_w(), surface_h()],
+            );
             let frame = if visible && window_type > 1 {
                 if let Some(popup_frame) = fallback_popup_frame(env, params, view, frame) {
                     popup_frame
@@ -12868,6 +13070,11 @@ fn register_window_layers(env: &JniEnv) {
             } else {
                 frame
             };
+            if qt_host && visible && (1000..=1999).contains(&window_type) {
+                if let Some(region) = snapshot_popup_touch_region(env, root_class, root) {
+                    regions.insert(root_id, region);
+                }
+            }
             current.push((
                 native,
                 root_id,
@@ -12882,6 +13089,9 @@ fn register_window_layers(env: &JniEnv) {
                     .and_then(|field| read_rect(env.object_field(params, field)))
                     .unwrap_or([0; 4]),
             ));
+        }
+        if qt_host {
+            *popup_touch_regions().lock().unwrap_or_else(|e| e.into_inner()) = regions;
         }
         let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
         for &(
@@ -17685,6 +17895,43 @@ mod tests {
         assert!(digital_id_uses_stub(max, true, Some(OsStr::new("0"))));
         assert!(!digital_id_uses_stub(max, false, Some(OsStr::new("1"))));
         assert!(!digital_id_uses_stub("org.example.other", false, None));
+    }
+
+    #[test]
+    fn text_selection_accessories_take_touches_without_taking_keyboard_focus() {
+        let flags = 0x41800208; // Selection handle and toolbar in Telegram.
+        assert!(is_touchable_accessory(1002, flags));
+        assert!(is_touchable_accessory(1000, flags));
+        assert!(!is_touchable_accessory(1002, flags | 0x10)); // tooltip
+        assert!(!is_touchable_accessory(1000, flags & !0x8)); // focusable popup
+        assert!(!is_touchable_accessory(1, flags)); // activity
+        let content = [20, 600, 700, 720]; // toolbar within a larger transparent window
+        assert!(rect_contains(content, [100.0, 615.0]));
+        assert!(!rect_contains(content, [100.0, 10.0]));
+        assert!(!rect_contains(content, [100.0, 720.0]));
+    }
+
+    #[test]
+    fn empty_frame_during_popup_relayout_uses_the_same_anchor_as_full_frame() {
+        let display = [1080, 2460];
+        assert_eq!(normalized_root_frame([0; 4], display), [0, 0, 1080, 2460]);
+        let handle = anchored_popup_frame(display, [100, 105], [255, 1482], 0x0080_0033, false).unwrap();
+        assert_eq!(normalized_root_frame(handle, display), [255, 1482, 1335, 3942]);
+        assert!(rect_contains([0, 0, 100, 105], [270.0 - handle[0] as f32, 1520.0 - handle[1] as f32]));
+    }
+
+    #[test]
+    fn centered_dialog_input_includes_the_decor_layout_inset() {
+        let layout = [0, 132];
+        let translation = [51, 599];
+        let cancel_tap = [873, 1635];
+        let axes = centered_application_dialog_axes(2, 0x11); // TYPE_APPLICATION, CENTER
+        let local = [0, 1].map(|i| cancel_tap[i] - translation[i] - if axes[i] { layout[i] } else { 0 });
+        assert_eq!(local, [822, 904]);
+        assert!((0..997).contains(&local[1])); // Dialog height from the Telegram repro.
+        assert_eq!(centered_application_dialog_axes(2, 0x31), [true, false]); // TOP|CENTER_HORIZONTAL
+        assert_eq!(centered_application_dialog_axes(1000, 0x11), [false, false]); // anchored subwindow
+        assert_eq!(centered_application_dialog_axes(1, 0x11), [false, false]); // activity
     }
 
     #[test]

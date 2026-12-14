@@ -169,6 +169,13 @@ struct PendingWleglFrame {
     presenter_serial: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WleglDestination {
+    Present(u32),
+    Defer,
+    Drop,
+}
+
 /// A per-connection compositor-clock queue plus its writer thread's wakeup.
 type VsyncQueue = std::sync::Arc<(Mutex<Vec<Vec<u8>>>, std::sync::Condvar)>;
 
@@ -207,8 +214,8 @@ pub struct Daemon {
     /// Latest EGLSurface serial bound to each native_window by ResolveWindowLayer.
     /// Unlike root metadata this survives popup hiding and native pointer reuse.
     window_presenters: Mutex<std::collections::HashMap<(i32, u64), u64>>,
-    /// Latest unresolved native frame per guest/window, released by the first
-    /// visible RegisterWindowLayer publication.
+    /// Latest native frame per guest/window waiting for ViewRoot metadata or a
+    /// dedicated Qt popup surface.
     pending_wlegl_frames: Mutex<std::collections::HashMap<(i32, u64), PendingWleglFrame>>,
     next_window_generation: AtomicU64,
     /// Guest connections that receive compositor-frame pulses, keyed by pid.
@@ -513,30 +520,62 @@ impl Daemon {
         let Some(layer) = layers.get(&key) else {
             return false;
         };
-        if layer.pid != pid || !layer.visible {
-            return true;
-        }
-        layer.window_type <= 1
-            && layers.values().any(|other| {
+        Self::window_layer_is_stale(&layers, layer, pid)
+    }
+
+    fn window_layer_is_stale(
+        layers: &HashMap<u64, WindowLayerState>,
+        layer: &WindowLayerState,
+        pid: i32,
+    ) -> bool {
+        layer.pid != pid || !layer.visible
+            || (layer.window_type <= 1 && layers.values().any(|other| {
                 other.pid == pid
                     && other.window_type <= 1
                     && other.visible
                     && other.generation > layer.generation
-            })
+            }))
     }
 
-    fn unresolved_frame_is_only_candidate(&self, native_window: u64, pid: i32) -> bool {
-        let layers = self.window_layers.lock().unwrap();
-        let unresolved = layers.get(&native_window).is_some_and(|layer| {
-            layer.pid == pid
-                && layer.root_id == 0
-                && layer.window_type == 0
-                && !layer.visible
-        });
-        unresolved
-            && !layers.values().any(|layer| {
-                layer.pid == pid && layer.window_type <= 1 && layer.visible
-            })
+    fn wlegl_destination(
+        &self,
+        layers: &HashMap<u64, WindowLayerState>,
+        native_window: u64,
+        pid: i32,
+        requested: u32,
+    ) -> WleglDestination {
+        use WleglDestination::*;
+        if native_window == 0 {
+            return Present(requested);
+        }
+        let key = Self::window_layer_key(layers, native_window, pid);
+        let Some(layer) = layers.get(&key) else {
+            return Present(requested);
+        };
+        let qt = self.qt_host.is_some();
+        if layer.pid == pid && layer.root_id == 0 && layer.window_type == 0 && !layer.visible {
+            // The first unresolved root can start the compositor clock, which
+            // in turn lets the Android main thread publish real layer metadata.
+            if layers.values().any(|other| {
+                other.pid == pid && other.visible && (qt || other.window_type <= 1)
+            }) {
+                return Defer;
+            }
+            return Present(requested);
+        }
+        if Self::window_layer_is_stale(layers, layer, pid) {
+            return Drop;
+        }
+        if qt && layer.window_type > 1 {
+            // An EGL surface created before layer registration can still
+            // submit a dialog frame to the activity's surface, even on replay.
+            // Use only the child bound by CreateSubsurface, or wait for it.
+            if layer.surface_id == 0 {
+                return Defer;
+            }
+            return Present(layer.surface_id);
+        }
+        Present(requested)
     }
 
     fn present_wlegl_frame(&self, frame: PendingWleglFrame) -> Result<(), String> {
@@ -558,30 +597,67 @@ impl Daemon {
         }
     }
 
-    fn replay_pending_wlegl_frame(&self, native_window: u64, pid: i32) {
-        let frame = self
-            .pending_wlegl_frames
-            .lock()
-            .unwrap()
-            .remove(&(pid, native_window));
-        let Some(frame) = frame else {
-            return;
-        };
-        if self
-            .retired_presenter_serial(native_window, pid, frame.presenter_serial)
-            .is_some()
-            || self.stale_window_frame(native_window, pid)
-        {
+    fn submit_wlegl_frame(
+        &self,
+        native_window: u64,
+        pid: i32,
+        mut frame: PendingWleglFrame,
+    ) -> Result<(), String> {
+        use WleglDestination::*;
+        if let Some(expected) = self.retired_presenter_serial(native_window, pid, frame.presenter_serial) {
             crate::info!(
-                "pending Android WLEGL frame is still stale: native={native_window:#x} surface={} alloc={}",
-                frame.surface_id, frame.alloc_id
+                "retired Android WLEGL surface frame dropped: native={native_window:#x} surface={} alloc={} serial={} expected={expected}",
+                frame.surface_id, frame.alloc_id, frame.presenter_serial
             );
+            return Ok(());
+        }
+        {
+            let layers = self.window_layers.lock().unwrap();
+            match self.wlegl_destination(&layers, native_window, pid, frame.surface_id) {
+                Present(surface_id) => frame.surface_id = surface_id,
+                Defer => {
+                    crate::info!("Android WLEGL frame waiting for its layer: native={native_window:#x} surface={} alloc={}", frame.surface_id, frame.alloc_id);
+                    // Queue under the same layer lock used by registration and
+                    // binding. Neither can miss a newly deferred frame.
+                    self.pending_wlegl_frames.lock().unwrap().insert((pid, native_window), frame);
+                    return Ok(());
+                }
+                Drop => return Ok(()),
+            }
+        }
+        self.present_wlegl_frame(frame)
+    }
+
+    fn replay_wlegl_layer(&self, native_window: u64, pid: i32) {
+        self.replay_pending_wlegl_frame(native_window, pid);
+        if let Some(upper_alias) = native_window.checked_add(Self::native_window_alias_delta()) {
+            self.replay_pending_wlegl_frame(upper_alias, pid);
+        }
+    }
+
+    fn replay_pending_wlegl_frame(&self, native_window: u64, pid: i32) {
+        use WleglDestination::*;
+        let (mut frame, surface_id) = {
+            let layers = self.window_layers.lock().unwrap();
+            let mut pending = self.pending_wlegl_frames.lock().unwrap();
+            let key = (pid, native_window);
+            let Some(frame) = pending.get(&key) else {
+                return;
+            };
+            match self.wlegl_destination(&layers, native_window, pid, frame.surface_id) {
+                Present(surface_id) => (pending.remove(&key).unwrap(), surface_id),
+                Defer => return,
+                Drop => {
+                    pending.remove(&key);
+                    return;
+                }
+            }
+        };
+        if self.retired_presenter_serial(native_window, pid, frame.presenter_serial).is_some() {
             return;
         }
-        crate::info!(
-            "replaying pending Android WLEGL frame: native={native_window:#x} surface={} alloc={}",
-            frame.surface_id, frame.alloc_id
-        );
+        crate::info!("replaying pending Android WLEGL frame: native={native_window:#x} surface={surface_id} alloc={}", frame.alloc_id);
+        frame.surface_id = surface_id;
         if let Err(error) = self.present_wlegl_frame(frame) {
             crate::warn!("pending Android WLEGL frame failed: {error}");
         }
@@ -1148,88 +1224,17 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
                             )).unwrap_or_else(|| "none".into()),
                         );
                     }
-                    let expected_serial = (native_window != 0 && presenter_serial != 0)
-                        .then(|| {
-                            daemon
-                                .window_presenters
-                                .lock()
-                                .unwrap()
-                                .get(&(peer.pid, native_window))
-                                .copied()
-                        })
-                        .flatten();
-                    let retired_serial = daemon
-                        .retired_presenter_serial(native_window, peer.pid, presenter_serial)
-                        .is_some();
-                    let stale =
-                        retired_serial || daemon.stale_window_frame(native_window, peer.pid);
-                    if trace {
-                        eprintln!(
-                            "[pengudroid-daemon:wlegl] decision={} native={native_window:#x} surface={surface_id} alloc={alloc_id} serial={presenter_serial} expected_serial={expected_serial:?}",
-                            if stale { "drop" } else { "accept" },
-                        );
-                    }
-                    // The very first activity can otherwise deadlock: its
-                    // frame starts the compositor clock which wakes the main
-                    // loop that publishes visible=true. With no visible main
-                    // root there is no previous content to protect, so the
-                    // unresolved first frame is safe to present immediately.
-                    let present_first = stale
-                        && !retired_serial
-                        && daemon.unresolved_frame_is_only_candidate(native_window, peer.pid);
-                    if present_first {
-                        crate::info!("presenting first unresolved Android root frame: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
-                    }
-                    let result = if stale && !present_first {
-                        if retired_serial {
-                            crate::info!("retired Android WLEGL surface frame dropped: native={native_window:#x} surface={surface_id} alloc={alloc_id} serial={presenter_serial} expected={}", expected_serial.unwrap());
-                        } else {
-                            let unresolved = daemon
-                                .window_layers
-                                .lock()
-                                .unwrap()
-                                .get(&native_window)
-                                .is_some_and(|layer| {
-                                    layer.root_id == 0 && layer.window_type == 0 && !layer.visible
-                                });
-                            if unresolved {
-                                // Do not ACK-and-drop the only frame of a
-                                // static activity. Retain its native handle
-                                // until real ViewRoot metadata makes it
-                                // visible, replacing any older pending frame.
-                                daemon.pending_wlegl_frames.lock().unwrap().insert(
-                                    (peer.pid, native_window),
-                                    PendingWleglFrame {
-                                        surface_id,
-                                        fds,
-                                        ints,
-                                        width,
-                                        height,
-                                        stride,
-                                        format,
-                                        alloc_id,
-                                        presenter_serial,
-                                    },
-                                );
-                                crate::info!("unresolved Android root frame queued: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
-                            } else {
-                                crate::info!("retired Android WLEGL root frame dropped: native={native_window:#x} surface={surface_id} alloc={alloc_id}");
-                            }
-                        }
-                        Ok(())
-                    } else {
-                        daemon.present_wlegl_frame(PendingWleglFrame {
-                            surface_id,
-                            fds,
-                            ints,
-                            width,
-                            height,
-                            stride,
-                            format,
-                            alloc_id,
-                            presenter_serial,
-                        })
-                    };
+                    let result = daemon.submit_wlegl_frame(native_window, peer.pid, PendingWleglFrame {
+                        surface_id,
+                        fds,
+                        ints,
+                        width,
+                        height,
+                        stride,
+                        format,
+                        alloc_id,
+                        presenter_serial,
+                    });
                     let reply = match result {
                         Ok(()) => Message::Ack,
                         Err(message) => Message::Error { code: -22, message },
@@ -1761,7 +1766,7 @@ fn handle(
                     false,
                 );
             };
-            let created = {
+            let (created, key) = {
                 let mut layers = daemon.window_layers.lock().unwrap();
                 // HWUI creates the layer using the ANativeWindow alias;
                 // apphost publishes position on Surface.mNativeObject.
@@ -1798,11 +1803,15 @@ fn handle(
                 if let (Some(surface_id), Some(layer)) = (created, layer) {
                     layer.surface_id = surface_id;
                 }
-                created
+                (created, key)
             };
+            drop(guard);
             match created {
                 Some(surface_id) => {
                     daemon.remember_surface_owner(surface_id, parent_pid);
+                    if daemon.qt_host.is_some() && key != 0 {
+                        daemon.replay_wlegl_layer(key, parent_pid);
+                    }
                     (
                         Some(Message::SubsurfaceCreated { surface_id }),
                         vec![],
@@ -1886,14 +1895,9 @@ fn handle(
                     previous.surface_id
                 );
             }
-            if visible {
-                daemon.replay_pending_wlegl_frame(native_window, peer.pid);
-                if let Some(upper_alias) =
-                    native_window.checked_add(Daemon::native_window_alias_delta())
-                {
-                    daemon.replay_pending_wlegl_frame(upper_alias, peer.pid);
-                }
-            }
+            // Visibility releases a queued base frame, or leaves a popup
+            // waiting for its own surface. Retirement drops deferred frames.
+            daemon.replay_wlegl_layer(native_window, peer.pid);
             (Some(Message::Ack), vec![], false)
         }
 
@@ -3493,7 +3497,8 @@ mod tests {
                 presenter_serial: 1,
             },
         );
-        assert!(d.unresolved_frame_is_only_candidate(0x5000, p.pid));
+        let destination = || d.wlegl_destination(&d.window_layers.lock().unwrap(), 0x5000, p.pid, 1);
+        assert_eq!(destination(), WleglDestination::Present(1));
         let _ = call(
             &d,
             &p,
@@ -3506,7 +3511,104 @@ mod tests {
                 surface_insets: [0; 4],
             },
         );
-        assert!(!d.unresolved_frame_is_only_candidate(0x5000, p.pid));
+        assert_eq!(destination(), WleglDestination::Defer);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn qt_dialog_frames_never_replace_the_activity_frame() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let mut d = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        let mut gfx = Graphics::connect().expect("Wayland compositor");
+        gfx.set_qt_host(link.clone());
+        let daemon = Arc::get_mut(&mut d).unwrap();
+        daemon.qt_host = Some(link);
+        *daemon.graphics.get_mut().unwrap() = Some(gfx);
+        let (p, _tx) = peer(pengudroid_proto::Role::Guest);
+        let (reply, _, _) = call(&d, &p, Message::CreateSurface {
+            width: 720,
+            height: 1440,
+            title: "Activity".into(),
+        });
+        let Some(Message::SurfaceCreated { surface_id: base, .. }) = reply else {
+            panic!("expected a Qt activity surface, got {reply:?}");
+        };
+        let receive = |tag, surface: u32| {
+            let (body, fds) = host.recv_frame().unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(body[0], tag);
+            assert_eq!(&body[1..5], &surface.to_le_bytes());
+        };
+        receive(0x02, base); // STATUS
+        let bounds = [0, 0, 720, 1440];
+        let register = |surface, window_type, visible| {
+            assert_eq!(call(&d, &p, Message::RegisterWindowLayer {
+                native_window: surface,
+                root_id: surface,
+                window_type,
+                visible,
+                frame: bounds,
+                surface_insets: [0; 4],
+            }).0, Some(Message::Ack));
+        };
+        register(0x1000, 1, true);
+
+        let dialog = 0x2000;
+        let anw = dialog + Daemon::native_window_alias_delta();
+        assert!(matches!(call(&d, &p, Message::ResolveWindowLayer {
+            native_window: anw,
+            presenter_serial: 1,
+        }).0, Some(Message::WindowLayer { window_type: 0, .. })));
+        let submit = |native_window, alloc_id| {
+            d.submit_wlegl_frame(native_window, p.pid, PendingWleglFrame {
+                // The EGL presenter can still hold the early activity's ID.
+                surface_id: base,
+                fds: vec![],
+                ints: vec![],
+                width: 720,
+                height: 1440,
+                stride: 2880,
+                format: pengudroid_proto::abi::WLEGL_FD_FLAG | 1,
+                alloc_id,
+                presenter_serial: 1,
+            }).unwrap();
+        };
+        submit(anw, 1);
+        register(dialog, 2, true);
+        assert!(host.recv_frame().is_err(), "visible metadata must not replay a dialog on the activity");
+        submit(anw, 2);
+        assert_eq!(d.pending_wlegl_frames.lock().unwrap()[&(p.pid, anw)].alloc_id, 2);
+
+        let (reply, _, _) = call(&d, &p, Message::CreateSubsurface {
+            parent_pid: p.pid,
+            native_window: anw,
+            x: 0,
+            y: 0,
+            width: 720,
+            height: 1440,
+        });
+        let Some(Message::SubsurfaceCreated { surface_id: popup }) = reply else {
+            panic!("expected a dedicated Qt popup surface, got {reply:?}");
+        };
+        assert_ne!(popup, base);
+        receive(0x09, popup); // LAYOUT
+        receive(0x03, popup); // queued FRAME
+        assert!(d.pending_wlegl_frames.lock().unwrap().is_empty());
+        submit(anw, 3);
+        receive(0x03, popup); // later frames on the old base ID are also routed
+        register(dialog, 2, false);
+        receive(0x04, popup); // CLOSED
+        submit(anw, 4); // late frame must not re-open the dialog or cover the base
+        let next_dialog = 0x3000;
+        register(next_dialog, 2, true);
+        submit(next_dialog, 5);
+        register(next_dialog, 2, false); // closed before a child was created
+        assert!(d.pending_wlegl_frames.lock().unwrap().is_empty());
+        submit(0x1000, 6);
+        receive(0x03, base);
     }
 
     #[test]

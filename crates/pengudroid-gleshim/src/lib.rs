@@ -1574,13 +1574,6 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
         // This also performs the initial daemon handshake when necessary;
         // ResolveWindowLayer alone would see a missing connection at startup.
         ensure_surface_id(&mut st, rec)?;
-        // Type 0 is the transient "metadata not published yet" response. Allow
-        // the first actual present to re-resolve it; otherwise a popup would
-        // permanently reuse main surface 1 and paint its transparent root over
-        // the application. A concrete main (1) or panel (1000) stays resolved.
-        if rec.window_type == 0 && !rec.texture_window {
-            rec.layer_resolved = false;
-        }
     }
     if !rec.texture_window && !rec.targets.iter().any(|target| target.group == info.group) {
         if let Some(target) = take_pooled_target(info.group, rec.w, rec.h) {
@@ -1991,7 +1984,6 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
     if !env_truthy("PENGUDROID_ANDROID_LAYERS") || rec.layer_resolved || rec.native_window == 0 {
         return Ok(());
     }
-    rec.layer_resolved = true;
     let native_window = rec.native_window as u64;
     let query = || -> Result<Message, String> {
         let conn = st.conn.as_ref().ok_or("daemon is unavailable")?;
@@ -2056,6 +2048,10 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
                     }
                 }
             }
+            // Retry provisional bindings and hidden popups on either the GL
+            // setup or presentation path until the ViewRoot can be attached.
+            rec.layer_resolved = rec.texture_window
+                || (window_type != 0 && (window_type <= 1 || visible));
             if window_type > 1 && visible {
                 rec.child_of_early = true;
                 rec.surface_id = 0;

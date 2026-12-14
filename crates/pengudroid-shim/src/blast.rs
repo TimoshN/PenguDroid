@@ -823,6 +823,14 @@ unsafe fn dialog_frame(
     [left, top, left + width, top + height]
 }
 
+type PopupFrameResolver = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut [i32; 4]) -> bool;
+static POPUP_FRAME_RESOLVER: Mutex<Option<PopupFrameResolver>> = Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_set_popup_frame_resolver(resolver: PopupFrameResolver) {
+    *POPUP_FRAME_RESOLVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+}
+
 /// Publish ViewRoot metadata at the exact point where Android has assigned
 /// mBlastBufferQueue but has not created HWUI's EGLSurface yet. Waiting for the
 /// next main-Looper pass lets the first transparent popup frame go to main.
@@ -933,11 +941,20 @@ unsafe fn publish_window_layer(env: *mut c_void, queue_ptr: i64, native_surface:
                 c"(Ljava/lang/Object;)I",
                 root,
             ) as u32 as u64;
-            let frame = if frame_field.is_null() {
+            let mut frame = if frame_field.is_null() {
                 [0; 4]
             } else {
                 read_rect(jni_object_field(env, root, frame_field))
             };
+            if visible && (1000..=1999).contains(&window_type) {
+                let resolver = *POPUP_FRAME_RESOLVER.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(resolve) = resolver {
+                    // The emulated full-display mWinFrame still has origin
+                    // (0,0). Position the popup before EGL can show it, using
+                    // the very same anchor as later apphost registrations.
+                    resolve(env, params, view, &mut frame);
+                }
+            }
             let surface_insets = if insets_field.is_null() {
                 [0; 4]
             } else {
@@ -996,7 +1013,7 @@ unsafe fn publish_window_layer(env: *mut c_void, queue_ptr: i64, native_surface:
                 *slot = None;
                 return None;
             }
-            eprintln!("[blast] published layer native={:#x} root={root_id} type={window_type} visible={visible}", native_surface as usize);
+            eprintln!("[blast] published layer native={:#x} root={root_id} type={window_type} visible={visible} frame={frame:?}", native_surface as usize);
             return Some(());
         }
         None
