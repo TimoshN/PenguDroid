@@ -281,6 +281,13 @@ for dir in $dirs; do
         chmod 0644 "$PAYLOAD/template/lib/$name"
     done
 done
+if [ "$ARCH" = aarch64 ]; then
+    # A guest's dlsym(libGLESv2, "gl*") must get the same driver dispatch
+    # as a regular GL import, rather than a Bionic libEGL TLS trampoline.
+    python3 "$ROOT/tools/build-aurora-gles-forwarder.py" --cc "$CC" \
+        "$PAYLOAD/template/lib/libGLESv2.so" "$PAYLOAD/template/lib/libEGL.so" \
+        "$PAYLOAD/template/lib/libGLESv2.so"
+fi
 echo "prepared libraries: $(find "$PAYLOAD/template/lib" -maxdepth 1 -type f | wc -l)"
 
 rm -rf "$PAYLOAD/template/runtime/$RUNTIME_NAME"

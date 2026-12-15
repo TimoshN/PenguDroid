@@ -1384,7 +1384,7 @@ pub fn art_test(args: &[String]) -> i32 {
                     // The APK's libraries carry Bionic symbol versions
                     // (`__register_atfork@LIBC`, ...) that glibc cannot match,
                     // so they need the same treatment as the system libraries.
-                    let out = pengudroid_elf::strip_android_versions(&bytes).unwrap_or(bytes);
+                    let out = crate::nativelib::prepare_library(&lib.file, &bytes).unwrap_or(bytes);
                     let _ = std::fs::write(&dest, out);
                 }
             }
@@ -3177,6 +3177,8 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         declares_nfc: info.permissions.iter().any(|name| name == "android.permission.NFC"),
         declares_calls: info.permissions.iter().any(|name| name == "android.permission.MANAGE_OWN_CALLS"),
         declares_wake_lock: info.permissions.iter().any(|name| name == "android.permission.WAKE_LOCK"),
+        declares_precise_location: info.permissions.iter().any(|name| name == "android.permission.ACCESS_FINE_LOCATION"),
+        declares_coarse_location: info.permissions.iter().any(|name| name == "android.permission.ACCESS_COARSE_LOCATION"),
         app_class: info.application_class.as_deref(),
         providers: &usable_providers,
         // A hosted `startActivity` builds the target `ActivityInfo` from the

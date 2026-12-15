@@ -54,18 +54,20 @@ top of `qthost.rs`.
 - `FRAME` (cpu=0): the complete Android native handle — all fds plus the
   int words — with `stride` in **pixels**. `alloc_id` keys the texture
   cache.
-- `FRAME` (cpu=1): one memfd of packed little-endian XRGB8888 pixels
-  produced by the daemon's existing `software::snapshot` (crop, YUV→RGB,
-  resize), `stride` in **bytes**. Used by the video/BLAST software path.
+- `FRAME` (cpu=1): one memfd of packed pixels from `software::qt_snapshot`,
+  `stride` in **bytes**. Format 0 is opaque XRGB8888; format 5 is premultiplied
+  BGRA8888 so the activity and UI can blend over a map even without dma-buf
+  export. The `QImage` owns the mapping until Qt finishes its deferred upload.
 - `DMABUF_FRAME` (Qt link v2): one immutable, single-plane GLES RGB dma-buf
   with DRM fourcc, byte pitch, offset, modifier and row orientation. Qt
   imports it as `EGL_LINUX_DMA_BUF_EXT` in the scene graph's context, without
   Hybris/gralloc or a `zwp_linux_dmabuf_v1` buffer. `DMABUF_RESULT` reports
   import, failure or discard and bounds the number of frames in flight.
 - `STATUS`: loading/error text for the overlay.
-- `SURFACE_LAYOUT`: parent surface ID and popup rectangle (signed x/y,
-  unsigned width/height in parent-buffer pixels). `SURFACE_CLOSED` drops
-  the popup layer without closing the activity beneath it.
+- `SURFACE_LAYOUT`: parent surface ID and child rectangle (signed x/y,
+  unsigned width/height in parent-buffer pixels). `SURFACE_ORDER` supplies
+  a SurfaceView's signed sub-layer and control ID. `SURFACE_CLOSED` drops
+  that layer without closing the activity.
 - `OPEN_WEB_URL`: UTF-8 URL for the system browser (no extras or FDs).
 - `NOTIFICATION`: a verified guest's local notification operation (post, cancel, or cancel all).
 - `TELECOM_UPDATE`, `TELECOM_READY`, `TELECOM_ACTION`: VoIP lifecycle and controls between the guest bridge and the Aurora Call API.
@@ -176,6 +178,61 @@ legacy display WakeLocks and the direct Wayland path are unchanged.
 The daemon drops both requests on guest disconnect (including process death),
 and the Qt host drops them if the daemon link breaks. Use matching runtime,
 shims, and daemon (main IPC v21). See the [power probe](../fixtures/power/README.md).
+
+## Android surface identity
+
+The API-37 Binder bridge assigns distinct handles and layer IDs to
+`SurfaceControl` creation requests, and keeps a window's root ID stable
+across its relayouts. The BLAST bridge associates the native producer with
+that ID through `SurfaceControl::getLayerId()`; replacing its buffer or
+rebuilding a queue does not change the control's identity. EGL uses this
+association to avoid guessing that a BLAST-backed child is a
+`SurfaceTexture` merely because its dimensions differ from the root.
+
+When Android copies a BLAST queue into a Surface, the Qt guest matches
+`SurfaceView.mBlastBufferQueue.mNativeObject` on the calling thread. It
+captures the view's `mSubLayer` and `mScreenRect` before EGL starts rendering.
+The matching EGL window gets its own destination via `CreateSurfaceView`
+(main IPC v23). The host receives layout and order before any buffers. It
+draws negative sub-layers, the activity, positive sub-layers, then popups;
+equal sub-layers use control creation order, not the first completed swap.
+Input remains with the activity. TextureView producers stay offscreen.
+
+Regression check on Dialog-S (AArch64), 2GIS `7.32.0.641.22`: search for
+Kazan, collapse the city card, pan and zoom, then toggle traffic under
+**All layers**. Both the map and the controls must stay visible. The UI
+submitted first (`mSubLayer = -1`) and the map second (`-2`), both at
+1080×2460. `PENGUDROID_TRACE_SURFACE_GRAPH=1` logs the BLAST associations;
+it is not required for composition.
+
+This is an attachment-time snapshot, not replay of arbitrary SurfaceFlinger
+transactions. Changes to a live control's z-order, crop or transform without
+reattachment are not tracked. Recovering a collapsed video view must not
+change a live view's dimensions or overwrite a size set by the app.
+
+On AArch64 the Packager replaces the Android `libGLESv2.so` dispatch
+facade with [forwarders](../tools/build-aurora-gles-forwarder.py), so
+explicit GL lookups use the same host EGL bridge as linked GL calls.
+
+## Android LocationManager
+
+For an APK declaring `ACCESS_FINE_LOCATION`, select `Location` when building
+its RPM and allow it in Aurora. The desktop entry passes `--location` to the
+Qt host. The guest uses its **own Sailjail-filtered system D-Bus connection**
+to GeoClue, and starts the GPS source only for an active foreground request.
+It closes the connection when hidden or when there are no active requests.
+Aurora system geolocation must also be enabled; the bridge does not change it.
+
+The local Android service supports listener updates/removal, last location,
+and cancellable current-location requests. `gps` and the Android `fused`
+provider name both use the same Aurora GPS source; `passive` only observes
+fixes already requested by another listener in the guest. The bridge forwards
+the timestamp and reported accuracy, and includes altitude and matching
+speed/bearing when available. It does not invent a fix when GeoClue has none.
+Background location, coarse-only access, the separate network provider,
+PendingIntent updates, geofences, geocoding, and raw GNSS data are not supported.
+
+The embedded DEX is built by [runtime/location/build.sh](../runtime/location/build.sh).
 
 ## Android light and dark mode
 
@@ -1754,6 +1811,30 @@ guest; the app background now extends under the cutout as on Android. The
 1:1 mapping was verified by a flag tap at the new on-screen position
 (`fullscreen18.png`, `fullportrait19.png`, `fullportrait19-country.png`).
 
+### Tablet geometry and rotation
+
+On Silica tablets (`Screen.sizeCategory >= Screen.Large`) the host page
+honors `X-Aurora-Application/Orientation` from the packaged desktop entry.
+Setting only `ApplicationWindow.allowedOrientations` is insufficient: the
+page defaults to portrait. `FullPortrait` controls the safe area, not this
+page policy. The guest launcher takes the **oriented item size** from
+`PENGUDROID_QT_TABLET_SIZE`, not the physical `wl_output` axes or the
+720×1280 phone fallback. Explicit display and surface dimensions take
+precedence. On KVADRA_T the Silica theme ratio is 1.0, so 2000×1200 at
+240 dpi gives Android 1333×800 dp. `Theme.statusbarHeight` supplies the
+indicator inset even when the corresponding dconf key is absent.
+
+For `Orientation=All`, the resize follower watches the activity, not the
+last EGL producer. An exact exchange of the two axes schedules Android
+configuration, insets and ViewRoot relayout on the main Looper. Partial
+width/height updates and the keyboard do not change the guest display.
+The density remains constant. A BLAST queue resize refreshes its view
+rectangle; fullscreen SurfaceViews with layout-sized buffers can renew
+their producers once the new root has been laid out. Explicitly sized
+video buffers are left alone. Input switches to the rotated coordinate
+space when the activity submits its new frame. This is not arbitrary
+freeform window resizing or emulation of Android sensor events.
+
 Release `0.1.0-9.qt` verified the complete touch coordinate chain. The
 Silica content item was 1080x2328 inside a 1080x2460 window: its scene
 coordinates included the 132 px status-bar offset, while the guest texture
@@ -2615,17 +2696,21 @@ Artifacts: `target/aurora/qthost-50/ui-perf/report.md`.
   failed `eglMakeCurrent` with "surface is unavailable or belongs to another
   process", after which HWUI aborted. A subsequent launch of the same RPM
   succeeded; this is separate from the verified Qt coordinate transform.
-- `SurfaceView` video child layers (`wl_subsurface`) are not forwarded to
-  the host; the CPU snapshot path covers software video but has not been
-  separately measured on this device.
-- Without gralloc, Qt-host GLES presentation tries dma-buf export and direct
-  Qt EGL import. The GLES shim makes one GPU-side snapshot because it reuses
-  its render target immediately and Qt can still sample the previous frame.
-  There is no CPU readback on success. A rejected import falls back to SHM;
-  use `PENGUDROID_FORCE_SHM=1` to select it explicitly. Look for
-  `AndroidSurface: imported dma-buf` in the Qt log. The EGL drivers must
-  support both producer export and Qt texture import of the actual format
-  and modifier. Rebuild the guest shim, daemon and Qt host together.
+- EGL-backed `SurfaceView` layers use the Qt scene graph, not Wayland
+  `wl_subsurface` objects (see [Android surface identity](#android-surface-identity)).
+  The CPU snapshot path for software video is separate.
+- Without gralloc, the Qt presenter can export an EGL texture or, on an
+  import-only GLES 3 driver, allocate a linear ABGR8888 dma-buf from
+  `/dev/dma_heap/system` and import it as a framebuffer. In both paths the
+  GLES shim makes one GPU-side snapshot: the original render target is reused
+  immediately while Qt may still sample the previous frame. No CPU readback
+  is needed on success. A rejected import falls back to SHM; use
+  `PENGUDROID_FORCE_SHM=1` to select it explicitly. Check both the guest's
+  `dma-buf export` and Qt's `AndroidSurface: imported dma-buf` messages.
+  The Qt path passes the fd over IPC, not through the Wayland registry.
+  On KVADRA_T (Aurora 5.2.1.200, Mali-G610) the registry advertises
+  `mali_buffer_sharing` v5, not `wl_drm` or `zwp_linux_dmabuf_v1`.
+  Rebuild the guest shims, daemon and Qt host together.
   Reusable Vulkan images and the Wayland hardware video dma-buf path are
   not forwarded to Qt.
 - Maliit/IME keeps running through the daemon's own input-context client;

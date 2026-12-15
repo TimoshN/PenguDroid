@@ -225,6 +225,21 @@ pub fn libpath(_args: &[String]) -> i32 {
     }
 }
 
+pub(crate) fn prepare_library(name: &str, data: &[u8]) -> Result<Vec<u8>, pengudroid_elf::ElfError> {
+    if name == "libv4android.so" {
+        let mut out = pengudroid_elf::strip_android_versions_except(
+            data,
+            &["setlocale", "nl_langinfo", "nl_langinfo_l", "strerror_r"],
+        )?;
+        // 2GIS embeds OpenSSL. Its own SSL and EVP calls must not resolve
+        // to ART's BoringSSL, whose opaque structures are incompatible.
+        pengudroid_elf::prefer_local_definitions(&mut out)?;
+        Ok(out)
+    } else {
+        strip_android_versions(data)
+    }
+}
+
 /// `pengudroid de-bionic <in.so> <out.so>`
 pub fn de_bionic(args: &[String]) -> i32 {
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
@@ -239,7 +254,11 @@ pub fn de_bionic(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match strip_android_versions(&data) {
+    // Packager names its scratch input in-N.so, but preserves the library's
+    // real basename for the output. Manual invocations can use either path.
+    let name = files.iter().filter_map(|path| std::path::Path::new(path).file_name()?.to_str())
+        .find(|&name| name == "libv4android.so").unwrap_or_default();
+    match prepare_library(name, &data) {
         Ok(out) => match std::fs::write(files[1], &out) {
             Ok(()) => {
                 println!(

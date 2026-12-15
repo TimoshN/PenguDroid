@@ -22,12 +22,18 @@ mod webview;
 #[path = "attachment_provider.rs"]
 mod attachment_provider;
 use crate::camera_discovery;
+#[path = "location.rs"]
+mod location;
 #[path = "max_camera.rs"]
 mod max_camera;
 #[path = "notifications.rs"]
 mod notifications;
 #[path = "power.rs"]
 mod power;
+#[path = "rotation.rs"]
+mod rotation;
+#[path = "surface_view.rs"]
+mod surface_view;
 #[path = "telecom.rs"]
 mod telecom;
 #[path = "text_menu.rs"]
@@ -127,6 +133,8 @@ pub struct AppSpec<'a> {
     pub declares_nfc: bool,
     pub declares_calls: bool,
     pub declares_wake_lock: bool,
+    pub declares_precise_location: bool,
+    pub declares_coarse_location: bool,
     /// `android:name` of the `<application>` element, if the manifest has one.
     ///
     /// `LoadedApk.makeApplicationInner` reads it from
@@ -1213,12 +1221,33 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot resolve Android 17 user/thermal service transactions");
         return false;
     }
+    if install_netstats_stubs(env).is_none() {
+        env.describe_exception();
+        eprintln!("apphost: Android traffic statistics stubs unavailable");
+    }
+    if install_service_transactions(
+        env,
+        "android/app/IActivityManager$Stub",
+        "__pengudroid_binder_set_pending_broadcast_transactions",
+        &["getIntentSender", "getIntentSenderWithFeature"],
+    )
+    .is_none()
+    {
+        env.describe_exception();
+        eprintln!("apphost: local broadcast PendingIntent tokens unavailable");
+    }
     if install_all_files_access_transactions(env).is_none() {
         env.exception_check();
         eprintln!("apphost: cannot install Android all-files access checks");
     }
     if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
         install_popup_frame_resolver();
+        if (spec.declares_precise_location || spec.declares_coarse_location)
+            && location::install(env, spec).is_none()
+        {
+            env.describe_exception();
+            eprintln!("apphost: Aurora location bridge unavailable");
+        }
         if power::install(env, spec.package, spec.declares_wake_lock).is_none() {
             eprintln!("apphost: Aurora power bridge unavailable");
         }
@@ -1835,6 +1864,19 @@ fn trace_surface_views(env: &JniEnv) {
     }
 }
 
+// This is recovery for a collapsed view, not a way to choose the size of a
+// live producer. In particular a Qt SurfaceView is not necessarily video.
+fn should_recover_surface_view(
+    view_size: (i32, i32),
+    requested_size: (i32, i32),
+    has_frame: bool,
+    visible: bool,
+) -> bool {
+    visible && !has_frame
+        && (view_size.0 <= 0 || view_size.1 <= 0)
+        && requested_size.0 <= 0 && requested_size.1 <= 0
+}
+
 fn report_surface_views(env: &JniEnv, verbose: bool) {
     let Some(wmg_class) = env.find_class("android/view/WindowManagerGlobal") else {
         return;
@@ -2064,26 +2106,29 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                 );
             }
         }
-        if name.contains("SurfaceView") || name.contains("TextureView") {
-            // A `SurfaceView` that measured 0 wide never sets `mHaveFrame`, so
-            // `updateSurface()` returns immediately and neither the
-            // `SurfaceControl` nor the `BLASTBufferQueue` is ever created — which
-            // is exactly what NewPipe hits.
-            //
-            // The fix must not call `updateSurface()` here: this walk runs on the
-            // input-pump thread, and `updateSurface()` ends in
-            // `SurfaceHolder.Callback.surfaceCreated`, where ExoPlayer asserts it
-            // is on the main thread (measured: "Player is accessed on the wrong
-            // thread", so the player kept its stale surface).
-            //
-            // `SurfaceHolder.setFixedSize` is the right lever instead: it makes
-            // `SurfaceView.onMeasure` ignore the parent's zero-width spec, and
-            // the framework's own `OnPreDrawListener` then sets `mHaveFrame` and
-            // calls `updateSurface()` on the main thread.
-            // Default on: a `SurfaceView` created after the activity window
-            // collapsed measures 0 wide, so without this no video layer is ever
-            // built. `PENGUDROID_NO_FORCE_SURFACE=1` turns it off for debugging.
-            if std::env::var_os("PENGUDROID_NO_FORCE_SURFACE").is_none() && !class.is_null() {
+        if !class.is_null() && env.find_class("android/view/SurfaceView")
+            .is_some_and(|surface_view| env.is_instance_of(view, surface_view))
+        {
+            // Never mutate a valid producer, an app-specified fixed size, or
+            // a TextureView (which is drawn inside Android's owning window).
+            // In 2GIS this fallback was overwriting a 1080x2460 Qt SurfaceView
+            // with a 1080x607 video buffer after an unrelated window resize.
+            let recover = (|| {
+                let read = |method| env.call_int(view, env.method_id(class, method, "()I")?, &[]);
+                let requested_w = env.field_id(class, "mRequestedWidth", "I")?;
+                let requested_h = env.field_id(class, "mRequestedHeight", "I")?;
+                let requested_size = (env.int_field(view, requested_w), env.int_field(view, requested_h));
+                let have_frame = env.field_id(class, "mHaveFrame", "Z")?;
+                should_recover_surface_view(
+                    (read("getWidth")?, read("getHeight")?),
+                    requested_size,
+                    env.boolean_field(view, have_frame),
+                    read("getVisibility")? == 0,
+                ).then_some((requested_w, requested_h))
+            });
+            if let Some((requested_w, requested_h)) =
+                (std::env::var_os("PENGUDROID_NO_FORCE_SURFACE").is_none()).then(recover).flatten()
+            {
                 // `PENGUDROID_SURFACE_W`/`_H` are the *window* size (the CLI
                 // exports them for the guest), so the video layer needs its own
                 // pair.
@@ -2097,14 +2142,8 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                 // rather than through `SurfaceHolder.setFixedSize`, because that
                 // calls `requestLayout()`, which throws
                 // `CalledFromWrongThreadException` from this thread.
-                let mut fixed = false;
-                if let Some(f) = env.field_id(class, "mRequestedWidth", "I") {
-                    env.set_int_field(view, f, w);
-                    fixed = true;
-                }
-                if let Some(f) = env.field_id(class, "mRequestedHeight", "I") {
-                    env.set_int_field(view, f, h);
-                }
+                env.set_int_field(view, requested_w, w);
+                env.set_int_field(view, requested_h, h);
                 // Ask for a real traversal instead of laying the view out here.
                 // `View.layout()` does not check the thread, but calling it from
                 // this thread races the main thread's own traversal and was
@@ -2199,24 +2238,20 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                     .method_id(class, "postInvalidate", "()V")
                     .map(|m| env.call_void(view, m, &[]))
                     .unwrap_or(false);
-                if fixed {
-                    if verbose {
-                        println!(
-                            "views:   requested {w}x{h} (traversal: {scheduled}, postInvalidate: {invalidated})"
-                        );
-                    }
-                    // Read the state *now*: the next traversal runs on the main
-                    // thread, and walking the tree while it does was measured to
-                    // SIGSEGV. Reading fields is safe.
+                if verbose {
+                    println!(
+                        "views:   requested {w}x{h} (traversal: {scheduled}, postInvalidate: {invalidated})"
+                    );
                     dump_surface_fields(env, view, class);
-                    // Stop here: the main thread is about to traverse.
-                    *done = true;
-                    return;
-                } else {
-                    eprintln!("views:   mRequestedWidth not found");
                 }
+                // Stop here: the main thread is about to traverse. Walking
+                // the tree concurrently with traversal crashed ART before.
+                *done = true;
+                return;
             }
-            dump_surface_fields(env, view, class);
+            if verbose {
+                dump_surface_fields(env, view, class);
+            }
         }
         // `ViewGroup.getChildCount` must not be invoked on a plain `View`: JNI
         // does not check the receiver's class and ART faults on the mismatch.
@@ -2645,8 +2680,15 @@ impl FollowResize {
         // The GL shim publishes this each time it creates a window. It is re-read
         // on every tick because an app replaces its window — a splash handing over
         // to the game — and the daemon keeps only the live one.
-        self.surface_id = ["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
-            .iter()
+        // A tablet's most recently attached EGL window can be the map,
+        // a popup or a video. Only the Qt activity receives page geometry.
+        let tablet = std::env::var_os("PENGUDROID_QT_ROTATE").is_some();
+        let keys: &[&str] = if tablet {
+            &["PENGUDROID_SURFACE_ID"]
+        } else {
+            &["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
+        };
+        self.surface_id = keys.iter()
             .find_map(|key| std::env::var(key).ok().and_then(|v| v.parse().ok()));
         let Some(surface_id) = self.surface_id else {
             return;
@@ -2692,10 +2734,15 @@ impl FollowResize {
             return;
         }
         self.applied = Some((display_w, display_h));
+        if tablet {
+            rotation::request(display_w, display_h);
+            return;
+        }
         let g = geometry().for_resize(display_w, display_h);
         for (key, value) in g.export() {
             std::env::set_var(key, value);
         }
+        let Some(_frame) = env.local_frame(64) else { return };
         let roots = window_roots(env);
         let mut poked = 0;
         for root in &roots {
@@ -4485,6 +4532,7 @@ pub fn loop_forever(env: &JniEnv) {
     let webview_software = webview::software_enabled();
     let mut next_webview_scan = std::time::Instant::now();
     let mut popup_screen_origins = Vec::new();
+    let mut rotation = rotation::Rotation::default();
     loop {
         theme::sync(env);
         drain_activity_requests(env, &mut scratch);
@@ -4496,6 +4544,7 @@ pub fn loop_forever(env: &JniEnv) {
             webview::probe_tick(env, thread);
         }
         attach_new_windows(env);
+        rotation.sync(env);
         let now = std::time::Instant::now();
         if webview_software && now >= next_webview_scan {
             next_webview_scan = now + std::time::Duration::from_millis(500);
@@ -4613,6 +4662,7 @@ impl ActivityHostWaker {
                         .is_empty()
                         || STATUSBAR_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || theme::pending()
+                        || rotation::pending()
                         || IME_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || STATUSBAR_LAYOUT_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || CLIPBOARD_SMOKE_PENDING.load(std::sync::atomic::Ordering::Acquire)
@@ -4844,6 +4894,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
         &request.package,
         &request.class,
         entry.theme,
+        &entry.meta,
         intent,
         false,
     ) else {
@@ -7399,6 +7450,7 @@ fn spawn_input_pump(env: &JniEnv) {
             }
             if tag == 12 {
                 crate::nfc::set_host_active(a != 0.0);
+                location::set_host_active(a != 0.0);
                 continue;
             }
             if tag == 14 {
@@ -10372,7 +10424,9 @@ fn warm_text(env: &JniEnv) -> Option<()> {
         env.method_id(paint_class, "<init>", "()V")?,
         &[],
     )?;
-    let text = env.new_string("Hello, список чатов 12:30");
+    let sample = "Hello, список чатов 12:30";
+    let text = env.new_string(sample);
+    let text_end = sample.encode_utf16().count() as i32;
     let boring = env.find_class_quiet("android/text/BoringLayout");
     if let Some(boring) = boring {
         if let Some(is_boring) = env.static_method_id_quiet(
@@ -10400,13 +10454,13 @@ fn warm_text(env: &JniEnv) -> Option<()> {
         &[
             JValue { l: text },
             JValue { i: 0 },
-            JValue { i: 26 },
+            JValue { i: text_end },
             JValue { l: paint },
             JValue { i: 540 },
         ],
     )?;
     println!("apphost: warm-up text: StaticLayout.Builder.obtain ok");
-    let build = env.method_id(builder_class, "build", "()Landroid/text/Layout;")?;
+    let build = env.method_id(builder_class, "build", "()Landroid/text/StaticLayout;")?;
     let layout = env.call_object(builder, build, &[]);
     println!(
         "apphost: warm-up text: StaticLayout.build -> {}",
@@ -11223,6 +11277,7 @@ struct ActivityEntry {
     exported: bool,
     /// The component's theme, already falling back to the application theme.
     theme: Option<u32>,
+    meta: Vec<(String, crate::apk::MetaValue)>,
 }
 
 /// The main-thread activity host's retained state.
@@ -11510,6 +11565,11 @@ fn launch_activity(
         }
     }
 
+    let meta = spec
+        .activities
+        .iter()
+        .find(|activity| activity.name == activity_name)
+        .map_or(&[][..], |activity| activity.meta.as_slice());
     let Some(record) = launch_hosted_activity(
         env,
         thread_class,
@@ -11519,6 +11579,7 @@ fn launch_activity(
         spec.package,
         activity_name,
         spec.theme,
+        meta,
         intent,
         initial_launch,
     ) else {
@@ -11532,6 +11593,7 @@ fn launch_activity(
             name: component.name.clone(),
             exported: component.exported,
             theme: component.theme.or(spec.application_theme),
+            meta: component.meta.clone(),
         })
         .collect();
     let declared = activities.len();
@@ -11634,6 +11696,7 @@ fn launch_hosted_activity(
     package: &str,
     activity_name: &str,
     theme: Option<u32>,
+    meta: &[(String, crate::apk::MetaValue)],
     intent: JObject,
     initial_launch: bool,
 ) -> Option<HostedActivityRecord> {
@@ -11671,10 +11734,13 @@ fn launch_hosted_activity(
             env.set_int_field(activity_info, id, theme as i32);
         }
     }
-    // `AppCompatDelegate` asks `PackageManager.getActivityInfo` for the
-    // component while the activity is being created; without an answer it logs
-    // `NameNotFoundException` and falls back to the platform theme, which is
-    // not an AppCompat theme. Publish the same object the launch uses.
+    if let Some(bundle) = build_meta_bundle(env, meta) {
+        let id = env.field_id(ai_class, "metaData", "Landroid/os/Bundle;")?;
+        env.set_object_field(activity_info, id, bundle);
+    }
+    // AppCompat reads the theme from getActivityInfo during onCreate. Qt
+    // loaders use the same reply's metaData to find their libraries. Publish
+    // the manifest information before invoking either kind of activity.
     if let Some(bytes) = marshal_object(env, activity_info, "android/content/pm/ActivityInfo") {
         install_reply(&bytes, "__pengudroid_binder_set_activity_info");
     }
@@ -14365,6 +14431,49 @@ fn install_fd_transactions(
     Some(())
 }
 
+/// API 37's TrafficStats dereferences the cache config and stats results
+/// returned by INetworkStatsService. The hosted app has no Android network
+/// accounting service: leave the cache disabled and report UNSUPPORTED (-1)
+/// rather than claiming there was no traffic or exposing Aurora's counters.
+fn install_netstats_stubs(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(32)?;
+    let stub = env.find_class("android/net/INetworkStatsService$Stub")?;
+    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(shim_symbol("__pengudroid_binder_set_reply")?) };
+    let service = b"netstats";
+    let publish = |method: &str, body: &[u8]| {
+        let field = env.static_field_id(stub, &format!("TRANSACTION_{method}"), "I")?;
+        let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+        unsafe { setter(service.as_ptr(), service.len(), code, body.as_ptr(), body.len()) }
+            .then_some(())
+    };
+    let typed_reply = |class_name: &str, signature: &str, args: &[JValue]| {
+        let class = env.find_class(class_name)?;
+        let ctor = env.method_id(class, "<init>", signature)?;
+        let object = env.new_object(class, ctor, args)?;
+        let mut body = 1u32.to_ne_bytes().to_vec(); // non-null typed object
+        body.extend(marshal_object(env, object, class_name)?);
+        Some(body)
+    };
+    let config = typed_reply(
+        "android/net/connectivity/android/net/netstats/TrafficStatsRateLimitCacheConfig",
+        "(ZII)V",
+        &[JValue { z: 0 }, JValue { i: 0 }, JValue { i: 0 }],
+    )?;
+    publish("getRateLimitCacheConfig", &config)?;
+    let unavailable = typed_reply(
+        "android/net/connectivity/android/net/netstats/StatsResult",
+        "(JJJJ)V",
+        &[JValue { j: -1 }; 4],
+    )?;
+    for method in ["getUidStats", "getIfaceStats", "getTotalStats"] {
+        publish(method, &unavailable)?;
+    }
+    publish("getMobileIfaces", &0u32.to_ne_bytes())?; // empty string array
+    println!("apphost: Android traffic statistics reported as unsupported");
+    Some(())
+}
+
 /// Answer NotificationManager's channel query with an empty, non-null slice.
 /// There is no hosted system notification service, but Android's framework
 /// cache unconditionally calls `ParceledListSlice.getList()` on the result.
@@ -14710,6 +14819,22 @@ fn install_media_transactions(env: &JniEnv) -> Option<()> {
         return None;
     }
     println!("media: framework session/metrics transaction codes = {codes:?}");
+    if install_service_transactions(
+        env,
+        "android/media/metrics/IMediaMetricsManager$Stub",
+        "__pengudroid_binder_set_media_metric_reports",
+        &[
+            "reportPlaybackMetrics",
+            "reportNetworkEvent",
+            "reportPlaybackErrorEvent",
+            "reportPlaybackStateEvent",
+            "reportTrackChangeEvent",
+            "releaseSessionId",
+        ],
+    ).is_none() {
+        env.exception_check();
+        eprintln!("media: playback metric-report transactions unavailable");
+    }
     Some(())
 }
 
@@ -16325,6 +16450,9 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     if install_service_query_replies(env, app_info, spec).is_none() {
         eprintln!("apphost: could not publish manifest service intent filters");
     }
+    if install_view_scheme_replies(env, app_info, spec).is_none() {
+        eprintln!("apphost: could not publish manifest activity URI schemes");
+    }
     let package = spec.package;
     let Some(pi_class) = env.find_class("android/content/pm/PackageInfo") else {
         eprintln!("apphost: PackageInfo not found");
@@ -16579,6 +16707,81 @@ fn install_service_query_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec
     Some(())
 }
 
+/// Publish real ResolveInfos for unambiguous default VIEW scheme handlers.
+/// Multi-handler filters need Android's resolver/priority logic; do not guess.
+fn install_view_scheme_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'_>) -> Option<()> {
+    let mut by_scheme = std::collections::BTreeMap::<&str, Option<&crate::apk::Component>>::new();
+    for activity in spec.activities.iter().filter(|activity| activity.enabled) {
+        for scheme in &activity.default_view_schemes {
+            by_scheme
+                .entry(scheme)
+                .and_modify(|handler| {
+                    if handler.is_some_and(|old| !std::ptr::eq(old, activity)) {
+                        *handler = None;
+                    }
+                })
+                .or_insert(Some(activity));
+        }
+    }
+    if !by_scheme.values().any(Option::is_some) {
+        return Some(());
+    }
+    let _frame = env.local_frame(32)?;
+    let stub = env.find_class("android/content/pm/IPackageManager$Stub")?;
+    let field = env.static_field_id(stub, "TRANSACTION_resolveIntent", "I")?;
+    let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+    let symbol = shim_symbol("__pengudroid_binder_set_view_scheme_reply")?;
+    let publish: unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(symbol) };
+    let mut count = 0;
+    for (scheme, handler) in by_scheme {
+        let Some(activity) = handler else { continue };
+        let _frame = env.local_frame(24)?;
+        let (class, info) = new_instance(env, "android/content/pm/ActivityInfo")?;
+        for (field, value) in [
+            ("name", activity.name.as_str()),
+            ("packageName", spec.package),
+            ("processName", spec.package),
+        ] {
+            let id = env.field_id(class, field, "Ljava/lang/String;")?;
+            env.set_object_field(info, id, env.new_string(value));
+        }
+        let id = env.field_id(class, "applicationInfo", "Landroid/content/pm/ApplicationInfo;")?;
+        env.set_object_field(info, id, app_info);
+        env.set_boolean_field(info, env.field_id(class, "enabled", "Z")?, true);
+        env.set_boolean_field(info, env.field_id(class, "exported", "Z")?, activity.exported);
+        if let Some(theme) = activity.theme {
+            env.set_int_field(info, env.field_id(class, "theme", "I")?, theme as i32);
+        }
+        if let Some(orientation) = activity.screen_orientation {
+            env.set_int_field(info, env.field_id(class, "screenOrientation", "I")?, orientation);
+        }
+        let (class, resolve) = new_instance(env, "android/content/pm/ResolveInfo")?;
+        let id = env.field_id(class, "activityInfo", "Landroid/content/pm/ActivityInfo;")?;
+        env.set_object_field(resolve, id, info);
+        env.set_boolean_field(resolve, env.field_id(class, "isDefault", "Z")?, true);
+        // IntentFilter.MATCH_CATEGORY_SCHEME | MATCH_ADJUSTMENT_NORMAL.
+        env.set_int_field(resolve, env.field_id(class, "match", "I")?, 0x20_8000);
+        let bytes = marshal_object(env, resolve, "android/content/pm/ResolveInfo")?;
+        if !unsafe {
+            publish(
+                code,
+                scheme.as_ptr(),
+                scheme.len(),
+                activity.name.as_ptr(),
+                activity.name.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        } {
+            return None;
+        }
+        count += 1;
+    }
+    println!("apphost: published {count} manifest VIEW scheme replies (transaction {code})");
+    Some(())
+}
+
 /// Install the platform singletons `system_server` normally creates.
 ///
 /// These framework initializers only *hold* their manager object;
@@ -16805,6 +17008,7 @@ fn install_display_ids(env: &JniEnv) -> Option<()> {
 /// `out InsetsSourceControl[]` argument and the AIDL proxy insists on an exact
 /// length match.
 fn install_window_replies(env: &JniEnv) {
+    surface_view::install();
     install_window_session_codes(env);
     install_window_relayout_result(env);
     install_resized_payload(env);
@@ -16987,8 +17191,18 @@ fn build_window_relayout_result(env: &JniEnv, insets: JObject) -> Option<JObject
     env.set_object_field(result, field, frames);
     let field = env.field_id(class, "insetsState", "Landroid/view/InsetsState;")?;
     env.set_object_field(result, field, insets);
-    // Keep constructor-owned configuration and nullable controls. Both
-    // synchronous replies and resized callbacks use this same API-37 object.
+    if std::env::var_os("PENGUDROID_QT_ROTATE").is_some() {
+        let field = env.field_id(class, "mergedConfiguration", "Landroid/util/MergedConfiguration;")?;
+        let merged = env.object_field(result, field);
+        let merged_class = env.find_class("android/util/MergedConfiguration")?;
+        let set = env.method_id(
+            merged_class, "setGlobalConfiguration", "(Landroid/content/res/Configuration;)V",
+        )?;
+        let config = new_configuration(env)?;
+        if merged.is_null() || !env.call_void(merged, set, &[JValue { l: config }]) {
+            return None;
+        }
+    }
     Some(result)
 }
 
@@ -17941,6 +18155,16 @@ pub fn attach_current_thread(vm: *mut c_void) -> Option<JniEnv> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_view_recovery_does_not_replace_valid_or_app_owned_geometry() {
+        assert!(should_recover_surface_view((0, 607), (-1, -1), false, true));
+        assert!(!should_recover_surface_view((1080, 2460), (-1, -1), true, true));
+        assert!(!should_recover_surface_view((1080, 2460), (-1, -1), false, true));
+        assert!(!should_recover_surface_view((0, 607), (1920, 1080), false, true));
+        assert!(!should_recover_surface_view((0, 607), (-1, -1), true, true));
+        assert!(!should_recover_surface_view((0, 607), (-1, -1), false, false));
+    }
 
     #[test]
     fn digital_id_uses_real_provider_in_qt_and_keeps_stub_as_fallback() {

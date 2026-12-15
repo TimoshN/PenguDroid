@@ -693,6 +693,9 @@ QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStri
         flags.append(QStringLiteral("--media-codec2"));
     if (microphone)
         flags.append(QStringLiteral("--microphone"));
+    if (androidPermissions.contains(QStringLiteral("android.permission.ACCESS_FINE_LOCATION"))
+            && auroraPermissions.contains(QStringLiteral("Location")))
+        flags.append(QStringLiteral("--location"));
     if (camera)
         flags.append(codec2 && microphone ? QStringLiteral("--camera2-video") : QStringLiteral("--camera2-photo"));
     return flags;

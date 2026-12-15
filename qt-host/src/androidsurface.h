@@ -53,6 +53,7 @@ public:
     void startFrameProfile();
     void startStartupTiming();
     /** A popup's rectangle in guest display coordinates (parent 0 = base). */
+    void setSurfaceOrder(quint32 surface, qint32 subLayer, quint32 control);
     void setSurfaceLayout(quint32 surface, quint32 parent,
                           qint32 x, qint32 y, quint32 width, quint32 height);
     void applyStatus(quint32 surface, bool isError, const QString &text);
@@ -159,6 +160,8 @@ private:
         bool hasFrame = false;
         // Popup geometry in parent buffer pixels (parent == 0 for a root).
         quint32 parent = 0;
+        qint32 subLayer = 0;
+        quint32 control = 0; // nonzero for a SurfaceView, not an independent popup
         QRect rect;
     };
 
@@ -181,7 +184,7 @@ private:
     QMetaObject::Connection m_dmabufInvalidation;
 
     QMap<quint32, Layer> m_layers;
-    // Bottom to top, in order of first frame.
+    // Arrival order is only a tie-breaker within the same Android layer.
     QList<quint32> m_layerOrder;
     // Surfaces closed on the main thread, textures freed on the render one.
     QList<quint32> m_pendingClose;

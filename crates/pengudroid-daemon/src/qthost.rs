@@ -33,6 +33,7 @@
 //!     0x07 IME_SHOW    { u32 surface }
 //!     0x08 IME_HIDE    { u32 surface }
 //!     0x09 SURFACE_LAYOUT { u32 surface, u32 parent, i32 x, i32 y, u32 w, u32 h }
+//!     0x11 SURFACE_ORDER { u32 surface, i32 sub_layer, u32 control }
 //!     0x0a TEXT_MENU_STATE { u32 surface, u32 request, u8 actions, u32 toolbar_surface }
 //!     0x0b CLIPBOARD { u32 request, u8 operation, utf8 text to end of frame }
 //!   host -> daemon:
@@ -101,6 +102,7 @@ const TAG_NOTIFICATION: u8 = 0x0d;
 const TAG_TELECOM_UPDATE: u8 = 0x0e;
 const TAG_POWER_STATE: u8 = 0x0f;
 const TAG_DMABUF_FRAME: u8 = 0x10;
+const TAG_SURFACE_ORDER: u8 = 0x11;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const TAG_READY: u8 = 0x81;
@@ -626,6 +628,18 @@ impl QtHostLink {
         body.extend_from_slice(&height.to_le_bytes());
         if let Err(e) = conn.send_frame(&body, &[]) {
             crate::warn!("Qt host surface layout failed: {e}");
+        }
+    }
+
+    pub fn send_surface_order(&self, surface: u32, sub_layer: i32, control: u32) {
+        let guard = self.writer.lock().unwrap();
+        let Some(conn) = guard.as_ref() else { return };
+        let mut body = vec![TAG_SURFACE_ORDER];
+        body.extend_from_slice(&surface.to_le_bytes());
+        body.extend_from_slice(&sub_layer.to_le_bytes());
+        body.extend_from_slice(&control.to_le_bytes());
+        if let Err(e) = conn.send_frame(&body, &[]) {
+            crate::warn!("Qt host surface order failed: {e}");
         }
     }
 

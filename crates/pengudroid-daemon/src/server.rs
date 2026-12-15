@@ -1733,6 +1733,33 @@ fn handle(
             }
         }
 
+        Message::CreateSurfaceView { parent, control, sub_layer, rect: [x, y, right, bottom] } => {
+            let error = |message: &str| {
+                (Some(Message::Error { code: -22, message: message.into() }), vec![], false)
+            };
+            let Some(link) = daemon.qt_host.as_ref() else {
+                return error("ordered SurfaceViews require the Qt host");
+            };
+            let mut guard = daemon.graphics.lock().unwrap();
+            let Some(gfx) = guard.as_mut() else { return error("no graphics backend") };
+            if !daemon.owns_surface(parent, peer.pid) || !gfx.is_toplevel(parent) {
+                return error("SurfaceView requires an owned root");
+            }
+            let width = right.saturating_sub(x);
+            let height = bottom.saturating_sub(y);
+            if control == 0 || !(1..=32768).contains(&width) || !(1..=32768).contains(&height) {
+                return error("invalid SurfaceView geometry or control");
+            }
+            let Some(surface_id) = gfx.create_subsurface(parent, x, y, width as u32, height as u32)
+            else { return error("SurfaceView creation failed") };
+            // Layout and order must precede the first buffer, regardless of which
+            // of the app's render threads wins the first swap.
+            link.send_surface_order(surface_id, sub_layer, control);
+            drop(guard);
+            daemon.remember_surface_owner(surface_id, peer.pid);
+            (Some(Message::SubsurfaceCreated { surface_id }), vec![], false)
+        }
+
         Message::CreateSubsurface {
             parent_pid,
             x,
@@ -3512,6 +3539,62 @@ mod tests {
             },
         );
         assert_eq!(destination(), WleglDestination::Defer);
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn qt_surface_views_preserve_android_order_even_when_the_overlay_draws_first() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let mut d = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        let mut gfx = Graphics::connect().expect("Wayland compositor");
+        gfx.set_qt_host(link.clone());
+        let daemon = Arc::get_mut(&mut d).unwrap();
+        daemon.qt_host = Some(link);
+        *daemon.graphics.get_mut().unwrap() = Some(gfx);
+        let (p, _tx) = peer(pengudroid_proto::Role::Guest);
+        let (reply, _, _) = call(&d, &p, Message::CreateSurface {
+            width: 720, height: 1440, title: "Activity".into(),
+        });
+        let Some(Message::SurfaceCreated { surface_id: base, .. }) = reply else {
+            panic!("expected a Qt activity surface, got {reply:?}");
+        };
+        assert_eq!(host.recv_frame().unwrap().0[0], 0x02);
+        let create = |parent, control, sub_layer| Message::CreateSurfaceView {
+            parent, control, sub_layer, rect: [0, 0, 720, 1440],
+        };
+        let draw = |control: u32, z: i32| {
+            let (reply, _, _) = call(&d, &p, create(base, control, z));
+            let Some(Message::SubsurfaceCreated { surface_id }) = reply else {
+                panic!("expected a dedicated SurfaceView, got {reply:?}");
+            };
+            assert_ne!(surface_id, base);
+            let layout = host.recv_frame().unwrap().0;
+            assert_eq!(layout[0], 0x09);
+            assert_eq!(&layout[1..5], &surface_id.to_le_bytes());
+            assert_eq!(&layout[5..9], &base.to_le_bytes());
+            let order = host.recv_frame().unwrap().0;
+            assert_eq!(order[0], 0x11);
+            assert_eq!(&order[1..5], &surface_id.to_le_bytes());
+            assert_eq!(&order[5..9], &z.to_le_bytes());
+            assert_eq!(&order[9..13], &control.to_le_bytes());
+            d.submit_wlegl_frame(0, p.pid, PendingWleglFrame {
+                surface_id, fds: vec![], ints: vec![], width: 720, height: 1440,
+                stride: 2880, format: pengudroid_proto::abi::WLEGL_FD_FLAG | 1,
+                alloc_id: control, presenter_serial: 1,
+            }).unwrap();
+            let frame = host.recv_frame().unwrap().0;
+            assert_eq!(frame[0], 0x03);
+            assert_eq!(&frame[1..5], &surface_id.to_le_bytes());
+            surface_id
+        };
+        let overlay = draw(65, -1);
+        let map = draw(51, -2);
+        assert_ne!(overlay, map);
+        assert!(matches!(call(&d, &p, create(map, 77, 1)).0, Some(Message::Error { .. })));
+        assert!(matches!(call(&d, &p, create(base, 0, 1)).0, Some(Message::Error { .. })));
     }
 
     #[cfg(feature = "wayland")]

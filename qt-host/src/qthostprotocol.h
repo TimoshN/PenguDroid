@@ -32,6 +32,7 @@ enum HostTags {
     TagTelecomUpdate = 0x0e,
     TagPowerState = 0x0f,
     TagDmabufFrame = 0x10,
+    TagSurfaceOrder = 0x11, // surface, Android sub-layer, SurfaceControl id
 
     TagReady = 0x81,
     TagTouch = 0x82,

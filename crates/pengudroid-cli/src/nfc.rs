@@ -1,17 +1,11 @@
 //! Aurora NFC reader bridge. Only the application's foreground reader session
 //! can acquire a TagClassic object; no settings, raw NFC-A, HCE or writes.
 use crate::jni::{JClass, JNativeMethod, JObject, JValue, JniEnv};
-use async_io::Async;
 use std::collections::HashMap;
-use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use zbus::address::transport::{Transport, UnixSocket};
-use zbus::blocking::{Connection, Proxy, connection::Builder};
-use zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf};
+use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 const SERVICE: &str = "org.sailfishos.nfc.daemon";
@@ -112,68 +106,9 @@ struct Backend {
     next_handle: i32,
 }
 
-// Aurora 5.1's Sailjail xdg-dbus-proxy does not accept a pipelined
-// NEGOTIATE_UNIX_FD + BEGIN. NFC exchanges only byte arrays and scalars, so
-// keep all of Sailjail's bus policy while omitting unneeded FD negotiation.
-#[derive(Debug)]
-struct NoFdRead(<Async<UnixStream> as Socket>::ReadHalf);
-
-#[async_trait::async_trait]
-impl ReadHalf for NoFdRead {
-    async fn recvmsg(&mut self, data: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-        self.0.recvmsg(data).await
-    }
-}
-
-#[derive(Debug)]
-struct NoFdWrite(<Async<UnixStream> as Socket>::WriteHalf);
-
-#[async_trait::async_trait]
-impl WriteHalf for NoFdWrite {
-    async fn sendmsg(&mut self, data: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
-        if !fds.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "NFC needs no FDs",
-            ));
-        }
-        self.0.sendmsg(data, fds).await
-    }
-
-    async fn close(&mut self) -> io::Result<()> {
-        self.0.close().await
-    }
-}
-
-struct NoFdSocket(Async<UnixStream>);
-impl Socket for NoFdSocket {
-    type ReadHalf = NoFdRead;
-    type WriteHalf = NoFdWrite;
-
-    fn split(self) -> Split<Self::ReadHalf, Self::WriteHalf> {
-        let (reader, writer) = self.0.split().take();
-        Split::new(NoFdRead(reader), NoFdWrite(writer))
-    }
-}
-
-fn connect_system_bus() -> zbus::Result<Connection> {
-    let address = zbus::Address::system()?;
-    let Transport::Unix(unix) = address.transport() else {
-        return Err(zbus::Error::Unsupported);
-    };
-    let UnixSocket::File(path) = unix.path() else {
-        return Err(zbus::Error::Unsupported);
-    };
-    let stream = Async::new(UnixStream::connect(path).map_err(zbus::Error::from)?)
-        .map_err(zbus::Error::from)?;
-    Builder::socket(NoFdSocket(stream))
-        .method_timeout(Duration::from_millis(650))
-        .build()
-}
-
 impl Backend {
     fn new() -> zbus::Result<Self> {
-        let connection = connect_system_bus()?;
+        let connection = crate::aurora_dbus::connect_system_bus(Duration::from_millis(650))?;
         let daemon = Proxy::new(&connection, SERVICE, "/", DAEMON)?;
         let adapters: Vec<OwnedObjectPath> = daemon.call("GetAdapters", &())?;
         let adapter = adapters

@@ -22,6 +22,9 @@ icon. The whole flow runs on the phone; no build host or `rpmbuild` is needed.
   needs AArch64 Codec2 and microphone access. This is not a full Android camera
   HAL or MediaRecorder implementation. NFC remains limited to the supported
   read-only bridge and requires the APK and Sailjail permissions.
+- For foreground GPS, the APK must declare `ACCESS_FINE_LOCATION` and the
+  package must request Aurora `Location` (`--permission Location`). See
+  [Android LocationManager](AURORA_QT_HOST.md#android-locationmanager).
 - APK DEX is not compiled ahead of time on the phone.
 
 ## What the application RPM contains

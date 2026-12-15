@@ -1004,6 +1004,12 @@ fn trim_null_init_array_sentinels(out: &mut [u8], is64: bool) -> Result<usize> {
 ///
 /// Returns a modified copy; the input is not touched.
 pub fn strip_android_versions(d: &[u8]) -> Result<Vec<u8>> {
+    strip_android_versions_except(d, &[])
+}
+
+/// Keep selected imports versioned when the shim distinguishes the Android
+/// and glibc ABI of those same-named entry points.
+pub fn strip_android_versions_except(d: &[u8], keep: &[&str]) -> Result<Vec<u8>> {
     // Packed relocations are expanded first: the unpacker rewrites the dynamic
     // section and appends a segment, and the version fixups below must operate
     // on the result.
@@ -1079,9 +1085,13 @@ pub fn strip_android_versions(d: &[u8]) -> Result<Vec<u8>> {
 
     // Drop per-symbol version selection: every non-zero entry becomes *global*.
     if let Some((off, size)) = versym {
+        let retained = versioned_import_indices(d, keep)?;
         for k in 0..(size / 2) {
             let p = off + k * 2;
-            if p + 2 <= out.len() && (out[p] != 0 || out[p + 1] != 0) {
+            if p + 2 <= out.len()
+                && (out[p] != 0 || out[p + 1] != 0)
+                && retained.binary_search(&k).is_err()
+            {
                 out[p] = 1; // *global*
                 out[p + 1] = 0;
             }
@@ -1096,6 +1106,91 @@ pub fn strip_android_versions(d: &[u8]) -> Result<Vec<u8>> {
 
     trim_null_init_array_sentinels(&mut out, is64)?;
     Ok(out)
+}
+
+fn versioned_import_indices(d: &[u8], keep: &[&str]) -> Result<Vec<usize>> {
+    if keep.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (class, sections) = sections(d)?;
+    let Some(symbols) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) else {
+        return Ok(Vec::new());
+    };
+    let strings = sections
+        .get(symbols.link as usize)
+        .ok_or_else(|| ElfError("bad .dynsym sh_link".into()))?;
+    let range = |section: &Section| -> Result<&[u8]> {
+        let start = usize::try_from(section.offset)
+            .map_err(|_| ElfError("invalid section offset".into()))?;
+        section
+            .offset
+            .checked_add(section.size)
+            .and_then(|end| usize::try_from(end).ok())
+            .and_then(|end| d.get(start..end))
+            .ok_or_else(|| ElfError("truncated section".into()))
+    };
+    let table = range(symbols)?;
+    let strings = range(strings)?;
+    let (default_size, shndx) = match class {
+        Class::Elf64 => (24, 6),
+        Class::Elf32 => (16, 14),
+    };
+    let size = usize::try_from(symbols.entsize).unwrap_or(0);
+    let size = if size == 0 { default_size } else { size };
+    let mut retained = Vec::new();
+    for (index, symbol) in table.chunks_exact(size).enumerate() {
+        if rd_u16(symbol, shndx)? != SHN_UNDEF {
+            continue;
+        }
+        let name = rd_u32(symbol, 0)? as usize;
+        if name != 0 && keep.contains(&strz(strings, name)?.as_str()) {
+            retained.push(index);
+        }
+    }
+    Ok(retained)
+}
+
+/// Set `DF_SYMBOLIC` so a DSO prefers its own definitions. Unlike
+/// `RTLD_DEEPBIND`, this does not promote its dependency group over the shim
+/// for undefined symbols (e.g. Android libc imports).
+pub fn prefer_local_definitions(d: &mut [u8]) -> Result<()> {
+    const DT_FLAGS: u64 = 30;
+    const DF_SYMBOLIC: u64 = 2;
+    let (class, sections) = sections(d)?;
+    let dynamic = sections
+        .iter()
+        .find(|s| s.sh_type == SHT_DYNAMIC)
+        .ok_or_else(|| ElfError("ELF has no dynamic section".into()))?;
+    let start = usize::try_from(dynamic.offset)
+        .map_err(|_| ElfError("invalid .dynamic offset".into()))?;
+    let end = dynamic
+        .offset
+        .checked_add(dynamic.size)
+        .and_then(|end| usize::try_from(end).ok())
+        .filter(|&end| end <= d.len())
+        .ok_or_else(|| ElfError("truncated .dynamic section".into()))?;
+    let word = (class.bits() / 8) as usize;
+    let entry = word * 2;
+    for pos in (start..end).step_by(entry).take((end - start) / entry) {
+        let tag = match class {
+            Class::Elf64 => rd_u64(d, pos)?,
+            Class::Elf32 => u64::from(rd_u32(d, pos)?),
+        };
+        match tag {
+            0 => break,
+            16 => return Ok(()), // DT_SYMBOLIC is already present.
+            DT_FLAGS => {
+                let value = pos + word;
+                match class {
+                    Class::Elf64 => w_u64(d, value, rd_u64(d, value)? | DF_SYMBOLIC),
+                    Class::Elf32 => w_u32(d, value, rd_u32(d, value)? | DF_SYMBOLIC as u32),
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    err("ELF has no DT_FLAGS entry for DF_SYMBOLIC")
 }
 
 /// Walk the `.gnu.version_r` (`Verneed`/`Vernaux`) chain and set `VER_FLG_WEAK`
@@ -1225,6 +1320,62 @@ mod tests {
             u32::from_le_bytes(out[36..40].try_into().unwrap()),
             0x0500_0400
         );
+    }
+
+    #[test]
+    fn keeps_only_the_selected_versioned_imports() {
+        let mut elf = init_array_fixture(false);
+        w_u64(&mut elf, 0x28, 0x280);
+        w_u16(&mut elf, 0x3a, 64);
+        w_u16(&mut elf, 0x3c, 3);
+        // .dynsym references the following string table; strings have offsets
+        // 1 (setlocale) and 11 (strtod).
+        w_u32(&mut elf, 0x284, SHT_DYNSYM);
+        w_u64(&mut elf, 0x298, 0x350);
+        w_u64(&mut elf, 0x2a0, 3 * 24);
+        w_u32(&mut elf, 0x2a8, 1);
+        w_u64(&mut elf, 0x2b8, 24);
+        w_u32(&mut elf, 0x350 + 24, 1);
+        w_u32(&mut elf, 0x350 + 48, 11);
+        let names = b"\0setlocale\0strtod\0";
+        w_u32(&mut elf, 0x2c4, 3); // SHT_STRTAB
+        w_u64(&mut elf, 0x2d8, 0x3a0);
+        w_u64(&mut elf, 0x2e0, names.len() as u64);
+        elf[0x3a0..0x3a0 + names.len()].copy_from_slice(names);
+        w_u32(&mut elf, 0x304, SHT_GNU_VERSYM);
+        w_u64(&mut elf, 0x318, 0x3c0);
+        w_u64(&mut elf, 0x320, 6);
+        w_u16(&mut elf, 0x3c2, 2);
+        w_u16(&mut elf, 0x3c4, 3);
+
+        let prepared = strip_android_versions_except(&elf, &["setlocale"]).unwrap();
+        assert_eq!(&prepared[0x3c0..0x3c6], &[0, 0, 2, 0, 1, 0]);
+        let prepared = strip_android_versions(&elf).unwrap();
+        assert_eq!(&prepared[0x3c0..0x3c6], &[0, 0, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn local_definitions_preserve_existing_flags_and_ignore_data_after_dt_null() {
+        let mut elf = init_array_fixture(false);
+        w_u64(&mut elf, 0x28, 0x100);
+        w_u16(&mut elf, 0x3a, 64);
+        w_u16(&mut elf, 0x3c, 1);
+        w_u32(&mut elf, 0x104, SHT_DYNAMIC);
+        w_u64(&mut elf, 0x118, 0x200);
+        w_u64(&mut elf, 0x120, 0x50);
+        elf[0x200..0x250].fill(0);
+        w_u64(&mut elf, 0x200, 30); // DT_FLAGS
+        w_u64(&mut elf, 0x208, 8); // DF_BIND_NOW
+        prefer_local_definitions(&mut elf).unwrap();
+        assert_eq!(rd_u64(&elf, 0x208).unwrap(), 10);
+        prefer_local_definitions(&mut elf).unwrap();
+        assert_eq!(rd_u64(&elf, 0x208).unwrap(), 10);
+
+        w_u64(&mut elf, 0x200, 0); // DT_NULL
+        w_u64(&mut elf, 0x210, 30);
+        w_u64(&mut elf, 0x218, 8);
+        assert!(prefer_local_definitions(&mut elf).is_err());
+        assert_eq!(rd_u64(&elf, 0x218).unwrap(), 8);
     }
 
     #[test]

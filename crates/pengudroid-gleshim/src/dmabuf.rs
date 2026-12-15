@@ -1,4 +1,4 @@
-//! EGL_MESA/EXT dma-buf export and daemon presentation.
+//! EGL dma-buf export, import-only Linux dma-heap snapshots and daemon presentation.
 //!
 //! This backend does not call Hybris gralloc or its TLS workaround.
 
@@ -15,6 +15,8 @@ use super::{
     EGL_GL_TEXTURE_2D_KHR, EGL_NONE, EGL_TRUE, GL_LINEAR, GL_RGBA, GL_TEXTURE_2D,
     GL_TEXTURE_MIN_FILTER,
 };
+
+pub(super) mod heap;
 
 static QT_IMPORT_REJECTED: AtomicBool = AtomicBool::new(false);
 

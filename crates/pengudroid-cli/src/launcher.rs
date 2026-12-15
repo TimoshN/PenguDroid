@@ -635,7 +635,23 @@ pub fn launch(args: &[String]) -> i32 {
             // for: a landscape-only game must not be laid out on a portrait
             // panel. `PENGUDROID_DISPLAY=WxH` picks an exact size, and an
             // explicit `PENGUDROID_SURFACE_W`/`_H` pair is left alone.
-            if std::env::var_os(crate::display::SURFACE_W_ENV).is_none()
+            let tablet = qt_tablet_viewport(
+                std::env::var("PENGUDROID_QT_TABLET_SIZE").ok().as_deref(),
+                width.is_some() || height.is_some(),
+                |name| std::env::var_os(name).is_some() || env.iter().any(|(k, _)| k == name),
+            );
+            if tablet.is_none() {
+                cmd.env_remove("PENGUDROID_QT_ROTATE");
+            }
+            if let Some(size) = tablet {
+                surface_size = (size.width as u32, size.height as u32);
+                cmd.env(crate::display::SURFACE_W_ENV, size.width.to_string());
+                cmd.env(crate::display::SURFACE_H_ENV, size.height.to_string());
+                if std::env::var_os("PENGUDROID_QT_ROTATE").is_some() {
+                    cmd.env("PENGUDROID_FOLLOW_RESIZE", "1");
+                }
+                println!("  display : {}x{} (Qt tablet)", size.width, size.height);
+            } else if std::env::var_os(crate::display::SURFACE_W_ENV).is_none()
                 && std::env::var_os(crate::display::SURFACE_H_ENV).is_none()
             {
                 let orientation = activity
@@ -672,7 +688,8 @@ pub fn launch(args: &[String]) -> i32 {
             // splash up while ART interprets the application startup code.
             // With no explicit size, Aurora takes the current wl_output mode
             // instead of inventing a fixed phone resolution.
-            let use_wayland_output = aurora_hybris_host()
+            let use_wayland_output = tablet.is_none()
+                && aurora_hybris_host()
                 && width.is_none()
                 && height.is_none()
                 && std::env::var_os(crate::display::DISPLAY_ENV).is_none();
@@ -874,7 +891,11 @@ pub fn launch(args: &[String]) -> i32 {
                 cmd.arg("--").args(&app_args);
             }
             apply_aurora_package_env(&mut cmd, &info.package, &env);
-            apply_env(&mut cmd, &env);
+            apply_art_guest_env(
+                &mut cmd,
+                &env,
+                std::env::var_os("PENGUDROID_QT_HOST").is_some(),
+            );
             if let Some(dir) = asset_root(&app_path, &prefix, &split_paths) {
                 cmd.current_dir(dir);
             }
@@ -1073,6 +1094,20 @@ fn aurora_user_dirs() -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
+/// Silica has already resolved the desktop orientation and safe area. Do not
+/// replace an explicitly sized render target or follow resizes for that target.
+fn qt_tablet_viewport(
+    size: Option<&str>,
+    explicit_dimensions: bool,
+    configured: impl Fn(&str) -> bool,
+) -> Option<crate::display::Geometry> {
+    use crate::display::{parse_size, DISPLAY_ENV, SURFACE_H_ENV, SURFACE_W_ENV};
+    if explicit_dimensions || [DISPLAY_ENV, SURFACE_W_ENV, SURFACE_H_ENV].into_iter().any(configured) {
+        return None;
+    }
+    parse_size(size?).ok()
+}
+
 fn theme_scaled_density_dpi(ratio: f64) -> Option<i32> {
     let dpi = (ratio * 1.5 * 160.0).round();
     (ratio.is_finite() && ratio > 0.0 && (80.0..=960.0).contains(&dpi)).then_some(dpi as i32)
@@ -1236,7 +1271,13 @@ fn read_aurora_settings(
             );
             let as_inset =
                 read_bool("/desktop/sailfish/silica/statusbar/statusbarAsInset").unwrap_or(false);
-            let statusbar = if as_inset { statusbar_height } else { 0 };
+            // FullPortrait overlays the indicators even on tablet themes
+            // that do not publish the optional dconf height or asInset key.
+            let tablet_bar = std::env::var("PENGUDROID_QT_TABLET_INSET")
+                .ok()
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or(0);
+            let statusbar = tablet_bar.max(if as_inset { statusbar_height } else { 0 });
             let cutout = read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0);
             let visible = read_bool("/desktop/sailfish/silica/statusbar/visible").unwrap_or(true);
             let inset = visible_statusbar_inset(visible, statusbar, cutout);
@@ -1514,6 +1555,34 @@ fn apply_aurora_package_env(
             })
     };
     cmd.env("PENGUDROID_ART_LIBS", &lib);
+    if package == "ru.dublgis.dgismobile" {
+        // Bionic's native locale has a dot decimal separator. With glibc's
+        // ru_RU locale, 2GIS rejects its own JSON numbers (e.g. 2.5).
+        // Retain the host's UI language for Android before changing libc's locale.
+        cmd.env(
+            crate::locale::ANDROID_LOCALE_PROPERTY_ENV,
+            crate::locale::guest_language_tag(),
+        );
+        cmd.env("LC_ALL", "C.UTF-8");
+        cmd.env("QT_QPA_PLATFORM", "android");
+        // Source QML is stripped from this APK; Qt must use the embedded
+        // compiled units even if it would otherwise disable its disk cache.
+        cmd.env("QML_FORCE_DISK_CACHE", "1");
+        // Qt consumes real Android objects for AConfiguration and renders
+        // into a SurfaceView, not the Java splash screen's ViewRoot.
+        cmd.env("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS", "1");
+        // Use the logical EGL binding for Qt and support its embedded
+        // SurfaceTextures. Do not expose a working current context to a
+        // 2GIS still bundled with Bionic's non-forwarded GLES trampolines:
+        // the engine then calls their glGetString through an invalid table.
+        let marker = b"PENGUDROID_AARCH64_GLES_FORWARDER_1\0";
+        if !overridden("PENGUDROID_VIDEO_TEXTURES")
+            && std::fs::read(lib.join("libGLESv2.so"))
+                .is_ok_and(|bytes| bytes.windows(marker.len()).any(|part| part == marker))
+        {
+            cmd.env("PENGUDROID_VIDEO_TEXTURES", "1");
+        }
+    }
     if !overridden("PENGUDROID_ANDROID_LAYERS") {
         // Dialogs and popup menus are real ViewRoots with their own Surface.
         // Resolve their type and present them as ARGB subsurfaces instead of
@@ -1568,6 +1637,9 @@ fn apply_aurora_package_env(
                 cmd.env("HYBRIS_LD_LIBRARY_PATH", paths);
             }
         }
+    }
+    // Native Mali tablets use Silica too, even without the Hybris loader.
+    if hybris || std::env::var_os("PENGUDROID_QT_TABLET_SIZE").is_some() {
         if !overridden("PENGUDROID_DENSITY_DPI") {
             if let Some((ratio, dpi)) = aurora_theme_density_dpi() {
                 // Match the physical panel size across apps, but derive the
@@ -1620,8 +1692,13 @@ fn apply_aurora_package_env(
         // The compositor frame clock is likewise opt-in
         // (PENGUDROID_VSYNC_COMPOSITOR=1); the existing hosted
         // requestNextVsync path remains the default.
-    } else if !overridden("PENGUDROID_FORCE_SHM") {
-        // Preserve the verified fallback on other package hosts.
+    } else if !overridden("PENGUDROID_FORCE_SHM")
+        && !overridden("PENGUDROID_FORCE_DMABUF")
+        && !(std::env::var_os("PENGUDROID_QT_HOST").is_some()
+            && Path::new("/dev/dma_heap/system").exists())
+    {
+        // Native Qt hosts with Linux DMA heaps can use EGL import even if
+        // the driver lacks MESA export. Other hosts retain the SHM default.
         cmd.env("PENGUDROID_FORCE_SHM", "1");
     }
     if !overridden("PENGUDROID_FORCE_TRAVERSAL") {
@@ -1965,6 +2042,40 @@ fn find_arm64_bridge_dir() -> Option<(PathBuf, Option<PathBuf>)> {
         }
     }
     None
+}
+
+fn apply_art_guest_env(
+    cmd: &mut std::process::Command,
+    env: &[(String, String)],
+    qt_host: bool,
+) {
+    if qt_host {
+        // The Aurora launcher uses Wayland; Qt in the APK must pick its
+        // Android platform plugin instead. A per-APK override still wins.
+        if !cmd.get_envs().any(|(key, _)| key == "QT_QPA_PLATFORM") {
+            cmd.env_remove("QT_QPA_PLATFORM");
+        }
+    }
+    apply_env(cmd, env);
+}
+
+#[test]
+fn art_guest_clears_the_qt_hosts_platform_unless_explicitly_configured() {
+    const QPA: &str = "QT_QPA_PLATFORM";
+    let mut cmd = std::process::Command::new("guest");
+    apply_art_guest_env(&mut cmd, &[], false);
+    assert!(cmd.get_envs().next().is_none());
+
+    let key = std::ffi::OsStr::new(QPA);
+    apply_art_guest_env(&mut cmd, &[], true);
+    assert_eq!(cmd.get_envs().next(), Some((key, None)));
+
+    cmd.env(QPA, "android");
+    apply_art_guest_env(&mut cmd, &[], true);
+    assert_eq!(cmd.get_envs().next(), Some((key, Some("android".as_ref()))));
+
+    apply_art_guest_env(&mut cmd, &[(QPA.into(), "custom".into())], true);
+    assert_eq!(cmd.get_envs().next(), Some((key, Some("custom".as_ref()))));
 }
 
 fn apply_env(cmd: &mut std::process::Command, env: &[(String, String)]) {
@@ -2426,6 +2537,25 @@ mod tests {
     fn backend_names_are_stable() {
         assert_eq!(Backend::Native.name(), "native");
         assert_eq!(Backend::Art.name(), "art");
+    }
+
+    #[test]
+    fn qt_tablet_uses_oriented_pixels_without_overriding_explicit_sizes() {
+        let size = Some("2000x1200");
+        for (text, dp) in [("2000x1200", (1333, 800)), ("1200x2000", (800, 1333))] {
+            let px = qt_tablet_viewport(Some(text), false, |_| false).unwrap();
+            let g = crate::geometry::Geometry::for_window(
+                px.width as u32, px.height as u32, theme_scaled_density_dpi(1.0),
+            );
+            assert_eq!((g.width_dp(), g.height_dp()), dp);
+            assert!(g.is_tablet());
+        }
+        assert_eq!(qt_tablet_viewport(None, false, |_| false), None);
+        assert_eq!(qt_tablet_viewport(Some("0x1200"), false, |_| false), None);
+        assert_eq!(qt_tablet_viewport(size, true, |_| false), None);
+        for key in ["PENGUDROID_DISPLAY", "PENGUDROID_SURFACE_W", "PENGUDROID_SURFACE_H"] {
+            assert_eq!(qt_tablet_viewport(size, false, |name| name == key), None);
+        }
     }
 
     #[test]

@@ -372,6 +372,7 @@ struct Gui {
     item_ctor: BufferItemCtor,
     item_dtor: BufferItemDtor,
     get_native_buffer: GetNativeBuffer,
+    get_layer_id: Option<unsafe extern "C" fn(*const c_void) -> i32>,
     acquire: AcquireBuffer,
     release: ReleaseBuffer,
     set_default_size: SetDefaultSize,
@@ -489,6 +490,10 @@ fn gui() -> Option<&'static Gui> {
             item_ctor: std::mem::transmute(item_ctor),
             item_dtor: std::mem::transmute(item_dtor),
             get_native_buffer: std::mem::transmute(get_native_buffer),
+            get_layer_id: {
+                let ptr = guest_sym(b"libgui.so\0", b"_ZNK7android14SurfaceControl10getLayerIdEv\0");
+                (!ptr.is_null()).then(|| std::mem::transmute(ptr))
+            },
             acquire: std::mem::transmute(acquire),
             release: std::mem::transmute(release),
             set_default_size: std::mem::transmute(set_default_size),
@@ -555,6 +560,8 @@ struct Blast {
     /// The daemon surface the consumer thread presents frames on (0 until the
     /// first frame).
     video_surface: std::sync::atomic::AtomicU32,
+    /// Android's SurfaceControl identity, not the daemon subsurface id.
+    layer_id: std::sync::atomic::AtomicU32,
     /// SurfaceView layout size, independent of the decoder's buffer dimensions.
     display_size: std::sync::atomic::AtomicU64,
     /// Gralloc fds already open when this queue was created. fds from this set
@@ -730,6 +737,7 @@ unsafe extern "C" fn native_create(
         owned_refs,
         surface_refs: std::sync::atomic::AtomicUsize::new(0),
         video_surface: std::sync::atomic::AtomicU32::new(0),
+        layer_id: std::sync::atomic::AtomicU32::new(0),
         display_size: std::sync::atomic::AtomicU64::new(((width as u64) << 32) | height as u64),
         fds_at_create: std::sync::Mutex::new(
             if std::env::var_os("PENGUDROID_TRACE_BLAST_LEAKS").is_some() {
@@ -1083,7 +1091,7 @@ unsafe extern "C" fn native_get_surface(
 /// SurfaceFlinger to receive it. The geometry is what the producer needs, and
 /// `Surface` carries it into `dequeueBuffer` itself.
 unsafe extern "C" fn native_update(
-    _env: *mut c_void,
+    env: *mut c_void,
     _class: *mut c_void,
     ptr: i64,
     surface_control: i64,
@@ -1114,6 +1122,18 @@ unsafe extern "C" fn native_update(
         eprintln!("[blast] update: calling real BLASTBufferQueue::update");
         (gui.bbq_update)(blast.bbq, &sc, w, h, format);
         eprintln!("[blast] update: real update returned");
+        if let Some(get_layer_id) = gui.get_layer_id {
+            let layer_id = get_layer_id(sc).max(0) as u32;
+            let previous = blast.layer_id.swap(layer_id, std::sync::atomic::Ordering::AcqRel);
+            if previous != layer_id {
+                crate::binder::surface_control::detach_surface(blast.surface as usize, previous);
+                crate::binder::surface_control::attach_surface(blast.surface as usize, layer_id);
+                if std::env::var_os("PENGUDROID_TRACE_SURFACE_GRAPH").is_some() {
+                    let info = crate::binder::surface_control::lookup(layer_id);
+                    eprintln!("[blast] surface={:#x} attached to layer={layer_id} {info:?}", blast.surface as usize);
+                }
+            }
+        }
     }
 
     if format != state.format {
@@ -1121,7 +1141,8 @@ unsafe extern "C" fn native_update(
         (gui.set_default_format)(blast.item_consumer, format);
         state.format = format;
     }
-    if w != state.width || h != state.height {
+    let resized = w != state.width || h != state.height;
+    if resized {
         (gui.set_user_dimensions)(blast.surface, w, h);
         (gui.set_default_size)(blast.item_consumer, w, h);
         state.width = w;
@@ -1131,6 +1152,13 @@ unsafe extern "C" fn native_update(
         ((w as u64) << 32) | h as u64,
         std::sync::atomic::Ordering::Release,
     );
+    drop(state);
+    // SurfaceView.setBufferSize can update an existing queue without
+    // Surface.copyFrom. API 37 has already set mScreenRect here. Refresh the
+    // destination before the client recreates EGL, outside the queue lock.
+    if resized && std::env::var_os("PENGUDROID_QT_ROTATE").is_some() && !env.is_null() {
+        update_view_layout(env, ptr, blast.surface as usize);
+    }
     eprintln!("[blast] update {w}x{h} fmt={format:#x}");
 }
 
@@ -1151,6 +1179,8 @@ unsafe extern "C" fn native_destroy(env: *mut c_void, _class: *mut c_void, ptr: 
     }
     let java_surface = {
         let mut state = blast.java_state.lock().unwrap_or_else(|e| e.into_inner());
+        let layer_id = blast.layer_id.swap(0, std::sync::atomic::Ordering::AcqRel);
+        crate::binder::surface_control::detach_surface(blast.surface as usize, layer_id);
         std::mem::take(&mut state.java_surface)
     };
     // DeleteGlobalRef alone waits for GC and leaves native handout references
@@ -1307,6 +1337,27 @@ unsafe extern "C" fn surface_native_release(_env: *mut c_void, _class: *mut c_vo
     }
 }
 
+type SurfaceViewLookup = unsafe extern "C" fn(*mut c_void, i64, *mut [i32; 5]) -> bool;
+static SURFACE_VIEW_LOOKUP: std::sync::OnceLock<SurfaceViewLookup> = std::sync::OnceLock::new();
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_set_surface_view_lookup(lookup: SurfaceViewLookup) {
+    let _ = SURFACE_VIEW_LOOKUP.set(lookup);
+}
+
+unsafe fn update_view_layout(env: *mut c_void, queue_ptr: i64, surface: usize) {
+    if let Some(lookup) = SURFACE_VIEW_LOOKUP.get() {
+        let mut layout = [0; 5];
+        let found = lookup(env, queue_ptr, &mut layout);
+        if found {
+            crate::binder::surface_control::set_view_layout(surface, layout);
+        }
+        if std::env::var_os("PENGUDROID_TRACE_SURFACE_GRAPH").is_some() {
+            eprintln!("[blast] SurfaceView {:#x} matched={found} layout={layout:?}", surface);
+        }
+    }
+}
+
 /// `android.view.Surface.nativeGetFromBlastBufferQueue(long surfacePtr, long
 /// queuePtr)` → `long`.
 ///
@@ -1316,7 +1367,7 @@ unsafe extern "C" fn surface_native_release(_env: *mut c_void, _class: *mut c_vo
 /// object is not one, so the call is hosted and answers with the `Surface` we
 /// already built.
 unsafe extern "C" fn surface_from_blast(
-    _env: *mut c_void,
+    env: *mut c_void,
     _class: *mut c_void,
     _surface_ptr: i64,
     queue_ptr: i64,
@@ -1328,6 +1379,9 @@ unsafe extern "C" fn surface_from_blast(
     if blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
         return 0;
     }
+    // Resolve the owning View while still on its thread, before handing
+    // the Surface to a renderer. Ordinary ViewRoots use nativeGetSurface.
+    update_view_layout(env, queue_ptr, blast.surface as usize);
     // The Java `Surface` takes ownership of this reference and releases it in
     // `nativeRelease`, so hand out a new one.
     if let Some(gui) = gui() {
@@ -1926,6 +1980,7 @@ fn consumer_loop(addr: usize) {
     let mut layer = VideoLayer::default();
     let mut announced = false;
     let mut presented = 0u64;
+    let mut reported_rejection = false;
 
     while !blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
         let rc = unsafe {
@@ -1940,6 +1995,7 @@ fn consumer_loop(addr: usize) {
         // Crop belongs to this submission, not to the allocation/slot. Copy it
         // anew after every acquire, even when GraphicBuffer storage is reused.
         let (gb, crop) = unsafe { buffer_item_metadata(item_ptr) };
+        let mut transport_failed = false;
 
         if !gb.is_null() {
             let handle =
@@ -1994,6 +2050,11 @@ fn consumer_loop(addr: usize) {
                                 }
                             }
                         }
+                    } else if surface_id != 0 && crop.dimensions(width, height).is_err() {
+                        if !reported_rejection || trace {
+                            eprintln!("[blast] rejecting invalid software buffer crop {crop:?} for allocation {width}x{height}");
+                        }
+                        reported_rejection = true;
                     } else if surface_id != 0 {
                         // Our GraphicBuffer allocator returns a CPU memfd, not
                         // a DMA_BUF fd. Importing it through linux-dmabuf kills
@@ -2015,6 +2076,7 @@ fn consumer_loop(addr: usize) {
                         {
                             Ok((Message::Ack, _)) => {
                                 presented += 1;
+                                reported_rejection = false;
                                 if let Ok(prefix) = std::env::var("PENGUDROID_DUMP_VIDEO") {
                                     let every: u64 = std::env::var("PENGUDROID_DUMP_VIDEO_EVERY")
                                         .ok()
@@ -2039,18 +2101,17 @@ fn consumer_loop(addr: usize) {
                                 }
                             }
                             Ok((Message::Error { message, .. }, _)) => {
-                                eprintln!("[blast] video: present rejected: {message}");
-                                layer.id = 0;
-                                blast
-                                    .video_surface
-                                    .store(0, std::sync::atomic::Ordering::Release);
+                                // A rejected frame has not destroyed its layer.
+                                // Losing the id here leaked a new subsurface on
+                                // every bad buffer until the app was stopped.
+                                if !reported_rejection || trace {
+                                    eprintln!("[blast] video: present rejected: {message}");
+                                }
+                                reported_rejection = true;
                             }
                             Err(e) => {
                                 eprintln!("[blast] video: present failed: {e}");
-                                layer.id = 0;
-                                blast
-                                    .video_surface
-                                    .store(0, std::sync::atomic::Ordering::Release);
+                                transport_failed = true;
                             }
                             Ok(_) => {}
                         }
@@ -2076,6 +2137,9 @@ fn consumer_loop(addr: usize) {
             let mut unused = UnusedOptional::empty();
             (gui.release)(blast.item_consumer, item_ptr, no_fence, &mut unused)
         };
+        if transport_failed {
+            break;
+        }
     }
     if let Err(e) = layer.retire(&conn) {
         eprintln!("[blast] video: layer cleanup failed: {e}");
@@ -2595,6 +2659,7 @@ mod tests {
             owned_refs: 0,
             surface_refs: std::sync::atomic::AtomicUsize::new(0),
             video_surface: std::sync::atomic::AtomicU32::new(0),
+            layer_id: std::sync::atomic::AtomicU32::new(0),
             display_size: std::sync::atomic::AtomicU64::new(0),
             fds_at_create: std::sync::Mutex::new(Vec::new()),
         }));

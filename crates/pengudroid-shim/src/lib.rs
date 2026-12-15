@@ -100,7 +100,12 @@ mod audiofocus;
 mod audiotrack;
 mod avc_hw;
 mod binder;
+#[cfg(all(not(test), target_os = "linux", target_env = "gnu"))]
+mod bionic_locale;
 mod blast;
+// Unit tests link the shim as an rlib, not as the guest's preload DSO.
+#[cfg(all(not(test), target_os = "linux", target_env = "gnu"))]
+mod process_env;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",
@@ -2623,17 +2628,15 @@ pub unsafe extern "C" fn __loader_dlopen(filename: *const c_char, flags: c_int) 
     open_android_library(resolve_app_library_path(cstr_lossy(filename)), flags)
 }
 
-/// Approximate Android's app-local crypto dependency lookup without changing
-/// the scope of framework libraries or unrelated JNI loads. The same process
-/// also has Android's BoringSSL in its global lookup order; OpenSSL's opaque
-/// objects are not ABI-compatible with BoringSSL's similarly named functions.
+/// Approximate Android's app-local dependency lookup for bundled libraries
+/// whose exports collide with the Android framework's global libraries.
 unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
     let prefer_private = flags & libc::RTLD_NOLOAD == 0
         && std::env::var_os("PENGUDROID_NATIVE_LIB_DIRS")
-            .is_some_and(|dirs| prefers_private_openssl(std::path::Path::new(&path), &dirs));
+            .is_some_and(|dirs| prefers_private_app_symbols(std::path::Path::new(&path), &dirs));
     let flags = if prefer_private {
         if std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {
-            eprintln!("[pengudroid:dlopen] prefer private OpenSSL dependencies for {path}");
+            eprintln!("[pengudroid:dlopen] prefer private app symbols for {path}");
         }
         flags | libc::RTLD_DEEPBIND
     } else {
@@ -2645,14 +2648,26 @@ unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
     libc::dlopen(path.as_ptr(), flags)
 }
 
-fn prefers_private_openssl(path: &std::path::Path, dirs: &std::ffi::OsStr) -> bool {
-    const OPENSSL: [&str; 2] = ["libcrypto-1.1.so", "libssl-1.1.so"];
+fn prefers_private_app_symbols(path: &std::path::Path, dirs: &std::ffi::OsStr) -> bool {
     let Some(parent) = path.parent().filter(|_| path.is_absolute()) else {
         return false;
     };
-    if !std::env::split_paths(dirs).any(|dir| dir == parent)
-        || !OPENSSL.iter().all(|name| parent.join(name).is_file())
-    {
+    if !std::env::split_paths(dirs).any(|dir| dir == parent) {
+        return false;
+    }
+    // Requery's bundled SQLite must call its own sqlite3_* and JNI
+    // registration functions, not libsqlite/libandroid_runtime's. Otherwise
+    // JNI_OnLoad registers android.database rather than io.requery natives.
+    if path.file_name() == Some(std::ffi::OsStr::new("libsqlite3x.so")) {
+        return true;
+    }
+    prefers_private_openssl(path, parent)
+}
+
+fn prefers_private_openssl(path: &std::path::Path, parent: &std::path::Path) -> bool {
+    // OpenSSL's opaque objects are not ABI-compatible with BoringSSL's.
+    const OPENSSL: [&str; 2] = ["libcrypto-1.1.so", "libssl-1.1.so"];
+    if !OPENSSL.iter().all(|name| parent.join(name).is_file()) {
         return false;
     }
     if path
@@ -2666,6 +2681,21 @@ fn prefers_private_openssl(path: &std::path::Path, dirs: &std::ffi::OsStr) -> bo
         .ok()
         .and_then(|image| pengudroid_elf::needed_libraries(&image).ok())
         .is_some_and(|needs| needs.iter().any(|name| OPENSSL.contains(&name.as_str())))
+}
+
+#[test]
+fn private_sqlite_lookup_is_limited_to_the_bundled_library() {
+    use std::{ffi::OsStr, path::Path};
+
+    let dirs = OsStr::new("/guest/lib/ru.yandex.music:/other/app/lib");
+    for (path, expected) in [
+        ("/guest/lib/ru.yandex.music/libsqlite3x.so", true),
+        ("/guest/lib/ru.yandex.music/libsqlite.so", false),
+        ("/guest/lib/libsqlite3x.so", false),
+        ("libsqlite3x.so", false),
+    ] {
+        assert_eq!(prefers_private_app_symbols(Path::new(path), dirs), expected, "{path}");
+    }
 }
 
 fn resolve_app_library_path(name: String) -> String {
@@ -2701,7 +2731,29 @@ pub unsafe extern "C" fn __loader_dlvsym(
     libc::dlsym(handle, symbol)
 }
 
-#[cfg(target_arch = "arm")]
+#[cfg(any(test, target_arch = "arm", target_arch = "aarch64"))]
+fn host_dlopen_mode(flags: c_int) -> c_int {
+    // Bionic accepts mode 0 (and NOLOAD/NODELETE without a binding mode),
+    // while glibc requires LAZY or NOW. Preserve all other flag bits.
+    if flags & (libc::RTLD_LAZY | libc::RTLD_NOW) == 0 {
+        flags | libc::RTLD_NOW
+    } else {
+        flags
+    }
+}
+
+#[test]
+fn android_dlopen_defaults_the_binding_mode_only_when_absent() {
+    assert_eq!(host_dlopen_mode(0), libc::RTLD_NOW);
+    assert_eq!(
+        host_dlopen_mode(libc::RTLD_NOLOAD | libc::RTLD_GLOBAL),
+        libc::RTLD_NOLOAD | libc::RTLD_GLOBAL | libc::RTLD_NOW
+    );
+    let explicit = libc::RTLD_LAZY | libc::RTLD_NODELETE;
+    assert_eq!(host_dlopen_mode(explicit), explicit);
+}
+
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 #[no_mangle]
 pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
     type Real = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
@@ -2709,13 +2761,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     let Some(real) = *NEXT.get_or_init(|| dlsym_next(b"dlopen\0")) else {
         return std::ptr::null_mut();
     };
-    // Bionic accepts NODELETE/NOLOAD without an explicit binding mode and
-    // defaults to NOW. Older glibc rejects those flags as an invalid mode.
-    let host_flags = if flags & (libc::RTLD_LAZY | libc::RTLD_NOW) == 0 {
-        flags | libc::RTLD_NOW
-    } else {
-        flags
-    };
+    let host_flags = host_dlopen_mode(flags);
     let handle = real(filename, host_flags);
     if handle.is_null() && std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {
         let name = if filename.is_null() {
@@ -2734,7 +2780,8 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     // ART's CheckLoadedBuild constructor probes libartbase with RTLD_NOLOAD
     // while that same DSO is still initializing. Older glibc returns NULL in
     // this state; retrying without NOLOAD returns its existing link map. Do
-    // this only for the release self-check, never for the absent debug DSO.
+    // this only for the ARMv7 release self-check, never for the absent debug DSO.
+    #[cfg(target_arch = "arm")]
     if handle.is_null()
         && flags & libc::RTLD_NOLOAD != 0
         && !filename.is_null()
@@ -4346,11 +4393,9 @@ mod bionic_random_and_pidfd_tests {
 // ctype table
 // ---------------------------------------------------------------------------
 //
-// Bionic exports its character-classification table as the data symbol
-// `_ctype_` (OpenBSD's layout: one leading EOF slot, then a byte per input
-// byte). glibc has no such symbol — it uses `__ctype_b_loc()` — so a Bionic
-// object that reads `_ctype_[c]` directly fails to load. The table is rebuilt
-// here with Bionic's flag bits.
+// Bionic exports `_ctype_` as a pointer to a character-classification table
+// with one leading EOF slot, then a byte per input byte. glibc has no such
+// symbol; it uses `__ctype_b_loc()` with a different table layout.
 
 /// Bionic's `_ctype_` flag bits.
 const CTYPE_U: u8 = 0x01; // upper
@@ -4402,9 +4447,11 @@ const fn build_ctype() -> [u8; 257] {
     t
 }
 
-/// Bionic's `_ctype_` table, `const char _ctype_[1 + 256]`.
+static BIONIC_CTYPE: [u8; 257] = build_ctype();
+
+/// The exported data object contains the table address, not the table bytes.
 #[no_mangle]
-pub static _ctype_: [u8; 257] = build_ctype();
+pub static mut _ctype_: *const u8 = BIONIC_CTYPE.as_ptr();
 
 /// Bionic's case tables use 16-bit entries: EOF at index zero, followed by the
 /// mapping for each byte. The exported data symbols are pointers to those
@@ -8693,10 +8740,11 @@ mod tests {
 
     #[test]
     fn ctype_table_matches_bionic_flags() {
-        // Slot 0 is the EOF entry and is always zero.
-        assert_eq!(_ctype_[0], 0);
-        // `_ctype_[c]` is the class of byte `c`; index by `c + 1`.
-        let at = |c: u8| _ctype_[c as usize + 1];
+        // Android callers load the exported pointer before indexing it.
+        let table = unsafe { _ctype_ };
+        assert_eq!(table, BIONIC_CTYPE.as_ptr());
+        assert_eq!(unsafe { *table }, 0); // EOF
+        let at = |c: u8| unsafe { *table.add(c as usize + 1) };
         assert_eq!(at(b'A'), CTYPE_U | CTYPE_X);
         assert_eq!(at(b'f'), CTYPE_L | CTYPE_X);
         assert_eq!(at(b'0'), CTYPE_N | CTYPE_X);

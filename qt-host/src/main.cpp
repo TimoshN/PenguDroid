@@ -69,14 +69,19 @@ QString packagedDataPath()
     return QStringLiteral("/opt/app/") + packageName() + QStringLiteral("/current/data");
 }
 
-QString applicationLabel()
+QString desktopEntry(const QString &key, const QString &fallback)
 {
     const QString packaged = packagedDataPath() + QStringLiteral("/qt-host.desktop");
     const QString installed = QStringLiteral("/usr/share/applications/") + packageName()
                               + QStringLiteral(".desktop");
     QSettings desktop(QFileInfo::exists(packaged) ? packaged : installed, QSettings::IniFormat);
     desktop.setIniCodec("UTF-8");
-    return desktop.value(QStringLiteral("Desktop Entry/Name"), applicationName()).toString();
+    return desktop.value(key, fallback).toString();
+}
+
+QString applicationLabel()
+{
+    return desktopEntry(QStringLiteral("Desktop Entry/Name"), applicationName());
 }
 
 QUrl applicationIcon()
@@ -131,6 +136,7 @@ struct Options
     bool cameraPhoto = false;
     bool cameraVideo = false;
     bool microphone = false;
+    bool location = false;
     bool calls = false;
     bool mediaCodec2 = false;
     bool startDaemon = true;
@@ -178,6 +184,8 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
             options.calls = true;
         } else if (argument == QStringLiteral("--microphone")) {
             options.microphone = true;
+        } else if (argument == QStringLiteral("--location")) {
+            options.location = true;
         } else if (argument == QStringLiteral("--media-codec2")) {
 #if defined(Q_PROCESSOR_ARM_64)
             options.mediaCodec2 = true;
@@ -461,6 +469,7 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                          if (!surface->hasFrame())
                              QTimer::singleShot(250, []() { qApp->quit(); });
                      });
+    QObject::connect(link, &HostLink::surfaceOrder, surface, &AndroidSurfaceItem::setSurfaceOrder);
     QObject::connect(link, &HostLink::surfaceLayout, surface,
                      [surface](quint32 id, quint32 parent, qint32 x, qint32 y,
                                quint32 w, quint32 h) {
@@ -524,6 +533,11 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     // permission enables guest capture. Open the source on AudioRecord.start.
     qunsetenv("PENGUDROID_MICROPHONE");
     qunsetenv("PENGUDROID_MICROPHONE_SOURCE");
+    // GeoClue remains subject to Sailjail's Location D-Bus policy. The
+    // guest connects through that same sandbox, not an unsandboxed broker.
+    qunsetenv("PENGUDROID_LOCATION");
+    if (options.location && options.launchGuest && !options.selfTest)
+        qputenv("PENGUDROID_LOCATION", "1");
     // Generated ARM64 packages ship the stock software Codec2 store; do not
     // assume a device-specific StreamCamera hardware decoder is available.
     if (options.mediaCodec2 && options.launchGuest && !options.selfTest
@@ -544,6 +558,8 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
     view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), application->applicationDisplayName());
+    view->rootContext()->setContextProperty(QStringLiteral("hostOrientation"),
+            desktopEntry(QStringLiteral("X-Aurora-Application/Orientation"), QStringLiteral("Portrait")));
     view->rootContext()->setContextProperty(QStringLiteral("hostIconSource"), applicationIcon());
     view->rootContext()->setContextProperty(QStringLiteral("hostVersion"), application->applicationVersion());
     if (!options.selfTest) prepareCameraDiscovery(options);
@@ -585,6 +601,22 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             }
             if (!options.launchGuest)
                 return;
+            // Silica rotates the page, not the physical wl_output. The actual
+            // Android item also excludes any space reserved by the window.
+            if (surface && view->rootObject()->property("tabletDisplay").toBool()) {
+                const int width = qRound(surface->width());
+                const int height = qRound(surface->height());
+                if (width > 0 && height > 0) {
+                    const int top = view->rootObject()->property("guestStatusHeight").toInt();
+                    qInfo("tablet guest viewport %dx%d, status bar %d", width, height, top);
+                    if (top > 0)
+                        qputenv("PENGUDROID_QT_TABLET_INSET", QByteArray::number(top));
+                    qputenv("PENGUDROID_QT_TABLET_SIZE",
+                            QByteArray::number(width) + 'x' + QByteArray::number(height));
+                    if (view->rootObject()->property("rotatingGuest").toBool())
+                        qputenv("PENGUDROID_QT_ROTATE", "1");
+                }
+            }
             if (!previewConfigured || !surface) {
                 launchGuest(options);
                 return;

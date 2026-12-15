@@ -72,12 +72,27 @@ fn asset_manager() -> &'static AssetManager {
     })
 }
 
-/// `AAssetManager_fromJava(env, mgr)` — the process-wide manager.
+/// ART apps can pass their manager to framework APIs such as
+/// `AConfiguration_fromAssetManager`, which require the real native object.
+/// The shim's asset-opening functions still serve the APK as before.
 #[no_mangle]
 pub unsafe extern "C" fn AAssetManager_fromJava(
-    _env: *mut c_void,
-    _mgr: *mut c_void,
+    env: *mut c_void,
+    mgr: *mut c_void,
 ) -> *mut c_void {
+    if !env.is_null()
+        && !mgr.is_null()
+        && std::env::var_os("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS").is_some()
+    {
+        type FromJava = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        if let Some(real) = framework_android_fn::<FromJava>(c"AAssetManager_fromJava") {
+            if real as usize != AAssetManager_fromJava as *const () as usize {
+                return real(env, mgr);
+            }
+        }
+        // Do not hand a synthetic manager to code that expects an ART object.
+        return std::ptr::null_mut();
+    }
     asset_manager() as *const AssetManager as *mut c_void
 }
 
@@ -330,9 +345,21 @@ pub(crate) fn surface_size() -> (i32, i32) {
 /// `ANativeWindow_fromSurface(env, surface)`.
 #[no_mangle]
 pub unsafe extern "C" fn ANativeWindow_fromSurface(
-    _env: *mut c_void,
-    _surface: *mut c_void,
+    env: *mut c_void,
+    surface: *mut c_void,
 ) -> *mut c_void {
+    if !env.is_null()
+        && !surface.is_null()
+        && std::env::var_os("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS").is_some()
+    {
+        type FromSurface = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        if let Some(real) = framework_android_fn::<FromSurface>(c"ANativeWindow_fromSurface") {
+            if real as usize != ANativeWindow_fromSurface as *const () as usize {
+                return real(env, surface);
+            }
+        }
+        return std::ptr::null_mut();
+    }
     std::ptr::addr_of!(WINDOW_SENTINEL) as *mut c_void
 }
 
@@ -529,6 +556,10 @@ unsafe fn framework_looper_fn<F: Copy>(name: &std::ffi::CStr) -> Option<F> {
     if std::env::var_os("PENGUDROID_FRAMEWORK_LOOPER").is_none() {
         return None;
     }
+    framework_android_fn(name)
+}
+
+unsafe fn framework_android_fn<F: Copy>(name: &CStr) -> Option<F> {
     static ANDROID: OnceLock<usize> = OnceLock::new();
     let handle = *ANDROID.get_or_init(|| {
         libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) as usize

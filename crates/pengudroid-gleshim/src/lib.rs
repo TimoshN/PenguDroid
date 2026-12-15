@@ -883,6 +883,25 @@ unsafe fn run_bionic_probe(common: *mut c_void) {
     eprintln!("[gleshim] Bionic pthread probe result={}", probe());
 }
 
+/// Give the isolated glibc its own environment before loading the Hybris
+/// stack. glibc initializes a new namespace with the base environment pointer;
+/// later setenv in the guest can otherwise free the array EGL is reading.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+unsafe fn isolate_host_gl_environ(namespace_handle: *mut c_void) {
+    type CopyEnviron = unsafe extern "C" fn() -> *mut *mut c_char;
+    let Some(copy) = sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_copy_environ")
+        .and_then(cast_fn::<CopyEnviron>) else {
+        return;
+    };
+    // Use this handle's dependencies, not RTLD_DEFAULT (the base libc).
+    if let Some(slot) = sym_ptr(namespace_handle, "__environ") {
+        let base = sym_ptr(libc::RTLD_DEFAULT, "__environ");
+        if Some(slot) != base {
+            unsafe { *slot.cast::<*mut *mut c_char>() = copy() };
+        }
+    }
+}
+
 /// Publish the hosted SDR configuration before loading Hybris EGL. Loading
 /// libhybris-common first also gives EGL/GLES the same isolated namespace.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -917,7 +936,10 @@ fn configure_hybris_sdr_properties(namespace: &mut libc::Lmid_t) {
                     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
                         eprintln!("[gleshim] loaded Hybris pthread bridge in ns={namespace}");
                     }
-                    unsafe { configure_bionic_preload(bridge, &path) };
+                    unsafe {
+                        isolate_host_gl_environ(bridge);
+                        configure_bionic_preload(bridge, &path);
+                    }
                 }
             } else if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
                 eprintln!(
@@ -1249,6 +1271,7 @@ struct SurfaceRec {
     texture_window_retained: bool,
     layer_resolved: bool,
     child_of_early: bool,
+    surface_view: Option<SurfaceView>,
     /// Android ViewRoot window type; separates main and popup recycling pools.
     window_type: i32,
     /// Popup buffer origin in the parent window, including surface insets.
@@ -1260,6 +1283,26 @@ struct SurfaceRec {
     /// native_window address for a replacement root, so the pointer alone
     /// cannot reject late frames from the destroyed EGLSurface.
     presenter_serial: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceView {
+    parent: u32,
+    control: u32,
+    sub_layer: i32,
+    rect: [i32; 4],
+}
+
+impl SurfaceRec {
+    fn presenter_window(&self) -> u64 {
+        // Only ViewRoots participate in the daemon's delayed window binding.
+        // SurfaceViews have their own owned destination from the first swap.
+        if self.surface_view.is_none() && env_truthy("PENGUDROID_ANDROID_LAYERS") {
+            self.native_window as u64
+        } else {
+            0
+        }
+    }
 }
 
 /// HWUI consumes EGL_BUFFER_AGE_EXT to expand partial damage. Our FBO-backed
@@ -1977,11 +2020,47 @@ fn close_fds(fds: &[RawFd]) {
     }
 }
 
+/// A BLAST producer is owned by a SurfaceControl. It may belong to a nested
+/// SurfaceView without a ViewRoot, but that does not make it a SurfaceTexture.
+fn is_blast_surface(window: usize) -> bool {
+    type Lookup = extern "C" fn(usize) -> u32;
+    static LOOKUP: OnceLock<Option<Lookup>> = OnceLock::new();
+    LOOKUP.get_or_init(|| unsafe {
+        sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_blast_surface_layer").and_then(cast_fn)
+    }).is_some_and(|lookup| lookup(window) != 0)
+}
+
+fn surface_view(window: usize, parent: u32, width: u32, height: u32) -> Option<SurfaceView> {
+    type Lookup = unsafe extern "C" fn(usize, *mut [i32; 5]) -> u32;
+    static LOOKUP: OnceLock<Option<Lookup>> = OnceLock::new();
+    let lookup = LOOKUP.get_or_init(|| unsafe {
+        sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_surface_view_layout").and_then(cast_fn)
+    }).as_ref()?;
+    let mut layout = [0; 5];
+    let control = unsafe { lookup(window, &mut layout) };
+    if control == 0 {
+        return None;
+    }
+    let [sub_layer, x, y, right, bottom] = layout;
+    // During initial attachment Android may not have computed the destination
+    // rect yet. Never change the render buffer to match the destination.
+    let rect = if right > x && bottom > y {
+        [x, y, right, bottom]
+    } else {
+        [x, y, x.saturating_add(width as i32), y.saturating_add(height as i32)]
+    };
+    Some(SurfaceView { parent, control, sub_layer, rect })
+}
+
 /// Resolve Android's window metadata before presenting a recyclable GL target.
 /// Main windows and full-screen popup panels have identical geometry, but need
 /// distinct Wayland surfaces so the transparent popup cannot replace main.
 fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), String> {
     if !env_truthy("PENGUDROID_ANDROID_LAYERS") || rec.layer_resolved || rec.native_window == 0 {
+        return Ok(());
+    }
+    if rec.surface_view.is_some() {
+        rec.layer_resolved = true;
         return Ok(());
     }
     let native_window = rec.native_window as u64;
@@ -2031,11 +2110,12 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
         }) => {
             eprintln!("[gleshim] Android layer native={native_window:#x} root={root_id} type={window_type} visible={visible} frame={frame:?} surface_insets={surface_insets:?}");
             rec.window_type = window_type;
-            if window_type == 0 && root_id == 0 && rec.texture_window_retained {
-                // The daemon only knows ViewRoots. Some local producers do
-                // not expose a consumer name through their BufferQueue
-                // wrapper; a real sized native window without a ViewRoot
-                // is still an Android offscreen target, not a Qt root.
+            if window_type == 0 && root_id == 0 && rec.texture_window_retained
+                && !is_blast_surface(rec.native_window)
+            {
+                // Compatibility fallback for untracked Android producers that
+                // cannot report a consumer name. Never use dimensions to
+                // reclassify a known SurfaceControl-backed producer.
                 let window = rec.native_window as *mut c_void;
                 if unsafe { video_texture::is_native_window(window) } {
                     if let Some((w,h)) = unsafe { video_texture::window_dimensions(window) } {
@@ -2160,7 +2240,9 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
     }
 
     let (w, h) = (rec.w, rec.h);
-    let request = if rec.child_of_early {
+    let request = if let Some(SurfaceView { parent, control, sub_layer, rect }) = rec.surface_view {
+        Message::CreateSurfaceView { parent, control, sub_layer, rect }
+    } else if rec.child_of_early {
         Message::CreateSubsurface {
             parent_pid: std::process::id() as i32,
             x: rec.window_x,
@@ -2203,6 +2285,9 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
         Message::SurfaceCreated { surface_id, .. } | Message::SubsurfaceCreated { surface_id } => {
             rec.surface_id = surface_id;
             rec.owns_surface = true;
+            if let Some(view) = rec.surface_view {
+                eprintln!("[gleshim] SurfaceView control={} sub_layer={} rect={:?} -> surface {surface_id}", view.control, view.sub_layer, view.rect);
+            }
             // The host's resize follower lives in this same process and has to
             // know which surface the window manager is scaling. It gets its own
             // variable: `PENGUDROID_SURFACE_ID` is an *input* that makes a later
@@ -3072,11 +3157,7 @@ unsafe fn present_shm(surface: EGLSurface) -> Result<(), String> {
                 height: rec.h,
                 stride: rec.w * 4,
                 format: ANDROID_RGBA_8888,
-                native_window: if env_truthy("PENGUDROID_ANDROID_LAYERS") {
-                    rec.native_window as u64
-                } else {
-                    0
-                },
+                native_window: rec.presenter_window(),
                 alloc_id: 0,
                 presenter_serial: rec.presenter_serial,
                 crop: BufferCrop::full(rec.w as i32, rec.h as i32),
@@ -3593,6 +3674,13 @@ pub unsafe extern "C" fn eglWaitSync(dpy: EGLDisplay, sync: EGLSync, flags: c_in
         .map_or(EGL_FALSE, |f| f(resolve_display(dpy), sync, flags))
 }
 
+fn specifies_rgba_sizes(attribs: &[c_int]) -> bool {
+    // Zero is explicit (e.g. RGB888 without alpha); EGL_DONT_CARE is not.
+    [0x3024, 0x3023, 0x3022, 0x3021].into_iter().all(|key| {
+        attribs.chunks_exact(2).any(|pair| pair[0] == key && pair[1] >= 0)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eglChooseConfig(
     dpy: EGLDisplay,
@@ -3655,8 +3743,8 @@ pub unsafe extern "C" fn eglChooseConfig(
         }
     }
     // Mesa Intel/AMD surfaceless displays include RGB565 configs that games like
-    // SDL3 pick by mistake when attrs omit alpha/bits or ask for >= 5 bits.
-    // Try an explicit RGBA8888 preference first, falling back to `exact`/`relaxed`.
+    // SDL3 pick by mistake when apps leave the color format under-specified.
+    // Keep RGBA8888 as the default preference only for those requests.
     let mut rgba8 = Vec::with_capacity(exact.len() + 10);
     let (mut has_r, mut has_g, mut has_b, mut has_a) = (false, false, false, false);
     for pair in exact.chunks(2) {
@@ -3731,12 +3819,18 @@ pub unsafe extern "C" fn eglChooseConfig(
         minimal[3] = exact[index * 2 + 1];
     }
 
-    let attempts: [(&str, &Vec<c_int>); 4] = [
+    let mut attempts = [
         ("rgba8", &rgba8),
         ("req", &exact),
         ("relaxed", &relaxed),
         ("minimal", &minimal),
     ];
+    // Android's GLSurfaceView checks returned color sizes for equality even
+    // though EGL treats the requested sizes as minimums. Don't preempt the
+    // app's requested format (including alpha=0) with the RGBA8888 fallback.
+    if specifies_rgba_sizes(&exact) {
+        attempts.swap(0, 1);
+    }
 
     let mut last = EGL_FALSE;
     for (label, list) in attempts {
@@ -4721,6 +4815,10 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok())
     };
+    let surface_view = early_surface
+        .filter(|_| env_truthy("PENGUDROID_ANDROID_LAYERS"))
+        .and_then(|parent| surface_view(native_window as usize, parent, w, h));
+    let early_surface = early_surface.filter(|_| surface_view.is_none());
     if let Some(id) = early_surface {
         eprintln!("[pengudroid-gleshim] window attaches to early surface {id}");
         subscribe_input(id);
@@ -4744,7 +4842,8 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         texture_connected: false,
         texture_window_retained,
         layer_resolved: texture_window,
-        child_of_early: false,
+        child_of_early: surface_view.is_some(),
+        surface_view,
         window_type: 0,
         window_x: 0,
         window_y: 0,
@@ -5027,6 +5126,7 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         texture_window_retained: false,
         layer_resolved: true,
         child_of_early: false,
+        surface_view: None,
         window_type: 0,
         window_x: 0,
         window_y: 0,
@@ -5629,10 +5729,12 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     let qt_snapshot = !gralloc_transport && env_truthy("PENGUDROID_QT_HOST");
     let force_shm = std::env::var_os("PENGUDROID_FORCE_SHM").is_some()
         && std::env::var_os("PENGUDROID_FORCE_DMABUF").is_none();
-    let try_qt_export = qt_snapshot
-        && !force_shm
-        && !dmabuf::qt_import_rejected()
-        && dmabuf::display_supports_export(host);
+    let try_qt_dma = qt_snapshot && !force_shm && !dmabuf::qt_import_rejected();
+    let direct_export = try_qt_dma && dmabuf::display_supports_export(host);
+    // Native Mali advertises EGL_EXT_image_dma_buf_import, but not MESA
+    // export. A Linux dma-heap supplies shareable GPU storage in that case.
+    let heap_snapshot = try_qt_dma && !direct_export && dmabuf::heap::supported(host);
+    let try_qt_export = direct_export || heap_snapshot;
     let async_gralloc = gralloc_transport && gralloc::async_requested();
     let slot_started = std::time::Instant::now();
     let mid_elapsed = slot_started - hud_started - hud_elapsed;
@@ -5784,7 +5886,10 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         };
     }
 
-    let export = if qt_snapshot {
+    let export = if heap_snapshot {
+        let rec = &*(surface as *const SurfaceRec);
+        dmabuf::heap::snapshot(host, rec.w, rec.h)
+    } else if qt_snapshot {
         dmabuf::export_qt_snapshot(surface, host)
     } else {
         export_surface_dmabuf(surface)
@@ -5795,12 +5900,13 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
                 std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_EXPORT.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!(
-                    "[gleshim] dma-buf export {}x{} stride={} fourcc={:#x} modifier={:#x}",
+                    "[gleshim] dma-buf export {}x{} stride={} fourcc={:#x} modifier={:#x} via {}",
                     exported.width,
                     exported.height,
                     exported.stride,
                     exported.fourcc,
-                    exported.modifier
+                    exported.modifier,
+                    if heap_snapshot { "Linux dma-heap" } else { "EGL export" }
                 );
             }
             exported
@@ -6232,6 +6338,16 @@ pub unsafe extern "C" fn glBindFramebuffer(target: u32, framebuffer: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_color_request_distinguishes_zero_alpha_from_unspecified() {
+        let rgb888 = [0x3024, 8, 0x3023, 8, 0x3022, 8];
+        let attrs = |alpha| [rgb888.as_slice(), &[0x3021, alpha, EGL_NONE]].concat();
+        assert!(specifies_rgba_sizes(&attrs(0)));
+        assert!(specifies_rgba_sizes(&attrs(8)));
+        assert!(!specifies_rgba_sizes(&attrs(-1))); // EGL_DONT_CARE
+        assert!(!specifies_rgba_sizes(&[rgb888.as_slice(), &[EGL_NONE]].concat()));
+    }
 
     #[test]
     fn new_surface_age_forces_a_complete_hwui_frame() {

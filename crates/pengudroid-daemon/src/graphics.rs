@@ -1229,6 +1229,7 @@ mod imp {
             globals.contents().with_list(|list| {
                 for name in [
                     "wl_drm",
+                    "mali_buffer_sharing",
                     "zwp_linux_dmabuf_v1",
                     "qt_surface_extension",
                     "android_wlegl",
@@ -2440,6 +2441,23 @@ mod imp {
             true
         }
 
+        fn record_qt_frame(&mut self, id: u32, width: u32, height: u32) {
+            if let Some(surface) = self.state.surfaces.get_mut(&id) {
+                surface.loading = false;
+                // Keep touch coordinates scaled to the old buffer during the
+                // Silica transition. Only switch axes once the activity itself
+                // submits a frame matching the new page, never for a child.
+                if surface.parent_id.is_none()
+                    && (width, height) == (surface.display_width, surface.display_height)
+                    && (width, height) == (surface.height, surface.width)
+                {
+                    (surface.width, surface.height) = (width, height);
+                }
+            }
+            self.record_frame(id);
+            self.host_vsync_pulse(id);
+        }
+
         fn record_frame(&mut self, id: u32) {
             let Some(surface) = self.state.surfaces.get(&id) else {
                 return;
@@ -2947,11 +2965,7 @@ mod imp {
                     // rendering and a later frame succeeds once the host is up.
                     crate::warn!("Qt host frame dropped: {error}");
                 } else {
-                    if let Some(surface) = self.state.surfaces.get_mut(&id) {
-                        surface.loading = false;
-                    }
-                    self.record_frame(id);
-                    self.host_vsync_pulse(id);
+                    self.record_qt_frame(id, width, height);
                 }
                 return Ok(());
             }
@@ -3155,7 +3169,7 @@ mod imp {
         ) -> Result<(), String> {
             let source_size = crop.dimensions(width, height)?;
             // Qt-host mode: convert on the CPU exactly like the wl_shm path
-            // would (crop, YUV→RGB, resize) and hand the packed XRGB8888
+            // would (crop, YUV→RGB), preserving alpha in the packed BGRA8888
             // pixels to the host as a memfd. The host mmaps it and uploads a
             // texture; video keeps working without wl_shm buffers.
             if let Some(link) = self.state.qt_host.clone() {
@@ -3163,7 +3177,7 @@ mod imp {
                     return Ok(());
                 }
                 let pixels =
-                    crate::software::snapshot(fd, width, height, stride, format, crop)?;
+                    crate::software::qt_snapshot(fd, width, height, stride, format, crop)?;
                 let (w, h) = source_size;
                 let len = libc::off_t::try_from(pixels.len())
                     .map_err(|_| "Qt host CPU frame is too large for a memfd")?;
@@ -3206,8 +3220,9 @@ mod imp {
                     height: h,
                     // Bytes per row of the packed output.
                     stride: w * 4,
-                    // 0 marks "packed XRGB8888 CPU frame" on the wire.
-                    format: 0,
+                    // HAL BGRA8888 indicates premultiplied alpha. Legacy
+                    // format 0 remains opaque for decoder frames.
+                    format: if matches!(format, 1 | 5) { abi::HAL_BGRA_8888 as u32 } else { 0 },
                     usage: 0,
                     alloc_id: 0,
                     cpu: true,
@@ -3219,11 +3234,7 @@ mod imp {
                 if let Err(error) = result {
                     crate::warn!("Qt host CPU frame dropped: {error}");
                 } else {
-                    if let Some(surface) = self.state.surfaces.get_mut(&id) {
-                        surface.loading = false;
-                    }
-                    self.record_frame(id);
-                    self.host_vsync_pulse(id);
+                    self.record_qt_frame(id, w, h);
                 }
                 return Ok(());
             }
@@ -3439,11 +3450,7 @@ mod imp {
                 };
                 let submission = link.send_dmabuf(&frame, fd.as_raw_fd())?;
                 if submission.is_some() {
-                    if let Some(surface) = self.state.surfaces.get_mut(&id) {
-                        surface.loading = false;
-                    }
-                    self.record_frame(id);
-                    self.host_vsync_pulse(id);
+                    self.record_qt_frame(id, width, height);
                 }
                 return Ok(submission);
             }
@@ -4527,6 +4534,26 @@ mod imp {
             assert_eq!(fit_window((720, 1280), (1000, 700)), (393, 700));
             assert_eq!(fit_window((1280, 720), (700, 1000)), (700, 393));
             assert_eq!(fit_window((320, 240), (1000, 700)), (320, 240));
+        }
+
+        #[test]
+        fn qt_rotation_changes_touch_space_only_after_new_root_frame() {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return;
+            }
+            let mut gfx = Graphics::connect().expect("Wayland compositor");
+            let (link, _host) = crate::qthost::QtHostLink::test_pair();
+            gfx.set_qt_host(link);
+            let id = gfx.create_toplevel(2000, 1200, "Activity").unwrap().id;
+            for (width, height) in [(1200, 2000), (2000, 1200)] {
+                assert!(gfx.apply_qt_host_event(crate::qthost::HostEvent::Geometry {
+                    surface_id: id, width, height,
+                }));
+                gfx.record_qt_frame(id, height, width);
+                assert_ne!(gfx.state.guest_coordinates(id, 150., 200.), (150., 200.));
+                gfx.record_qt_frame(id, width, height);
+                assert_eq!(gfx.state.guest_coordinates(id, 150., 200.), (150., 200.));
+            }
         }
 
         #[test]

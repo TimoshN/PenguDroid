@@ -57,6 +57,7 @@ signals:
     void statusReceived(quint32 surface, bool isError, const QString &text);
     void frameReceived();
     void surfaceClosed(quint32 surface);
+    void surfaceOrder(quint32 surface, qint32 subLayer, quint32 control);
     void surfaceLayout(quint32 surface, quint32 parent,
                        qint32 x, qint32 y, quint32 width, quint32 height);
     /** The guest asked for a file: `mime` may be empty (any file). */

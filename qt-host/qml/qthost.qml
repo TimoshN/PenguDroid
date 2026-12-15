@@ -11,7 +11,16 @@ import "pages"
 ApplicationWindow {
     id: window
 
-    initialPage: Component { HostPage { } }
+    readonly property int guestStatusHeight: Theme.statusbarHeight
+    readonly property bool tabletDisplay: Screen.sizeCategory >= Screen.Large
+    readonly property bool rotatingGuest: tabletDisplay && hostOrientation === "All"
+    initialPage: Component {
+        HostPage {
+            allowedOrientations: window.rotatingGuest ? Orientation.All
+                                 : window.tabletDisplay && hostOrientation === "Landscape"
+                                   ? Orientation.LandscapeMask : Orientation.Portrait
+        }
+    }
     cover: Qt.resolvedUrl("cover/CoverPage.qml")
 
     // Partial WakeLock is independent of window focus and never asks to

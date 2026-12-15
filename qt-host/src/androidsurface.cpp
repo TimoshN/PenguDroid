@@ -7,6 +7,7 @@
 #include "dmabuf.h"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -14,6 +15,8 @@
 #include <QDateTime>
 #include <QMimeData>
 #include <QOpenGLContext>
+#include <algorithm>
+#include <tuple>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -37,8 +40,8 @@
 namespace {
 
 const int kVertexCount = 4;
-// Keep enough imports for a double/triple-buffered base window and popup.
-const int kMaxImports = 8;
+// Root, two SurfaceViews and a popup can each have three buffers in flight.
+const int kMaxImports = 12;
 
 /** The mouse is one synthetic touch slot. */
 const int kMouseSlot = 0;
@@ -208,7 +211,17 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
 {
     Layer &layer = m_layers[frame.surface];
     if (!m_layerOrder.contains(frame.surface)) {
-        m_layerOrder.append(frame.surface);
+        // A map can submit its first buffer *after* the transparent UI.
+        // Android's negative media layers precede the activity, positive
+        // SurfaceViews follow it, and independent popup windows come last.
+        // Equal sub-layers use SurfaceControl creation order, not swap order.
+        const auto key = [](const Layer &l) {
+            return std::make_tuple(l.parent != 0 && !l.control, l.subLayer, l.control);
+        };
+        auto pos = m_layerOrder.begin();
+        while (pos != m_layerOrder.end() && key(m_layers.constFind(*pos).value()) <= key(layer))
+            ++pos;
+        m_layerOrder.insert(pos, frame.surface);
         // Android popup subsurfaces are input-transparent and have no input
         // subscriber. The activity receives display coordinates and Android
         // dispatches them to the appropriate ViewRootImpl.
@@ -240,6 +253,14 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
         emit statusChanged();
     }
     update();
+}
+
+void AndroidSurfaceItem::setSurfaceOrder(quint32 surface, qint32 subLayer, quint32 control)
+{
+    // Sent after layout and before the first frame on the same connection.
+    Layer &layer = m_layers[surface];
+    layer.subLayer = subLayer;
+    layer.control = control;
 }
 
 void AndroidSurfaceItem::setSurfaceLayout(quint32 surface, quint32 parent,
@@ -902,19 +923,31 @@ QSGTexture *AndroidSurfaceItem::importCpu(const GuestFrame &frame)
     if (frame.fds.isEmpty() || frame.width == 0 || frame.height == 0)
         return nullptr;
     const int fd = frame.fds.first();
+    if (frame.width > 8192 || frame.height > 8192 || frame.stride != frame.width * 4)
+        return nullptr;
     const size_t length = size_t(frame.stride) * size_t(frame.height);
+    struct stat status;
+    if (fstat(fd, &status) != 0 || status.st_size < static_cast<off_t>(length))
+        return nullptr;
     void *mapping = mmap(nullptr, length, PROT_READ, MAP_SHARED, fd, 0);
     if (mapping == MAP_FAILED)
         return nullptr;
 
     const uchar *data = reinterpret_cast<const uchar *>(mapping);
-    // The daemon's snapshot() emits little-endian XRGB8888 (B, G, R, unused):
-    // QImage::Format_RGB32 is the same in-memory layout.
-    const QImage image(data, int(frame.width), int(frame.height),
-                       int(frame.stride), QImage::Format_RGB32);
-    QSGTexture *texture = window()->createTextureFromImage(image);
-    munmap(mapping, length);
-    return texture;
+    // createTextureFromImage can defer the GL upload until bind(). Keep the
+    // mapping alive for all implicit shares of the image, not just this call.
+    struct Mapping { void *address; size_t length; };
+    const auto release = [](void *info) {
+        auto *region = static_cast<Mapping *>(info);
+        munmap(region->address, region->length);
+        delete region;
+    };
+    // CPU format 5 is premultiplied BGRA, format 0 is legacy opaque XRGB.
+    const auto format = frame.format == 5 ? QImage::Format_ARGB32_Premultiplied
+                                          : QImage::Format_RGB32;
+    const QImage image(data, int(frame.width), int(frame.height), int(frame.stride),
+                       format, release, new Mapping{mapping, length});
+    return window()->createTextureFromImage(image);
 }
 
 void AndroidSurfaceItem::startSelfTest()

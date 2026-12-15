@@ -28,6 +28,10 @@ use pengudroid_socket::Connection;
 use crate::mediasession::Operation;
 
 mod keystore2;
+mod activity_resolve;
+mod location_permission;
+mod pending_broadcast;
+pub(crate) mod surface_control;
 
 /// Protocol version `libbinder` expects from Android 10 onward.
 const BINDER_CURRENT_PROTOCOL_VERSION: c_int = 8;
@@ -1107,6 +1111,28 @@ pub unsafe extern "C" fn __pengudroid_binder_set_media_transactions(
     *MEDIA_TRANSACTION_CODES
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    true
+}
+
+// Only void IMediaMetricsManager telemetry calls are accepted and discarded.
+// These do not control playback and there is no hosted Android metrics store.
+static MEDIA_METRIC_REPORTS: Mutex<Option<[u32; 6]>> = Mutex::new(None);
+
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_binder_set_media_metric_reports(
+    codes: *const u32,
+    len: usize,
+) -> bool {
+    if codes.is_null() || len != 6 {
+        return false;
+    }
+    let codes: [u32; 6] = std::slice::from_raw_parts(codes, len).try_into().unwrap();
+    if codes.iter().enumerate().any(|(i, &code)| code == 0
+        || code >= 0x00ff_fffe || codes[..i].contains(&code))
+    {
+        return false;
+    }
+    *MEDIA_METRIC_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(codes);
     true
 }
 
@@ -2628,11 +2654,9 @@ fn provider_reply(code: u32, data: Option<&[u8]>, parcel: &mut Vec<u8>, objects:
 
 /// Build the reply to an `IWindowSession` transaction.
 ///
-/// The session is a stub: it accepts the window and reports success, which is
-/// what `ViewRootImpl.setView` needs to continue into its first traversal. The
-/// surface it hands back is not a real one yet, so drawing stops at the
-/// `SurfaceControl` boundary.
-fn window_session_reply(code: u32, parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
+/// The session drives the hosted ViewRoot. Its root SurfaceControl keeps
+/// the same identity across relayout; a different window must not alias it.
+fn window_session_reply(code: u32, data: &[u8], parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
     match window_session_method(code) {
         Some(WS_ADD_TO_DISPLAY_AS_USER) => {
             add_to_display_reply(parcel, objects);
@@ -2647,7 +2671,7 @@ fn window_session_reply(code: u32, parcel: &mut Vec<u8>, objects: &mut Vec<u64>)
             // The reply is `[result][presence][WindowRelayoutResult][SurfaceControl]`.
             parcel.extend_from_slice(&0u32.to_ne_bytes()); // result
             push_window_relayout_result(parcel);
-            push_surface_control_reply(parcel, objects);
+            push_surface_control_reply(parcel, objects, surface_control::root(data).id);
         }
         Some(WS_RELAYOUT2) => {
             // `int relayout2(..., in SurfaceControl surface,
@@ -2665,8 +2689,8 @@ fn window_session_reply(code: u32, parcel: &mut Vec<u8>, objects: &mut Vec<u64>)
             // `@nullable InputChannel grantInputChannel(...)`
             push_input_channel_present(parcel, objects);
         }
-        Some(WS_REMOVE)
-        | Some(WS_SET_INSETS)
+        Some(WS_REMOVE) => surface_control::remove_root(data),
+        Some(WS_SET_INSETS)
         | Some(WS_FINISH_DRAWING)
         | Some(WS_ON_RECTANGLE_ON_SCREEN_REQUESTED)
         | Some(WS_POKE_DRAW_LOCK)
@@ -2725,7 +2749,7 @@ fn push_window_relayout_result(parcel: &mut Vec<u8>) {
 /// `SurfaceControl.readFromParcel` reads the Java-side header and then
 /// `SurfaceControl::readFromParcel`'s
 /// `[client][handle][layerId][transformHint][w][h][format]`.
-fn push_surface_control_reply(parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
+fn push_surface_control_reply(parcel: &mut Vec<u8>, objects: &mut Vec<u64>, layer_id: u32) {
     parcel.extend_from_slice(&1u32.to_ne_bytes()); // present
                                                    // `SurfaceControl.readFromParcel` starts with `readString8`.
     push_string8(parcel, "pengudroid");
@@ -2733,8 +2757,8 @@ fn push_surface_control_reply(parcel: &mut Vec<u8>, objects: &mut Vec<u64>) {
     parcel.extend_from_slice(&720i32.to_ne_bytes()); // height
     parcel.extend_from_slice(&1i32.to_ne_bytes()); // hasNativeObject
     push_flat_handle(parcel, objects, handle_for("surface_composer_client"));
-    push_flat_handle(parcel, objects, handle_for("surface_handle"));
-    parcel.extend_from_slice(&1i32.to_ne_bytes()); // layerId
+    push_flat_handle(parcel, objects, layer_id);
+    parcel.extend_from_slice(&layer_id.to_ne_bytes());
     parcel.extend_from_slice(&0u32.to_ne_bytes()); // transformHint
     parcel.extend_from_slice(&1280u32.to_ne_bytes()); // width
     parcel.extend_from_slice(&720u32.to_ne_bytes()); // height
@@ -4280,8 +4304,17 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
     if let Some(reply) = clipboard_transaction(tr) {
         return reply;
     }
-    if let Some(reply) = all_files_access_reply(tr) {
+    if let Some(reply) = all_files_access_reply(tr).or_else(|| location_permission::reply(tr)) {
         return reply;
+    }
+    if let Some(reply) = activity_resolve::transaction(tr) {
+        return reply;
+    }
+    if let Some(reply) = pending_broadcast::transaction(tr) {
+        return reply;
+    }
+    if pending_broadcast::is_token(tr.target_handle) {
+        return Reply::unknown_transaction(tr, "hosted broadcast tokens are not dispatchable");
     }
     let mut parcel = Vec::new();
     let mut objects = Vec::new();
@@ -5078,6 +5111,19 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
                 )));
             }
+            (Some("media.metrics" | "media_metrics"), code)
+                if MEDIA_METRIC_REPORTS.lock().unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|reports| reports.contains(&code)) =>
+            {
+                let data = if tr.data_size != 0 && tr.data_ptr != 0 {
+                    std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+                } else {
+                    &[]
+                };
+                if after_interface_token(data, "android.media.metrics.IMediaMetricsManager").is_none() {
+                    return Reply::unknown_transaction(tr, "invalid IMediaMetricsManager interface");
+                }
+            }
             (Some("media_session_session"), code) => {
                 // The queue arms above answer ISession's two handle getters;
                 // every other ISession method that reached the framework from
@@ -5451,12 +5497,20 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         // `Parcel::readData(Parcelable*)` reads the `kNonNullParcelableFlag`
         // word first and returns `UNEXPECTED_NULL` when it is not 1, which the
         // proxy then turns into `PERMISSION_DENIED`.
+        let data = if tr.data_size > 0 && tr.data_ptr != 0 {
+            std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+        } else {
+            &[]
+        };
+        let Some((layer, name)) = surface_control::create(data) else {
+            return Reply::unknown_transaction(tr, "invalid API-37 createSurface arguments");
+        };
         parcel.extend_from_slice(&1i32.to_ne_bytes()); // kNonNullParcelableFlag
         let size_at = parcel.len();
         parcel.extend_from_slice(&0i32.to_ne_bytes()); // size placeholder
-        push_flat_handle(&mut parcel, &mut objects, handle_for("surface_handle"));
-        parcel.extend_from_slice(&1i32.to_ne_bytes()); // layerId
-        parcel.extend_from_slice(&string16("pengudroid")); // layerName
+        push_flat_handle(&mut parcel, &mut objects, layer.id);
+        parcel.extend_from_slice(&layer.id.to_ne_bytes());
+        parcel.extend_from_slice(&string16(&name)); // layerName
         parcel.extend_from_slice(&0u32.to_ne_bytes()); // transformHint
         let size = (parcel.len() - size_at) as u32;
         parcel[size_at..size_at + 4].copy_from_slice(&size.to_ne_bytes());
@@ -5660,8 +5714,13 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 ints.join(" ")
             ));
         }
+        let data = if tr.data_size > 0 && tr.data_ptr != 0 {
+            std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+        } else {
+            &[]
+        };
         let reply_start = parcel.len();
-        window_session_reply(tr.code, &mut parcel, &mut objects);
+        window_session_reply(tr.code, data, &mut parcel, &mut objects);
         if let Some((tick, win)) = relayout_tick {
             diag(&format!(
                 "[binder]   relayout#{tick} end win={win:#x} tid={:?} reply={} byte(s)\n",
@@ -6587,6 +6646,11 @@ pub unsafe extern "C" fn __pengudroid_binder_open(path: *const libc::c_char) -> 
     }
     let bytes = CStr::from_ptr(path).to_bytes();
     if bytes.starts_with(b"/dev/dma_heap/") {
+        // Only the native EGL presenter may request a real host dma-buf.
+        // Guest codec queues retain the emulated, CPU-readable allocator.
+        if bytes == b"/dev/dma_heap/system" && host_gl_call_active() {
+            return -1;
+        }
         return open_dma_heap().unwrap_or(-1);
     }
     if is_binder_device(bytes) && host_gl_call_active() {
@@ -7976,22 +8040,33 @@ mod tests {
 
     #[test]
     fn surface_composer_client_keeps_the_api37_create_surface_parcelable() {
-        let data = service_request("android.gui.ISurfaceComposerClient", "");
-        let reply = unsafe {
-            make_reply(
-                &transaction(handle_for("surface_composer_client"), 1, &data),
-                1,
-            )
+        let request = |parent| {
+            let mut data = service_request("android.gui.ISurfaceComposerClient", "same name");
+            data.extend_from_slice(&0x100u32.to_ne_bytes());
+            if let Some(parent) = parent {
+                push_flat_handle(&mut data, &mut Vec::new(), parent);
+            } else {
+                data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
+                data.extend_from_slice(&[0; 24]); // null parent + stability
+            }
+            data
         };
+        let create = |data: &[u8]| unsafe {
+            make_reply(&transaction(handle_for("surface_composer_client"), 1, data), 1)
+        };
+        let parent = u32_at(&create(&request(None)).parcel, 20).unwrap();
+        let reply = create(&request(Some(parent)));
+        let other = create(&request(Some(parent)));
         assert_eq!(reply.flags, 0);
         assert_eq!(&reply.parcel[..4], &0u32.to_ne_bytes());
         assert_eq!(&reply.parcel[4..8], &1i32.to_ne_bytes());
         assert_eq!(reply.objects, [12]); // Status, presence, self-size, then binder
         assert_eq!(&reply.parcel[12..16], &BINDER_TYPE_HANDLE.to_ne_bytes());
-        assert_eq!(
-            &reply.parcel[20..24],
-            &handle_for("surface_handle").to_ne_bytes()
-        );
+        let id = u32_at(&reply.parcel, 20).unwrap();
+        assert_ne!(id, parent);
+        assert_ne!(Some(id), u32_at(&other.parcel, 20));
+        assert_eq!(u32_at(&reply.parcel, 40), Some(id));
+        assert_eq!(surface_control::lookup(id).unwrap().parent, Some(parent));
     }
 
     /// Build the parcel shape `writeInterfaceToken` + `writeString(name)`
@@ -9631,6 +9706,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name}: unexpected id {id:?}"));
             assert!(suffix.parse::<u32>().is_ok(), "{name}: {id:?}");
         }
+    }
+
+    #[test]
+    fn media_metrics_only_acknowledges_whitelisted_telemetry() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore_media = reset_table(&MEDIA_TRANSACTION_CODES, Some([101, 202, 203, 301]));
+        let _restore_reports = reset_table(&MEDIA_METRIC_REPORTS, None);
+        let target = handle_for("media.metrics");
+        let telemetry = service_request("android.media.metrics.IMediaMetricsManager", "session");
+        assert_unknown_transaction(unsafe { make_reply(&transaction(target, 401, &telemetry), 1) });
+        let reports = [401, 402, 403, 404, 405, 406];
+        assert!(unsafe { __pengudroid_binder_set_media_metric_reports(reports.as_ptr(), reports.len()) });
+        let reply = unsafe { make_reply(&transaction(target, 401, &telemetry), 1) };
+        assert_eq!(reply.flags, 0);
+        // Stub reads just the AIDL status for this void method; make_reply
+        // pads a status-only success with its usual default integer.
+        assert_eq!(u32_at(&reply.parcel, 0), Some(0));
+        assert_unknown_transaction(unsafe { make_reply(&transaction(target, 401, &[]), 1) });
+        assert_unknown_transaction(unsafe { make_reply(&transaction(target, 407, &telemetry), 1) });
     }
 
     #[test]

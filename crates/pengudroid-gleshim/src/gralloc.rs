@@ -592,11 +592,7 @@ fn present_gralloc_fd(
         .conn
         .take()
         .ok_or_else(|| "daemon is unavailable".to_string())?;
-    let native_window = if env_truthy("PENGUDROID_ANDROID_LAYERS") {
-        rec.native_window as u64
-    } else {
-        0
-    };
+    let native_window = rec.presenter_window();
     let result = transmit_gralloc(
         &mut conn,
         surface_id,
@@ -1062,11 +1058,7 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
         height,
         stride,
         fd,
-        native_window: if env_truthy("PENGUDROID_ANDROID_LAYERS") {
-            rec.native_window as u64
-        } else {
-            0
-        },
+        native_window: rec.presenter_window(),
         presenter_serial: rec.presenter_serial,
         wlegl,
         display,

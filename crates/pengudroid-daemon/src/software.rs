@@ -22,6 +22,31 @@ pub fn snapshot(
     format: u32,
     crop: BufferCrop,
 ) -> Result<Vec<u8>, String> {
+    packed_snapshot(fd, width, height, stride, format, crop, false)
+}
+
+/// A Qt layer can be translucent, unlike the XRGB Wayland fallback. Preserve
+/// premultiplied alpha of RGBA/BGRA producers; RGBX and YUV stay opaque.
+pub fn qt_snapshot(
+    fd: OwnedFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    crop: BufferCrop,
+) -> Result<Vec<u8>, String> {
+    packed_snapshot(fd, width, height, stride, format, crop, true)
+}
+
+fn packed_snapshot(
+    fd: OwnedFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    crop: BufferCrop,
+    preserve_alpha: bool,
+) -> Result<Vec<u8>, String> {
     let yuv = matches!(format, 0x3231_5659 | 0x23 | 0x11 | 0x21);
     let bpp = match format {
         1 | 2 | 5 => 4usize, // RGBA8888, RGBX8888, BGRA8888
@@ -92,6 +117,23 @@ pub fn snapshot(
     let mut input = vec![0u8; size];
     file.read_exact_at(&mut input, 0)
         .map_err(|e| e.to_string())?;
+    if preserve_alpha && matches!(format, 1 | 5) {
+        // EGL readback is normally tightly packed. Reuse that allocation,
+        // moving cropped rows forward before converting RGBA to Qt's BGRA.
+        for y in 0..ch {
+            let at = (crop.top as usize + y) * stride + crop.left as usize * 4;
+            if at != y * cw * 4 {
+                input.copy_within(at..at + cw * 4, y * cw * 4);
+            }
+        }
+        input.truncate(output_size);
+        if format == 1 {
+            for pixel in input.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        return Ok(input);
+    }
     let mut output = vec![0u8; output_size];
     for y in 0..ch {
         let source_y = crop.top as usize + y;
@@ -189,6 +231,15 @@ mod tests {
             snapshot(frame(&[30, 20, 10, 40]), 1, 1, 4, 5, BufferCrop::full(1, 1)).unwrap(),
             [30, 20, 10, 255]
         );
+    }
+
+    #[test]
+    fn qt_layers_keep_alpha_after_cropping_and_channel_conversion() {
+        let rgba = [0, 0, 0, 0, 10, 20, 30, 40, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0];
+        let crop = BufferCrop { left: 1, top: 0, right: 2, bottom: 2 };
+        assert_eq!(qt_snapshot(frame(&rgba), 2, 2, 12, 1, crop).unwrap(), [30, 20, 10, 40, 0, 0, 0, 0]);
+        assert_eq!(qt_snapshot(frame(&rgba), 2, 2, 12, 5, crop).unwrap(), [10, 20, 30, 40, 0, 0, 0, 0]);
+        assert_eq!(qt_snapshot(frame(&rgba), 2, 2, 12, 2, crop).unwrap(), [30, 20, 10, 255, 0, 0, 0, 255]);
     }
 
     #[test]

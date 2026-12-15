@@ -49,6 +49,8 @@ pub struct Component {
     pub isolated_process: bool,
     /// Actions from service filters that do not require data or a MIME type.
     pub service_actions: Vec<String>,
+    /// URI schemes in default VIEW activity filters with no other data constraints.
+    pub default_view_schemes: Vec<String>,
     /// The component's `<meta-data>` children.
     pub meta: Vec<(String, MetaValue)>,
     /// `android:screenOrientation` of an `<activity>`, as the
@@ -129,17 +131,37 @@ pub fn read_apk_bytes(data: &[u8]) -> Result<ApkInfo, String> {
 }
 
 fn read_apk_metadata(extract: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<ApkInfo, String> {
-    let mut info = parse_axml(&extract("AndroidManifest.xml")?)?;
+    let (mut info, refs) = parse_axml(&extract("AndroidManifest.xml")?)?;
     let has_refs = |meta: &[(String, MetaValue)]| {
         meta.iter().any(|(_, value)| matches!(value, MetaValue::ValueRef(_)))
     };
-    // Only read resources.arsc if one of the returned metadata fields needs it.
-    if has_refs(&info.application_meta)
-        || info.activities.iter().chain(&info.services).chain(&info.receivers)
-            .chain(&info.providers).any(|component| has_refs(&component.meta))
+    // Only read resources.arsc if an extracted field needs it, and share the
+    // table between component strings and <meta-data>.
+    if !refs.authorities.is_empty()
+        || !refs.view_schemes.is_empty()
+        || has_refs(&info.application_meta)
+        || info
+            .activities
+            .iter()
+            .chain(&info.services)
+            .chain(&info.receivers)
+            .chain(&info.providers)
+            .any(|component| has_refs(&component.meta))
     {
-        if let Ok(table) = extract("resources.arsc") {
-            resolve_meta_references(&mut info, &table);
+        if let Ok(bytes) = extract("resources.arsc") {
+            if let Ok(table) = ResourceTable::parse(&bytes) {
+                resolve_meta_references(&mut info, &table);
+                for (index, id) in refs.authorities {
+                    if let Some(MetaValue::Str(authority)) = table.simple_value(id) {
+                        info.providers[index].authority = Some(authority);
+                    }
+                }
+                for (index, id) in refs.view_schemes {
+                    if let Some(MetaValue::Str(scheme)) = table.simple_value(id) {
+                        info.activities[index].default_view_schemes.push(scheme);
+                    }
+                }
+            }
         }
     }
     Ok(info)
@@ -147,10 +169,7 @@ fn read_apk_metadata(extract: impl Fn(&str) -> Result<Vec<u8>, String>) -> Resul
 
 /// Replace every `ValueRef` in the manifest's `<meta-data>` with the value it
 /// names in `table`, where that value is a string, integer or boolean.
-pub fn resolve_meta_references(info: &mut ApkInfo, table: &[u8]) {
-    let Ok(table) = ResourceTable::parse(table) else {
-        return;
-    };
+fn resolve_meta_references(info: &mut ApkInfo, table: &ResourceTable<'_>) {
     let resolve = |meta: &mut Vec<(String, MetaValue)>| {
         for (_, value) in meta.iter_mut() {
             if let MetaValue::ValueRef(id) = *value {
@@ -1270,6 +1289,9 @@ struct Frame {
     intent_launcher: bool,
     intent_actions: Vec<String>,
     intent_has_data: bool,
+    intent_default: bool,
+    intent_scheme_only: bool,
+    intent_schemes: Vec<MetaValue>,
     /// This frame is `<application>`.
     is_application: bool,
     /// This frame is `<queries>`; its provider entries declare package
@@ -1282,14 +1304,22 @@ struct Frame {
     meta: Vec<(String, MetaValue)>,
 }
 
-/// Parse binary Android XML (as found in `AndroidManifest.xml`).
-pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
+/// Fields that must be resolved against the APK's resource table. Each entry
+/// pairs an index in the matching component list with a resource ID.
+#[derive(Default)]
+struct ManifestRefs {
+    authorities: Vec<(usize, u32)>,
+    view_schemes: Vec<(usize, u32)>,
+}
+
+fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
     if le_u16(data, 0)? != RES_XML_TYPE {
         return Err("not binary XML: missing RES_XML_TYPE header".into());
     }
     let header_size = le_u16(data, 2)? as usize;
 
     let mut info = ApkInfo::default();
+    let mut refs = ManifestRefs::default();
     let mut pool: Vec<String> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
 
@@ -1362,13 +1392,23 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                             .ok_or_else(|| format!("<{name}> is missing android:name"))?;
                         let resolved = info.resolve(&raw);
                         let explicit = attr_bool(&attrs, "exported");
+                        let authority = if kind == CompKind::Provider {
+                            if let Some(id) = attr_ref(&attrs, "authorities") {
+                                refs.authorities.push((info.providers.len(), id));
+                                None
+                            } else {
+                                attr_str(&pool, &attrs, "authorities")
+                            }
+                        } else {
+                            None
+                        };
                         let component = Component {
                             name: resolved.clone(),
                             exported: explicit.unwrap_or(false),
                             enabled: attr_bool(&attrs, "enabled").unwrap_or(true),
                             is_launcher: false,
                             theme: attr_ref(&attrs, "theme"),
-                            authority: attr_str(&pool, &attrs, "authorities"),
+                            authority,
                             grant_uri_permissions: attr_bool(&attrs, "grantUriPermissions")
                                 .unwrap_or(false),
                             // If an explicit value is a resource we cannot resolve here,
@@ -1378,6 +1418,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                                     attrs.iter().any(|a| a.name == "isolatedProcess")
                                 }),
                             service_actions: Vec::new(),
+                            default_view_schemes: Vec::new(),
                             meta: Vec::new(),
                             screen_orientation: attr_int(&pool, &attrs, "screenOrientation")
                                 .map(|v| v as i32),
@@ -1407,6 +1448,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                     }
                     "intent-filter" => {
                         frame.is_intent = true;
+                        frame.intent_scheme_only = true;
                     }
                     // `<activity-alias>` is how a manifest names its launcher
                     // without putting MAIN/LAUNCHER on the activity itself —
@@ -1431,6 +1473,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                                 grant_uri_permissions: false,
                                 isolated_process: false,
                                 service_actions: Vec::new(),
+                                default_view_schemes: Vec::new(),
                                 meta: Vec::new(),
                                 // An alias has no orientation of its own; the
                                 // target activity's entry carries it.
@@ -1459,14 +1502,23 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                     "data" | "uri-relative-filter-group" => {
                         if let Some(top) = stack.last_mut().filter(|top| top.is_intent) {
                             top.intent_has_data = true;
+                            // All <data> entries within one filter combine. Do not
+                            // publish a scheme when a different entry constrains it.
+                            if name != "data" || attrs.iter().any(|a| a.name != "scheme") {
+                                top.intent_scheme_only = false;
+                            } else if let Some(id) = attr_ref(&attrs, "scheme") {
+                                top.intent_schemes.push(MetaValue::ValueRef(id));
+                            } else if let Some(scheme) = attr_str(&pool, &attrs, "scheme") {
+                                top.intent_schemes.push(MetaValue::Str(scheme));
+                            }
                         }
                     }
                     "category" => {
-                        if let Some(top) = stack.last_mut() {
-                            if attr_str(&pool, &attrs, "name").as_deref()
-                                == Some("android.intent.category.LAUNCHER")
-                            {
-                                top.intent_launcher = true;
+                        if let Some(top) = stack.last_mut().filter(|top| top.is_intent) {
+                            match attr_str(&pool, &attrs, "name").as_deref() {
+                                Some("android.intent.category.LAUNCHER") => top.intent_launcher = true,
+                                Some("android.intent.category.DEFAULT") => top.intent_default = true,
+                                _ => {}
                             }
                         }
                     }
@@ -1490,10 +1542,25 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                 // Closing an intent-filter marks its enclosing component.
                 if frame.is_intent {
                     if let Some(parent) = stack.last_mut() {
-                        if parent.comp_index.is_some() {
+                        if let Some(idx) = parent.comp_index {
                             parent.has_intent_filter = true;
+                            if parent.comp_kind == Some(CompKind::Activity)
+                                && frame.intent_default
+                                && frame.intent_scheme_only
+                                && frame.intent_actions.iter().any(|a| a == "android.intent.action.VIEW")
+                            {
+                                for scheme in frame.intent_schemes {
+                                    match scheme {
+                                        MetaValue::Str(scheme) => {
+                                            info.activities[idx].default_view_schemes.push(scheme);
+                                        }
+                                        MetaValue::ValueRef(id) => refs.view_schemes.push((idx, id)),
+                                        _ => unreachable!(),
+                                    }
+                                }
+                            }
                             if parent.comp_kind == Some(CompKind::Service) && !frame.intent_has_data {
-                                let actions = &mut info.services[parent.comp_index.unwrap()].service_actions;
+                                let actions = &mut info.services[idx].service_actions;
                                 for action in frame.intent_actions {
                                     if !actions.contains(&action) {
                                         actions.push(action);
@@ -1501,7 +1568,6 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
                                 }
                             }
                             if frame.intent_main && frame.intent_launcher {
-                                let idx = parent.comp_index.unwrap();
                                 match parent.comp_kind {
                                     Some(CompKind::Activity) => {
                                         info.activities[idx].is_launcher = true
@@ -1557,7 +1623,7 @@ pub fn parse_axml(data: &[u8]) -> Result<ApkInfo, String> {
         off += csize;
     }
 
-    Ok(info)
+    Ok((info, refs))
 }
 
 /// Resolve a `TYPE_REFERENCE` used as a meta-data *value* (`android:value="@integer/..."`)
@@ -1764,7 +1830,7 @@ mod tests {
         };
         let arsc = extract_named(&apk, "resources.arsc").expect("resources.arsc");
         let manifest = extract_named(&apk, "AndroidManifest.xml").expect("manifest");
-        let info = parse_axml(&manifest).expect("parse");
+        let (info, _) = parse_axml(&manifest).expect("parse");
         let gms = info
             .application_meta
             .iter()
@@ -2039,18 +2105,148 @@ mod tests {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.demo"))]);
         b.start("queries", &[]);
-        b.start(
-            "provider",
-            &[("authorities", A::Str("ru.pay.flip.authority"))],
-        );
+        b.start("provider", &[("authorities", A::Ref(0x7f01_0000))]);
         b.end("provider");
         b.end("queries");
         b.start("application", &[]);
         b.end("application");
         b.end("manifest");
-        let info = parse_axml(&b.finish()).expect("queries provider is valid");
+        let (info, authority_refs) = parse_axml(&b.finish()).expect("queries provider is valid");
         assert_eq!(info.package, "com.example.demo");
         assert!(info.providers.is_empty());
+        assert!(authority_refs.authorities.is_empty());
+    }
+
+    /// One package with one dense type chunk in the default configuration.
+    fn authority_resource_table(strings: &[String], values: &[(u8, u32)]) -> Vec<u8> {
+        let pool = build_string_pool(strings);
+        let table_header = 12u16;
+        let package_header = 288u16;
+        let config_size = 64u32;
+        let type_header = 20 + config_size as u16;
+        let entries_start = u32::from(type_header) + 4 * values.len() as u32;
+        let type_size = entries_start + 16 * values.len() as u32;
+        let package_size = u32::from(package_header) + type_size;
+
+        let mut table = Vec::new();
+        table.extend(0x0002u16.to_le_bytes());
+        table.extend(table_header.to_le_bytes());
+        table.extend((u32::from(table_header) + pool.len() as u32 + package_size).to_le_bytes());
+        table.extend(1u32.to_le_bytes()); // package count
+        table.extend(pool);
+        let start = table.len();
+        table.extend(0x0200u16.to_le_bytes());
+        table.extend(package_header.to_le_bytes());
+        table.extend(package_size.to_le_bytes());
+        table.extend(0x7fu32.to_le_bytes()); // package id
+        table.resize(start + usize::from(package_header), 0);
+        table.extend(0x0201u16.to_le_bytes());
+        table.extend(type_header.to_le_bytes());
+        table.extend(type_size.to_le_bytes());
+        table.extend([1, 0, 0, 0]); // type id, flags, reserved
+        table.extend((values.len() as u32).to_le_bytes());
+        table.extend(entries_start.to_le_bytes());
+        table.extend(config_size.to_le_bytes());
+        table.resize(table.len() + config_size as usize - 4, 0);
+        for i in 0..values.len() {
+            table.extend((16 * i as u32).to_le_bytes());
+        }
+        for &(kind, value) in values {
+            table.extend(8u16.to_le_bytes()); // entry size
+            table.extend(0u16.to_le_bytes()); // entry flags
+            table.extend(0u32.to_le_bytes()); // entry key index
+            table.extend(8u16.to_le_bytes()); // value size
+            table.extend([0, kind]);
+            table.extend(value.to_le_bytes());
+        }
+        table
+    }
+
+    #[test]
+    fn resolves_provider_authority_string_resources() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.app"))]);
+        b.start("application", &[]);
+        for (name, value) in [
+            (".Literal", A::Str("com.example.literal")),
+            (".Reference", A::Ref(0x7f01_0000)),
+            (".NonString", A::Ref(0x7f01_0002)),
+            (".Missing", A::Ref(0x7f01_0003)),
+        ] {
+            b.start("provider", &[("name", A::Str(name)), ("authorities", value)]);
+            b.end("provider");
+        }
+        b.end("application");
+        b.end("manifest");
+        let manifest = b.finish();
+        let multi = "com.example.one;com.example.two";
+        let table = authority_resource_table(
+            &[multi.into()],
+            &[
+                (TYPE_REFERENCE, 0x7f01_0001),
+                (TYPE_STRING, 0),
+                (TYPE_INT_DEC, 42),
+            ],
+        );
+        let info = read_apk_metadata(|name| match name {
+            "AndroidManifest.xml" => Ok(manifest.clone()),
+            "resources.arsc" => Ok(table.clone()),
+            _ => panic!("unexpected APK entry: {name}"),
+        })
+        .expect("parse provider authorities");
+        let authorities: Vec<_> = info
+            .providers
+            .iter()
+            .map(|p| p.authority.as_deref())
+            .collect();
+        assert_eq!(
+            authorities,
+            [Some("com.example.literal"), Some(multi), None, None]
+        );
+    }
+
+    #[test]
+    fn resolves_default_view_schemes_without_broadening_other_filters() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.app"))]);
+        b.start("application", &[]);
+        b.start("activity", &[("name", A::Str(".DeepLink"))]);
+        for (scheme, default, host) in [
+            (A::Str("literal"), true, false),
+            (A::Ref(0x7f01_0000), true, false),
+            (A::Ref(0x7f01_0001), true, false),
+            (A::Str("no-default"), false, false),
+            (A::Str("needs-host"), true, true),
+        ] {
+            b.start("intent-filter", &[]);
+            b.start("action", &[("name", A::Str("android.intent.action.VIEW"))]);
+            b.end("action");
+            if default {
+                b.start("category", &[("name", A::Str("android.intent.category.DEFAULT"))]);
+                b.end("category");
+            }
+            b.start("data", &[("scheme", scheme)]);
+            b.end("data");
+            if host {
+                b.start("data", &[("host", A::Str("example.com"))]);
+                b.end("data");
+            }
+            b.end("intent-filter");
+        }
+        b.end("activity");
+        b.end("application");
+        b.end("manifest");
+        let manifest = b.finish();
+        let table = authority_resource_table(
+            &["referenced".into()],
+            &[(TYPE_STRING, 0), (TYPE_INT_DEC, 42)],
+        );
+        let info = read_apk_metadata(|name| match name {
+            "AndroidManifest.xml" => Ok(manifest.clone()),
+            "resources.arsc" => Ok(table.clone()),
+            _ => panic!("unexpected APK entry: {name}"),
+        }).expect("parse scheme filters");
+        assert_eq!(info.activities[0].default_view_schemes, ["literal", "referenced"]);
     }
 
     #[test]
@@ -2070,7 +2266,7 @@ mod tests {
         b.end("provider");
         b.end("application");
         b.end("manifest");
-        let info = parse_axml(&b.finish()).expect("component enabled flags");
+        let (info, _) = parse_axml(&b.finish()).expect("component enabled flags");
         assert!(!info.providers[0].enabled);
         assert!(info.providers[1].enabled);
     }
@@ -2078,7 +2274,7 @@ mod tests {
     #[test]
     fn parses_demo_manifest() {
         let axml = demo_manifest_axml();
-        let info = parse_axml(&axml).expect("parse_axml");
+        let (info, _) = parse_axml(&axml).expect("parse_axml");
 
         assert_eq!(info.package, "com.example.demo");
         assert_eq!(info.version_name.as_deref(), Some("1.0"));
@@ -2162,7 +2358,7 @@ mod tests {
         b.end("activity-alias");
         b.end("application");
         b.end("manifest");
-        let info = parse_axml(&b.finish()).expect("parse");
+        let (info, _) = parse_axml(&b.finish()).expect("parse");
         assert_eq!(info.screen_orientation("com.game.Game"), Some(6));
         assert_eq!(info.screen_orientation("com.game.Free"), None);
         assert_eq!(info.screen_orientation("com.game.Any"), Some(-1));
@@ -2181,7 +2377,7 @@ mod tests {
         b.start("receiver", &[("name", A::Str(".Rec"))]);
         b.end("receiver");
         b.end("manifest");
-        let info = parse_axml(&b.finish()).expect("parse_axml");
+        let (info, _) = parse_axml(&b.finish()).expect("parse_axml");
 
         // Explicit exported is honoured, even for services.
         assert_eq!(info.services.len(), 1);
@@ -2211,7 +2407,7 @@ mod tests {
         }
         b.end("application");
         b.end("manifest");
-        let info = parse_axml(&b.finish()).expect("parse_axml");
+        let (info, _) = parse_axml(&b.finish()).expect("parse_axml");
         let isolation: Vec<_> = info.services.iter().map(|s| s.isolated_process).collect();
         assert_eq!(isolation, [false, false, true, true]);
     }
@@ -2235,7 +2431,7 @@ mod tests {
         b.end("service");
         b.end("application");
         b.end("manifest");
-        let info = parse_axml(&b.finish()).expect("parse_axml");
+        let (info, _) = parse_axml(&b.finish()).expect("parse_axml");
         assert_eq!(info.services[0].name, "org.example.SessionService");
         assert_eq!(info.services[0].service_actions, ["androidx.media3.session.MediaSessionService"]);
         assert!(!info.services[0].exported);

@@ -51,7 +51,8 @@ use std::fmt;
 /// v20 adds the self-managed Android Telecom ↔ Aurora Call API bridge.
 /// v21 adds connection-scoped Android power requests.
 /// v22 distinguishes immutable dma-buf snapshots from reusable render targets.
-pub const PROTO_VERSION: u16 = 22;
+/// v23 adds ordered EGL SurfaceViews to the Qt host.
+pub const PROTO_VERSION: u16 = 23;
 
 pub const POWER_PARTIAL_WAKE_LOCK: u8 = 1;
 pub const POWER_KEEP_SCREEN_ON: u8 = 2;
@@ -208,6 +209,7 @@ pub enum MsgKind {
     TelecomUpdate = 128,
     TelecomAction = 129,
     GuestPower = 130,
+    CreateSurfaceView = 131,
 }
 
 impl MsgKind {
@@ -272,6 +274,7 @@ impl MsgKind {
             128 => TelecomUpdate,
             129 => TelecomAction,
             130 => GuestPower,
+            131 => CreateSurfaceView,
             111 => RegisterWindowLayer,
             112 => ResolveWindowLayer,
             113 => WindowLayer,
@@ -614,6 +617,14 @@ pub enum Message {
         width: u32,
         height: u32,
         native_window: u64,
+    },
+    /// A BLAST-backed SurfaceView, not an independent ViewRoot. Its display
+    /// rectangle may differ from the dimensions of the EGL buffer.
+    CreateSurfaceView {
+        parent: u32,
+        control: u32,
+        sub_layer: i32,
+        rect: [i32; 4],
     },
     SubsurfaceCreated {
         surface_id: u32,
@@ -1005,6 +1016,7 @@ impl Message {
             SurfaceCreated { .. } => MsgKind::SurfaceCreated,
             PresentFrame { .. } => MsgKind::PresentFrame,
             CreateSubsurface { .. } => MsgKind::CreateSubsurface,
+            CreateSurfaceView { .. } => MsgKind::CreateSurfaceView,
             SubsurfaceCreated { .. } => MsgKind::SubsurfaceCreated,
             RegisterWindowLayer { .. } => MsgKind::RegisterWindowLayer,
             ResolveWindowLayer { .. } => MsgKind::ResolveWindowLayer,
@@ -1206,6 +1218,14 @@ impl Message {
                 e.u32(*width);
                 e.u32(*height);
                 e.u64(*native_window);
+            }
+            CreateSurfaceView { parent, control, sub_layer, rect } => {
+                e.u32(*parent);
+                e.u32(*control);
+                e.i32(*sub_layer);
+                for value in rect {
+                    e.i32(*value);
+                }
             }
             SubsurfaceCreated { surface_id } => e.u32(*surface_id),
             RegisterWindowLayer {
@@ -1725,6 +1745,12 @@ impl Message {
                 width: d.u32()?,
                 height: d.u32()?,
                 native_window: d.u64()?,
+            },
+            K::CreateSurfaceView => CreateSurfaceView {
+                parent: d.u32()?,
+                control: d.u32()?,
+                sub_layer: d.i32()?,
+                rect: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
             },
             K::SubsurfaceCreated => SubsurfaceCreated {
                 surface_id: d.u32()?,
@@ -2991,6 +3017,12 @@ mod tests {
             visible: false,
             frame: [0, 0, 720, 1600],
             surface_insets: [0, 0, 0, 0],
+        });
+        roundtrip(Message::CreateSurfaceView {
+            parent: 1,
+            control: 51,
+            sub_layer: -2,
+            rect: [-8, 24, 1080, 2460],
         });
         roundtrip(Message::CreateSubsurface {
             parent_pid: 42,

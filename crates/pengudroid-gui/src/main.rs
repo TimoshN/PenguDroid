@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 slint::include_modules!();
+include!("../../pengudroid-cli/arm64-tls/reserve.rs");
 
 struct State {
     registry: Registry,

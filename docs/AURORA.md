@@ -1986,6 +1986,17 @@ Evidence: `target/aurora/maxnext-hosted-request.log`,
 `target/aurora/maxnext-hosted-page-4s.png`, and
 `target/aurora/maxnext-hosted-no-trace.png`.
 
+An independent AArch64 startup crash can look like a vsync bug: the Android
+`NativeDisplayEventReceiver::dispatchVsync` enters `GetReferent` with a small,
+invalid `JNIEnv*`. On the GNU build, static TLS originally began at `TP+16`,
+so ART's Bionic `Thread::Current()` slot at `TP+56` overlapped Rust's
+`std::sync::mpmc::context` state. The CLI and GUI executables now link an
+initialized 48-byte TLS prefix before `.tdata`. It reserves Bionic slots 2–7
+without changing the two GNU TCB words. This must be real `PT_TLS` storage:
+only raising the alignment could leave a gap that the GNU loader can reuse.
+Verify with `readelf -lW` and `readelf -SW`: the 16-byte-aligned `PT_TLS` must
+start at `.pengudroid_bionic_tls`, and other TLS data must follow that prefix.
+
 A later Lipstick remap exposed a recovery case: the process stayed alive but
 the last frame was old and the screen became black because pure on-present
 had no producer to restart the loop. A bounded

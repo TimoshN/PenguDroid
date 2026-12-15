@@ -332,6 +332,11 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         if (size >= 5)
             emit surfaceClosed(take<quint32>(data + 1));
         break;
+    case Protocol::TagSurfaceOrder:
+        if (size == 13)
+            emit surfaceOrder(take<quint32>(data + 1), take<qint32>(data + 5),
+                              take<quint32>(data + 9));
+        break;
     case Protocol::TagSurfaceLayout:
         // tag + surface + parent + x + y + width + height = 25 bytes.
         if (size >= 25)
