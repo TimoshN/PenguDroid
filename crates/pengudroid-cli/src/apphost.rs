@@ -4484,6 +4484,7 @@ pub fn loop_forever(env: &JniEnv) {
     };
     let webview_software = webview::software_enabled();
     let mut next_webview_scan = std::time::Instant::now();
+    let mut popup_screen_origins = Vec::new();
     loop {
         theme::sync(env);
         drain_activity_requests(env, &mut scratch);
@@ -4500,7 +4501,7 @@ pub fn loop_forever(env: &JniEnv) {
             next_webview_scan = now + std::time::Duration::from_millis(500);
             let _ = webview::software_window_tick(env);
         }
-        register_window_layers(env);
+        register_window_layers(env, &mut popup_screen_origins);
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);
         text_menu::drain(env);
@@ -12900,10 +12901,33 @@ fn fallback_popup_frame(
     anchored_popup_frame(display, size, offset, gravity, rtl)
 }
 
+/// Tracks the Java screen origin of a popup positioned by the Qt compositor.
+/// Use a global AttachInfo reference only across main-Looper passes.
+struct PopupScreenOrigin<'a> {
+    env: &'a JniEnv,
+    attach: JObject,
+    fields: [crate::jni::JFieldId; 2],
+    origin: [i32; 2],
+}
+
+impl PopupScreenOrigin<'_> {
+    fn changed(&self) -> bool {
+        self.fields.into_iter().zip(self.origin).any(|(field, value)| {
+            self.env.int_field(self.attach, field) != value
+        })
+    }
+}
+
+impl Drop for PopupScreenOrigin<'_> {
+    fn drop(&mut self) {
+        self.env.delete_global_ref(self.attach);
+    }
+}
+
 /// Publish real ViewRoot/Surface identities for gleshim. This observer runs on
 /// the main Looper, so type/visibility and Surface.mNativeObject are read at
 /// Android's ownership boundary rather than guessed from EGL creation order.
-fn register_window_layers(env: &JniEnv) {
+fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScreenOrigin<'a>>) {
     use std::collections::HashMap;
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     // The last field is a global Surface reference retained until retirement.
@@ -12916,7 +12940,12 @@ fn register_window_layers(env: &JniEnv) {
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50)) {
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
+            // A traversal can write the placeholder origin back into AttachInfo.
+            // Publish the current anchor before the next Looper message (which
+            // could open an anchored panel), not after the regular scan delay.
+            && !popup_origins.iter().any(PopupScreenOrigin::changed)
+        {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -12977,6 +13006,14 @@ fn register_window_layers(env: &JniEnv) {
         let attach_field =
             env.field_id(root_class, "mAttachInfo", "Landroid/view/View$AttachInfo;")?;
         let attach_class = env.find_class("android/view/View$AttachInfo")?;
+        let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+        let origin_fields = (|| {
+            qt_host.then_some(())?;
+            Some([
+                env.field_id(attach_class, "mWindowLeft", "I")?,
+                env.field_id(attach_class, "mWindowTop", "I")?,
+            ])
+        })();
         let renderer_field = env.field_id(
             attach_class,
             "mThreadedRenderer",
@@ -13006,7 +13043,7 @@ fn register_window_layers(env: &JniEnv) {
         };
         let mut current = Vec::new();
         let mut regions = HashMap::new();
-        let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+        let mut current_origins = Vec::new();
         for i in 0..env.call_int(roots, size, &[])? {
             let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
                 continue;
@@ -13052,6 +13089,24 @@ fn register_window_layers(env: &JniEnv) {
             );
             let frame = if visible && window_type > 1 {
                 if let Some(popup_frame) = fallback_popup_frame(env, params, view, frame) {
+                    // The compositor gives this popup a real screen origin,
+                    // but the emulated relayout still returned (0,0). Mirror
+                    // the visible origin in the main-thread AttachInfo used by
+                    // View.getLocationOnScreen(). A second window can then
+                    // anchor to a view in this popup. Leave mWinFrame and the
+                    // buffer geometry alone: layout is still full-display.
+                    if let Some(fields) = origin_fields.filter(|_| !attach.is_null()) {
+                        let [x, y, ..] = popup_frame;
+                        let origin = [x, y];
+                        for (field, value) in fields.into_iter().zip(origin) {
+                            if env.int_field(attach, field) != value {
+                                env.set_int_field(attach, field, value);
+                            }
+                        }
+                        if let Some(attach) = env.new_global_ref(attach) {
+                            current_origins.push(PopupScreenOrigin { env, attach, fields, origin });
+                        }
+                    }
                     popup_frame
                 } else {
                     // Legacy centering for dialogs. A positioned popup must not
@@ -13091,6 +13146,7 @@ fn register_window_layers(env: &JniEnv) {
             ));
         }
         if qt_host {
+            *popup_origins = current_origins;
             *popup_touch_regions().lock().unwrap_or_else(|e| e.into_inner()) = regions;
         }
         let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
