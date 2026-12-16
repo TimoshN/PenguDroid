@@ -594,6 +594,15 @@ void HostLink::sendGeometry(quint32 surface, quint32 width, quint32 height)
     sendFrame(body, QList<int>());
 }
 
+void HostLink::sendImeGeometry(quint32 surface, quint32 covered, quint32 viewport)
+{
+    QByteArray body(1, char(Protocol::TagImeGeometry));
+    append<quint32>(&body, surface);
+    append<quint32>(&body, covered);
+    append<quint32>(&body, viewport);
+    sendFrame(body, QList<int>());
+}
+
 void HostLink::sendVsync()
 {
     QByteArray body;

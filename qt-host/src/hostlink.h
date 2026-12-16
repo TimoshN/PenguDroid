@@ -46,6 +46,7 @@ public:
     /** A key press from the host keyboard. */
     void sendKey(quint32 surface, int qtKey, const QString &text);
     void sendGeometry(quint32 surface, quint32 width, quint32 height);
+    void sendImeGeometry(quint32 surface, quint32 covered, quint32 viewport);
     void sendVsync();
     void sendCloseRequest(quint32 surface);
     void sendVisibility(quint32 surface, bool visible);

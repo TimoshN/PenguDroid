@@ -206,7 +206,7 @@ association to avoid guessing that a BLAST-backed child is a
 When Android copies a BLAST queue into a Surface, the Qt guest matches
 `SurfaceView.mBlastBufferQueue.mNativeObject` on the calling thread. It
 captures the view's `mSubLayer`, `mScreenRect` and owning popup's ViewRoot
-identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v27).
+identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v28).
 The host receives layout and order before any buffers. Each window is
 composited as a group: negative sub-layers, window, then sub-layers at Z >= 0.
 Equal sub-layers use control creation order, not the first completed swap.
@@ -1909,6 +1909,22 @@ Android side only ever sees the `ImeBackend` contract. The protocol gained
 the Qt key code). The item is the input-method target (`ItemAcceptsInputMethod`,
 `inputMethodQuery`/`inputMethodEvent`), so the keyboard's text flows
 Maliit → Qt → link → `translate` → guest.
+
+An IME show request only requests an input session; it does not reserve
+screen space. Qt reports `IME_GEOMETRY` (0x8f: surface, bottom overlap,
+item height) on show/hide, panel geometry changes and item resizes. It maps
+the visible input-method rectangle through the Silica page transformation.
+The daemon forwards this as `InputKind::ImeGeometry` (tag 15, main IPC v28).
+Android scales it to display pixels for both WindowInsets and evdev hit
+filtering. An empty, hidden or floating panel reserves zero space without
+clearing editor focus. The direct Wayland fallback is unchanged.
+
+On KVADRA_T (.119) with the K001 keyboard attached, the same focused
+EditText in the isolated text-menu fixture received a 450 px IME inset on
+13.4.6-18 and zero on 13.4.6-29. Qt reported requested=1, visible=0 and
+overlap=0/1200; the status-bar inset remained 68 px. With the K001 no
+longer enumerated, the same test reported visible=1 and overlap=520/1200;
+Android received a 520 px IME inset, not the previous 450 px estimate.
 
 Opening the keyboard used to shrink the item (`1080x2460` → `1080x1542`)
 because Silica's `VirtualKeyboardObserver` resizes the content for its own

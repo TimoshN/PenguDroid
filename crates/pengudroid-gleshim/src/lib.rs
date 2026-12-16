@@ -3030,6 +3030,9 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
             (8, length, 1.0)
         }
         pengudroid_proto::InputKind::FinishComposing => (10, 0.0, 0.0),
+        pengudroid_proto::InputKind::ImeGeometry { covered, viewport } => {
+            (15, covered as f32, viewport as f32)
+        }
         pengudroid_proto::InputKind::ClipboardAction { action } => (11, action as f32, 0.0),
         pengudroid_proto::InputKind::TextMenu { request, action } => {
             (14, f32::from_bits(request), f32::from(action))

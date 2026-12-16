@@ -79,6 +79,14 @@ int main(int argc, char **argv)
     char ready[7]{};
     const auto readyLen = recv(peer, ready, sizeof(ready), MSG_WAITALL);
     require(readyLen == 7 && uchar(ready[4]) == Protocol::TagReady && ready[5] == 2, "READY v2");
+    link.sendImeGeometry(7, 0, 1200);
+    QByteArray hidden(1, char(Protocol::TagImeGeometry));
+    put(hidden, quint32(7));
+    put(hidden, quint32(0));
+    put(hidden, quint32(1200));
+    char ime[17]{};
+    require(recv(peer, ime, sizeof(ime), MSG_WAITALL) == sizeof(ime)
+            && QByteArray(ime, sizeof(ime)) == wire(hidden), "hidden IME, not a focus loss");
     int hello = 0;
     QObject::connect(&link, &HostLink::daemonHello, [&](int version) { hello = version; });
     writeBytes(peer, wire(QByteArray("\x01\x02\x00", 3)));

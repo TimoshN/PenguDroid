@@ -1344,9 +1344,10 @@ control text. Actual device tests entered `123` and then verified Backspace
 but was not exercised by this numeric keyboard test.
 
 Maliit visibility also updates Android's real `WindowInsets.Type.ime` bottom
-inset and visibility flag. The current portrait panel occupies the lower 3/8
-of the Wayland surface (923 px at 2460 px); `PENGUDROID_IME_PANEL_TOP_PX`
-overrides its top for other layouts. The status-bar dispatch remains
+inset and visibility flag. The direct Wayland backend estimates the lower 3/8
+of the surface (923 px at 2460 px); `PENGUDROID_IME_PANEL_TOP_PX` overrides
+its top. The Qt host instead reports the actual bottom overlap; a focused
+editor with only a physical keyboard has no IME inset. The status-bar dispatch remains
 root-initial: repeating it with every IME update made Compose add a second top
 inset.
 
@@ -2082,9 +2083,9 @@ correct flags and the 132-px statusbar/923-px IME safe areas. Evidence:
 `target/aurora/maxnext-route420-realtap-open.png` and
 `target/aurora/maxnext-route420-gralloc-fixed.log`.
 
-Hardware evdev contacts which start inside the visible Maliit panel (the lower
-3/8 of the display, with `PENGUDROID_IME_PANEL_TOP_PX` as an explicit override)
-are not dispatched to Android. Gestures beginning above the panel retain their
+Hardware evdev contacts which start inside the visible Maliit panel are
+not dispatched to Android. The touch filter uses the same measured or
+estimated bottom inset as layout. Gestures beginning above the panel retain their
 move/up sequence. This prevents touches passing through the keyboard while
 Maliit still receives the key. On the real country-list screen, a tap on `q`
 produced exactly one IME commit and the expected Iraq/Qatar search results

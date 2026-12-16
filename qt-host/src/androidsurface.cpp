@@ -131,7 +131,11 @@ AndroidSurfaceItem::AndroidSurfaceItem(QQuickItem *parent)
             // Maliit can close itself (e.g. swipe down) without moving focus.
             if (!method->isVisible())
                 inputPanelDismissed();
+            else
+                reportImeGeometry();
         });
+        connect(method, &QInputMethod::keyboardRectangleChanged,
+                this, &AndroidSurfaceItem::reportImeGeometry);
     }
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
         disconnect(m_dmabufInvalidation);
@@ -415,6 +419,35 @@ void AndroidSurfaceItem::setKeyboardVisible(bool visible)
         else
             method->hide();
     }
+    // With a physical keyboard show() may not cause any Qt signal.
+    m_panelSurface = 0;
+    reportImeGeometry();
+}
+
+void AndroidSurfaceItem::reportImeGeometry()
+{
+    const int viewport = qRound(height());
+    if (!m_link || !m_surface || viewport <= 0)
+        return;
+
+    QInputMethod *method = QGuiApplication::inputMethod();
+    int covered = 0;
+    if (m_keyboardVisible && method && method->isVisible()) {
+        // QInputMethod reports window coordinates. Map back through the
+        // rotated Silica page and only reserve a bottom-docked panel.
+        const QRectF panel = mapRectFromScene(method->keyboardRectangle());
+        const QRectF overlap = boundingRect().intersected(panel);
+        if (!overlap.isEmpty() && overlap.bottom() >= height() - 1)
+            covered = qBound(0, qRound(overlap.height()), viewport);
+    }
+    if (m_panelSurface == m_surface && m_panelHeight == covered && m_panelViewport == viewport)
+        return;
+    m_panelHeight = covered;
+    m_panelViewport = viewport;
+    m_panelSurface = m_surface;
+    qInfo("IME surface=%u requested=%d visible=%d overlap=%d/%d",
+          m_surface, int(m_keyboardVisible), int(method && method->isVisible()), covered, viewport);
+    m_link->sendImeGeometry(m_surface, quint32(covered), quint32(viewport));
 }
 
 void AndroidSurfaceItem::focusInEvent(QFocusEvent *event)
@@ -439,6 +472,7 @@ void AndroidSurfaceItem::inputPanelDismissed()
         return;
     m_keyboardVisible = false;
     emit keyboardVisibleChanged();
+    reportImeGeometry();
     if (m_link && m_surface != 0)
         m_link->sendText(m_surface, Protocol::TextFinish, QString());
 }
@@ -525,6 +559,8 @@ void AndroidSurfaceItem::sendGeometryNow()
         qWarning("surface %u geometry item=%dx%d",
                  m_surface, int(width()), int(height()));
         m_link->sendGeometry(m_surface, quint32(width()), quint32(height()));
+        if (m_keyboardVisible)
+            reportImeGeometry();
     }
 }
 

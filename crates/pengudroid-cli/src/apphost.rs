@@ -6546,8 +6546,7 @@ fn spawn_input_pump(env: &JniEnv) {
             }
             if unsafe { set_ime(i32::from(accepts)) } == 1 {
                 ime_visible.set(accepts);
-                IME_PANEL_VISIBLE.store(accepts, std::sync::atomic::Ordering::Release);
-                IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                note_ime_request(accepts);
                 println!("apphost: text input focus={accepts}");
             }
         };
@@ -6938,7 +6937,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 let (width, height) = (surface_w() as f32, surface_h() as f32);
                 let digital_id_hit = webview_stub_enabled()
                     && !ime_visible.get()
-                    && !IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+                    && ime_inset_height() == 0
                     && x < width / 4.0
                     && y > height - 220.0;
                 if digital_id_hit {
@@ -6971,10 +6970,7 @@ fn spawn_input_pump(env: &JniEnv) {
                                 if let Some(set_ime) = set_ime {
                                     if unsafe { set_ime(i32::from(show)) } == 1 {
                                         ime_visible.set(show);
-                                        IME_PANEL_VISIBLE
-                                            .store(show, std::sync::atomic::Ordering::Release);
-                                        IME_INSET_PENDING
-                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        note_ime_request(show);
                                         println!("apphost: focused editor tap soft-input show={show}");
                                     }
                                 }
@@ -7152,15 +7148,12 @@ fn spawn_input_pump(env: &JniEnv) {
                     // Suppress only gestures which START there; application
                     // gestures beginning above the keyboard keep their move/up
                     // sequence, and an outside tap above the panel can hide IME.
-                    let ime_top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX")
-                        .ok()
-                        .and_then(|value| value.trim().parse::<i32>().ok())
-                        .unwrap_or_else(|| (surface_h() * 5) / 8);
-                    if IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+                    let panel_height = ime_inset_height();
+                    if panel_height > 0
                         && std::env::var_os("PENGUDROID_IME_TOUCH_FILTER").as_deref()
                             != Some(std::ffi::OsStr::new("0"))
                         && matches!(kev.phase, pengudroid_input::KernelTouchPhase::Down)
-                        && y >= ime_top as f32
+                        && y >= (surface_h() - panel_height) as f32
                     {
                         kernel_pointer_ids.release(reader_index, kev.slot);
                         if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
@@ -7506,6 +7499,13 @@ fn spawn_input_pump(env: &JniEnv) {
             if tag == 12 {
                 crate::nfc::set_host_active(a != 0.0);
                 location::set_host_active(a != 0.0);
+                if a == 0.0 {
+                    set_panel_height(0);
+                }
+                continue;
+            }
+            if tag == 15 {
+                set_panel_height(scaled_ime_height(a as i32, b as i32, surface_h()));
                 continue;
             }
             if tag == 14 {
@@ -7523,8 +7523,7 @@ fn spawn_input_pump(env: &JniEnv) {
                     // panel, but does not clear Android's editor focus. Keep
                     // those states separate so the next app tap is not treated
                     // as a Maliit key and the keyboard is not auto-resurrected.
-                    IME_PANEL_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
-                    IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                    note_ime_request(false);
                 }
                 let mut text = String::new();
                 if tag == 8 {
@@ -8255,18 +8254,36 @@ fn trace_key_target(env: &JniEnv, root: JObject, root_class: JClass) {
 }
 
 fn ime_inset_height() -> i32 {
-    if !IME_PANEL_VISIBLE.load(std::sync::atomic::Ordering::Acquire) {
+    IME_PANEL_HEIGHT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn scaled_ime_height(covered: i32, viewport: i32, display: i32) -> i32 {
+    if viewport <= 0 || covered <= 0 || covered > viewport || display <= 0 {
         return 0;
     }
-    let surface_height = std::env::var("PENGUDROID_SURFACE_H")
-        .ok()
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .unwrap_or(2460);
-    let top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX")
-        .ok()
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .unwrap_or(surface_height * 5 / 8);
-    (surface_height - top).clamp(0, surface_height)
+    ((i64::from(covered) * i64::from(display) + i64::from(viewport) / 2)
+        / i64::from(viewport)) as i32
+}
+
+fn set_panel_height(height: i32) {
+    IME_PANEL_HEIGHT.store(height, std::sync::atomic::Ordering::Release);
+    IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn note_ime_request(show: bool) {
+    // An accepted show command is not evidence that an input panel opened.
+    // Qt reports its actual geometry, including zero for a physical keyboard.
+    if !show {
+        set_panel_height(0);
+    } else if std::env::var_os("PENGUDROID_QT_HOST").is_none() {
+        // The direct Wayland Maliit backend has no panel geometry feedback.
+        let display = surface_h();
+        let top = std::env::var("PENGUDROID_IME_PANEL_TOP_PX")
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .unwrap_or(display * 5 / 8);
+        set_panel_height(display - top.clamp(0, display));
+    }
 }
 
 fn current_statusbar_height() -> i32 {
@@ -9463,7 +9480,7 @@ fn handle_clipboard_action(env: &JniEnv, root: JObject, action: u8) -> Option<()
 static IME_TEXT_EVENTS: std::sync::Mutex<std::collections::VecDeque<(String, i32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 // Actual Maliit panel visibility is independent from Android editor focus.
-static IME_PANEL_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IME_PANEL_HEIGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static IME_INSET_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set from the result of the last `dispatchApplyWindowInsets`: the app
 /// handles the keyboard area itself, so the layout fallback leaves it alone.
@@ -9639,8 +9656,7 @@ fn request_editor_focus_on_main(env: &JniEnv) {
         if let Some(symbol) = shim_symbol("pengudroid_set_ime_state") {
             let set_ime: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(symbol) };
             if unsafe { set_ime(i32::from(show)) } == 1 {
-                IME_PANEL_VISIBLE.store(show, std::sync::atomic::Ordering::Release);
-                IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                note_ime_request(show);
             }
         }
         println!("apphost: restored Android editor focus; soft-input show={show}");
@@ -9731,8 +9747,7 @@ fn clear_outside_text_focus_on_main(env: &JniEnv) {
     if let Some(symbol) = shim_symbol("pengudroid_set_ime_state") {
         let set_ime: unsafe extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(symbol) };
         if unsafe { set_ime(0) } == 1 {
-            IME_PANEL_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
-            IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+            note_ime_request(false);
         }
     }
     println!("apphost: cleared text focus after outside tap");
@@ -9851,7 +9866,7 @@ fn apply_deferred_window_updates(env: &JniEnv) {
     let status_update = STATUSBAR_INSET_PENDING.swap(false, Ordering::AcqRel);
     let ime_update = IME_INSET_PENDING.swap(false, Ordering::AcqRel);
     if ime_update {
-        let _ = sync_ime_insets_controller(env, root, IME_PANEL_VISIBLE.load(Ordering::Acquire));
+        let _ = sync_ime_insets_controller(env, root, ime_inset_height() > 0);
     }
     if (status_update || ime_update) && apply_safe_area_insets(env, root, status_update).is_some() {
         *SAFE_AREA_LAYOUT_PENDING_SINCE
@@ -17548,8 +17563,7 @@ fn apply_framework_ime_state() {
             if wants_visible { "show" } else { "hide" },
             if shown { "" } else { " (unchanged)" }
         );
-        IME_PANEL_VISIBLE.store(wants_visible, std::sync::atomic::Ordering::Release);
-        IME_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        note_ime_request(wants_visible);
     }
 }
 
@@ -18484,6 +18498,15 @@ mod tests {
         // Escape hatch for an app that opted into edge-to-edge but ignores
         // the keyboard.
         assert_eq!(safe_area_policy(Some(false), true), HostFits);
+    }
+
+    #[test]
+    fn ime_geometry_uses_real_overlap_not_focus_or_a_fixed_screen_fraction() {
+        assert_eq!(scaled_ime_height(0, 1200, 1200), 0);
+        assert_eq!(scaled_ime_height(368, 1200, 1200), 368);
+        assert_eq!(scaled_ime_height(461, 1230, 2460), 922);
+        assert_eq!(scaled_ime_height(400, 0, 1200), 0);
+        assert_eq!(scaled_ime_height(1500, 1200, 1200), 0);
     }
 
     #[test]

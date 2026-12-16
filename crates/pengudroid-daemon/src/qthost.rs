@@ -40,6 +40,7 @@
 //!   host -> daemon:
 //!     0x81 READY    { u16 proto }
 //!     0x8e DMABUF_RESULT { u32 frame_id, u8 result }
+//!     0x8f IME_GEOMETRY { u32 surface, u32 covered, u32 viewport }
 //!          (0=imported, 1=failed, 2=discarded)
 //!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
 //!                   (x/y are local to the Qt item; the daemon scales them
@@ -124,6 +125,7 @@ const TAG_CLIPBOARD_REPLY: u8 = 0x8b;
 const TAG_TELECOM_READY: u8 = 0x8c;
 const TAG_TELECOM_ACTION: u8 = 0x8d;
 const TAG_DMABUF_RESULT: u8 = 0x8e;
+const TAG_IME_GEOMETRY: u8 = 0x8f;
 
 pub(crate) enum ClipboardOp<'a> {
     Set(&'a str),
@@ -169,6 +171,11 @@ pub enum HostEvent {
         text: String,
         /// Qt key code for `TEXT_KEY`, otherwise 0.
         key: i32,
+    },
+    ImeGeometry {
+        surface_id: u32,
+        covered: u32,
+        viewport: u32,
     },
     Geometry {
         surface_id: u32,
@@ -1049,6 +1056,14 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             width: take_u32(4)?,
             height: take_u32(8)?,
         }),
+        TAG_IME_GEOMETRY if rest.len() == 12 => {
+            let covered = take_u32(4)?;
+            let viewport = take_u32(8)?;
+            if !(1..=32768).contains(&viewport) || covered > viewport {
+                return Err("invalid IME panel geometry".into());
+            }
+            Ok(HostEvent::ImeGeometry { surface_id: take_u32(0)?, covered, viewport })
+        }
         TAG_VSYNC => Ok(HostEvent::Vsync),
         TAG_CLOSE_REQUEST => Ok(HostEvent::CloseRequest {
             surface_id: take_u32(0)?,
@@ -1335,6 +1350,17 @@ mod tests {
         ));
 
         assert!(matches!(parse_event(&[TAG_VSYNC]), Ok(HostEvent::Vsync)));
+
+        let mut ime = geometry.to_vec();
+        ime[0] = TAG_IME_GEOMETRY;
+        assert!(matches!(parse_event(&ime), Ok(HostEvent::ImeGeometry {
+            surface_id: 1, covered: 1080, viewport: 2460
+        })));
+        assert!(parse_event(&ime[..12]).is_err());
+        ime[9..].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(parse_event(&ime).is_err());
+        ime[5..9].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(parse_event(&ime), Ok(HostEvent::ImeGeometry { covered: 0, .. })));
 
         // Header layout after the tag byte: surface(4) cancelled(1) len(2).
         let picked: &[u8] = &{

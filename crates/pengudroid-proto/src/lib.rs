@@ -56,7 +56,8 @@ use std::fmt;
 /// v25 updates an existing SurfaceView destination without replacing its buffer.
 /// v26 commits Android's ordered window stack and effective alpha in one message.
 /// v27 transports leased, reusable YV12 gralloc frames to the Qt renderer.
-pub const PROTO_VERSION: u16 = 27;
+/// v28 reports actual on-screen keyboard occlusion, separately from editor focus.
+pub const PROTO_VERSION: u16 = 28;
 
 pub const MAX_SCENE_WINDOWS: usize = 128;
 
@@ -429,6 +430,8 @@ pub enum InputKind {
         request: u32,
         action: u8,
     },
+    /// Bottom overlap in Qt item coordinates, scaled by the guest to its display.
+    ImeGeometry { covered: u32, viewport: u32 },
     /// Actual compositor visibility for a mapped Android window.
     WindowVisibility {
         visible: bool,
@@ -459,6 +462,7 @@ impl InputKind {
             InputKind::WindowVisibility { .. } => 12,
             InputKind::Vsync { .. } => 13,
             InputKind::TextMenu { .. } => 14,
+            InputKind::ImeGeometry { .. } => 15,
         }
     }
 }
@@ -1700,6 +1704,10 @@ impl Message {
                     }
                     InputKind::CommitText { text } | InputKind::PreeditText { text } => e.str(text),
                     InputKind::FinishComposing => {}
+                    InputKind::ImeGeometry { covered, viewport } => {
+                        e.u32(*covered);
+                        e.u32(*viewport);
+                    }
                     InputKind::ClipboardAction { action } => e.u8(*action),
                     InputKind::TextMenu { request, action } => {
                         e.u32(*request);
@@ -2179,6 +2187,7 @@ impl Message {
                     10 => InputKind::FinishComposing,
                     11 => InputKind::ClipboardAction { action: d.u8()? },
                     14 => InputKind::TextMenu { request: d.u32()?, action: d.u8()? },
+                    15 => InputKind::ImeGeometry { covered: d.u32()?, viewport: d.u32()? },
                     12 => InputKind::WindowVisibility {
                         visible: d.u8()? != 0,
                     },
@@ -2674,6 +2683,8 @@ mod tests {
                 text: " composing ".into(),
             },
             InputKind::FinishComposing,
+            InputKind::ImeGeometry { covered: 0, viewport: 1200 },
+            InputKind::ImeGeometry { covered: 385, viewport: 1200 },
             InputKind::WindowVisibility { visible: true },
         ] {
             roundtrip(Message::InputEvent {

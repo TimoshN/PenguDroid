@@ -2309,6 +2309,17 @@ mod imp {
                     self.state.keyboard_key(keycode, pressed);
                     true
                 }
+                HostEvent::ImeGeometry { surface_id, covered, viewport } => {
+                    // Ignore late panel-open notifications after the editor or
+                    // surface went away. A zero must still clear the last inset.
+                    if !self.is_toplevel(surface_id)
+                        || (covered > 0 && self.state.ime_surface != Some(surface_id))
+                    {
+                        return false;
+                    }
+                    self.state.input.push((surface_id, InputKind::ImeGeometry { covered, viewport }));
+                    true
+                }
                 HostEvent::TextMenuAction { surface_id, request, action } => {
                     if !self.is_toplevel(surface_id) {
                         return false;

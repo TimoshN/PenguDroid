@@ -125,6 +125,7 @@ private:
     };
 
     void inputPanelDismissed();
+    void reportImeGeometry();
     void sendGeometryNow();
     void pushTouch(int phase, int slot, const QPointF &position);
     void pushKey(QKeyEvent *event, bool pressed);
@@ -185,7 +186,10 @@ private:
     QString m_status;
     bool m_hasFrame = false;
     bool m_flipY = true;
-    bool m_keyboardVisible = false;
+    bool m_keyboardVisible = false; // Requested editor session, not a measured inset.
+    int m_panelHeight = 0;
+    int m_panelViewport = 0;
+    quint32 m_panelSurface = 0;
     quint32 m_surface = 0;
 
     HostLink *m_link = nullptr;

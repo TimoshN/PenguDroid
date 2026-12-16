@@ -50,7 +50,8 @@ enum HostTags {
     TagClipboardReply = 0x8b,
     TagTelecomReady = 0x8c,
     TagTelecomAction = 0x8d,
-    TagDmabufResult = 0x8e
+    TagDmabufResult = 0x8e,
+    TagImeGeometry = 0x8f
 };
 
 // Mirrors the guest's TEXT_MENU_* constants. Actions 1-4 map to bits 0-3.
