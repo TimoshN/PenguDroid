@@ -153,10 +153,15 @@ std::optional<Frame> packFrame(const Mode& mode, const YuvData& data, int64_t ti
     return result;
 }
 
+int64_t monotonicNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 class StreamCamera final : public Backend {
 public:
-    StreamCamera(std::unique_ptr<Api> api, Manager* manager)
-        : api_(std::move(api)), manager_(manager), devices_(discover(*api_, manager_)) {}
+    StreamCamera(std::unique_ptr<Api> api, Manager* manager, CameraSink sink)
+        : api_(std::move(api)), manager_(manager), devices_(discover(*api_, manager_)), sink_(sink) {}
     ~StreamCamera() override { stop(); }
 
     std::vector<Mode> modes() const override {
@@ -182,6 +187,11 @@ public:
         {
             std::lock_guard lock(mutex_);
             active_ = mode;
+            if (sink_) {
+                window_ = {};
+                window_.startNs = monotonicNs();
+                lastCallbackNs_ = 0;
+            }
             ++generation_;
         }
         api_->sc_camera_set_listener(camera_, listener_);
@@ -192,18 +202,40 @@ public:
     }
 
     Read read(Frame& frame, std::chrono::milliseconds timeout) override {
+        const auto start = sink_ ? monotonicNs() : 0;
         std::unique_lock lock(mutex_);
         ready_.wait_for(lock, timeout, [this] { return latest_ || error_ || !active_; });
         if (error_ || !active_) return Read::Error;
         if (!latest_) return Read::Timeout;
         frame = std::move(*latest_);
         latest_.reset();
+        if (sink_) {
+            const auto now = monotonicNs();
+            ++window_.reads;
+            window_.waitNs += now - start;
+            if (now - window_.startNs >= 2'000'000'000) {
+                window_.endNs = now;
+                const auto snapshot = window_;
+                const auto mode = *active_;
+                window_ = {};
+                window_.startNs = now;
+                lock.unlock();
+                sink_(mode, snapshot, false);
+            }
+        }
         return Read::Ready;
     }
 
     void stop() override {
+        std::optional<Mode> report;
+        CameraWindow snapshot;
         {
             std::lock_guard lock(mutex_);
+            if (sink_ && active_) {
+                report = active_;
+                snapshot = window_;
+                snapshot.endNs = monotonicNs();
+            }
             active_.reset();
             latest_.reset();
             error_ = false;
@@ -221,6 +253,7 @@ public:
             listener_ = nullptr;
         }
         started_ = false;
+        if (report) sink_(*report, snapshot, true);
     }
 
 private:
@@ -229,14 +262,19 @@ private:
         auto& self = *static_cast<StreamCamera*>(context);
         // Stamp with host monotonic time on delivery. The vendor timestamp's
         // epoch/units aren't part of this transport's contract.
-        const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
+        const auto timestamp = monotonicNs();
         std::optional<Mode> mode;
         uint64_t generation;
         {
             std::lock_guard lock(self.mutex_);
             mode = self.active_;
             generation = self.generation_;
+            if (mode && self.sink_) {
+                ++self.window_.callbacks;
+                if (self.lastCallbackNs_)
+                    self.window_.maxGapNs = std::max(self.window_.maxGapNs, timestamp - self.lastCallbackNs_);
+                self.lastCallbackNs_ = std::max(self.lastCallbackNs_, timestamp);
+            }
         }
         std::optional<Frame> result;
         if (mode) {
@@ -249,10 +287,19 @@ private:
         }
         // Never hold driver buffers while the guest waits or suffers backpressure.
         self.api_->sc_graphic_buffer_unref(buffer);
-        if (result) {
+        if (result || self.sink_) {
             std::lock_guard lock(self.mutex_);
-            if (self.active_ && self.generation_ == generation && !self.error_ &&
-                self.newestTimestampNs_ < timestamp) {
+            if (!self.active_ || self.generation_ != generation || self.error_) return;
+            if (self.sink_) {
+                if (!result) {
+                    ++self.window_.failed;
+                    return;
+                }
+                ++self.window_.packed;
+                self.window_.packNs += monotonicNs() - timestamp;
+                if (self.latest_ || self.newestTimestampNs_ >= timestamp) ++self.window_.replaced;
+            }
+            if (self.newestTimestampNs_ < timestamp) {
                 self.newestTimestampNs_ = timestamp;
                 self.latest_ = std::move(result);
                 self.ready_.notify_one();
@@ -273,6 +320,9 @@ private:
     const std::unique_ptr<Api> api_;
     Manager* const manager_;
     const std::vector<Device> devices_;
+    const CameraSink sink_;
+    CameraWindow window_;
+    int64_t lastCallbackNs_ = 0;
     Camera* camera_ = nullptr;
     Listener* listener_ = nullptr;
     bool started_ = false;
@@ -287,12 +337,12 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Backend> createStreamCameraBackend() {
+std::unique_ptr<Backend> createStreamCameraBackend(CameraSink sink) {
     auto api = std::make_unique<Api>();
     if (!api->load()) return nullptr;
     auto* manager = api->sc_camera_manager_get();
     if (!manager) return nullptr;
-    return std::make_unique<StreamCamera>(std::move(api), manager);
+    return std::make_unique<StreamCamera>(std::move(api), manager, sink);
 }
 
 }  // namespace pengudroid::camera::bridge

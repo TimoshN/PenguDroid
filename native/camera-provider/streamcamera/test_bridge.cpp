@@ -15,6 +15,14 @@ namespace {
 using namespace pengudroid::camera::bridge;
 using namespace std::chrono_literals;
 
+// Only read after the broker thread has joined.
+std::vector<CameraWindow> windows;
+
+void collect(const Mode&, const CameraWindow& w, bool) {
+    assert(w.endNs >= w.startNs);
+    windows.push_back(w);
+}
+
 void verifyFrame(const Mode& mode, const Frame& frame) {
     assert(frame.i420.size() == frameBytes(mode));
     const auto area = mode.width * mode.height;
@@ -35,7 +43,7 @@ void verifyFrame(const Mode& mode, const Frame& frame) {
 }  // namespace
 
 int main() {
-    auto backend = createStreamCameraBackend();
+    auto backend = createStreamCameraBackend(collect);
     assert(backend);
     void* driver = dlopen("libstreamcamera-compat.so.0", RTLD_NOW | RTLD_NOLOAD);
     assert(driver);
@@ -86,6 +94,18 @@ int main() {
     }
     worker.join();
     assert(clean && resources() == 0);
+
+    // The second session read once, then let the synthetic camera run
+    // into the single-slot mailbox until the inactivity timeout.
+    assert(windows.size() >= 3);
+    unsigned reads = 0, replaced = 0;
+    for (const auto& w : windows) {
+        reads += w.reads;
+        replaced += w.replaced;
+        assert(w.failed == 0);
+    }
+    assert(reads == 4 && replaced > 0);
+    assert(createStreamCameraBackend()); // unprofiled path still supported
 
     // Foreground grant revocation must stop the sensor even if the guest
     // keeps its camera device and a duplicate socket open indefinitely.

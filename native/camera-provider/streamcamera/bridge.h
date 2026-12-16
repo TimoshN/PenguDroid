@@ -66,7 +66,15 @@ public:
 // failed writes and inactivity always stop physical acquisition.
 bool serve(int fd, Backend& camera);
 
+// Optional aggregate counters. No pixels or vendor camera IDs cross this
+// boundary. The sink runs on the broker thread, never the driver callback.
+struct CameraWindow {
+    int64_t startNs = 0, endNs = 0, maxGapNs = 0, packNs = 0, waitNs = 0;
+    unsigned callbacks = 0, packed = 0, failed = 0, replaced = 0, reads = 0;
+};
+using CameraSink = void (*)(const Mode&, const CameraWindow&, bool finalWindow);
+
 // Host (Aurora/Linux) only. No camera is opened by discovery.
-std::unique_ptr<Backend> createStreamCameraBackend();
+std::unique_ptr<Backend> createStreamCameraBackend(CameraSink sink = nullptr);
 
 }  // namespace pengudroid::camera::bridge

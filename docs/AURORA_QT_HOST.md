@@ -111,9 +111,11 @@ still apply. Private notifications carry a single-line sender and text preview
 and are marked private for Aurora's lock-screen policy. Secret notifications
 never forward the guest title or body. Player notifications marked
 `CATEGORY_TRANSPORT` are not forwarded, regardless of the guest package.
-Set `PENGUDROID_NOTIFICATIONS_MESSAGES_ONLY=1` in a guest's `pengudroid.env`
-to also suppress all other non-message posts. Neither policy changes the
-separate Aurora Call API.
+Group summaries, service posts and pre-launch message history are filtered
+before forwarding by default. See [per-app notification settings](../runtime/notifications/README.md#per-app-settings)
+to configure direct messages, groups, broadcasts and other filters in
+`pengudroid.env`. The stricter `PENGUDROID_NOTIFICATIONS_MESSAGES_ONLY=1`
+requires Android's message category. These filters do not affect Aurora Call.
 
 Only plain-text title/body are bridged. Custom Android layouts, images,
 action buttons, `PendingIntent`, foreground-service notification hooks
@@ -1522,6 +1524,17 @@ PTS and EOS (`video-port/r83-timestamp/{before,after}-summary.log`). The
 host suite covers the non-FIFO work index, exact and rounded pending matches,
 and rejection of unknown timestamps and discontinuities.
 
+**Shared ARMv7 and AArch64 recovery:** MaxNext on MT6765 also reported repeats 600–1000 ms
+old, and a 1920×810 clip returned 11133322 µs after 12933322 µs (108 frames
+at 60 fps). Both StreamCamera paths keep 128 completed timestamps and accept older exact
+repeats up to 2 s only over continuous display history (no backward step or
+gap over 100 ms). The next pending display slot in this case is 12950000 µs,
+work 587, not work 585. The 64-entry device log no longer contained the old
+timestamp, so its earlier emission is reconstructed in the regression test,
+not confirmed by that capture. The existing recent-match rule and decoder
+selection are unchanged. On AArch64 this recovery applies when StreamCamera
+is enabled; it does not affect software AVC.
+
 Signed regular-profile RPM 83 (`a6e6369c8cebb309bccd28b929fc57aabdfec444a3137bf70d7fadd18f654c40`)
 was installed on `.50`. The same injected case passed on the physical phone
 using its packaged native Codec2 fixture: 32/32 exact visible frames and
@@ -1760,6 +1773,93 @@ with offsets `(17, 106)`. Release 127 placed the full-size buffer at `(0, 0)`,
 showing the tooltip over the upper-left status bar. Release 129 positioned
 it at `(583, 2241)`, immediately above the microphone button. Composition
 and input share the recovered popup origin.
+
+##### MaxNext voice messages on ARMv7
+
+On `.50` release 151, the session service started but Codec2 advertised
+only AVC and AAC. Release 152 adds the real `libcodec2_soft_opusdec.so`
+and an updated ARM32 HIDL store that loads it from `PENGUDROID_ART_LIBS`.
+The AVC/AAC binaries, APK and launcher are unchanged. The Opus plugin uses
+the Android 17 frameworks/av revision above and external/libopus revision
+`31712864928e8c681b383eddbc0e9b9d58596b0c` ([license](licenses/libopus.txt)).
+The NDK build statically
+links the C library, with the same 16-byte SIMD allocation padding as
+Android.bp, not a second C++ runtime.
+
+Reproduce the two independent checks with a synthetic 997 Hz mono tone:
+
+1. Generate both fixtures with
+   `python3 tools/diagnostics/check-codec2-opus.py DIR --make` (FFmpeg
+   with libopus). Set `PENGUDROID_CODEC2_PROBE_INPUT=DIR/fixture.packets`
+   and `PENGUDROID_CODEC2_PROBE_OUTPUT=DIR/decoded.pcm` (absolute paths)
+   for `run-codec2-create-qemu.sh SDK LIBDIR SHIM BUILD GSI_SYSTEM OUT c2.android.opus.decoder`.
+   Use `check-codec2-opus.py DIR --check DIR/decoded.pcm` to compare with
+   FFmpeg. The first 20 packets gave 18,888 samples after pre-skip, correct
+   timestamps and EOS, and relative RMS error 0.000005.
+2. D8-compile `Codec2OpusDecodeProbe.java` as a read-only
+   `DIR/codec2-opus-decode-probe.jar` alongside `DIR/fixture.ogg`. Run
+   `sh run-aurora-audio-phone.sh SIGNED_DATA_DIR opus DIR` on the phone.
+   The private ART process on `.50` selected `c2.android.opus.decoder`,
+   produced 48,648 samples at 48 kHz mono, and advanced AudioTrack by
+   exactly that count. Both channels of the isolated PulseAudio sink
+   peaked at 4292. This does not play a user's recording or test the
+   physical speaker.
+
+##### ARMv7 recording and extended playback
+
+Release 153 on `.50` adds `--camera2-video` with the software AVC/AAC
+encoder pair. It reported two physical modes, accepted the foreground
+grant and registered both encoder types. A native ARMv7 QEMU check of
+the plugins encoded 12 changing 352×352 graphics buffers and a synthetic
+44.1 kHz mono tone. FFmpeg decoded 12 distinct H.264 frames and 14 AAC
+access units. This does not establish that the camera UI and MP4 review
+flow work on the device.
+
+Release 154 adds MP3, Vorbis, FLAC, HEVC, VP8, VP9 and AV1 (dav1d). The
+10 decoders and two encoders were enumerated on `.50`. The optional
+[source build and test](PACKAGER.md#armv7-multimedia) used Android 17
+external/libavc `4275faf783bc1ce1eb67fe56043f6f052c0de355`, external/aac
+`41f344ffc0bacea87cac5bb1756bd40761265d1e`, external/tremolo
+`100623061b6dd645e61a2431a35e9b5a2bd7e61e`, external/flac
+`e638bb3ad98981fdc762c7c80666101ba7a21bfe`, external/libhevc
+`1b7668b5cf638c85818176656842bf5ccd9a8369`, external/libvpx
+`a928fb11c99d88c4daf3ee03b7c329bfde509535`, external/libdav1d
+`6c7f95fe604762ee0ed15d53fbcbf34c7d670e26` and system/media
+`440eb272fd3da0ca7bdae932e61e7fd9be1fd324`. Use ARM mode for HEVC:
+the initial Thumb build crashed after the first frame in QEMU. The ARM
+build matched all five FFmpeg reference frames byte for byte as did
+VP8, VP9 and AV1. FLAC PCM was exact; MP3 and Vorbis passed correlation
+checks. These are software codecs, not additional hardware acceleration.
+
+On release 155 the signed ARMv7 runtime passed both isolated PulseAudio
+tests (Opus: 48,648 mono samples, AAC: 23 stereo blocks). On a remote
+launch without a foreground preview grant it logged `camera2-discovery:
+installed read-only media.camera` and published only the ten decoders.
+The desktop flag alone is insufficient. Close MaxNext and launch from
+the icon in the foreground; check for `camera2-video: installed media.camera
+with host video grant` before testing recording. Do not equate physical
+mode discovery with permission to capture.
+
+##### ARMv7 video-message cadence
+
+A release-155 recording on `.50` produced 64 H.264 frames at 352×352
+over 8.198 seconds (7.8 fps; median/P95 sample durations 102.5/201.3 ms)
+and 255 AAC units over 5.95 seconds. These are MP4 sample-table durations,
+not a measurement of lip synchronization. The 640×480 camera preview queued
+23 and 26 buffers in two successive three-second intervals. During each it
+polled for buffer releases more than 370 times at a requested 5 ms delay.
+Mean camera pulls took 7.6–9.5 ms; conversion plus queue took 21.8–24.2 ms.
+This shows backpressure, not which downstream operation causes it.
+
+Release 156 moves preview releases off the main thread, removes polling,
+uses libyuv where available, avoids a staging copy for packed RGBA texture
+uploads and selects libavc's FAST preset and persistent encoder workers.
+Non-call Pulse capture retains 10 ms fragments but allows up to 500 ms of
+queued input. Compare a repeat capture using the aggregate
+`camera2-preview:` release waits, `[video-profile] encoder-post` (readback,
+dequeue, fence, transfer and queue costs) and the elapsed/PCM/read-gap
+durations logged at AudioRecord stop. The latter are durations, not sample
+values. These counters do not require enabling pixel or message tracing.
 
 ##### ARMv7 non-local return and the PNG abort
 
@@ -2493,6 +2593,35 @@ later in typeface creation or selection. The profile was restored and MAX
 relaunched on its original shim with tracing disabled. Local diagnostic
 artifacts: `target/aurora/qthost-50/webview-text/font-io/`.
 
+#### ARMv7 WebView text: release 154
+
+The missing Android ARM softfp entry points in the math shim included
+`lroundf`, `llroundf`, `llrint`, `ilogbf` and `nextafter[f]`. An unwrapped
+call from the ARM Android provider to the Aurora hard-float implementation
+uses the wrong registers. The expanded bridge passed
+`tools/diagnostics/check-armv7-softfp-rounding.c`. An individual math
+function has not been isolated as the sole cause.
+
+The offline text probe on `.50` now returns real metrics. For the same
+24 px "Hello Мир" on releases 153 and 154, the numbers below are DOM
+width / rounded canvas advance / painted pixels. This is a local rendering
+test, not a test of a particular remote site or ID-transfer flow.
+
+| Font | 153 | 154 |
+| --- | --- | --- |
+| sans-serif | 0/0/0 | 109/109/905 |
+| serif | 0/0/0 | 121/121/953 |
+| monospace | 0/0/0 | 130/130/880 |
+| embedded Noto Serif | 61/121/953 | 121/121/953 |
+
+Use `PENGUDROID_PROBE_WEBVIEW=1` and set `PENGUDROID_PROBE_WEBVIEW_HTML`
+to a readable copy of [the offline test](../tools/diagnostics/webview-fonts.html).
+For the control, replace the quoted placeholder with the base64-encoded
+packaged NotoSerif-Regular.ttf, without line breaks. The JS marker denotes
+completion, not a nonzero result. The separate FontFace `local("Roboto")`
+unique-name lookup still fails on 154; ordinary CSS Roboto renders via
+family matching or fallback. Do not retain the probe settings on normal launch.
+
 ### WebView CPU after first use
 
 Chromium sets `CLOCK_MONOTONIC` on its pthread condition variables and
@@ -2544,9 +2673,12 @@ On ARMv7 Hybris with `gralloc.mt6765.so`, packages launched with
 `--media-codec2` now select StreamCamera AVC when the host library and
 the packaged source-built AVC bridge, HIDL allocator/store and AAC libraries
 are present. The launcher enables the ARM32 store, AVC, AAC, video textures
-and direct YV12 presentation together. Explicit overrides still apply;
-`PENGUDROID_STREAMCAMERA=0` disables the automatic profile. The camera
-capture API and its permissions are not used by this decoder.
+and direct YV12 presentation together. With the same player libraries on
+other ARMv7 devices, or with `PENGUDROID_STREAMCAMERA=0`, the launcher
+keeps the software AVC/AAC store. `PENGUDROID_CODEC2_ARM32=0` disables this
+automatic ARM32 profile. The camera capture API and its permissions are not
+used by this decoder. See [ARMv7 multimedia](PACKAGER.md#armv7-multimedia)
+for packaging the decoder-only and recording variants.
 
 The MediaCodec name remains `c2.android.avc.decoder`. The component keeps
 libavc for configuration and uses StreamCamera for pictures. Check for
@@ -2919,6 +3051,21 @@ Prioritize phase alignment and buffer release feedback over optimizing the
 current texture-cache lookup. These are separate runs and clocks from the
 guest MOVE samples above; adding the reported percentiles would not produce
 an end-to-end input latency estimate.
+
+### Deferred VSync requests on ARM
+
+The API-37 display connection now coalesces delayed requests per connection
+and reuses one sleeping timer thread across connections. The timer checks
+the earliest pending deadline after each wakeup; sending and clearing a
+request remain under one lock to avoid dropping an immediate re-request.
+The interval and foreground/background policy are unchanged.
+
+On `.50` release 155 the guest used one `pd-frame-timer` thread. Two
+10-second samples (154 vs 155) showed 153% vs 157% guest CPU, where 100%
+means one logical core. RenderThread alone used about 93% vs 96%. These
+are different app sessions and camera grants, not an FPS benchmark or
+evidence of reduced CPU. The soft codec DSOs and Fraunhofer AAC together
+accounted for about 2.7 MiB PSS in each sample.
 
 ### ARMv7 (.50): touch and frame cadence
 

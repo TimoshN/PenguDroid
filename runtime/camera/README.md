@@ -28,13 +28,36 @@ MAX-specific attachment adapter.
   orientation, and queues the JPEG with the same timestamp as its capture
   result. The app decides what to do with the delivered image; PenguDroid
   doesn't create an attachment or send it.
-- **`--camera2-video` (AArch64):** The RPM also requests microphone access.
+- **`--camera2-video` (AArch64 or ARMv7 with recording plugins):** The RPM
+  also requests microphone access. ARMv7 needs the [updated Codec2 store
+  and AVC/AAC encoders](../../docs/PACKAGER.md#armv7-multimedia); if either
+  encoder fails to register, the guest retains only photo and preview.
   The guest exposes the physical modes as AVC/AAC camcorder profiles. An app
   such as MAX can render its PRIVATE camera stream to a MediaCodec input
   surface and mux the resulting video and captured audio itself. With a
   foreground video grant the Camera2 device reports the legacy hardware
   level so CameraX uses its compatible `TextureView` preview, which follows
   the app's clipping and layout. The legacy Camera1 API remains disabled.
+
+For a one-launch timing comparison, create an empty `camera-profile-once`
+in the Qt host's cache directory while the app is closed, then launch it
+from the icon. Only a preview-capable profile consumes this file. Tap
+**Начать тест** to drain the front camera through the normal foreground
+broker for ten seconds before ART starts, or **Пропустить** to skip this step.
+The probe does not open a microphone or save images. Leaving the foreground
+revokes its socket. After startup, record a front-camera clip in the same
+light. In `ui.log`, compare `camera-profile phase=baseline` and `phase=guest`
+at identical modes. For each roughly two-second interval, `in` counts
+driver callbacks before mapping, `packed` and `failed` describe conversion,
+`replaced` counts discarded frames in the single-slot mailbox, and `out`
+counts broker reads, **not** guest presentations. Counts can straddle
+adjacent windows; exclude startup and partial final windows for steady FPS.
+`pack_ms` and `wait_ms` are averages per packed frame and successful read.
+Correlate `mono_ms` (end of window) with the output of
+`python3 tools/diagnostics/aurora-camera-load.py HOST_PACKAGE ANDROID_PACKAGE`
+running on the device as the app user. The latter reports CPU per process
+and thread group, and device-wide GPU counters if exposed by MTK GED.
+A callback interval includes driver and host scheduling, not just exposure.
 
 The guest starts StreamCamera only when it needs a frame, not during discovery
 or `connectDevice`. Camera frames travel over an anonymous socketpair. The
@@ -43,6 +66,21 @@ process so its renderer samples the CPU-written preview buffers, rather than
 allocating an empty EGL texture. Preview frames go directly into RGBA
 ImageWriter buffers; their BufferQueue transform carries rotation and
 mirroring separately from the I420 pixels and JPEG orientation.
+
+Frame production and ImageWriter release callbacks share a dedicated camera
+looper. At most two preview buffers are outstanding; when both are busy the
+worker resumes on the next release rather than polling the UI looper. A
+cancelled request is rechecked before it can pull another camera frame.
+The preview uses the packaged libyuv I420ToABGR (RGBA bytes on little-endian
+ARM) when present and retains the scalar fallback. The JPEG path is separate.
+
+For an offline queue check, compile `tools/diagnostics/CameraQueueProbe.java`
+with `PreviewSlots.java` and D8. Run the read-only jar in standalone ART with
+`PENGUDROID_PROBE_MAIN_THREAD=1` and main class
+`org.pengudroid.runtime.CameraQueueProbe`. It connects an ImageWriter to
+an ImageReader, not to the physical camera. The check requires all 24
+synthetic frames to return while the main thread is blocked, including a
+period with exhausted producer credits.
 Direct Camera2 encoder outputs, image analysis, torch, capture bursts and
 shared camera sessions are not implemented.
 

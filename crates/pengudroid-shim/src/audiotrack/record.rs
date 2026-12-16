@@ -146,7 +146,15 @@ struct Recorder {
     released: AtomicBool,
     got_pcm: AtomicBool,
     transition: Mutex<()>,
-    stream: Mutex<Option<Capture>>,
+    stream: Mutex<Option<ActiveCapture>>,
+}
+
+struct ActiveCapture {
+    stream: Capture,
+    started: std::time::Instant,
+    frames_read: u64,
+    last_read: std::time::Instant,
+    max_read_gap: std::time::Duration,
 }
 
 impl Recorder {
@@ -186,7 +194,14 @@ impl Recorder {
                     return INVALID_OPERATION;
                 }
                 eprintln!("audio: AudioRecord {} started host capture {} Hz {}ch {:?} source={selected:?}", self.id, self.rate, self.channels, self.format);
-                *self.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+                let started = std::time::Instant::now();
+                *self.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveCapture {
+                    stream,
+                    started,
+                    frames_read: 0,
+                    last_read: started,
+                    max_read_gap: std::time::Duration::ZERO,
+                });
                 self.got_pcm.store(false, Ordering::Relaxed);
                 self.active.store(true, Ordering::Release);
                 0
@@ -205,14 +220,16 @@ impl Recorder {
         }
         // Clear this before waiting for a read which owns the stream mutex.
         self.active.store(false, Ordering::Release);
-        if self
-            .stream
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .is_some()
-        {
-            eprintln!("audio: AudioRecord {} stopped host capture", self.id);
+        if let Some(capture) = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Compare capture duration with delivered PCM time. No audio
+            // values or content-dependent statistics leave the recorder.
+            eprintln!(
+                "audio: AudioRecord {} stopped host capture: elapsed_ms={} pcm_ms={} max_read_gap_ms={}",
+                self.id,
+                capture.started.elapsed().as_millis(),
+                capture.frames_read * 1000 / u64::from(self.rate),
+                capture.max_read_gap.as_millis()
+            );
         }
     }
 
@@ -225,12 +242,19 @@ impl Recorder {
         };
         let mut out = vec![0; len];
         let len = stream
+            .stream
             .read(&mut out, blocking, &self.active)
             .map_err(|error| {
                 eprintln!("audio: AudioRecord {} read failed: {error}", self.id);
                 DEAD_OBJECT
             })?;
         out.truncate(len - len % frame);
+        if !out.is_empty() {
+            let now = std::time::Instant::now();
+            stream.max_read_gap = stream.max_read_gap.max(now.duration_since(stream.last_read));
+            stream.last_read = now;
+            stream.frames_read += (out.len() / frame) as u64;
+        }
         if !out.is_empty() && !self.got_pcm.swap(true, Ordering::Relaxed) {
             // No sample values, sample statistics or recordings in logs.
             eprintln!(

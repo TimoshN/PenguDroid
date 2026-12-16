@@ -10,7 +10,9 @@
 #include "hostlink.h"
 #include "guestnotifications.h"
 #include "auroracalls.h"
+#ifndef Q_MOC_RUN // Qt 5.6 moc cannot parse C++17 nested namespaces.
 #include "../../native/camera-provider/streamcamera/bridge.h"
+#endif
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -19,12 +21,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QMutex>
 #include <QProcess>
 #include <QQuickView>
 #include <QScopedPointer>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QtQml>
@@ -117,6 +121,9 @@ void logMessage(QtMsgType type, const QMessageLogContext &, const QString &messa
     // Sailjail exports XDG_CACHE_HOME as the whitelisted per-package cache
     // directory (~/.cache/<organization>/<ApplicationName>/cache); anything
     // outside it is not writable, so the log must not invent its own path.
+    // Both Qt and the native camera broker can log from worker threads.
+    static QMutex mutex;
+    QMutexLocker lock(&mutex);
     static QFile log(hostCachePath() + QStringLiteral("/ui.log"));
     if (!log.isOpen()) {
         QDir().mkpath(QFileInfo(log).absolutePath());
@@ -347,14 +354,34 @@ void prepareCameraDiscovery(const Options &options)
 
 namespace bridge = pengudroid::camera::bridge;
 
+template<bool baseline>
+void cameraStats(const bridge::Mode &mode, const bridge::CameraWindow &w, bool last)
+{
+    // The broker is a std::thread without a Qt event dispatcher. Qt 5.6
+    // drops singleShot callbacks here. Log the snapshot directly after the
+    // mailbox lock is released, never on the driver callback thread.
+    const double ms = (w.endNs - w.startNs) / 1e6;
+    qInfo("camera-profile phase=%s facing=%s mode=%ux%u@%u mono_ms=%lld ms=%.1f "
+          "in=%u packed=%u failed=%u replaced=%u out=%u in_fps=%.2f out_fps=%.2f "
+          "max_gap_ms=%.2f pack_ms=%.2f wait_ms=%.2f final=%d",
+          baseline ? "baseline" : "guest", mode.facing == bridge::Facing::Front ? "front" : "rear",
+          mode.width, mode.height, mode.fps, static_cast<long long>(w.endNs / 1000000), ms,
+          w.callbacks, w.packed, w.failed, w.replaced, w.reads,
+          ms > 0 ? 1000 * w.callbacks / ms : 0, ms > 0 ? 1000 * w.reads / ms : 0,
+          w.maxGapNs / 1e6, w.packed ? w.packNs / 1e6 / w.packed : 0,
+          w.reads ? w.waitNs / 1e6 / w.reads : 0, int(last));
+}
+
 // The Qt process retains the power to shut down the peer socket, even if the
 // guest is stuck in a graphics call or has duplicated its end of the socket.
 class CameraGrant final : public QObject {
 public:
     ~CameraGrant() { revoke(); if (worker.joinable()) worker.join(); }
 
+    bridge::CameraSink sink = nullptr;
+
     int open() {
-        auto backend = bridge::createStreamCameraBackend();
+        auto backend = bridge::createStreamCameraBackend(sink);
         int pair[2];
         if (!backend || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
             return -1;
@@ -380,6 +407,95 @@ public:
 private:
     int control = -1;
     std::thread worker;
+};
+
+// One-shot, opt-in measurement before starting ART. Use the same broker
+// and foreground grant as a guest, draining frames without displaying or
+// storing them. A cache marker alone must never open the camera.
+class CameraProbe final : public QThread {
+    Q_OBJECT
+    Q_PROPERTY(bool offered READ offered NOTIFY changed)
+    Q_PROPERTY(bool measuring READ measuring NOTIFY changed)
+public:
+    CameraProbe() {
+        grant.sink = cameraStats<true>;
+        connect(this, &QThread::finished, this, [this] {
+            grant.revoke();
+            busy = false;
+            emit changed();
+            emit proceed();
+        });
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state != Qt::ApplicationActive) cancel();
+        });
+        connect(qApp, &QCoreApplication::aboutToQuit, this, &CameraProbe::cancel);
+    }
+    ~CameraProbe() override { cancel(); wait(); }
+
+    void offer(AndroidSurfaceItem *item) {
+        surface = item;
+        connect(item, &QQuickItem::visibleChanged, this, [this] {
+            if (!surface || !surface->isVisible()) cancel();
+        });
+        pending = true;
+        emit changed();
+    }
+
+    bool offered() const { return pending; }
+    bool measuring() const { return busy; }
+
+    Q_INVOKABLE void choose(bool accepted) {
+        if (!pending) return;
+        pending = false;
+        if (accepted && surface && surface->isVisible()
+                && qGuiApp->applicationState() == Qt::ApplicationActive) {
+            fd = grant.open();
+            if (fd >= 0) {
+                busy = true;
+                emit changed();
+                start();
+                return;
+            }
+        }
+        emit changed();
+        emit proceed();
+    }
+
+    Q_INVOKABLE void cancel() {
+        if (busy) {
+            requestInterruption();
+            grant.revoke();
+        }
+    }
+
+signals:
+    void changed();
+    void proceed();
+
+private:
+    void run() override {
+        using namespace std::chrono_literals;
+        bridge::Client client(fd);
+        const auto modes = client.list();
+        if (!modes) return;
+        for (const auto &mode : *modes) {
+            if (mode.facing != bridge::Facing::Front) continue;
+            if (isInterruptionRequested() || !client.start(mode)) return;
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            int missing = 0;
+            while (!isInterruptionRequested() && std::chrono::steady_clock::now() < deadline) {
+                if (client.nextFrame(mode, 500ms)) missing = 0;
+                else if (++missing >= 10) break;
+            }
+            client.stop(mode);
+            return;
+        }
+    }
+
+    CameraGrant grant;
+    QPointer<AndroidSurfaceItem> surface;
+    int fd = -1;
+    bool pending = false, busy = false;
 };
 
 // Qt 5 closes its own child plumbing before exec, but our camera fd must be
@@ -556,7 +672,9 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     QObject::connect(&link, &HostLink::linkBroken, &link, [&grant] { grant.revoke(); });
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &link, [&grant] { grant.revoke(); });
 
+    CameraProbe probe;
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
+    view->rootContext()->setContextProperty(QStringLiteral("cameraProbe"), &probe);
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
     view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), application->applicationDisplayName());
     view->rootContext()->setContextProperty(QStringLiteral("hostOrientation"),
@@ -583,7 +701,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     } else {
         if (options.startDaemon)
             ensureDaemon(options);
-        QTimer::singleShot(0, [&link, &options, &view, &surface, &startup, &grant, &calls, previewConfigured]() {
+        QTimer::singleShot(0, [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, previewConfigured]() {
             if (!link.connectToDaemon(options.socketPath, 15000)) {
                 qWarning("qthost: cannot connect to %s",
                          qPrintable(options.socketPath));
@@ -629,6 +747,12 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             const auto launch = [&options, &grant, surface]() {
                 launchGuest(options, surface->isVisible() ? &grant : nullptr);
             };
+            if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
+                grant.sink = cameraStats<false>;
+                QObject::connect(&probe, &CameraProbe::proceed, &link, launch);
+                probe.offer(surface);
+                return;
+            }
             if (qGuiApp->applicationState() == Qt::ApplicationActive) {
                 launch();
             } else {
@@ -655,3 +779,5 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     view->show();
     return application->exec();
 }
+
+#include "main.moc"

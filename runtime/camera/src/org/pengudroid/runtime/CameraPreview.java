@@ -10,6 +10,8 @@ import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IInterface;
 import android.util.Size;
 import android.view.Surface;
@@ -25,7 +27,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /** A process-local Camera2 device for preview and separately authorized still requests. */
@@ -38,11 +39,9 @@ final class CameraPreview {
     private final CameraDiscovery service;
     private final PreviewTransport transport;
     private final boolean photoAllowed;
-    private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1, runnable -> {
-        Thread thread = new Thread(runnable, "PenguDroid Camera2");
-        thread.setDaemon(true);
-        return thread;
-    });
+    // Serialize frame production, buffer returns and camera transitions on
+    // one looper. A busy application UI must not hold up ImageWriter credits.
+    private Handler worker;
     private final Class<?> deviceUser;
     private final Constructor<?> submitInfo, extras, queue;
     private final Field concurrentReaders;
@@ -102,6 +101,12 @@ final class CameraPreview {
     synchronized Object connect(CameraDiscovery.Mode camera, Object callbacks) throws Exception {
         if (transport.isClosed()) throw service.error(disconnected, "Host preview grant ended");
         if (current != null) throw service.error(cameraInUse, "Only one physical camera may be open");
+        if (worker == null) {
+            HandlerThread thread = new HandlerThread("PenguDroid Camera2");
+            thread.setDaemon(true);
+            thread.start();
+            worker = new Handler(thread.getLooper());
+        }
         Session session = new Session(camera, callbacks);
         IInterface device = (IInterface) Proxy.newProxyInstance(CameraPreview.class.getClassLoader(),
                 new Class<?>[] {deviceUser}, session);
@@ -149,7 +154,7 @@ final class CameraPreview {
                         single = null;
                         Collection<Output> outputs = new ArrayList<>(streams.values());
                         streams.clear();
-                        worker.execute(() -> {
+                        worker.post(() -> {
                             stopPhysical(this);
                             outputs.forEach(Output::close);
                             if (stillBitmap != null) stillBitmap.recycle();
@@ -184,7 +189,7 @@ final class CameraPreview {
                     if (!configuring) throw service.unsupported();
                     Output removed = streams.remove((Integer) args[0]);
                     if (removed == null) throw service.unsupported();
-                    worker.execute(removed::close);
+                    worker.post(removed::close);
                     return null;
                 }
                 case "endConfigure":
@@ -262,7 +267,7 @@ final class CameraPreview {
             replyType.getField("offlineStreamIds").set(reply, new int[0]);
             replyType.getField("inputStreamId").setInt(reply, -1);
             for (Map.Entry<Integer, Output> previous : streams.entrySet()) {
-                if (!next.containsKey(previous.getKey())) worker.execute(previous.getValue()::close);
+                if (!next.containsKey(previous.getKey())) worker.post(previous.getValue()::close);
             }
             streams.clear();
             streams.putAll(next);
@@ -339,7 +344,7 @@ final class CameraPreview {
                 Repeating run = new Repeating(nextRequest++, preview);
                 Object info = submitInfo.newInstance(run.id, (long) NO_REQUEST);
                 repeating = run;
-                worker.execute(() -> drawNext(this, run));
+                worker.post(() -> drawNext(this, run));
                 return info;
             }
             if (single != null || (preview == null && jpeg == null)) throw service.unsupported();
@@ -359,7 +364,7 @@ final class CameraPreview {
             Single shot = new Single(nextRequest++, ++frameNumber, preview, jpeg, degrees, compression);
             Object info = submitInfo.newInstance(shot.id, shot.frame);
             single = shot;
-            worker.execute(() -> captureSingle(this, shot));
+            worker.post(() -> captureSingle(this, shot));
             if (jpeg != null) System.err.println("camera2-photo: accepted one still capture request");
             return info;
         }
@@ -368,7 +373,7 @@ final class CameraPreview {
             Repeating old = repeating;
             if (old == null) return NO_REQUEST;
             repeating = null;
-            worker.execute(() -> becomeIdle(this));
+            worker.post(() -> becomeIdle(this));
             return old.lastFrame;
         }
 
@@ -378,7 +383,7 @@ final class CameraPreview {
             Single shot = single;
             boolean aborted = shot != null && !shot.committed;
             if (aborted) single = null;
-            worker.execute(() -> {
+            worker.post(() -> {
                 if (aborted) reportRequestFailure(this, shot);
                 becomeIdle(this);
             });
@@ -395,7 +400,7 @@ final class CameraPreview {
         }
     }
 
-    private static final class Output {
+    private final class Output {
         final Surface surface;
         final boolean preview, jpeg;
         final int mirrorMode;
@@ -408,7 +413,7 @@ final class CameraPreview {
             this.mirrorMode = mirrorMode;
         }
         PreviewOutput previewWriter(CameraDiscovery.Mode mode) throws ReflectiveOperationException {
-            if (previewWriter == null) previewWriter = new PreviewOutput(surface, mode, mirrorMode);
+            if (previewWriter == null) previewWriter = new PreviewOutput(surface, mode, mirrorMode, worker);
             return previewWriter;
         }
         void close() {
@@ -444,6 +449,7 @@ final class CameraPreview {
         final Output target;
         long lastFrame = NO_REQUEST;
         long periodStart = System.nanoTime(), inputNs, outputNs;
+        long waitingSince, waitingNs;
         int emptyFrames, frames, backpressure;
         Repeating(int id, Output target) { this.id = id; this.target = target; }
 
@@ -457,10 +463,11 @@ final class CameraPreview {
             System.err.println("camera2-preview: " + frames + " queued preview buffers in " + elapsedMs
                     + " ms; avg frame wait=" + TimeUnit.NANOSECONDS.toMicros(inputNs / frames)
                     + " us, avg convert+queue=" + TimeUnit.NANOSECONDS.toMicros(outputNs / frames)
-                    + " us, backpressure polls=" + backpressure);
+                    + " us, release waits=" + backpressure
+                    + ", release wait total=" + TimeUnit.NANOSECONDS.toMillis(waitingNs) + " ms");
             periodStart = now;
             frames = backpressure = 0;
-            inputNs = outputNs = 0;
+            inputNs = outputNs = waitingNs = 0;
         }
     }
 
@@ -477,7 +484,11 @@ final class CameraPreview {
             PreviewOutput writer = run.target.previewWriter(session.mode);
             if (!writer.isReady()) {
                 run.backpressure++;
-                worker.schedule(() -> drawNext(session, run), 5, TimeUnit.MILLISECONDS);
+                run.waitingSince = System.nanoTime();
+                writer.waitForRelease(() -> {
+                    run.waitingNs += System.nanoTime() - run.waitingSince;
+                    drawNext(session, run);
+                });
                 return;
             }
             startPhysical(session);
@@ -514,7 +525,7 @@ final class CameraPreview {
             // The broker returns only a newer frame, so the sensor already
             // paces this worker. Don't sleep a whole extra frame interval
             // after receiving and posting it.
-            worker.execute(() -> drawNext(session, run));
+            worker.post(() -> drawNext(session, run));
         } catch (Exception error) {
             if (session.isActive(run)) fail(session, error);
             else becomeIdle(session);

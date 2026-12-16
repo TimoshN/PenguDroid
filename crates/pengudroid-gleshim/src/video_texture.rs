@@ -101,7 +101,9 @@ impl Source {
         &self.desc
     }
 
-    pub(super) fn snapshot(&self) -> Option<Vec<u8>> {
+    /// The caller must own the acquired frame through the synchronous GL
+    /// upload. Do not retain borrowed memory after releasing the queue slot.
+    pub(super) unsafe fn upload_pixels(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
         let (w, h, s) = (
             self.desc.width as usize,
             self.desc.height as usize,
@@ -109,13 +111,20 @@ impl Source {
         );
         let y = self.addr as *const u8;
         if matches!(self.desc.format, 1 | 2) {
+            // A tight Camera2 buffer is already in GL_RGBA order. Avoid a
+            // 1.2 MiB staging allocation and row copy per VGA frame.
+            if s == w {
+                return Some(std::borrow::Cow::Borrowed(unsafe {
+                    std::slice::from_raw_parts(y, self.len)
+                }));
+            }
             let mut out = Vec::with_capacity(w * h * 4);
             for row in 0..h {
                 out.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(y.add(row * s * 4), w * 4)
                 });
             }
-            return Some(out);
+            return Some(std::borrow::Cow::Owned(out));
         }
         let (u, v, cs, step) = match self.desc.format {
             0x3231_5659 => (s * h + s * h / 4, s * h, s / 2, 1),
@@ -137,7 +146,7 @@ impl Source {
                 Plane::default(),
             ],
         };
-        unsafe { to_rgba(&planes, w, h) }
+        unsafe { to_rgba(&planes, w, h) }.map(std::borrow::Cow::Owned)
     }
 }
 
@@ -305,7 +314,12 @@ fn window_api() -> Option<&'static WindowApi> {
                 connect: super::cast_fn(libc::dlsym(gui, c"_ZN7android7Surface7connectEi".as_ptr()))?,
                 disconnect: super::cast_fn(libc::dlsym(gui, c"_ZN7android7Surface10disconnectEiNS_22IGraphicBufferProducer14DisconnectModeE".as_ptr()))?,
                 usage: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_setUsage".as_ptr()))?,
-                consumer_usage: super::cast_fn(libc::dlsym(gui, c"_ZNK7android7Surface16getConsumerUsageEPm".as_ptr())),
+                // uint64_t is unsigned long long on ARM32, unsigned long on LP64.
+                consumer_usage: super::cast_fn(libc::dlsym(gui, if cfg!(target_arch = "arm") {
+                    c"_ZNK7android7Surface16getConsumerUsageEPy".as_ptr()
+                } else {
+                    c"_ZNK7android7Surface16getConsumerUsageEPm".as_ptr()
+                })),
                 timestamp: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_setBuffersTimestamp".as_ptr())),
                 format: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_setBuffersFormat".as_ptr()))?,
                 dequeue: super::cast_fn(libc::dlsym(handle, c"ANativeWindow_dequeueBuffer".as_ptr()))?,
@@ -326,7 +340,7 @@ pub(super) unsafe fn is_encoder_window(window: *mut c_void) -> bool {
     // The local GraphicBufferSource's producer may have an empty consumer
     // name until connected. Check its actual allocator usage instead.
     const VIDEO_ENCODER: u64 = 1 << 16;
-    if !cfg!(target_arch = "aarch64") || !is_native_window(window) {
+    if !cfg!(any(target_arch = "aarch64", target_arch = "arm")) || !is_native_window(window) {
         return false;
     }
     let Some(usage) = window_api().and_then(|api| api.consumer_usage) else { return false };
@@ -726,6 +740,9 @@ pub(super) unsafe fn present_window(
     host: &super::Host,
 ) -> Result<(), i32> {
     use super::video_profile::{elapsed, record, start};
+    // For camera recording collect only aggregate timings, never frame data.
+    let encoder = rec.encoder_window;
+    let start = || if encoder { Some(std::time::Instant::now()) } else { start() };
     let started = start();
     let api = window_api().ok_or(-libc::ENOSYS)?;
     // A CPU codec reads the mapped GraphicBuffer bytes, not our host-only
@@ -859,7 +876,7 @@ pub(super) unsafe fn present_window(
     let status = (api.queue)(window, buffer, -1);
     if status == 0 {
         record(
-            if gpu_post { "gpu-post" } else { "cpu-post" },
+            if rec.encoder_window { "encoder-post" } else if gpu_post { "gpu-post" } else { "cpu-post" },
             (w as u32, h as u32),
             started,
             Some([
@@ -903,6 +920,32 @@ pub(super) unsafe fn present_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tight_rgba_borrows_the_acquired_buffer_but_padding_is_removed() {
+        use std::borrow::Cow;
+        for stride in [2u32, 3] {
+            let len = stride as usize * 8;
+            let file = std::fs::File::open("/dev/zero").unwrap();
+            let addr = unsafe {
+                libc::mmap(ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
+                           libc::MAP_PRIVATE, file.as_raw_fd(), 0)
+            };
+            assert_ne!(addr, libc::MAP_FAILED);
+            let source = Source {
+                addr: addr as usize, len, fd: file.into(), identity: (0, 0),
+                desc: AhbDesc { width: 2, height: 2, stride, format: 1, ..Default::default() },
+            };
+            unsafe {
+                ptr::write_bytes(addr, 1, 8);
+                ptr::write_bytes(addr.cast::<u8>().add(stride as usize * 4), 2, 8);
+                let rgba = source.upload_pixels().unwrap();
+                assert_eq!(matches!(rgba, Cow::Borrowed(_)), stride == 2);
+                assert_eq!(&rgba[..8], &[1; 8]);
+                assert_eq!(&rgba[8..], &[2; 8]);
+            }
+        }
+    }
 
     #[test]
     fn handles_padding_and_interleaved_chroma() {

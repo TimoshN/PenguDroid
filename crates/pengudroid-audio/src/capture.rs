@@ -176,7 +176,10 @@ impl Capture {
             (a.pa_proplist_free)(props);
             let frame = u32::from(channels) * format.bytes() as u32;
             let attrs = BufferAttr {
-                maxlength: rate.div_ceil(10) * frame,
+                // Permit short scheduling stalls while a software video
+                // encoder is busy. This is a ceiling, not the fragment size
+                // or an initial fill target. Keep the call latency bound.
+                maxlength: rate.div_ceil(if voice { 10 } else { 2 }) * frame,
                 tlength: u32::MAX,
                 prebuf: u32::MAX,
                 minreq: u32::MAX,

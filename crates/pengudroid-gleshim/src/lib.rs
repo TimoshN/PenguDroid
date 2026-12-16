@@ -4188,9 +4188,8 @@ struct VideoImage {
 fn hosted_video_textures() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(||
-        (cfg!(target_arch = "aarch64")
-            || (cfg!(target_arch = "arm") && env_truthy("PENGUDROID_CODEC2_ARM32")))
-        && env_truthy("PENGUDROID_VIDEO_TEXTURES"))
+        cfg!(any(target_arch = "aarch64", target_arch = "arm"))
+            && env_truthy("PENGUDROID_VIDEO_TEXTURES"))
 }
 
 #[no_mangle]
@@ -4249,7 +4248,7 @@ impl VideoImage {
         type Upload = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
         let upload = host.get_proc_address.map(|get| get(c"glTexSubImage2D".as_ptr()));
         let Some(upload) = upload.and_then(cast_fn::<Upload>) else { return };
-        let Some(rgba) = self.source.snapshot() else { return };
+        let Some(rgba) = self.source.upload_pixels() else { return };
         let desc = self.source.desc();
         trace_video_pixels("upload", desc.format, &rgba);
         let previous = host_get_integer(host, 0x8069) as u32; // GL_TEXTURE_BINDING_2D
@@ -4456,7 +4455,7 @@ unsafe fn create_native_buffer_image(
     let previous = host_get_integer(host, 0x8069) as u32; // GL_TEXTURE_BINDING_2D
     let gpu_slot = video_source.as_ref().and_then(video_texture::gpu_slot_for_source);
     let rgba = video_source.as_ref().filter(|_| gpu_slot.is_none()).and_then(|source| {
-        let rgba = source.snapshot()?;
+        let rgba = source.upload_pixels()?;
         trace_video_pixels("create", source.desc().format, &rgba);
         Some(rgba)
     });

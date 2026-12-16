@@ -63,8 +63,61 @@ extern "C" fn write_rgba(
     // checked, and the camera worker has exclusive ownership while converting.
     let src = unsafe { std::slice::from_raw_parts(src, src_len) };
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, dst_len) };
-    convert(src, dst, width, height, stride);
+    // Both planes and destination were checked above. libyuv dispatches
+    // to NEON on the phone; the scalar path also supports older RPMs.
+    if !unsafe { fast_convert(src, dst, width, height, stride) } {
+        convert(src, dst, width, height, stride);
+    }
     1
+}
+
+type I420ToAbgr = unsafe extern "C" fn(
+    *const u8, i32, *const u8, i32, *const u8, i32, *mut u8, i32, i32, i32,
+) -> i32;
+
+fn libyuv() -> Option<I420ToAbgr> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::OnceLock;
+    static CONVERT: OnceLock<Option<I420ToAbgr>> = OnceLock::new();
+    *CONVERT.get_or_init(|| {
+        let path = std::path::PathBuf::from(std::env::var_os("PENGUDROID_ART_LIBS")?)
+            .join("libsfplugin_ccodec_utils.so");
+        if !path.is_absolute() {
+            return None;
+        }
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // Use the packaged Android platform library, not the APK's symbols.
+        // Keep one reference for the lifetime of the cached entry point.
+        unsafe {
+            let handle = libc::dlopen(path.as_ptr(), libc::RTLD_LOCAL | libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let entry = libc::dlsym(handle, c"I420ToABGR".as_ptr());
+            if entry.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            eprintln!("camera2-preview: using platform libyuv I420 to RGBA");
+            Some(std::mem::transmute::<*mut c_void, I420ToAbgr>(entry))
+        }
+    })
+}
+
+// Caller checks even dimensions, stride, capacities and non-overlap.
+// libyuv names channels by packed word: ABGR is R,G,B,A in memory on ARM.
+unsafe fn fast_convert(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) -> bool {
+    let Some(run) = libyuv() else { return false };
+    let area = width * height;
+    let pitch = width as i32;
+    unsafe {
+        run(
+            src.as_ptr(), pitch,
+            src.as_ptr().add(area), pitch / 2,
+            src.as_ptr().add(area + area / 4), pitch / 2,
+            dst.as_mut_ptr(), stride as i32, pitch, height as i32,
+        ) == 0
+    }
 }
 
 fn convert(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
@@ -99,6 +152,27 @@ fn convert(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_conversion_preserves_rgba_order_and_padding() {
+        // The guest runtime is optional on build hosts. The ARM QEMU test
+        // supplies a provisioned ART directory and exercises the real DSO.
+        if std::env::var_os("PENGUDROID_ART_LIBS").is_none() {
+            return;
+        }
+        let (w, h, stride) = (18, 4, 80);
+        let mut i420 = vec![81; w * h * 3 / 2];
+        i420[w * h..w * h * 5 / 4].fill(90);
+        i420[w * h * 5 / 4..].fill(240);
+        let mut pixels = vec![99; h * stride];
+        assert!(unsafe { fast_convert(&i420, &mut pixels, w, h, stride) });
+        for row in pixels.chunks_exact(stride) {
+            for p in row[..w * 4].chunks_exact(4) {
+                assert!(p[0] >= 250 && p[1] < 4 && p[2] < 4 && p[3] == 255, "{p:?}");
+            }
+            assert!(row[w * 4..].iter().all(|&b| b == 99));
+        }
+    }
 
     #[test]
     fn rgba_preserves_top_left_scan_order_and_padding() {

@@ -205,8 +205,36 @@ Page {
 
             BusyIndicator {
                 anchors.horizontalCenter: parent.horizontalCenter
-                running: loadingPlaceholder.visible
+                visible: !cameraProbe.offered && !cameraProbe.measuring
+                running: loadingPlaceholder.visible && visible
                 size: BusyIndicatorSize.Large
+            }
+
+            Column {
+                width: parent.width
+                spacing: Theme.paddingMedium
+                visible: cameraProbe.offered || cameraProbe.measuring
+
+                Label {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    color: "#f2f5f7"
+                    text: cameraProbe.measuring
+                          ? qsTr("Идёт тест фронтальной камеры. После теста приложение запустится автоматически.")
+                          : qsTr("Проверить частоту кадров фронтальной камеры до запуска приложения? 10 секунд, без сохранения кадров и без микрофона.")
+                }
+                Button {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: cameraProbe.offered
+                    text: qsTr("Начать тест")
+                    onClicked: cameraProbe.choose(true)
+                }
+                Button {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: cameraProbe.measuring ? qsTr("Остановить") : qsTr("Пропустить")
+                    onClicked: cameraProbe.measuring ? cameraProbe.cancel() : cameraProbe.choose(false)
+                }
             }
 
             ProgressBar {
@@ -224,6 +252,7 @@ Page {
                 font.pixelSize: Theme.fontSizeSmall
                 color: "#bac6cf"
                 wrapMode: Text.Wrap
+                visible: !cameraProbe.offered && !cameraProbe.measuring
                 text: loadingPlaceholder.milestone
                       ? loadingPlaceholder.milestone[3]
                       : (androidSurface.status || qsTr("Starting the Android runtime…"))
