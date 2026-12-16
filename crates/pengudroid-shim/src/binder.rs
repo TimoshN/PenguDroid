@@ -3157,7 +3157,7 @@ fn send_requested_vsync() -> Result<(), String> {
 #[derive(Default)]
 struct VsyncRequest {
     last_send: Option<i64>,
-    pending: bool,
+    pending: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3169,12 +3169,12 @@ enum VsyncDelivery {
 
 impl VsyncRequest {
     fn schedule(&mut self, now: i64, minimum: i64) -> VsyncDelivery {
-        if self.pending {
+        if self.pending.is_some() {
             return VsyncDelivery::Pending;
         }
         if let Some(deadline) = self.last_send.map(|sent| sent + minimum) {
             if now < deadline {
-                self.pending = true;
+                self.pending = Some(deadline);
                 return VsyncDelivery::At(deadline);
             }
         }
@@ -3183,61 +3183,72 @@ impl VsyncRequest {
 
     fn complete(&mut self, sent_at: i64) {
         self.last_send = Some(sent_at);
-        self.pending = false;
+        self.pending = None;
+    }
+}
+
+type VsyncRequests = std::collections::HashMap<u32, VsyncRequest>;
+static VSYNC_REQUESTS: std::sync::LazyLock<Mutex<VsyncRequests>> =
+    std::sync::LazyLock::new(Default::default);
+static VSYNC_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn next_vsync_request(requests: &VsyncRequests) -> Option<(i64, u32)> {
+    requests.iter().filter_map(|(&id, r)| Some((r.pending?, id))).min()
+}
+
+// Choreographer can ask for a new pulse immediately after reading the last
+// one. Keep sending and clearing pending under the same lock so that request
+// belongs to the next frame. One sleeping timer serves all connections;
+// do not create a new native thread and stack for each deferred frame.
+fn run_vsync_timer() {
+    let mut requests = VSYNC_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let Some((deadline, id)) = next_vsync_request(&requests) else {
+            requests = VSYNC_CHANGED.wait(requests).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        let remaining = deadline.saturating_sub(monotonic_ns());
+        if remaining > 0 {
+            let delay = std::time::Duration::from_nanos(remaining as u64);
+            requests = VSYNC_CHANGED.wait_timeout(requests, delay)
+                .unwrap_or_else(|e| e.into_inner()).0;
+            continue; // a different connection may now have an earlier deadline
+        }
+        let result = send_vsync_impl(false, Some(id));
+        requests.get_mut(&id).unwrap().complete(monotonic_ns());
+        if let Err(error) = result {
+            unsafe { diag(&format!("[binder] delayed targeted display request failed: {error}\n")) };
+        }
     }
 }
 
 fn send_requested_vsync_to(connection: u32) -> Result<(), String> {
-    static REQUESTS: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, VsyncRequest>>> =
-        std::sync::LazyLock::new(Default::default);
+    static TIMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let clock_interval = compositor_clock()
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .1;
     let minimum = clock_interval.max(frame_interval_ns()) / 2;
-    let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut requests = VSYNC_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     let request = requests.entry(connection).or_default();
     match request.schedule(monotonic_ns(), minimum) {
-        VsyncDelivery::Now => {
-            let result = send_vsync_impl(false, Some(connection));
-            request.complete(monotonic_ns());
-            result
-        }
-        VsyncDelivery::Pending => Ok(()),
-        VsyncDelivery::At(deadline) => {
-            drop(requests);
-            let worker = std::thread::Builder::new().spawn(move || {
-                let remaining = deadline.saturating_sub(monotonic_ns());
-                if remaining > 0 {
-                    std::thread::sleep(std::time::Duration::from_nanos(remaining as u64));
-                }
-                // Keep delivery and clearing `pending` in the same critical
-                // section. The client can read the pulse and immediately
-                // request another on a different thread. Treating that request
-                // as already covered would leave it waiting indefinitely.
-                let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-                let result = send_vsync_impl(false, Some(connection));
-                requests.entry(connection).or_default().complete(monotonic_ns());
-                drop(requests);
-                if let Err(error) = result {
-                    unsafe {
-                        diag(&format!(
-                            "[binder] delayed targeted display request failed: {error}\n"
-                        ))
-                    };
-                }
-            });
-            if worker.is_err() {
-                // Do not leave an outstanding request without a producer.
-                let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-                let result = send_vsync_impl(false, Some(connection));
-                requests.entry(connection).or_default().complete(monotonic_ns());
-                return result;
+        VsyncDelivery::Pending => return Ok(()),
+        VsyncDelivery::At(_) => {
+            if *TIMER.get_or_init(|| {
+                std::thread::Builder::new().name("pd-frame-timer".into())
+                    .spawn(run_vsync_timer).is_ok()
+            }) {
+                VSYNC_CHANGED.notify_one();
+                return Ok(());
             }
-            Ok(())
+            // No timer: answer immediately rather than strand the request.
         }
+        VsyncDelivery::Now => {}
     }
+    let result = send_vsync_impl(false, Some(connection));
+    request.complete(monotonic_ns());
+    result
 }
 
 fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<(), String> {
@@ -7870,6 +7881,51 @@ mod tests {
     }
 
     #[test]
+    fn vsync_timer_rechecks_the_earliest_connection_without_losing_other_requests() {
+        let mut requests = VsyncRequests::new();
+        for (id, interval) in [(7, 30), (8, 10), (9, 10)] {
+            let request = requests.entry(id).or_default();
+            request.complete(100);
+            assert_eq!(request.schedule(101, interval), VsyncDelivery::At(100 + interval));
+            assert_eq!(request.schedule(102, 50), VsyncDelivery::Pending);
+        }
+        for (deadline, id) in [(110, 8), (110, 9), (130, 7)] {
+            assert_eq!(next_vsync_request(&requests), Some((deadline, id)));
+            requests.get_mut(&id).unwrap().complete(deadline);
+        }
+        assert_eq!(next_vsync_request(&requests), None);
+    }
+
+    #[test]
+    fn vsync_timer_rearms_after_delivery_to_two_display_connections() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixDatagram;
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let clients = [0xff00_0011, 0xff00_0012].map(|id| {
+            let (tx, rx) = UnixDatagram::pair().unwrap();
+            rx.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            VSYNC_SEND_FDS.lock().unwrap().push((id, tx.as_raw_fd()));
+            (id, tx, rx)
+        });
+        for _ in 0..8 {
+            for (id, _, _) in &clients {
+                send_requested_vsync_to(*id).unwrap();
+            }
+            for (_, _, rx) in &clients {
+                let mut event = [0; DISPLAY_EVENT_SIZE];
+                assert_eq!(rx.recv(&mut event).unwrap(), event.len());
+                assert_eq!(&event[..4], &DISPLAY_EVENT_VSYNC.to_ne_bytes());
+            }
+        }
+        let mut requests = VSYNC_REQUESTS.lock().unwrap();
+        let mut fds = VSYNC_SEND_FDS.lock().unwrap();
+        for (id, _, _) in &clients {
+            assert_eq!(requests.remove(id).unwrap().pending, None);
+            fds.retain(|(owner, _)| owner != id);
+        }
+    }
+
+    #[test]
     fn request_after_deferred_vsync_schedules_another_event() {
         let mut request = VsyncRequest::default();
         assert_eq!(request.schedule(100, 10), VsyncDelivery::Now);
@@ -9172,7 +9228,7 @@ mod tests {
         assert_eq!(reply.objects, vec![flat_off as u64]);
         // The handed-out fd is a real region of nGetAshmemSize() bytes.
         let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
-        assert_eq!(size, GFXSTATS_ASHMEM_SIZE as i64);
+        assert_eq!(size, GFXSTATS_ASHMEM_SIZE as libc::off_t);
         for code in [0, 2, 9999] {
             assert_unknown_transaction(unsafe { make_reply(&transaction(target, code, &[]), 1) });
         }

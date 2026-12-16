@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Font probe</title>
+<style>body { color: black; background: white; } p { margin: 0; }</style>
+<body>
+<script>
+// Offline PENGUDROID_PROBE_WEBVIEW_HTML page. Optional reference control:
+// replace BASE64FONT with base64 of the packaged NotoSerif-Regular.ttf.
+(async () => {
+    const results = [];
+    const families = ['sans-serif', 'serif', 'monospace', 'Roboto', 'Noto Serif',
+                      'Droid Sans Mono', 'system-ui'];
+    const local = new FontFace('LocalProbe', 'local("Roboto")');
+    try {
+        await local.load();
+        document.fonts.add(local);
+        results.push('local=loaded');
+        families.push('LocalProbe');
+    } catch (e) {
+        results.push('local=missing');
+    }
+    const encoded = 'BASE64FONT';
+    if (encoded.length > 10) {
+        const control = new FontFace('EmbeddedProbe', 'url(data:font/ttf;base64,' + encoded + ')');
+        await control.load();
+        document.fonts.add(control);
+        families.push('EmbeddedProbe');
+    }
+    for (const family of families) {
+        const p = document.createElement('p');
+        const s = document.createElement('span');
+        s.style.font = '24px ' + family;
+        s.textContent = 'Hello Мир';
+        p.appendChild(s);
+        document.body.appendChild(p);
+        const c = document.createElement('canvas');
+        c.width = 320;
+        c.height = 42;
+        const g = c.getContext('2d');
+        g.font = s.style.font;
+        g.fillText(s.textContent, 5, 30);
+        const rgba = g.getImageData(0, 0, c.width, c.height).data;
+        let nonzero = 0;
+        for (let i = 3; i < rgba.length; i += 4) if (rgba[i]) nonzero++;
+        results.push(family + ':' + s.offsetWidth + '/' +
+                     Math.round(g.measureText(s.textContent).width) + '/' + nonzero);
+    }
+    document.title = 'PenguDroid JS OK ' + results.join(' ');
+})().catch(e => { document.title = 'Probe error ' + e.name; });
+</script>
+</body>
+</html>

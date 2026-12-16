@@ -2322,7 +2322,7 @@ mod tests {
             assert_eq!(stride, 736);
             let cstride = (stride / 2).next_multiple_of(16);
             let bytes = (stride + cstride) * 1280;
-            assert_eq!(libc::lseek(h.data[0], 0, libc::SEEK_END), bytes.into());
+            assert_eq!(libc::lseek(h.data[0], 0, libc::SEEK_END), bytes as libc::off_t);
             _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(std::ptr::null_mut(), handle);
         }
     }

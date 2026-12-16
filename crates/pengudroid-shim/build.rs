@@ -193,6 +193,7 @@ fn compile_math_shim(out_dir: &PathBuf) {
         "fmin",
         "fmax",
         "copysign",
+        "nextafter",
     ];
     const UNARY_FLOAT: &[&str] = &[
         "sinf",
@@ -210,6 +211,8 @@ fn compile_math_shim(out_dir: &PathBuf) {
         "expf",
         "exp2f",
         "expm1f",
+        "erff",
+        "erfcf",
         "logf",
         "log2f",
         "log10f",
@@ -234,12 +237,13 @@ fn compile_math_shim(out_dir: &PathBuf) {
         "fminf",
         "fmaxf",
         "copysignf",
+        "nextafterf",
     ];
 
     // Unlike round/rint, these return integers in both ABIs. WebRTC uses
     // llround(double) to construct its pacing DataRate from a floating factor.
-    const DOUBLE_TO_INTEGER: &[&str] = &["llround", "lround", "lrint"];
-    const FLOAT_TO_INTEGER: &[&str] = &["lrintf"];
+    const DOUBLE_TO_INTEGER: &[&str] = &["llround", "lround", "lrint", "llrint"];
+    const FLOAT_TO_INTEGER: &[&str] = &["lrintf", "lroundf", "llroundf", "ilogbf"];
 
     // The second argument is one core word: an output pointer (frexp,
     // modf) or a signed exponent (ldexp, scalbn). On ARM32 long double
@@ -335,6 +339,7 @@ fn compile_math_shim(out_dir: &PathBuf) {
         ("strtod", 6u8),
         ("strtof", 7u8),
         ("atof", 6u8),
+        ("nan", 6u8),
         ("strtod_l", 6u8),
         ("strtof_l", 7u8),
     ] {
@@ -362,7 +367,8 @@ fn compile_math_shim(out_dir: &PathBuf) {
         }
         assembly.push_str("    b 2f\n1:\n    mov r0, #0\n    mov r1, #0\n2:\n    ldr lr, [sp, #16]\n    add sp, sp, #24\n    bx lr\n");
         writeln!(assembly, ".size {internal}, .-{internal}").unwrap();
-        writeln!(assembly, ".symver {internal}, {name}@@LIBC\n").unwrap();
+        let version = if name == "nan" { "LIBM" } else { "LIBC" };
+        writeln!(assembly, ".symver {internal}, {name}@@{version}\n").unwrap();
         index += 1;
     }
 

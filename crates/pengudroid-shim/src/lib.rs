@@ -4619,20 +4619,22 @@ mod bionic_fp_tests {
 
     #[test]
     fn bionic_fp_classification_and_signs() {
-        assert_eq!(__fpclassifyd(f64::NAN), 0);
-        assert_eq!(__fpclassifyd(f64::INFINITY), 1);
-        assert_eq!(__fpclassifyd(0.0), 2);
-        assert_eq!(__fpclassifyd(f64::from_bits(1)), 3);
-        assert_eq!(__fpclassifyd(1.0), 4);
-        assert_eq!(__fpclassifyf(f32::NAN), 0);
-        assert_eq!(__isnan(f64::NAN), 1);
-        assert_eq!(__isfinite(1.0), 1);
-        assert_eq!(__isfinitef(f32::INFINITY), 0);
-        assert_eq!(__isnormal(1.0), 1);
-        assert_eq!(__isnormalf(0.0), 0);
-        assert_eq!(__isinff(f32::NEG_INFINITY), 1);
-        assert_eq!(__signbit(-0.0), 1);
-        assert_eq!(__signbitf(1.0), 0);
+        let double = |v: f64| BionicDouble::from_ne_bytes(v.to_ne_bytes());
+        let float = |v: f32| BionicFloat::from_ne_bytes(v.to_ne_bytes());
+        assert_eq!(__fpclassifyd(double(f64::NAN)), 0);
+        assert_eq!(__fpclassifyd(double(f64::INFINITY)), 1);
+        assert_eq!(__fpclassifyd(double(0.0)), 2);
+        assert_eq!(__fpclassifyd(double(f64::from_bits(1))), 3);
+        assert_eq!(__fpclassifyd(double(1.0)), 4);
+        assert_eq!(__fpclassifyf(float(f32::NAN)), 0);
+        assert_eq!(__isnan(double(f64::NAN)), 1);
+        assert_eq!(__isfinite(double(1.0)), 1);
+        assert_eq!(__isfinitef(float(f32::INFINITY)), 0);
+        assert_eq!(__isnormal(double(1.0)), 1);
+        assert_eq!(__isnormalf(float(0.0)), 0);
+        assert_eq!(__isinff(float(f32::NEG_INFINITY)), 1);
+        assert_eq!(__signbit(double(-0.0)), 1);
+        assert_eq!(__signbitf(float(1.0)), 0);
     }
 }
 

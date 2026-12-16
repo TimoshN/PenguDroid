@@ -47,14 +47,25 @@ int main(void)
     soft_llround round_long_long = (soft_llround)dlvsym(RTLD_DEFAULT, "llround", "LIBM");
     soft_lrint round_long = (soft_lrint)dlvsym(RTLD_DEFAULT, "lrint", "LIBM");
     soft_lrintf round_long_float = (soft_lrintf)dlvsym(RTLD_DEFAULT, "lrintf", "LIBM");
-    if (!round_away || !round_long_long || !round_long || !round_long_float) {
+    typedef long long (__attribute__((pcs("aapcs"))) *soft_llroundf)(float);
+    typedef float (__attribute__((pcs("aapcs"))) *soft_binary)(float, float);
+    soft_lrintf away_f = (soft_lrintf)dlvsym(RTLD_DEFAULT, "lroundf", "LIBM");
+    soft_llroundf away_llf = (soft_llroundf)dlvsym(RTLD_DEFAULT, "llroundf", "LIBM");
+    soft_llround nearest_ll = (soft_llround)dlvsym(RTLD_DEFAULT, "llrint", "LIBM");
+    soft_lrintf exponent = (soft_lrintf)dlvsym(RTLD_DEFAULT, "ilogbf", "LIBM");
+    soft_binary next_f = (soft_binary)dlvsym(RTLD_DEFAULT, "nextafterf", "LIBM");
+    if (!round_away || !round_long_long || !round_long || !round_long_float ||
+        !away_f || !away_llf || !nearest_ll || !exponent || !next_f) {
         fputs("Missing softfp LIBM rounding symbol\n", stderr);
         return 1;
     }
     /* In addition to a WebRTC-scale bitrate, exercise both return registers. */
     if (round_away(-18.5) != -19 || round_long_long(90000.5) != 90001 ||
         round_long_long(-4294967296.5) != -4294967297LL ||
-        round_long(73.75) != 74 || round_long_float(-19.75f) != -20) {
+        round_long(73.75) != 74 || round_long_float(-19.75f) != -20 ||
+        away_f(-18.5f) != -19 || away_llf(4294967296.0f) != 4294967296LL ||
+        nearest_ll(4294967297.75) != 4294967298LL || exponent(128.0f) != 7 ||
+        next_f(1.0f, 2.0f) != 0x1.000002p0f) {
         fputs("Incorrect softfp LIBM rounding result\n", stderr);
         return 1;
     }
