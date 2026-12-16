@@ -17,4 +17,5 @@ pengudroid-device.workspace = true
 pengudroid-elf.workspace = true
 pengudroid-socket.workspace = true
 libc.workspace = true
+memmap2 = "0.9"
 miniz_oxide.workspace = true

@@ -17,6 +17,7 @@ use super::{
 };
 
 pub(super) mod heap;
+pub(super) mod presenter;
 
 static QT_IMPORT_REJECTED: AtomicBool = AtomicBool::new(false);
 
@@ -328,26 +329,31 @@ fn close_exported_fds(fds: &[RawFd]) {
     }
 }
 
-/// Send one `PresentDmabuf` and wait for exactly one reply.
+/// Send one `PresentDmabuf` and return its resolved surface ID on ACK.
+/// The daemon can acknowledge a dropped frame; this is not a Qt swap.
 ///
-/// The connection is taken out of the global state for the duration, so even a
-/// blocked `recv` does not leave the mutex in a state that other EGL calls
-/// would deadlock on; the mutex is held only for this single request/response.
+/// The state mutex serializes socket requests and their replies. Never
+/// wait for GPU work while holding it.
 pub(super) unsafe fn present_dmabuf(
     surface: EGLSurface,
-    width: u32,
-    height: u32,
-    stride: u32,
-    fourcc: u32,
-    modifier: u64,
-    offset: u32,
+    frame: &DmabufExport,
     immutable: bool,
-    fd: RawFd,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let mut st = lock_state();
     // SAFETY: every non-null surface is a `SurfaceRec` this module allocated.
     let rec = &mut *(surface as *mut SurfaceRec);
     let surface_id = ensure_surface_id(&mut st, rec)?;
+    present_frame(&mut st, surface_id, frame, immutable)?;
+    Ok(surface_id)
+}
+
+fn present_frame(
+    st: &mut super::State,
+    surface_id: u32,
+    frame: &DmabufExport,
+    immutable: bool,
+) -> Result<(), String> {
+    let DmabufExport { width, height, stride, fourcc, modifier, offset, fd } = *frame;
 
     let conn = st
         .conn

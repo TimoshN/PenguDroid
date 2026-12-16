@@ -66,8 +66,11 @@ top of `qthost.rs`.
 - `STATUS`: loading/error text for the overlay.
 - `SURFACE_LAYOUT`: parent surface ID and child rectangle (signed x/y,
   unsigned width/height in parent-buffer pixels). `SURFACE_ORDER` supplies
-  a SurfaceView's signed sub-layer and control ID. `SURFACE_CLOSED` drops
+  a SurfaceView's signed sub-layer and control ID, plus an optional shared
+  ViewRoot ID for a popup and its children. `SURFACE_CLOSED` drops
   that layer without closing the activity.
+- `WINDOW_SCENE`: activity surface ID, followed by up to 128 ordered pairs
+  of ViewRoot ID and effective opacity. The whole list replaces the old one.
 - `OPEN_WEB_URL`: UTF-8 URL for the system browser (no extras or FDs).
 - `NOTIFICATION`: a verified guest's local notification operation (post, cancel, or cancel all).
 - `TELECOM_UPDATE`, `TELECOM_READY`, `TELECOM_ACTION`: VoIP lifecycle and controls between the guest bridge and the Aurora Call API.
@@ -179,6 +182,17 @@ The daemon drops both requests on guest disconnect (including process death),
 and the Qt host drops them if the daemon link breaks. Use matching runtime,
 shims, and daemon (main IPC v21). See the [power probe](../fixtures/power/README.md).
 
+## Local media routing
+
+The framework initializes `MediaRouter` even for local playback. The display
+service returns the framework's default `WifiDisplayStatus` (Wi-Fi display
+unavailable, no displays), not a null parcelable. This does not enable casting.
+A null reply interrupted the first construction of Telegram 13.4.6's
+`PhotoViewer` inside `MediaRouteButton`. A later tap reused the incomplete
+viewer and threw repeatedly in `onMeasure`, leaving a full-screen window
+receiving input without drawing. See [the media-route probe](../fixtures/media-route/)
+for an account-free regression test.
+
 ## Android surface identity
 
 The API-37 Binder bridge assigns distinct handles and layer IDs to
@@ -191,12 +205,124 @@ association to avoid guessing that a BLAST-backed child is a
 
 When Android copies a BLAST queue into a Surface, the Qt guest matches
 `SurfaceView.mBlastBufferQueue.mNativeObject` on the calling thread. It
-captures the view's `mSubLayer` and `mScreenRect` before EGL starts rendering.
-The matching EGL window gets its own destination via `CreateSurfaceView`
-(main IPC v23). The host receives layout and order before any buffers. It
-draws negative sub-layers, the activity, positive sub-layers, then popups;
-equal sub-layers use control creation order, not the first completed swap.
-Input remains with the activity. TextureView producers stay offscreen.
+captures the view's `mSubLayer`, `mScreenRect` and owning popup's ViewRoot
+identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v27).
+The host receives layout and order before any buffers. Each window is
+composited as a group: negative sub-layers, window, then sub-layers at Z >= 0.
+Equal sub-layers use control creation order, not the first completed swap.
+A popup's video stays above the activity but below the popup controls even
+when HWUI replaces the popup producer. Input remains with the activity.
+TextureView producers stay offscreen.
+
+### Window stack and composition
+
+The hosted process has no Android system_server. Instead, the main Looper
+reads WindowManagerGlobal's registered roots, matches attached windows by
+Binder token, and projects that tree into a bottom-to-top `WindowScene`.
+The guest sends changes as one packet; alpha and visibility propagate through
+attached windows. Separate application windows use their registration order.
+The Qt host matches the snapshot to imported textures at scene-graph sync.
+It chooses one producer per logical window, clips SurfaceViews to the owning
+window and the display (adjusting UVs), and reuses the draw list for ordinary
+frame or geometry updates. Before the first stack update, unknown windows
+can draw in provisional order rather than blocking startup. After that,
+uncommitted and removed roots cannot reappear through late buffers.
+
+Android 17 source references:
+[WindowManagerPolicy](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/policy/WindowManagerPolicy.java)
+and [WindowState](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/services/core/java/com/android/server/wm/WindowState.java)
+for subwindow Z and ties;
+[SurfaceView](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android17-release/core/java/android/view/SurfaceView.java)
+and [LayerHierarchy](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/FrontEnd/LayerHierarchy.cpp)
+for relative order; [LayerSnapshotBuilder](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/android17-release/services/surfaceflinger/FrontEnd/LayerSnapshotBuilder.cpp)
+for inherited properties. This projects app windows, not the system-wide
+WindowManager or arbitrary SurfaceFlinger transactions. Window order/opacity
+and decoder frames are not a single fence-synchronized buffer transaction.
+
+`PENGUDROID_TRACE_SURFACE_GRAPH=1` shows guest snapshots. Qt frame profiling
+logs the resolved `window scene` with surface IDs, bottom first. See
+`qt-host/tests/windowcomposition_test.cpp` for the CPU-only ordering test.
+
+On Dialog-S (.110), Telegram 13.4.6-24, the observed stack with the viewer
+menu open was activity → video → viewer controls → menu. Dismissing the
+menu removed just its plane. Across six additional control toggles and a
+partial drag, the video stayed in the draw list until viewer dismissal.
+The trace counts list rebuilds, not physical display frames.
+
+Input follows the same flattened window order. LayoutParams types are not
+Z values: a newly added application dialog (2) can cover a viewer (99).
+The input pump uses the scene's ranks only for the corresponding mRoots
+generation, preserving focus eligibility, popup touch regions and gesture
+capture. Before publication, ordinary application windows use insertion
+order rather than their numeric type.
+
+### Direct import of CPU-written YV12 video
+
+The ARMv7 Qt launcher selects `PENGUDROID_VIDEO_ZERO_COPY=window` on
+Hybris with `/vendor/lib/hw/gralloc.mt6765.so`, unless overridden or
+using a forced SHM/dma-buf backend. This covers YV12 allocations inside
+`ANativeWindow_lock`. The StreamCamera player profile below selects `1`
+instead to include Codec2 blocks. Other drivers remain opt-in.
+Set `PENGUDROID_VIDEO_ZERO_COPY=0` to force the original memfd path.
+
+For software decoders the output is a CPU-writable gralloc
+texture. The guest passes the native handle and a release socket through
+the daemon (IPC v27 `PresentYv12`, Qt tag 0x13). Qt registers the handle
+in its own process and samples an EGLImage directly. No SHM snapshot, CPU
+YUV conversion or RGB texture upload occurs on success. A 720×1280 frame
+uses 736×1280 storage and a 720×1280 source crop. Qt respects the crop
+and top-down orientation independently of ViewRoot clipping.
+
+A daemon Ack is **not** a release fence. The BLAST consumer holds at most
+two BufferItems, including the currently displayed image on pause. Qt
+sends an import byte, waits for previous draws with glFinish on texture
+retirement, then closes the corresponding lease. The 750 ms pending-frame
+watchdog never releases a displayed texture. Failed import or a discarded
+pending frame retries the still-acquired buffer via SHM and disables direct
+presentation for that queue. Allocation failure uses memfd from the start.
+
+On .50 the synthetic probe cycled four quadrant patterns through two
+textures. A separately instrumented Qt test host checked four framebuffer
+pixels after rendering: 24/24 patterns matched, including repeated writes
+to the same allocation. Setting `PENGUDROID_QT_DISABLE_YV12=1` on the host
+forced SHM fallback with the first pattern intact. The diagnostic readback
+is not compiled into the application host. This test measures correctness,
+not decoder performance, physical scanout or playback of a particular clip.
+
+### Native software producers
+
+In Qt-hosted ART, ANativeWindow_fromSurface returns the framework producer
+even without opting into framework asset objects. Geometry, lock and post
+go through libandroid into the real BufferQueue. The NativeActivity sentinel
+is not an Android window and never enters that path.
+
+The hosted GraphicBufferMapper now owns the same virtual Gralloc4Mapper
+backend as the inlined constructor path. API-37 Surface::lock calls its
+lock slot directly. For memfd YV12, aligning luma stride to 32 makes each
+chroma stride a multiple of 16. A 720×1280 frame uses 736/368-byte rows;
+the visible width remains 720. BLAST resolves the all-zero producer crop
+to full visible buffer bounds, not to the padded stride or View size.
+Explicit crops remain subject to normal bounds validation.
+
+On ARMv7 (.50), the [software-window probe](../fixtures/software-window/)
+reproduced a failed first lock and type-99 input behind the modal dialog on
+the 13.4.6-25 runtime. With the changes, six posts completed, the daemon
+accepted a 720×1280 frame, and the first synthetic click dismissed type 2.
+
+A popup can lose its EGL producer before the first replacement frame is
+ready, for example when Telegram toggles playback controls. During Qt sync,
+import pending frames before retiring textures. Keep the last usable frame for each
+visible logical window in its original stacking position. A successful
+replacement import or a snapshot hiding/removing the window ends the hold.
+Before the first snapshot, a live SurfaceView in the same root can also
+bridge a replacement. Changes to `mRoots` bypass the normal layout throttle
+so removal doesn't need another Looper wakeup.
+With frame profiling enabled, `popup handoff` logs the number of syncs
+bridged. See `qt-host/tests/popuphandoff_test.cpp` for the CPU-only test.
+
+BLAST updates refresh the destination independently of the decoder's buffer
+and source crop. Unmatched queues, explicit `PENGUDROID_VIDEO_X/Y` overrides
+and non-Qt hosts retain the original independent subsurface path.
 
 Regression check on Dialog-S (AArch64), 2GIS `7.32.0.641.22`: search for
 Kazan, collapse the city card, pan and zoom, then toggle traffic under
@@ -205,10 +331,21 @@ submitted first (`mSubLayer = -1`) and the map second (`-2`), both at
 1080×2460. `PENGUDROID_TRACE_SURFACE_GRAPH=1` logs the BLAST associations;
 it is not required for composition.
 
-This is an attachment-time snapshot, not replay of arbitrary SurfaceFlinger
-transactions. Changes to a live control's z-order, crop or transform without
-reattachment are not tracked. Recovering a collapsed video view must not
-change a live view's dimensions or overwrite a size set by the app.
+For video, a layout snapshot alone misses parent canvas transforms during
+a gesture. The [SurfacePosition bridge](../runtime/surface/) observes HWUI's
+RenderNode bounds. The callback records only the latest rectangle for the
+live control. The BLAST consumer sends changes via `SetSurfaceViewRect`
+even while paused; Qt updates the destination of the same texture without
+reallocating the surface or waiting for the next decoded frame. A lost
+position hides the layer until bounds return. Rebuild the embedded DEX with
+`runtime/surface/build.sh` using `ANDROID_JAR` and `R8_JAR`.
+
+Regression check on Dialog-S (.110), Telegram 13.4.6-21: drag a paused video
+down partway, release, then swipe to dismiss and reopen it. The trace showed
+109 acknowledged destination changes before UP on a single surface, then
+a return to [0,270,1080,2190]. These are geometry updates, not an FPS count.
+Live SurfaceControl reparenting, arbitrary crop paths and non-axis-aligned
+transforms are not reproduced.
 
 On AArch64 the Packager replaces the Android `libGLESv2.so` dispatch
 facade with [forwarders](../tools/build-aurora-gles-forwarder.py), so
@@ -259,6 +396,82 @@ reproduces exactly that layout, so no flip is needed for guest frames. CPU
 frames are top-down (the `wl_shm` convention) and render unflipped. The
 `AndroidSurface.flipY` QML property toggles the gralloc orientation for
 other devices.
+
+## Native APK assets and framework DEX paging
+
+The shim's `AAssetManager` keeps the ZIP index for the process lifetime,
+not a `Vec` containing the entire APK. A root-owned, read-only installed APK
+is mapped privately with read-only permissions. The kernel faults in the
+directory and requested entries; the virtual mapping size is not resident
+memory. For writable or user-owned files, or if mapping fails (including
+on address-space-constrained ARMv7), the shim reads only the needed ranges
+with positional I/O. Both paths retain the original inode across package
+replacement. An open `AAsset` still owns its extracted bytes until close.
+
+### Framework DEX paging
+
+Enabled by default for ART activities, independently of the package,
+window system and device model. Set `PENGUDROID_BOOT_DEX_ON_DEMAND=0`
+in the guest's `pengudroid.env` and restart to opt out.
+With an imageless boot, ART still reads and verifies the boot
+DEX files in `framework.jar` normally. After the first visible activity
+layer and an eight-second grace period, a worker drops resident pages from
+clean, read-only private mappings of that file once. It also asks Linux to
+evict those file pages from its cache. ART keeps its mapped addresses; later
+accesses fault pages back in. The APK, verification and Java heap are not
+changed.
+
+This reduces the resident file-backed working set after startup, not the
+initial verification cost. First use of a feature may incur extra storage
+I/O. Removing the override and restarting restores the package default.
+
+### 2GIS memory on KVADRA_T (.119)
+
+Two runs per mode, 2GIS 7.32.0.641.22 in a separate package, same APK,
+CLI, EGL shim and Qt host, warmed offline map, synchronous DMA-heap
+presentation. Read the Android guest's `/proc/PID/smaps_rollup` and
+`smaps` approximately 26 seconds after detecting the first SurfaceView.
+Numbers are MiB of proportional resident memory (PSS), not peak RSS,
+virtual size or device-wide memory. DEX paging was explicitly selected
+per launch to isolate it from the APK change. These measurements predate
+the allocator defaults.
+
+| Mode | Guest PSS | Anonymous PSS | framework.jar PSS |
+| --- | ---: | ---: | ---: |
+| Previous asset reader | 1106.5 / 1095.0 | 762.3 / 746.0 | 46.4 / 46.4 |
+| File-backed asset reader | 810.9 / 806.6 | 451.1 / 430.9 | 46.1 / 46.4 |
+| File-backed + DEX paging | 774.2 / 765.2 | 437.3 / 424.1 | 19.7 / 19.0 |
+
+The 310.5–310.8 MiB anonymous region disappeared. The new 310.4 MiB APK
+mapping accounted for 0.08–0.10 MiB of PSS at the checkpoints, separate
+from ART's own APK mappings. The native map engine, cached tiles and
+first-run dialogs varied between launches, so attribute the DEX effect
+to the change in `framework.jar` residency, not the entire PSS difference.
+On the host all 126 APK assets (83 stored, 43 DEFLATE) matched Python's
+ZIP reader byte for byte. After ten alternating map swipes in the second
+DEX run, the guest used 792 MiB and the APK mapping still held 0.1 MiB.
+
+A separate single trial with `MALLOC_ARENA_MAX=2`,
+`MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072`
+on top of both changes reached 704 MiB (354 MiB anonymous). This suggests
+that some native memory is allocator retention. It does not identify a
+particular library or prove a leak. These are now [guest defaults](API.md#guest-memory-and-presentation-defaults)
+for glibc; use `PENGUDROID_MALLOC_TUNING=0` to compare with the system
+allocator policy if a highly threaded app exhibits contention.
+
+Follow-up with asynchronous DMA-heap presentation and DEX paging left
+at their new defaults on .119, same 2GIS test package, ten alternating
+100-step swipes per run, first two excluded from rates. Both runs had
+20 DOWN/UP edges; a run with extra manual touches was excluded.
+
+| Allocator | Guest PSS before / after swipes | Map swaps/s | Map gap p95 |
+| --- | ---: | ---: | ---: |
+| `PENGUDROID_MALLOC_TUNING=0` | 795.8 / 818.1 MiB | 20.2 | 99.3 ms |
+| Default | 747.2 / 760.7 MiB | 24.4 | 84.8 ms |
+
+No map cadence regression was observed in this pair. The exact region
+varied, and seven vs eight gestures had complete swap batches, so this
+is not evidence that the allocator generally increases FPS.
 
 ## Texture lifetime (Mali safety)
 
@@ -1477,6 +1690,18 @@ hard-float thunk for its input; the 64-bit integer result already belongs in
 `tools/diagnostics/check-armv7-softfp-rounding.c` tests the real `LIBM`
 exports, including a result that needs both core registers.
 
+The same boundary applies to mixed floating-point and pointer arguments.
+On ARMv7, unversioned `frexp(double, int *)` calls from Android code pass
+the double in `r0:r1` and the output pointer in `r2`. Host libm expects
+`d0` and `r0`; without translation, the low word of the double becomes
+the store address. Telegram 13.4.6-24 on .50 crashed twice at this store
+(`frexpl+62`, a glibc alias of `frexp`). The ARM shim now moves both
+arguments and returns the fraction in core registers. The same layout
+covers `modf`, and the word is a signed exponent for `ldexp` and `scalbn`.
+The probe above uses unversioned lookup for `frexp`, as in the packaged
+JNI library. It reproduced SIGSEGV on the old shim under QEMU and checks
+both the output and return value on the replacement.
+
 With `.50` on 120 and `.108` on 119, both in-call timers showed 00:42 in
 `target/aurora/call-test/{50,108}-final-sustained.png`. Both `AudioRecord`s
 read 16 kHz mono PCM from `source.droid`, and both PulseAudio playback streams
@@ -2262,6 +2487,34 @@ A native API probe decoded 25/25 H.264 frames on `.110` (NV12) and `.50`
 The Rust example cross-builds for both devices. These are backend tests, not
 Android playback tests.
 
+#### ARMv7 Qt player selection and H.264 configuration
+
+On ARMv7 Hybris with `gralloc.mt6765.so`, packages launched with
+`--media-codec2` now select StreamCamera AVC when the host library and
+the packaged source-built AVC bridge, HIDL allocator/store and AAC libraries
+are present. The launcher enables the ARM32 store, AVC, AAC, video textures
+and direct YV12 presentation together. Explicit overrides still apply;
+`PENGUDROID_STREAMCAMERA=0` disables the automatic profile. The camera
+capture API and its permissions are not used by this decoder.
+
+The MediaCodec name remains `c2.android.avc.decoder`. The component keeps
+libavc for configuration and uses StreamCamera for pictures. Check for
+`[avc-streamcamera] decoder opened` and actual output, not just component
+creation. Open failure before the first successful picture submission
+falls back to libavc. The broker still returns packed I420 and the bridge
+copies it to the Codec2 block. Qt imports that block directly; this is not
+a zero-copy path from the ASIC.
+
+Android players can provide SPS/PPS only as separate codec-specific data.
+On .50 the decoder accepted this configuration but returned 0/24 frames
+when given slices alone, including with AUDs. Supplying the same parameter
+sets in-band before the opening IDR returned 24/24 frames with FFmpeg-exact
+visible pixels and PTS. The ARMv7 bridge seeds each new session this way,
+without duplicating a complete in-band configuration. See the
+[MediaCodec → SurfaceView probe](../fixtures/avc-surface/).
+
+#### ARM64 opt-in
+
 For the packaged ARM64 Android 17 runtime, `PENGUDROID_STREAMCAMERA=1` opts
 into a build-ID-checked AVC Codec2 adapter. The stock component keeps its
 format negotiation and output scheduling. The daemon decodes via StreamCamera
@@ -2682,6 +2935,126 @@ app profile were restored. The installed release 97 also passed the real
 Calls popup open/dismiss and Chats/Settings navigation checks on `.50`.
 Artifacts: `target/aurora/qthost-50/ui-perf/report.md`.
 
+### 2GIS on KVADRA_T (.119): measure the map, not the controls
+
+The `guest-frame-profile` marker also enables independent 60-swap batches
+for each Android SurfaceView (`guest-layer-profile surface=N`). Match N to
+the current launch's `SurfaceView control=… sub_layer=… -> surface N`
+in the guest log; IDs can change. One Qt swap may include several layers.
+Do **not** add the rates or use the root rate as a proxy for the map.
+
+For import-only EGL drivers with `via Linux dma-heap` in the guest log,
+`PENGUDROID_PROFILE_DMA_HEAP=1` logs successful submissions by surface.
+The stages are heap allocation, EGL import/FBO setup through blit submission,
+`glFinish` (all pending GPU work, not just the blit), IPC including the
+daemon ACK, guest pacing and total swap time. The ACK does not guarantee
+display. The Qt report reconstructs arrival gaps for the **same frames**
+that were swapped, not for discarded frames. Only rates and gaps use the
+contact windows; stage timings and replacement counts include whole batches.
+
+Test: 2GIS 7.32.0.641.22 in a separate profiling package based on release
+22, landscape 2000×1200, overview map, no route. Alternate the following
+gesture and its reverse five times, with a pause between gestures. Use
+`--hold 0` explicitly: a stationary hold after DOWN biases the tail.
+Save the UI and guest log deltas as above.
+
+```sh
+audb -d phone119 swipe --duration 1400 --steps 100 --hold 0 1130 610 1440 610
+python3 tools/diagnostics/qthost-gesture-profile.py --skip-gestures 2 RUN
+```
+
+In a separate capture, six successive 400×240 samples of the -1 overlay
+were byte-identical: controls and a sidebar with the map area transparent.
+The map runs on -2. Capture forces a readback and was excluded from timing.
+The table reports Qt swaps containing a fresh buffer for the indicated
+layer, not physical scanout or distinct pixel changes. Six to eight
+gestures had complete batches per layer. Inertia changed the exact area
+of the map between runs, so these are indicative, not a fixed-scene replay.
+
+| Guest cap | Overlay swaps/s | Map swaps/s | Map gap p50 / p95 | Map arrival gap p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Default 60, A1 | 38.0 | 12.0 | 66.9 / 149.6 ms | 149.5 ms |
+| All 30 | 28.6 | 14.0 | 66.4 / 113.3 ms | 110.2 ms |
+| All 45 | 34.0 | 12.5 | 66.7 / 133.7 ms | 123.5 ms |
+| Default 60, A2 | 43.4 | 11.4 | 68.3 / 165.4 ms | 154.0 ms |
+| Overlay only 15 | 14.9 | 12.0 | 66.8 / 115.9 ms | 115.1 ms |
+| Overlay only 30 | 29.3 | 11.4 | 72.1 / 133.4 ms | 128.7 ms |
+| Default 60, A3 | 39.6 | 10.4 | 67.2 / 166.7 ms | 140.6 ms |
+| Default 60, A4 | 36.6 | 10.7 | 83.9 / 149.9 ms | 150.4 ms |
+
+The baseline map spent 12.0 / 26.6 ms p50/p95 in `glFinish` (A1,
+398 submissions), versus 0.10 / 0.21 ms allocating storage, 0.29 / 0.70 ms
+in IPC and 1.76 / 3.12 ms importing in Qt. Only 4 of 364 map buffers were
+replaced before sync. Long gaps were already present at Qt receipt. The
+GPU wait matters, but these timings alone cannot explain a 150 ms gap.
+A consumer must never sample the blit before it completes. The async
+path below waits on an EGL fence before forwarding the buffer.
+
+`PENGUDROID_QT_MEDIA_OVERLAY_MAX_FPS=N` adds a per-surface ceiling only
+for Android's media overlay (sub-layer -1) on the Qt DMA-heap path. It
+does not override a lower global cap. Unset or 0 adds no limit. This
+sleeps the producer after submission, not the Qt render thread; animated
+controls and any other work on that producer thread may become slower.
+Leave it off by default: a lower p95 during contact did not translate
+to a consistent improvement after release.
+
+Input frequency also mattered. In the same process, with stock
+limits, run 100 → 35 → 35 → 100 steps per gesture (A3, two trials, A4).
+At 35 steps the map reached **13.5 and 14.0 swaps/s** with **101.4 and
+102.0 ms p95 gaps**, versus 10.4 and 10.7 swaps/s with 166.7 and 149.9 ms
+p95 at 100 steps. In the first 500 ms after UP, the 100-step runs already
+reached 22.0 and 20.3 map swaps/s. The reported post-UP windows require
+a following DOWN at least 500 ms later and full Qt batch coverage.
+
+### 2GIS: asynchronous presentation and MOVE batching
+
+The EGL shim defaults to asynchronous presentation for all packages on
+the Qt DMA-heap path. Set `PENGUDROID_QT_DMA_HEAP_ASYNC=0` in the guest
+profile to restore synchronous presentation. This only affects snapshots of owned
+SurfaceViews; roots, popups, direct export and gralloc are unchanged.
+The first swap resolves the daemon ID and probes Qt import synchronously.
+On later swaps the producer inserts a host EGL fence after the GPU blit
+and flushes. A worker owns the snapshot FD and waits for that fence
+before sending the frame. The producer can render its next frame in
+parallel. It drains the previous submission before the next swap or
+surface destruction, outside the daemon socket lock. Missing fence
+functions or a failed enqueue use synchronous completion. A failed
+wait drops the incomplete frame and disables that worker. The original
+import rejection → SHM fallback still applies.
+
+`PENGUDROID_QT_MOVE_BATCH_MS=1..50` is a separate **opt-in** experiment
+for direct single-pointer Qt input, not kernel or virtual evdev. The
+first MOVE is immediate. Later samples are grouped with Android's
+`MotionEvent.addBatch` (up to 16 pump samples, using Android uptime).
+The pump flushes on its deadline, a surface change or any non-motion
+event, including the final release. The log reports age of the **latest**
+sample at dispatch, not touch-to-display latency. Unset or 0 disables it.
+
+Repeated on the same .119 overview with the same ten 100-step swipes per
+run, both `PENGUDROID_PROFILE_DMA_HEAP=1` and
+`PENGUDROID_TRACE_INPUT_TIMING=1`, two warm-up gestures excluded from rates.
+The separate test package selected modes explicitly before changing the
+launcher default. The intervals are for the map layer during contact.
+
+| Mode | Map swaps/s | Gap p50 / p95 | First 500 ms after UP (swaps/s) | Latest MOVE age p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Sync A | 11.4 | 80.9 / 133.5 ms | 21.3 | — |
+| Sync + 40 ms MOVE | 15.9 | 50.3 / 116.5 ms | 24.0 | 31 ms |
+| Async A | 22.7 | 33.3 / 84.5 ms | 32.3 | — |
+| Async + 40 ms MOVE | 23.2 | 32.9 / 82.3 ms | 36.9 | 30 ms |
+| Async + 24 ms MOVE | 21.6 | 34.0 / 83.2 ms | 34.0 | 20 ms |
+| Async B | 19.8 | 37.9 / 99.9 ms | 36.9 | — |
+| Sync B | 10.2 | 92.2 / 153.0 ms | 20.0 | — |
+
+All 20 DOWN/UP edges reached the guest input poll in each run. The two
+async-only runs improved cadence, but Qt replaced 19–29% of map frames
+before sync versus 0.8% with synchronous presentation. Host arrival →
+swap p95 rose from 33–38 to 44–45 ms. The async worker wait is not time
+blocked on the render thread. Do not infer input latency from these swap
+rates. MOVE batching did not consistently improve async cadence enough
+to justify its extra input delay. The next bottleneck to investigate is
+pacing against Qt consumption rather than generating more snapshots.
+
 ## Status and limitations
 
 - **Verified on device**: the whole Rust workspace cross-compiles for
@@ -2698,7 +3071,7 @@ Artifacts: `target/aurora/qthost-50/ui-perf/report.md`.
   succeeded; this is separate from the verified Qt coordinate transform.
 - EGL-backed `SurfaceView` layers use the Qt scene graph, not Wayland
   `wl_subsurface` objects (see [Android surface identity](#android-surface-identity)).
-  The CPU snapshot path for software video is separate.
+  Software video uses CPU snapshots but shares the same layer ordering.
 - Without gralloc, the Qt presenter can export an EGL texture or, on an
   import-only GLES 3 driver, allocate a linear ABGR8888 dma-buf from
   `/dev/dma_heap/system` and import it as a framebuffer. In both paths the

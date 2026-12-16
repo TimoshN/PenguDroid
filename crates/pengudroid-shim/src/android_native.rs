@@ -342,16 +342,24 @@ pub(crate) fn surface_size() -> (i32, i32) {
     )
 }
 
+// A Java Surface in the hosted ART runtime must keep its own producer.
+// This is independent of opting into framework AAssetManager objects.
+fn framework_windows() -> bool {
+    std::env::var_os("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS").is_some()
+        || (std::env::var_os("PENGUDROID_QT_HOST").is_some()
+            && std::env::var_os("PENGUDROID_ART_LIBS").is_some())
+}
+
 /// `ANativeWindow_fromSurface(env, surface)`.
 #[no_mangle]
 pub unsafe extern "C" fn ANativeWindow_fromSurface(
     env: *mut c_void,
     surface: *mut c_void,
 ) -> *mut c_void {
-    if !env.is_null()
-        && !surface.is_null()
-        && std::env::var_os("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS").is_some()
-    {
+    if framework_windows() {
+        if env.is_null() || surface.is_null() {
+            return std::ptr::null_mut();
+        }
         type FromSurface = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
         if let Some(real) = framework_android_fn::<FromSurface>(c"ANativeWindow_fromSurface") {
             if real as usize != ANativeWindow_fromSurface as *const () as usize {
@@ -418,15 +426,34 @@ pub unsafe extern "C" fn ANativeWindow_tryAllocateBuffers(_w: *mut c_void) {
     }
 }
 
-/// `ANativeWindow_setBuffersGeometry(w, width, height, format)`.
+// Only real framework windows have a perform() table. Never pass the
+// NativeActivity placeholder to libandroid, even when ART is enabled.
+fn framework_window(w: *mut c_void) -> bool {
+    !w.is_null()
+        && w != std::ptr::addr_of!(WINDOW_SENTINEL) as *mut c_void
+        && framework_windows()
+}
+
+/// Let the producer choose the buffer size and format independently of the
+/// SurfaceView's onscreen rectangle (e.g. planar YV12 for a software decoder).
 #[no_mangle]
 pub unsafe extern "C" fn ANativeWindow_setBuffersGeometry(
-    _w: *mut c_void,
-    _width: i32,
-    _height: i32,
-    _format: i32,
+    w: *mut c_void,
+    width: i32,
+    height: i32,
+    format: i32,
 ) -> i32 {
-    0
+    if !framework_window(w) {
+        return 0;
+    }
+    type Geometry = unsafe extern "C" fn(*mut c_void, i32, i32, i32) -> i32;
+    static REAL: OnceLock<Option<Geometry>> = OnceLock::new();
+    let Some(real) =
+        *REAL.get_or_init(|| framework_android_fn(c"ANativeWindow_setBuffersGeometry"))
+    else {
+        return -libc::ENOSYS;
+    };
+    real(w, width, height, format)
 }
 
 /// `ANativeWindow_setBuffersTransform(w, transform)`.
@@ -451,21 +478,38 @@ pub unsafe extern "C" fn ANativeWindow_setFrameRate(
     0
 }
 
-/// `ANativeWindow_lock(w, outBuffer, inOutDirtyBounds)` — software rendering is
-/// not supported; the GPU path is the supported one.
+/// CPU producers use the same framework BufferQueue as MediaCodec. The
+/// framework owns the mapped buffer and dirty rectangle until unlockAndPost.
 #[no_mangle]
 pub unsafe extern "C" fn ANativeWindow_lock(
-    _w: *mut c_void,
-    _out_buffer: *mut c_void,
-    _in_out_dirty_bounds: *mut c_void,
+    w: *mut c_void,
+    out_buffer: *mut c_void,
+    in_out_dirty_bounds: *mut c_void,
 ) -> i32 {
-    -1
+    if !framework_window(w) || out_buffer.is_null() {
+        return -libc::EINVAL;
+    }
+    type Lock = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+    static REAL: OnceLock<Option<Lock>> = OnceLock::new();
+    let Some(real) = *REAL.get_or_init(|| framework_android_fn(c"ANativeWindow_lock")) else {
+        return -libc::ENOSYS;
+    };
+    crate::gralloc_buffer::with_window_lock(|| real(w, out_buffer, in_out_dirty_bounds))
 }
 
 /// `ANativeWindow_unlockAndPost(w)`.
 #[no_mangle]
-pub unsafe extern "C" fn ANativeWindow_unlockAndPost(_w: *mut c_void) -> i32 {
-    -1
+pub unsafe extern "C" fn ANativeWindow_unlockAndPost(w: *mut c_void) -> i32 {
+    if !framework_window(w) {
+        return -libc::EINVAL;
+    }
+    type Post = unsafe extern "C" fn(*mut c_void) -> i32;
+    static REAL: OnceLock<Option<Post>> = OnceLock::new();
+    let Some(real) = *REAL.get_or_init(|| framework_android_fn(c"ANativeWindow_unlockAndPost"))
+    else {
+        return -libc::ENOSYS;
+    };
+    real(w)
 }
 
 // ---------------------------------------------------------------------------
@@ -852,6 +896,21 @@ pub unsafe extern "C" fn ALooper_wake(_looper: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_is_not_a_software_buffer_queue() {
+        let null = std::ptr::null_mut();
+        let sentinel = std::ptr::addr_of!(WINDOW_SENTINEL) as *mut c_void;
+        unsafe {
+            let mut out = [0usize; 16];
+            assert_eq!(ANativeWindow_setBuffersGeometry(sentinel, 32, 32, 1), 0);
+            for w in [null, sentinel] {
+                assert!(ANativeWindow_lock(w, out.as_mut_ptr().cast(), null) < 0);
+                assert!(ANativeWindow_unlockAndPost(w) < 0);
+            }
+            assert_eq!(out, [0; 16]);
+        }
+    }
 
     #[test]
     fn asset_manager_without_apk_is_empty() {

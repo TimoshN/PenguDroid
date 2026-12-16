@@ -183,7 +183,7 @@ impl State {
 
     fn submit(
         &mut self,
-        data: &[u8],
+        data: Vec<u8>,
         index: u32,
         pts: i64,
         keyframe: bool,
@@ -201,7 +201,7 @@ impl State {
             pts_us: pts,
             keyframe,
             eos: false,
-            data: data.to_vec(),
+            data,
         })
         .map(|(frame, _)| frame)
     }
@@ -449,7 +449,15 @@ pub(super) unsafe fn decode(
                 state.width, state.height, data.len()
             );
         }
-        state.aurora.submit(data, index, pts, keyframe)
+        #[cfg(target_arch = "arm")]
+        let packet = if first {
+            armv7_first_idr(&state.prefix, data)
+        } else {
+            data.to_vec()
+        };
+        #[cfg(target_arch = "aarch64")]
+        let packet = data.to_vec();
+        state.aurora.submit(packet, index, pts, keyframe)
     })();
     let frame = match result {
         Ok(frame) => frame,

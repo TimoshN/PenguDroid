@@ -94,11 +94,22 @@ fn allocate(length: u64) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(request.fd as i32) })
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SnapshotTiming {
+    pub alloc_us: u128,
+    pub setup_us: u128,
+    pub finish_us: u128,
+}
+
+/// None means the worker owns a fenced snapshot. Otherwise this thread
+/// has already synchronized the returned frame for immediate presentation.
 pub(crate) unsafe fn snapshot(
     host: &Host,
     width: u32,
     height: u32,
-) -> Result<DmabufExport, String> {
+    mut timing: Option<&mut SnapshotTiming>,
+    presenter: Option<&mut super::presenter::Presenter>,
+) -> Result<Option<DmabufExport>, String> {
     let (stride, length) = layout(width, height).ok_or("invalid dma-heap dimensions")?;
     let current = host.get_current_display.ok_or("no EGL display query")?;
     let display = current();
@@ -132,7 +143,20 @@ pub(crate) unsafe fn snapshot(
     let disable = host.gl_disable.ok_or("no scissor disable")?;
     let enable = host.gl_enable.ok_or("no scissor enable")?;
     let finish = host.gl_finish.ok_or("no GL completion")?;
+    let started = timing.as_ref().map(|_| std::time::Instant::now());
     let fd = allocate(length)?;
+    if let (Some(t), Some(start)) = (timing.as_mut(), started) {
+        t.alloc_us = start.elapsed().as_micros();
+    }
+    let frame = DmabufExport {
+        fd: fd.as_raw_fd(),
+        width,
+        height,
+        stride,
+        fourcc: DRM_FORMAT_ABGR8888,
+        modifier: 0,
+        offset: 0,
+    };
     let attrs = [
         0x3057,
         width as i32,
@@ -192,24 +216,29 @@ pub(crate) unsafe fn snapshot(
         if scissor {
             enable(GL_SCISSOR_TEST);
         }
+        if let (Some(t), Some(start)) = (timing.as_mut(), started) {
+            t.setup_us = start.elapsed().as_micros() - t.alloc_us;
+        }
+        if let Some(worker) = presenter {
+            if worker.submit(host, display, &fd, frame, timing.as_deref().copied()) {
+                return Ok(true);
+            }
+        }
         finish();
-        Ok(())
+        if let (Some(t), Some(start)) = (timing, started) {
+            t.finish_us = start.elapsed().as_micros() - t.alloc_us - t.setup_us;
+        }
+        Ok(false)
     })();
     bind_fb(GL_DRAW_FRAMEBUFFER, old_draw);
     bind(GL_TEXTURE_2D, old_texture);
     delete_fb(1, &fbo);
     delete(1, &texture);
     destroy(display, image);
-    result?;
-    Ok(DmabufExport {
-        fd: fd.into_raw_fd(),
-        width,
-        height,
-        stride,
-        fourcc: DRM_FORMAT_ABGR8888,
-        modifier: 0,
-        offset: 0,
-    })
+    if result? {
+        return Ok(None);
+    }
+    Ok(Some(DmabufExport { fd: fd.into_raw_fd(), ..frame }))
 }
 
 #[cfg(test)]

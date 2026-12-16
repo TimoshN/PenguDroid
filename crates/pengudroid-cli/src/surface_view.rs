@@ -1,15 +1,18 @@
 //! Capture SurfaceView metadata on the Android thread doing Surface.copyFrom.
 //! An EGL render thread cannot safely walk the Java view hierarchy later.
 use super::{shim_symbol, window_roots, JClass, JFieldId, JObject, JValue, JniEnv};
+use crate::jni::JNativeMethod;
+use pengudroid_proto::SurfaceViewLayout;
+use std::sync::OnceLock;
 use std::ffi::c_void;
 
-type Lookup = unsafe extern "C" fn(*mut c_void, i64, *mut [i32; 5]) -> bool;
+type Lookup = unsafe extern "C" fn(*mut c_void, i64, u32, *mut SurfaceViewLayout) -> bool;
 
 pub(super) fn install() {
     if std::env::var_os("PENGUDROID_QT_HOST").is_none() {
         return;
     }
-    if let Some(setter) = shim_symbol("__pengudroid_set_surface_view_lookup") {
+    if let Some(setter) = shim_symbol("__pengudroid_set_surface_view_lookup_v3") {
         let setter: extern "C" fn(Lookup) = unsafe { std::mem::transmute(setter) };
         setter(lookup);
     }
@@ -138,20 +141,64 @@ pub(super) fn refresh_rotated(env: &JniEnv, width: i32, height: i32) -> Option<(
     laid_out.then_some(())
 }
 
-unsafe extern "C" fn lookup(raw: *mut c_void, queue: i64, out: *mut [i32; 5]) -> bool {
+/// Canvas transforms change HWUI's final destination without a layout pass.
+/// Install lazily and use only a control ID in callbacks, never a native pointer.
+fn watch_position(env: &JniEnv, view: JObject, control: u32) -> Option<()> {
+    static WATCH: OnceLock<Option<(usize, usize, usize)>> = OnceLock::new();
+    let _frame = env.local_frame(24)?;
+    let &(class, method, field) = WATCH.get_or_init(|| {
+        let report = shim_symbol("__pengudroid_report_surface_position")?;
+        let class = env.load_embedded_class(
+            include_bytes!("../../../runtime/surface/classes.dex"),
+            "org.pengudroid.runtime.SurfacePosition",
+        )?;
+        if !env.register_natives(class, &[JNativeMethod::new(c"report", c"(IIIII)V", report)]) {
+            return None;
+        }
+        let method = env.static_method_id(class, "watch", "(Landroid/graphics/RenderNode;I)V")?;
+        let field = env.field_id(env.find_class("android/view/View")?, "mRenderNode", "Landroid/graphics/RenderNode;")?;
+        Some((env.new_global_ref(class)? as usize, method as usize, field as usize))
+    }).as_ref()?;
+    let node = env.object_field(view, field as _);
+    if !node.is_null() {
+        env.call_static_void(class as _, method as _, &[JValue { l: node }, JValue { i: control as i32 }]);
+    }
+    Some(())
+}
+
+unsafe extern "C" fn lookup(raw: *mut c_void, queue: i64, control: u32, out: *mut SurfaceViewLayout) -> bool {
     let env = JniEnv(raw);
     let result = (|| {
         let _frame = env.local_frame(64)?;
         let fields = Fields::load(&env)?;
         let root = env.find_class("android/view/ViewRootImpl")?;
         let decor = env.field_id(root, "mView", "Landroid/view/View;")?;
-        window_roots(&env)
-            .into_iter()
-            .find_map(|root| {
-                fields.visit(&env, env.object_field(root, decor), 0, &mut |_, id, layout| {
-                    (id == queue).then_some(layout)
-                })
-            })
+        let params = env.field_id(root, "mWindowAttributes", "Landroid/view/WindowManager$LayoutParams;")?;
+        let kind = env.field_id(env.find_class("android/view/WindowManager$LayoutParams")?, "type", "I")?;
+        window_roots(&env).into_iter().find_map(|root| {
+            let [sub_layer, x, y, right, bottom] =
+                fields.visit(&env, env.object_field(root, decor), 0, &mut |view, id, layout| {
+                    if id != queue {
+                        return None;
+                    }
+                    if control != 0 {
+                        let _ = watch_position(&env, view, control);
+                        env.exception_clear();
+                    }
+                    Some(layout)
+                })?;
+            let attrs = env.object_field(root, params);
+            // Match register_window_layers: a ViewRoot survives replacement
+            // of both the native window and the daemon's popup surface.
+            let window_root = if !attrs.is_null() && env.int_field(attrs, kind) > 1 {
+                let system = env.find_class("java/lang/System")?;
+                let hash = env.static_method_id(system, "identityHashCode", "(Ljava/lang/Object;)I")?;
+                env.call_static_int(system, hash, &[JValue { l: root }])? as u32
+            } else {
+                0
+            };
+            Some(SurfaceViewLayout { sub_layer, rect: [x, y, right, bottom], window_root })
+        })
     })();
     if !env.exception_check() {
         return false;

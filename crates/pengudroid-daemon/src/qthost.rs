@@ -33,7 +33,8 @@
 //!     0x07 IME_SHOW    { u32 surface }
 //!     0x08 IME_HIDE    { u32 surface }
 //!     0x09 SURFACE_LAYOUT { u32 surface, u32 parent, i32 x, i32 y, u32 w, u32 h }
-//!     0x11 SURFACE_ORDER { u32 surface, i32 sub_layer, u32 control }
+//!     0x11 SURFACE_ORDER { u32 surface, i32 sub_layer, u32 control, [u32 window_root] }
+//!     0x12 WINDOW_SCENE { u32 activity, (u32 window_root, u8 opacity)* }
 //!     0x0a TEXT_MENU_STATE { u32 surface, u32 request, u8 actions, u32 toolbar_surface }
 //!     0x0b CLIPBOARD { u32 request, u8 operation, utf8 text to end of frame }
 //!   host -> daemon:
@@ -103,6 +104,9 @@ const TAG_TELECOM_UPDATE: u8 = 0x0e;
 const TAG_POWER_STATE: u8 = 0x0f;
 const TAG_DMABUF_FRAME: u8 = 0x10;
 const TAG_SURFACE_ORDER: u8 = 0x11;
+const TAG_WINDOW_SCENE: u8 = 0x12;
+// Same header as FRAME, last descriptor is a lease, not part of the handle.
+const TAG_YV12_FRAME: u8 = 0x13;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const TAG_READY: u8 = 0x81;
@@ -482,12 +486,20 @@ impl QtHostLink {
     /// Forward one guest frame. Dropped with a warning when the host is not
     /// connected: the guest keeps rendering and a later frame succeeds.
     pub fn send_frame(&self, frame: &HostFrame<'_>) -> Result<(), String> {
+        self.send_tagged_frame(TAG_FRAME, frame)
+    }
+
+    pub fn send_yv12(&self, frame: &HostFrame<'_>) -> Result<(), String> {
+        self.send_tagged_frame(TAG_YV12_FRAME, frame)
+    }
+
+    fn send_tagged_frame(&self, tag: u8, frame: &HostFrame<'_>) -> Result<(), String> {
         let guard = self.writer.lock().unwrap();
         let Some(conn) = guard.as_ref() else {
             return Err("Qt host is not connected".into());
         };
-        let mut body = Vec::with_capacity(37 + frame.ints.len() * 4);
-        body.push(TAG_FRAME);
+        let mut body = Vec::with_capacity(40 + frame.ints.len() * 4);
+        body.push(tag);
         body.extend_from_slice(&frame.surface_id.to_le_bytes());
         body.extend_from_slice(&frame.width.to_le_bytes());
         body.extend_from_slice(&frame.height.to_le_bytes());
@@ -631,16 +643,33 @@ impl QtHostLink {
         }
     }
 
-    pub fn send_surface_order(&self, surface: u32, sub_layer: i32, control: u32) {
+    pub fn send_surface_order(&self, surface: u32, sub_layer: i32, control: u32, window_root: u32) {
         let guard = self.writer.lock().unwrap();
         let Some(conn) = guard.as_ref() else { return };
         let mut body = vec![TAG_SURFACE_ORDER];
         body.extend_from_slice(&surface.to_le_bytes());
         body.extend_from_slice(&sub_layer.to_le_bytes());
         body.extend_from_slice(&control.to_le_bytes());
+        if window_root != 0 {
+            body.extend_from_slice(&window_root.to_le_bytes());
+        }
         if let Err(e) = conn.send_frame(&body, &[]) {
             crate::warn!("Qt host surface order failed: {e}");
         }
+    }
+
+    pub(crate) fn send_window_scene(
+        &self,
+        activity: u32,
+        planes: &[pengudroid_proto::WindowPlane],
+    ) -> Result<(), String> {
+        let mut body = vec![TAG_WINDOW_SCENE];
+        body.extend_from_slice(&activity.to_le_bytes());
+        for plane in planes {
+            body.extend_from_slice(&plane.root.to_le_bytes());
+            body.push(plane.opacity);
+        }
+        self.send_payload(&body)
     }
 
     pub fn send_ime_show(&self, surface_id: u32) -> Result<(), String> {

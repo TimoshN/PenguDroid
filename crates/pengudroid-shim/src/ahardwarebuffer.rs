@@ -415,12 +415,23 @@ fn bytes_for(desc: &HardwareBufferDesc) -> usize {
 /// missing")` when none is found, which is what kills the render thread inside
 /// `BufferQueueProducer::allocateBuffers`. This only covers constructor calls
 /// through the PLT, not API-37 LTO-inlined constructors/backend operations.
-/// Only the singleton pointer slot is zeroed `.bss`; the heap object is not.
-/// This hook is not a fully initialized mapper and must not be used to seed
-/// the singleton for code that accesses its backend directly.
+/// API-37 Surface::lock reaches the real GraphicBufferMapper::lock, which
+/// calls mMapper->lock through slot 8. Give the singleton the same owned
+/// Gralloc4Mapper as the inlined construction path rather than a null backend.
 #[no_mangle]
 pub unsafe extern "C" fn _ZN7android19GraphicBufferMapperC1Ev(this: *mut c_void) -> *mut c_void {
-    constructed(this, "GraphicBufferMapper")
+    if this.is_null() {
+        return this;
+    }
+    constructed(this, "GraphicBufferMapper");
+    // Match the deleting destructor in GRALLOC_MAPPER_VTABLE (libc::free).
+    let backend = libc::calloc(2, std::mem::size_of::<usize>());
+    if backend.is_null() {
+        std::alloc::handle_alloc_error(std::alloc::Layout::new::<[usize; 2]>());
+    }
+    *this.cast::<*mut c_void>() = _ZN7android14Gralloc4MapperC1Ev(backend);
+    *this.cast::<usize>().add(1).cast::<i32>() = 4;
+    this
 }
 
 /// `android::GraphicBufferMapper::GraphicBufferMapper()` (complete-object alias).
@@ -441,8 +452,7 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapperC2Ev(this: *mut c_void)
 ///
 /// Both objects are exactly two pointers wide: `operator new(8)` on ARM32 and
 /// `operator new(16)` on ARM64 for each of them in the pinned `libui` builds.
-/// Zeroing gives defined null backend members instead of fresh heap bytes.
-/// These are still not real mapper/allocator backends.
+/// Initialize both words before installing any hosted backend.
 unsafe fn constructed(this: *mut c_void, name: &str) -> *mut c_void {
     if !this.is_null() {
         std::ptr::write_bytes(this.cast::<usize>(), 0, 2);
@@ -657,7 +667,17 @@ unsafe fn allocate_buffer(
             return 0;
         }
     }
-    let stride = width.max(1);
+    // ANativeWindow CPU writers use ALIGN(yStride / 2, 16) for each
+    // YV12 chroma row. Align luma to 32 so the mapper, writer and BLAST
+    // reader agree on both chroma offsets without changing visible width.
+    let stride = if format as u32 == FORMAT_YV12 {
+        let Some(aligned) = width.max(1).checked_next_multiple_of(32) else {
+            return -libc::EINVAL;
+        };
+        aligned
+    } else {
+        width.max(1)
+    };
     let layout = plane_layout(&HardwareBufferDesc {
         width,
         height,
@@ -2291,6 +2311,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn yv12_window_has_space_for_both_android_aligned_chroma_planes() {
+        let mut handle = std::ptr::null();
+        let mut stride = 0;
+        unsafe {
+            assert_eq!(allocate_buffer(720, 1280, FORMAT_YV12 as i32, 1, 0x30, &mut handle, &mut stride), 0);
+            let h = &*handle;
+            assert_eq!(h.data[3], 720);
+            assert_eq!(stride, 736);
+            let cstride = (stride / 2).next_multiple_of(16);
+            let bytes = (stride + cstride) * 1280;
+            assert_eq!(libc::lseek(h.data[0], 0, libc::SEEK_END), bytes.into());
+            _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(std::ptr::null_mut(), handle);
+        }
+    }
+
     /// `importBuffer` must hand back a handle its caller owns outright.
     ///
     /// `GraphicBuffer` frees whatever it got from `importBuffer`
@@ -2517,9 +2553,23 @@ mod plane_layout_tests {
             canary: 0x9dab_31e7,
         };
         unsafe {
-            let singletons: [Ctor; 4] = [
-                _ZN7android19GraphicBufferMapperC1Ev,
+            for construct in [
+                _ZN7android19GraphicBufferMapperC1Ev as Ctor,
                 _ZN7android19GraphicBufferMapperC2Ev,
+            ] {
+                object.words = poison;
+                let this = object.words.as_mut_ptr().cast();
+                assert_eq!(construct(this), this);
+                assert_eq!(object.canary, 0x9dab_31e7);
+                assert_eq!(object.words[1], 4);
+                let backend = object.words[0] as *mut c_void;
+                assert!(!backend.is_null());
+                let table = *backend.cast::<*const GrallocMapperVtable>();
+                assert!(std::ptr::eq(table, &GRALLOC_MAPPER_VTABLE));
+                assert!(((*table).is_loaded)(backend));
+                ((*table).dtor_deleting)(backend);
+            }
+            let singletons: [Ctor; 2] = [
                 _ZN7android22GraphicBufferAllocatorC1Ev,
                 _ZN7android22GraphicBufferAllocatorC2Ev,
             ];

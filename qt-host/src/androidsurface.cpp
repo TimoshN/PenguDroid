@@ -5,8 +5,10 @@
  */
 #include "androidsurface.h"
 #include "dmabuf.h"
+#include "popuphandoff.h"
 
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -16,7 +18,7 @@
 #include <QMimeData>
 #include <QOpenGLContext>
 #include <algorithm>
-#include <tuple>
+#include <QSGOpacityNode>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -54,14 +56,20 @@ qint64 profileNs()
     return qint64(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
-// Reuse the scene graph and its geometry across frames. Draw order fixes
-// the material type: the first node is opaque, overlays are blended.
+// Reuse scene graph nodes across snapshots. Only the bottom node may
+// use the opaque fast path, and only at full inherited opacity.
 class LayerNode : public QSGGeometryNode
 {
 public:
     explicit LayerNode(bool opaque)
     {
-        setMaterial(opaque ? new QSGOpaqueTextureMaterial : new QSGTextureMaterial);
+        setMaterial(new QSGTextureMaterial);
+        if (opaque) {
+            auto *fast = new QSGOpaqueTextureMaterial;
+            fast->setFiltering(QSGTexture::Linear);
+            setOpaqueMaterial(fast);
+            setFlag(QSGNode::OwnsOpaqueMaterial);
+        }
         setFlag(QSGNode::OwnsMaterial);
         textureMaterial()->setFiltering(QSGTexture::Linear);
         setGeometry(new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(),
@@ -70,17 +78,18 @@ public:
         geometry()->setDrawingMode(GL_TRIANGLE_STRIP);
     }
 
-    void setFrame(QSGTexture *texture, const QRectF &rect, bool flip)
+    void setFrame(QSGTexture *texture, const QRectF &rect, const QRectF &uv)
     {
         // The imported wrapper can be replaced at the same address.
         textureMaterial()->setTexture(texture);
+        if (opaqueMaterial())
+            static_cast<QSGOpaqueTextureMaterial *>(opaqueMaterial())->setTexture(texture);
         markDirty(QSGNode::DirtyMaterial);
-        if (m_rect == rect && m_flip == flip)
+        if (m_rect == rect && m_uv == uv)
             return;
         m_rect = rect;
-        m_flip = flip;
-        QSGGeometry::updateTexturedRectGeometry(
-            geometry(), rect, QRectF(0, flip ? 1 : 0, 1, flip ? -1 : 1));
+        m_uv = uv;
+        QSGGeometry::updateTexturedRectGeometry(geometry(), rect, uv);
         markDirty(QSGNode::DirtyGeometry);
     }
 
@@ -91,7 +100,7 @@ private:
     }
 
     QRectF m_rect;
-    bool m_flip = false;
+    QRectF m_uv;
 };
 
 QList<qint32> frameKey(const GuestFrame &frame)
@@ -100,6 +109,8 @@ QList<qint32> frameKey(const GuestFrame &frame)
     key.reserve(6 + frame.ints.size());
     key << qint32(frame.allocId) << qint32(frame.width) << qint32(frame.height)
         << qint32(frame.stride) << qint32(frame.format) << qint32(frame.usage);
+    if (!frame.videoCrop.isEmpty())
+        key << qint32(frame.surface); // allocation numbers are local to the guest
     key << frame.ints;
     return key;
 }
@@ -137,8 +148,10 @@ AndroidSurfaceItem::~AndroidSurfaceItem()
     // GL objects are released with the scene graph through invalidateItems;
     // the imports' gralloc references live for the process lifetime by
     // design (Mali may still sample them).
-    for (Layer &layer : m_layers)
+    for (Layer &layer : m_layers) {
         discardPending(layer);
+        releaseVideo(layer);
+    }
     if (m_selfTestTimer)
         m_gralloc.releaseSelfTestBuffer();
 }
@@ -182,27 +195,33 @@ void AndroidSurfaceItem::startFrameProfile()
         return;
     m_profileFrames = true;
     connect(this, &AndroidSurfaceItem::frameProfileReport, this,
-            [](int received, int replaced, const QByteArray &samples) {
-        qInfo("guest-frame-profile received=%d replaced=%d samples_us=queue/import/swap/mono %s",
-              received, replaced, samples.constData());
+            [](quint32 layer, int received, int replaced, const QByteArray &samples) {
+        if (layer)
+            qInfo("guest-layer-profile surface=%u received=%d replaced=%d samples_us=queue/import/swap/mono %s",
+                  layer, received, replaced, samples.constData());
+        else
+            qInfo("guest-frame-profile received=%d replaced=%d samples_us=queue/import/swap/mono %s",
+                  received, replaced, samples.constData());
     }, Qt::QueuedConnection);
     connect(window(), &QQuickWindow::frameSwapped, this, [this]() {
-        if (!m_frameImportNs)
-            return;
         const qint64 swapped = profileNs();
-        m_profileSamples += QByteArray::number((m_frameImportNs - m_frameArrivalNs) / 1000 - m_frameImportUs);
-        m_profileSamples += '/';
-        m_profileSamples += QByteArray::number(m_frameImportUs);
-        m_profileSamples += '/';
-        m_profileSamples += QByteArray::number((swapped - m_frameImportNs) / 1000);
-        m_profileSamples += '/';
-        m_profileSamples += QByteArray::number(swapped / 1000);
-        m_profileSamples += ' ';
-        m_frameImportNs = 0;
-        if (++m_profileCount == 60) {
-            emit frameProfileReport(m_renderReceived, m_renderReplaced, m_profileSamples);
-            m_profileSamples.clear();
-            m_profileCount = m_renderReceived = m_renderReplaced = 0;
+        for (auto it = m_renderProfiles.begin(); it != m_renderProfiles.end(); ++it) {
+            FrameProfile &p = it.value();
+            if (!p.importNs)
+                continue;
+            p.samples += QByteArray::number((p.importNs - p.arrivalNs) / 1000 - p.importUs);
+            p.samples += '/';
+            p.samples += QByteArray::number(p.importUs);
+            p.samples += '/';
+            p.samples += QByteArray::number((swapped - p.importNs) / 1000);
+            p.samples += '/';
+            p.samples += QByteArray::number(swapped / 1000);
+            p.samples += ' ';
+            p.importNs = 0;
+            if (++p.count == 60) {
+                emit frameProfileReport(it.key(), p.received, p.replaced, p.samples);
+                p = FrameProfile();
+            }
         }
     }, Qt::DirectConnection);
 }
@@ -210,18 +229,16 @@ void AndroidSurfaceItem::startFrameProfile()
 void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
 {
     Layer &layer = m_layers[frame.surface];
+    if (layer.closing) {
+        // Never replace a held frame with late work from a retired producer.
+        layer.pending = frame;
+        layer.pendingValid = true;
+        discardPending(layer);
+        return;
+    }
     if (!m_layerOrder.contains(frame.surface)) {
-        // A map can submit its first buffer *after* the transparent UI.
-        // Android's negative media layers precede the activity, positive
-        // SurfaceViews follow it, and independent popup windows come last.
-        // Equal sub-layers use SurfaceControl creation order, not swap order.
-        const auto key = [](const Layer &l) {
-            return std::make_tuple(l.parent != 0 && !l.control, l.subLayer, l.control);
-        };
-        auto pos = m_layerOrder.begin();
-        while (pos != m_layerOrder.end() && key(m_layers.constFind(*pos).value()) <= key(layer))
-            ++pos;
-        m_layerOrder.insert(pos, frame.surface);
+        m_layerOrder.append(frame.surface);
+        m_sceneDirty = true;
         // Android popup subsurfaces are input-transparent and have no input
         // subscriber. The activity receives display coordinates and Android
         // dispatches them to the appropriate ViewRootImpl.
@@ -235,15 +252,28 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
     }
     if (frame.surface == m_textMenuToolbar)
         dismissTextMenu(); // A late Android toolbar takes precedence.
-    if (m_profileFrames && frame.surface == m_surface) {
+    if (m_profileFrames && (frame.surface == m_surface || layer.control)) {
         layer.pendingNs = profileNs();
-        ++m_profileReceived;
+        ++layer.received;
         if (layer.pendingValid)
-            ++m_profileReplaced;
+            ++layer.replaced;
     }
     discardPending(layer);
     layer.pending = frame;
     layer.pendingValid = true;
+    if (!frame.videoCrop.isEmpty()) {
+        // A minimized window may never synchronize this pending texture.
+        // Only discard an unimported frame, never time out a sampled lease.
+        const quint32 surface = frame.surface;
+        const quint64 ticket = ++m_videoTicket;
+        layer.videoTicket = ticket;
+        QTimer::singleShot(750, this, [this, surface, ticket]() {
+            auto it = m_layers.find(surface);
+            if (it != m_layers.end() && it->pendingValid
+                    && !it->pending.videoCrop.isEmpty() && it->videoTicket == ticket)
+                discardPending(*it);
+        });
+    }
     if (!m_hasFrame) {
         m_hasFrame = true;
         emit hasFrameChanged();
@@ -255,18 +285,31 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
     update();
 }
 
-void AndroidSurfaceItem::setSurfaceOrder(quint32 surface, qint32 subLayer, quint32 control)
+void AndroidSurfaceItem::setWindowScene(quint32 activity,
+        const std::vector<WindowComposition::Plane> &planes)
+{
+    m_windowScenes.insert(activity, planes);
+    m_sceneDirty = true;
+    update();
+}
+
+void AndroidSurfaceItem::setSurfaceOrder(quint32 surface, qint32 subLayer, quint32 control,
+                                         quint32 windowRoot)
 {
     // Sent after layout and before the first frame on the same connection.
     Layer &layer = m_layers[surface];
     layer.subLayer = subLayer;
     layer.control = control;
+    layer.windowRoot = windowRoot;
+    m_sceneDirty = true;
 }
 
 void AndroidSurfaceItem::setSurfaceLayout(quint32 surface, quint32 parent,
                                           qint32 x, qint32 y, quint32 width, quint32 height)
 {
     Layer &layer = m_layers[surface];
+    if (layer.parent != parent)
+        m_sceneDirty = true;
     layer.parent = parent;
     layer.rect = QRect(int(x), int(y), int(width), int(height));
     update();
@@ -288,14 +331,23 @@ void AndroidSurfaceItem::applyStatus(quint32 surface, bool isError, const QStrin
 
 void AndroidSurfaceItem::forgetSurface(quint32 surface)
 {
+    m_windowScenes.remove(surface);
     if (!m_layers.contains(surface) && m_surface != surface)
         return;
-    m_layerOrder.removeAll(surface);
     auto closed = m_layers.find(surface);
-    if (closed != m_layers.end())
+    if (closed != m_layers.end()) {
+        if (closed->closing)
+            return;
+        closed->closing = true;
         discardPending(*closed);
+    }
+    // A replacement may not even have arrived yet. Decide whether to
+    // retain the popup only after this sync's imports have completed.
+    if (closed == m_layers.end() || !closed->windowRoot || closed->control)
+        m_layerOrder.removeAll(surface);
     // The QSGTexture belongs to the render thread; freed at the next sync.
     m_pendingClose.append(surface);
+    m_sceneDirty = true;
     if (m_surface == surface) {
         dismissTextMenu();
         m_surface = 0;
@@ -308,7 +360,8 @@ void AndroidSurfaceItem::forgetSurface(quint32 surface)
             }
         }
     }
-    if (m_layerOrder.isEmpty() && m_hasFrame) {
+    if (m_hasFrame && std::none_of(m_layerOrder.cbegin(), m_layerOrder.cend(),
+            [this](quint32 id) { return !m_layers.constFind(id)->closing; })) {
         m_hasFrame = false;
         emit hasFrameChanged();
     }
@@ -667,86 +720,153 @@ void AndroidSurfaceItem::keyReleaseEvent(QKeyEvent *event)
     pushKey(event, false);
 }
 
+void AndroidSurfaceItem::rebuildScene()
+{
+    std::vector<WindowComposition::Buffer> ready;
+    ready.reserve(m_layerOrder.size());
+    for (quint32 id : m_layerOrder) {
+        const auto layer = m_layers.constFind(id);
+        if (layer != m_layers.constEnd() && layer->hasFrame && layer->texture)
+            ready.push_back({id, layer->parent, layer->windowRoot, layer->control,
+                             layer->subLayer, layer->closing});
+    }
+    m_drawList.clear();
+    for (const auto &layer : ready) {
+        if (layer.parent)
+            continue;
+        const auto scene = m_windowScenes.constFind(layer.id);
+        static const std::vector<WindowComposition::Plane> empty;
+        WindowComposition::appendStack(layer.id, scene == m_windowScenes.constEnd() ? empty : *scene,
+                                       ready, m_drawList);
+        if (m_profileFrames) {
+            QByteArray ids;
+            for (const auto &draw : m_drawList)
+                ids += QByteArray::number(draw.id) + ' ';
+            qInfo("window scene activity=%u windows=%d draws=%s", layer.id,
+                  scene == m_windowScenes.constEnd() ? 0 : int(scene->size()), ids.constData());
+        }
+    }
+    m_sceneDirty = false;
+}
+
 QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *)
 {
-    // Textures of closed surfaces can only be destroyed with the render
-    // thread's GL context current.
-    for (quint32 id : m_pendingClose) {
-        Layer layer = m_layers.take(id);
-        delete layer.texture;
-    }
-    m_pendingClose.clear();
-
-    if (m_profileFrames) {
-        m_renderReceived += m_profileReceived;
-        m_renderReplaced += m_profileReplaced;
-        m_profileReceived = m_profileReplaced = 0;
-    }
     for (auto it = m_layers.begin(); it != m_layers.end(); ++it) {
         if (it->pendingValid) {
-            const bool measure = m_profileFrames && it.key() == m_surface && it->pendingNs != 0;
+            const bool measure = m_profileFrames && it->pendingNs != 0;
             const qint64 started = measure ? profileNs() : 0;
+            const bool ready = it->hasFrame && it->texture;
             const bool imported = importPending(*it);
+            if (ready != bool(it->hasFrame && it->texture))
+                m_sceneDirty = true;
             it->pendingValid = false;
             if (imported && it.key() == m_surface && !m_startupSwapLogged && !m_startupImportNs)
                 m_startupImportNs = profileNs();
             if (measure && imported) {
-                m_frameImportNs = profileNs();
-                // Waiting for QSG sync and EGLImage import are timed separately.
-                m_frameArrivalNs = it->pendingNs;
-                m_frameImportUs = (m_frameImportNs - started) / 1000;
+                const qint64 finished = profileNs();
+                FrameProfile &p = m_renderProfiles[it->control ? it.key() : 0];
+                p.received += it->received;
+                p.replaced += it->replaced;
+                it->received = it->replaced = 0;
+                p.importNs = finished;
+                p.arrivalNs = it->pendingNs;
+                p.importUs = (finished - started) / 1000;
                 it->pendingNs = 0;
             }
         }
     }
 
-    // Composite bottom-to-top. The bottom window is opaque (fast path, and
-    // it fills the screen anyway); every window above it is blended, so a
-    // popup's translucent scrim shows the dimmed base window through it
-    // instead of the black nothing that a single-surface item produced.
-    // Both HWUI and Qt Quick textures are premultiplied-alpha, so the
-    // default QSGTextureMaterial blending is exactly what the scrim needs.
+    // Android can replace a popup's EGL surface when its system UI flags
+    // change. Its logical window remains live. Don't expose the activity in
+    // the gap, or drop the last good texture on a failed replacement import.
+    for (auto it = m_pendingClose.begin(); it != m_pendingClose.end();) {
+        const quint32 id = *it;
+        auto closed = m_layers.find(id);
+        if (closed != m_layers.end()) {
+            const auto scene = m_windowScenes.constFind(closed->parent);
+            if (holdPopupFrame(id, m_layerOrder, [this](quint32 key) -> const Layer & {
+                    return *m_layers.constFind(key);
+                }, scene == m_windowScenes.constEnd() ? nullptr : &scene.value())) {
+                if (m_profileFrames)
+                    ++closed->heldSyncs;
+                ++it;
+                continue;
+            }
+            if (closed->heldSyncs)
+                qInfo("popup handoff root=%u surface=%u held_syncs=%d",
+                      closed->windowRoot, id, closed->heldSyncs);
+            m_layerOrder.removeAll(id);
+            m_sceneDirty = true;
+            releaseVideo(*closed);
+            delete closed->texture;
+            m_layers.erase(closed);
+        }
+        m_renderProfiles.remove(id);
+        it = m_pendingClose.erase(it);
+    }
+
+    // Latch the new topology only after all imports and retirements. The
+    // render thread sees one complete plan; moves only change geometry.
+    if (m_sceneDirty)
+        rebuildScene();
     QSGNode *root = old ? old : new QSGNode;
     QSGNode *next = root->firstChild();
     const QRectF fullRect = boundingRect();
 
-    for (quint32 id : m_layerOrder) {
-        const auto layerIt = m_layers.constFind(id);
-        if (layerIt == m_layers.constEnd())
-            continue;
-        const Layer &layer = layerIt.value();
-        if (!layer.hasFrame || !layer.texture)
-            continue;
-
+    for (const auto &draw : m_drawList) {
+        const Layer &layer = *m_layers.constFind(draw.id);
         QRectF rect = fullRect;
-        if (layer.parent != 0) {
-            // A popup is placed at its own rectangle in guest display pixels
-            // (it can extend past the edges). Scale it like the base window:
-            // the base buffer covers the whole item.
-            const auto base = m_layers.constFind(layer.parent);
-            if (base == m_layers.constEnd() || !base->hasFrame)
+        QRectF uv(0, 0, 1, 1);
+        if (layer.parent) {
+            const Layer &base = *m_layers.constFind(layer.parent);
+            const QSize display = base.textureSize;
+            if (display.isEmpty() || layer.rect.isEmpty())
                 continue;
-            const QSize display = base->textureSize;
-            if (display.width() > 0 && display.height() > 0) {
-                const qreal sx = fullRect.width() / display.width();
-                const qreal sy = fullRect.height() / display.height();
-                rect = QRectF(fullRect.x() + layer.rect.x() * sx,
-                              fullRect.y() + layer.rect.y() * sy,
-                              layer.rect.width() * sx,
-                              layer.rect.height() * sy);
+            const qreal sx = fullRect.width() / display.width();
+            const qreal sy = fullRect.height() / display.height();
+            QRectF dst(layer.rect);
+            QRectF clip{QPointF(), QSizeF(display)};
+            if (draw.owner && draw.owner != layer.parent) {
+                const QRectF owner(m_layers.constFind(draw.owner)->rect);
+                dst.translate(owner.topLeft());
+                clip = clip.intersected(owner);
             }
+            const QRectF visible = dst.intersected(clip);
+            if (visible.isEmpty())
+                continue;
+            // Clip in the window's space, cropping source texture coordinates
+            // by the same fraction rather than stretching the visible part.
+            uv = QRectF((visible.x() - dst.x()) / dst.width(),
+                        (visible.y() - dst.y()) / dst.height(),
+                        visible.width() / dst.width(), visible.height() / dst.height());
+            rect = QRectF(fullRect.x() + visible.x() * sx, fullRect.y() + visible.y() * sy,
+                          visible.width() * sx, visible.height() * sy);
         }
-        LayerNode *node;
+        QSGOpacityNode *opacity;
         if (next) {
-            node = static_cast<LayerNode *>(next);
+            opacity = static_cast<QSGOpacityNode *>(next);
             next = next->nextSibling();
         } else {
-            node = new LayerNode(root->firstChild() == nullptr);
-            root->appendChildNode(node);
+            opacity = new QSGOpacityNode;
+            opacity->appendChildNode(new LayerNode(root->firstChild() == nullptr));
+            root->appendChildNode(opacity);
         }
-        // CPU snapshots are top-down. DMA-BUF orientation is explicit.
-        const bool flip = layer.isDmabuf ? !layer.dmabufTopDown : !layer.isCpu && m_flipY;
-        node->setFrame(layer.texture, rect, flip);
+        opacity->setOpacity(draw.opacity / 255.0);
+        if (layer.videoLease >= 0) {
+            // CPU-written Android YV12 is top-down. Compose the producer's
+            // crop with the scene clip, excluding any gralloc padding.
+            const QRect &c = layer.videoCrop;
+            const QSize &s = layer.textureSize;
+            uv = QRectF((c.x() + c.width() * uv.x()) / s.width(),
+                        (c.y() + c.height() * uv.y()) / s.height(),
+                        c.width() * uv.width() / s.width(),
+                        c.height() * uv.height() / s.height());
+        }
+        const bool flip = layer.isDmabuf ? !layer.dmabufTopDown
+                                          : layer.videoLease < 0 && !layer.isCpu && m_flipY;
+        if (flip)
+            uv = QRectF(uv.x(), 1 - uv.y(), uv.width(), -uv.height());
+        static_cast<LayerNode *>(opacity->firstChild())->setFrame(layer.texture, rect, uv);
     }
     while (next) {
         QSGNode *unused = next;
@@ -774,20 +894,34 @@ void AndroidSurfaceItem::discardPending(Layer &layer)
     layer.pendingValid = false;
 }
 
+void AndroidSurfaceItem::releaseVideo(Layer &layer)
+{
+    if (layer.videoLease < 0)
+        return;
+    // The guest may dequeue and overwrite this slot as soon as it sees EOF.
+    // Wait for earlier draws only when retiring a sampled video texture.
+    if (QOpenGLContext *gl = QOpenGLContext::currentContext())
+        gl->functions()->glFinish();
+    ::close(layer.videoLease);
+    layer.videoLease = -1;
+}
+
 void AndroidSurfaceItem::invalidateDmabufTextures()
 {
     for (Layer &layer : m_layers) {
-        if (layer.isDmabuf) {
+        if (layer.isDmabuf || layer.videoLease >= 0) {
+            releaseVideo(layer);
             delete layer.texture;
             layer.texture = nullptr;
             layer.hasFrame = false;
+            m_sceneDirty = true;
         }
     }
 }
 
 bool AndroidSurfaceItem::importPending(Layer &layer)
 {
-    const GuestFrame frame = layer.pending;
+    GuestFrame frame = layer.pending;
     layer.pending = GuestFrame();
 
     if (frame.dmabufId) {
@@ -802,6 +936,7 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
         emit dmabufResult(frame.dmabufId, texture ? Protocol::DmabufImported : Protocol::DmabufFailed);
         if (!texture)
             return false;
+        releaseVideo(layer);
         delete layer.texture;
         layer.texture = texture;
         layer.textureGlId = 0;
@@ -820,6 +955,7 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
     if (frame.cpu) {
         QSGTexture *texture = importCpu(frame);
         if (texture) {
+            releaseVideo(layer);
             delete layer.texture;
             layer.texture = texture;
             layer.textureGlId = 0;
@@ -835,15 +971,20 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
         return texture != nullptr;
     }
 
-    unsigned texture = importGralloc(frame);
+    const int lease = frame.videoCrop.isEmpty() ? -1 : frame.fds.takeLast();
+    const bool disabled = lease >= 0 && qEnvironmentVariableIsSet("PENGUDROID_QT_DISABLE_YV12");
+    unsigned texture = disabled ? 0 : importGralloc(frame);
     for (int fd : frame.fds)
         ::close(fd);
     if (!texture) {
+        if (lease >= 0)
+            ::close(lease); // No acceptance byte: request the same frame via SHM.
         qWarning("AndroidSurface: gralloc import failed: %s",
-                 qPrintable(m_gralloc.lastError()));
+                 disabled ? "YV12 disabled" : qPrintable(m_gralloc.lastError()));
         return false;
     }
 
+    releaseVideo(layer);
     if (layer.texture && (layer.isCpu || layer.isDmabuf)) {
         delete layer.texture;
         layer.texture = nullptr;
@@ -861,6 +1002,18 @@ bool AndroidSurfaceItem::importPending(Layer &layer)
         layer.isDmabuf = false;
     }
     layer.hasFrame = layer.texture != nullptr;
+    if (lease >= 0) {
+        if (!layer.hasFrame || ::send(lease, "I", 1, MSG_NOSIGNAL | MSG_DONTWAIT) != 1) {
+            ::close(lease);
+            layer.hasFrame = false;
+            return false;
+        }
+        layer.videoLease = lease;
+        layer.videoCrop = frame.videoCrop;
+        if (m_profileFrames)
+            qInfo("YV12 imported surface=%u alloc=%u texture=%u stride=%u",
+                  frame.surface, frame.allocId, texture, frame.stride);
+    }
     return layer.hasFrame;
 }
 

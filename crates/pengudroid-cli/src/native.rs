@@ -165,6 +165,7 @@ pub fn native(args: &[String]) -> i32 {
     };
 
     let mut cmd = Command::new(exe);
+    crate::runner::apply_guest_allocator_defaults(&mut cmd);
     cmd.arg("__native")
         .arg("--lib")
         .arg(&entry)

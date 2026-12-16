@@ -52,7 +52,32 @@ use std::fmt;
 /// v21 adds connection-scoped Android power requests.
 /// v22 distinguishes immutable dma-buf snapshots from reusable render targets.
 /// v23 adds ordered EGL SurfaceViews to the Qt host.
-pub const PROTO_VERSION: u16 = 23;
+/// v24 scopes SurfaceView ordering and placement to its owning Android window.
+/// v25 updates an existing SurfaceView destination without replacing its buffer.
+/// v26 commits Android's ordered window stack and effective alpha in one message.
+/// v27 transports leased, reusable YV12 gralloc frames to the Qt renderer.
+pub const PROTO_VERSION: u16 = 27;
+
+pub const MAX_SCENE_WINDOWS: usize = 128;
+
+/// WindowManager order is independent of buffer submission order. Root zero
+/// is the hosted activity. A hidden window stays in the scene at opacity zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowPlane {
+    pub root: u32,
+    pub opacity: u8,
+}
+
+/// Captured on the Java thread and also passed across the shim FFI boundary.
+/// The rect is in the owning window's surface pixels, not decoder pixels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceViewLayout {
+    pub sub_layer: i32,
+    pub rect: [i32; 4],
+    /// System.identityHashCode(ViewRootImpl) for a popup, zero for the activity.
+    pub window_root: u32,
+}
 
 pub const POWER_PARTIAL_WAKE_LOCK: u8 = 1;
 pub const POWER_KEEP_SCREEN_ON: u8 = 2;
@@ -210,6 +235,9 @@ pub enum MsgKind {
     TelecomAction = 129,
     GuestPower = 130,
     CreateSurfaceView = 131,
+    SetSurfaceViewRect = 132,
+    WindowScene = 133,
+    PresentYv12 = 134,
 }
 
 impl MsgKind {
@@ -275,6 +303,9 @@ impl MsgKind {
             129 => TelecomAction,
             130 => GuestPower,
             131 => CreateSurfaceView,
+            132 => SetSurfaceViewRect,
+            133 => WindowScene,
+            134 => PresentYv12,
             111 => RegisterWindowLayer,
             112 => ResolveWindowLayer,
             113 => WindowLayer,
@@ -623,11 +654,32 @@ pub enum Message {
     CreateSurfaceView {
         parent: u32,
         control: u32,
-        sub_layer: i32,
+        layout: SurfaceViewLayout,
+    },
+    /// HWUI render bounds in window pixels; all zeroes mean position lost.
+    SetSurfaceViewRect {
+        surface_id: u32,
         rect: [i32; 4],
     },
     SubsurfaceCreated {
         surface_id: u32,
+    },
+    /// One bottom-to-top snapshot of the hosted Android windows.
+    WindowScene {
+        surface_id: u32,
+        planes: Vec<WindowPlane>,
+    },
+    /// Native handle fds followed by a release socket. Ack means forwarded,
+    /// not reusable: the renderer holds the socket while sampling the buffer.
+    PresentYv12 {
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        usage: u32,
+        alloc_id: u32,
+        crop: BufferCrop,
+        ints: Vec<i32>,
     },
     /// Associate the native Surface used by HWUI with its real ViewRoot type.
     RegisterWindowLayer {
@@ -1017,7 +1069,10 @@ impl Message {
             PresentFrame { .. } => MsgKind::PresentFrame,
             CreateSubsurface { .. } => MsgKind::CreateSubsurface,
             CreateSurfaceView { .. } => MsgKind::CreateSurfaceView,
+            SetSurfaceViewRect { .. } => MsgKind::SetSurfaceViewRect,
             SubsurfaceCreated { .. } => MsgKind::SubsurfaceCreated,
+            WindowScene { .. } => MsgKind::WindowScene,
+            PresentYv12 { .. } => MsgKind::PresentYv12,
             RegisterWindowLayer { .. } => MsgKind::RegisterWindowLayer,
             ResolveWindowLayer { .. } => MsgKind::ResolveWindowLayer,
             WindowLayer { .. } => MsgKind::WindowLayer,
@@ -1219,12 +1274,39 @@ impl Message {
                 e.u32(*height);
                 e.u64(*native_window);
             }
-            CreateSurfaceView { parent, control, sub_layer, rect } => {
+            CreateSurfaceView { parent, control, layout } => {
                 e.u32(*parent);
                 e.u32(*control);
-                e.i32(*sub_layer);
-                for value in rect {
-                    e.i32(*value);
+                e.i32(layout.sub_layer);
+                for value in layout.rect {
+                    e.i32(value);
+                }
+                e.u32(layout.window_root);
+            }
+            SetSurfaceViewRect { surface_id, rect } => {
+                e.u32(*surface_id);
+                for edge in rect {
+                    e.i32(*edge);
+                }
+            }
+            PresentYv12 { surface_id, width, height, stride, usage, alloc_id, crop, ints } => {
+                for value in [surface_id, width, height, stride, usage, alloc_id] {
+                    e.u32(*value);
+                }
+                for edge in [crop.left, crop.top, crop.right, crop.bottom] {
+                    e.i32(edge);
+                }
+                e.u32(ints.len() as u32);
+                for word in ints {
+                    e.i32(*word);
+                }
+            }
+            WindowScene { surface_id, planes } => {
+                e.u32(*surface_id);
+                e.u32(planes.len() as u32);
+                for plane in planes {
+                    e.u32(plane.root);
+                    e.u8(plane.opacity);
                 }
             }
             SubsurfaceCreated { surface_id } => e.u32(*surface_id),
@@ -1749,9 +1831,45 @@ impl Message {
             K::CreateSurfaceView => CreateSurfaceView {
                 parent: d.u32()?,
                 control: d.u32()?,
-                sub_layer: d.i32()?,
+                layout: SurfaceViewLayout {
+                    sub_layer: d.i32()?,
+                    rect: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
+                    window_root: d.u32()?,
+                },
+            },
+            K::SetSurfaceViewRect => SetSurfaceViewRect {
+                surface_id: d.u32()?,
                 rect: [d.i32()?, d.i32()?, d.i32()?, d.i32()?],
             },
+            K::PresentYv12 => {
+                let surface_id = d.u32()?;
+                let width = d.u32()?;
+                let height = d.u32()?;
+                let stride = d.u32()?;
+                let usage = d.u32()?;
+                let alloc_id = d.u32()?;
+                let crop = BufferCrop {
+                    left: d.i32()?, top: d.i32()?, right: d.i32()?, bottom: d.i32()?,
+                };
+                let n = d.u32()?;
+                if n > 48 {
+                    return Err(ProtoError::FrameTooLarge(n.saturating_mul(4)));
+                }
+                let ints = (0..n).map(|_| d.i32()).collect::<Result<Vec<_>, _>>()?;
+                PresentYv12 { surface_id, width, height, stride, usage, alloc_id, crop, ints }
+            }
+            K::WindowScene => {
+                let surface_id = d.u32()?;
+                let count = d.u32()?;
+                if count as usize > MAX_SCENE_WINDOWS {
+                    return Err(ProtoError::FrameTooLarge(count.saturating_mul(5)));
+                }
+                let mut planes = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    planes.push(WindowPlane { root: d.u32()?, opacity: d.u8()? });
+                }
+                WindowScene { surface_id, planes }
+            }
             K::SubsurfaceCreated => SubsurfaceCreated {
                 surface_id: d.u32()?,
             },
@@ -3018,11 +3136,30 @@ mod tests {
             frame: [0, 0, 720, 1600],
             surface_insets: [0, 0, 0, 0],
         });
+        roundtrip(Message::PresentYv12 {
+            surface_id: 7, width: 736, height: 1280, stride: 736, usage: 0x133,
+            alloc_id: 4, crop: BufferCrop::full(720, 1280), ints: vec![-1, 0, i32::MAX],
+        });
+        roundtrip(Message::WindowScene {
+            surface_id: 7,
+            planes: vec![
+                WindowPlane { root: 91, opacity: 0 },
+                WindowPlane { root: 0, opacity: 255 },
+                WindowPlane { root: 37, opacity: 128 },
+            ],
+        });
+        roundtrip(Message::SetSurfaceViewRect {
+            surface_id: 14,
+            rect: [-60, 127, 1000, 2047],
+        });
         roundtrip(Message::CreateSurfaceView {
             parent: 1,
             control: 51,
-            sub_layer: -2,
-            rect: [-8, 24, 1080, 2460],
+            layout: SurfaceViewLayout {
+                sub_layer: -2,
+                rect: [-8, 24, 1080, 2460],
+                window_root: 0x8456_1234,
+            },
         });
         roundtrip(Message::CreateSubsurface {
             parent_pid: 42,

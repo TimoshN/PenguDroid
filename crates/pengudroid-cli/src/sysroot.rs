@@ -1318,6 +1318,7 @@ pub fn art_test(args: &[String]) -> i32 {
     } else {
         Command::new(&exe)
     };
+    crate::runner::apply_guest_allocator_defaults(&mut cmd);
     cmd.arg("__art")
         .arg("--sysroot")
         .arg(&root)
@@ -1849,6 +1850,7 @@ pub fn art_main(args: &[String]) -> i32 {
             }
         }
     };
+    crate::boot_dex_paging::configure(layout.framework.join("framework.jar"));
     let mut image_location = layout.framework.join("boot.art");
     if cfg!(target_arch = "arm")
         && std::env::var_os("PENGUDROID_ART_BOOT_IMAGE").as_deref() == Some(std::ffi::OsStr::new("1"))

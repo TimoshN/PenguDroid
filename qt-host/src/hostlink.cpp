@@ -285,6 +285,7 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         emit statusReceived(surface, isError, text);
         break;
     }
+    case Protocol::TagYv12Frame:
     case Protocol::TagFrame: {
         // 1 + 7*4 + 1 + 8 + 2 = 40 bytes of header before the int words.
         if (size < 40)
@@ -301,6 +302,21 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         const int intCount = take<quint16>(data + 38);
         if (size < 40 + intCount * 4)
             return;
+        if (uchar(data[0]) == Protocol::TagYv12Frame) {
+            const int x = take<qint16>(data + 30);
+            const int y = take<qint16>(data + 32);
+            const int right = take<qint16>(data + 34);
+            const int bottom = take<qint16>(data + 36);
+            if (frame.cpu || frame.format != 0x32315659 || !frame.allocId
+                    || frame.width > 8192 || frame.height > 8192
+                    || frame.stride < frame.width || frame.stride > 16384
+                    || frame.stride % 32 || frame.height % 2
+                    || x < 0 || y < 0 || right <= x || bottom <= y
+                    || right > int(frame.width) || bottom > int(frame.height)
+                    || intCount > 48 || fds->size() < 2 || fds->size() > 9)
+                return;
+            frame.videoCrop = QRect(x, y, right - x, bottom - y);
+        }
         for (int i = 0; i < intCount; ++i)
             frame.ints.append(take<qint32>(data + 40 + i * 4));
         frame.fds.swap(*fds);
@@ -332,10 +348,20 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         if (size >= 5)
             emit surfaceClosed(take<quint32>(data + 1));
         break;
+    case Protocol::TagWindowScene: {
+        if (size < 10 || size > 5 + 128 * 5 || (size - 5) % 5)
+            break;
+        std::vector<WindowComposition::Plane> planes;
+        planes.reserve((size - 5) / 5);
+        for (int i = 5; i < size; i += 5)
+            planes.push_back({take<quint32>(data + i), quint8(data[i + 4])});
+        emit windowScene(take<quint32>(data + 1), planes);
+        break;
+    }
     case Protocol::TagSurfaceOrder:
-        if (size == 13)
+        if (size == 13 || size == 17)
             emit surfaceOrder(take<quint32>(data + 1), take<qint32>(data + 5),
-                              take<quint32>(data + 9));
+                              take<quint32>(data + 9), size == 17 ? take<quint32>(data + 13) : 0);
         break;
     case Protocol::TagSurfaceLayout:
         // tag + surface + parent + x + y + width + height = 25 bytes.

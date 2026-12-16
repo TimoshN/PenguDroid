@@ -117,6 +117,50 @@ int main(int argc, char **argv)
     char result[10]{};
     require(recv(peer, result, sizeof(result), MSG_WAITALL) == 10 && uchar(result[4]) == Protocol::TagDmabufResult
             && result[5] == 1 && result[9] == Protocol::DmabufImported, "DMA-BUF result");
+    int commits = 0;
+    QObject::connect(&link, &HostLink::windowScene,
+                     [&](quint32 activity, const std::vector<WindowComposition::Plane> &planes) {
+        ++commits;
+        require(activity == 7 && planes.size() == 2, "complete scene");
+        require(planes[0].root == 0 && planes[0].opacity == 255, "activity plane");
+        require(planes[1].root == 42 && planes[1].opacity == 128, "popup plane");
+    });
+    QByteArray scene(1, char(Protocol::TagWindowScene));
+    put(scene, quint32(7));
+    put(scene, quint32(0));
+    scene.append(char(255));
+    put(scene, quint32(42));
+    writeBytes(peer, wire(scene)); // Truncated plane must not replace the old scene.
+    scene.append(char(128));
+    writeBytes(peer, wire(scene));
+    QCoreApplication::processEvents();
+    require(commits == 1, "one atomic window stack");
+
+    QByteArray yuv(1, char(Protocol::TagYv12Frame));
+    for (quint32 value : {9u, 736u, 1280u, 736u, 0x32315659u, 0x133u, 12u})
+        put(yuv, value);
+    yuv.append(char(0));
+    for (int value : {0, 0, 720, 1280, 1})
+        put(yuv, qint16(value));
+    put(yuv, qint32(-2));
+    int lease[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, lease) == 0, "lease");
+    const QByteArray video = wire(yuv);
+    sendFirstByte(peer, video[0], lease[0]);
+    writeBytes(peer, video.mid(1));
+    QCoreApplication::processEvents();
+    require(!link.takePendingFrame(&frame), "lease without handle rejected");
+    sendFirstByte(peer, video[0], lease[0]);
+    sendFirstByte(peer, video[1], lease[1]);
+    writeBytes(peer, video.mid(2));
+    QCoreApplication::processEvents();
+    require(link.takePendingFrame(&frame) && frame.fds.size() == 2
+            && frame.videoCrop == QRect(0, 0, 720, 1280) && frame.width == 736
+            && frame.ints == QList<qint32>{-2}, "YV12 crop, handle and release lease");
+    for (int fd : frame.fds)
+        close(fd);
+    close(lease[0]);
+    close(lease[1]);
     close(peer);
     return 0;
 }

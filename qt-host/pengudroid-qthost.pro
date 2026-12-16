@@ -42,6 +42,8 @@ SOURCES += \
 
 HEADERS += \
     src/androidsurface.h \
+    src/popuphandoff.h \
+    src/windowcomposition.h \
     src/gralloc.h \
     src/dmabuf.h \
     src/cameraimport.h \

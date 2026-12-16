@@ -8,6 +8,7 @@
 #define QTHOST_HOSTLINK_H
 
 #include "qthostprotocol.h"
+#include "windowcomposition.h"
 
 #include <QObject>
 #include <QString>
@@ -57,7 +58,8 @@ signals:
     void statusReceived(quint32 surface, bool isError, const QString &text);
     void frameReceived();
     void surfaceClosed(quint32 surface);
-    void surfaceOrder(quint32 surface, qint32 subLayer, quint32 control);
+    void windowScene(quint32 activity, const std::vector<WindowComposition::Plane> &planes);
+    void surfaceOrder(quint32 surface, qint32 subLayer, quint32 control, quint32 windowRoot);
     void surfaceLayout(quint32 surface, quint32 parent,
                        qint32 x, qint32 y, quint32 width, quint32 height);
     /** The guest asked for a file: `mime` may be empty (any file). */

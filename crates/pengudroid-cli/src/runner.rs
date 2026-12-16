@@ -55,6 +55,44 @@ pub fn self_command() -> Command {
     Command::new(self_exe())
 }
 
+/// Configure only the final guest exec: glibc reads these settings before
+/// main(), and the outer launcher has already applied pengudroid.env here.
+/// Never change the allocator of the broker, Qt host or launching process.
+pub(crate) fn apply_guest_allocator_defaults(cmd: &mut Command) {
+    if cfg!(target_env = "gnu") {
+        allocator_defaults(cmd, |key| std::env::var_os(key));
+    }
+}
+
+fn allocator_defaults(cmd: &mut Command, inherited: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    if inherited("PENGUDROID_MALLOC_TUNING").is_some_and(|v| v != "1") {
+        return;
+    }
+    let tunables = inherited("GLIBC_TUNABLES").unwrap_or_default();
+    let tunables = tunables.to_string_lossy();
+    const THRESHOLD: &str = "131072"; // 128 KiB
+    for (key, tunable, value) in [
+        ("MALLOC_ARENA_MAX", "glibc.malloc.arena_max", "2"),
+        (
+            "MALLOC_MMAP_THRESHOLD_",
+            "glibc.malloc.mmap_threshold",
+            THRESHOLD,
+        ),
+        (
+            "MALLOC_TRIM_THRESHOLD_",
+            "glibc.malloc.trim_threshold",
+            THRESHOLD,
+        ),
+    ] {
+        let configured = tunables
+            .split(':')
+            .any(|pair| pair.split_once('=').is_some_and(|(k, _)| k == tunable));
+        if !configured && inherited(key).is_none() {
+            cmd.env(key, value);
+        }
+    }
+}
+
 /// Build a daemon command, selecting the hidden entry point of a multi-call build.
 pub fn daemon_command(binary: &Path) -> Command {
     let mut command = if let Some(loader) = std::env::var_os("PENGUDROID_SPAWN_LOADER") {
@@ -394,5 +432,46 @@ fn print_apk_summary(info: &ApkInfo) {
     }
     if !info.permissions.is_empty() {
         println!("permissions:  {}", info.permissions.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn guest_allocator_defaults_and_opt_out() {
+        let mut cmd = Command::new("guest");
+        allocator_defaults(&mut cmd, |_| None);
+        let vars: BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(vars.len(), 3);
+        assert_eq!(vars[OsStr::new("MALLOC_ARENA_MAX")], Some(OsStr::new("2")));
+        for key in ["MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_"] {
+            assert_eq!(vars[OsStr::new(key)], Some(OsStr::new("131072")));
+        }
+
+        let mut disabled = Command::new("guest");
+        allocator_defaults(&mut disabled, |key| {
+            (key == "PENGUDROID_MALLOC_TUNING").then(|| "0".into())
+        });
+        assert!(disabled.get_envs().next().is_none());
+    }
+
+    #[test]
+    fn guest_allocator_preserves_individual_overrides_and_tls_tunables() {
+        let mut cmd = Command::new("guest");
+        allocator_defaults(&mut cmd, |key| match key {
+            "MALLOC_ARENA_MAX" => Some("4".into()),
+            "GLIBC_TUNABLES" => {
+                Some("glibc.rtld.optional_static_tls=32768:glibc.malloc.trim_threshold=0".into())
+            }
+            _ => None,
+        });
+        let vars: BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(vars.len(), 1);
+        let key = OsStr::new("MALLOC_MMAP_THRESHOLD_");
+        assert_eq!(vars[key], Some(OsStr::new("131072")));
     }
 }

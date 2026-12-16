@@ -1153,6 +1153,33 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
         };
         let (msg, raw_fds) = received;
         let (reply, out_fds, close) = match msg {
+            Message::PresentYv12 {
+                surface_id, width, height, stride, usage, alloc_id, crop, ints,
+            } => {
+                let fds: Vec<OwnedFd> = raw_fds.into_iter()
+                    .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }).collect();
+                let valid = (2..=9).contains(&fds.len())
+                    && (1..=8192).contains(&width) && (1..=8192).contains(&height)
+                    && (width..=16384).contains(&stride) && stride % 32 == 0
+                    && height % 2 == 0 && alloc_id != 0
+                    && crop.dimensions(width, height).is_ok()
+                    && daemon.owns_surface(surface_id, peer.pid)
+                    && daemon.graphics.lock().unwrap().as_ref()
+                        .is_some_and(|gfx| gfx.is_subsurface(surface_id));
+                let sent = valid && daemon.qt_host.as_ref().is_some_and(|link| {
+                    let raw: Vec<_> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+                    link.send_yv12(&crate::qthost::HostFrame {
+                        surface_id, width, height, stride, usage, alloc_id,
+                        format: 0x3231_5659, cpu: false,
+                        crop: (crop.left as i16, crop.top as i16, crop.right as i16, crop.bottom as i16),
+                        ints: &ints, fds: &raw,
+                    }).is_ok()
+                });
+                let reply = if sent { Message::Ack } else {
+                    Message::Error { code: -22, message: "invalid or unavailable Qt YV12 layer".into() }
+                };
+                (Some(reply), vec![], false)
+            }
             Message::PresentShm {
                 surface_id,
                 width,
@@ -1733,7 +1760,8 @@ fn handle(
             }
         }
 
-        Message::CreateSurfaceView { parent, control, sub_layer, rect: [x, y, right, bottom] } => {
+        Message::CreateSurfaceView { parent, control, layout } => {
+            let [x, y, right, bottom] = layout.rect;
             let error = |message: &str| {
                 (Some(Message::Error { code: -22, message: message.into() }), vec![], false)
             };
@@ -1754,7 +1782,7 @@ fn handle(
             else { return error("SurfaceView creation failed") };
             // Layout and order must precede the first buffer, regardless of which
             // of the app's render threads wins the first swap.
-            link.send_surface_order(surface_id, sub_layer, control);
+            link.send_surface_order(surface_id, layout.sub_layer, control, layout.window_root);
             drop(guard);
             daemon.remember_surface_owner(surface_id, peer.pid);
             (Some(Message::SubsurfaceCreated { surface_id }), vec![], false)
@@ -1829,6 +1857,11 @@ fn handle(
                     .and_then(|gfx| gfx.create_subsurface(parent, x, y, width, height));
                 if let (Some(surface_id), Some(layer)) = (created, layer) {
                     layer.surface_id = surface_id;
+                    // Publish the stable ViewRoot before a queued frame can
+                    // reach Qt. A popup may replace its producer mid-video.
+                    if let Some(link) = &daemon.qt_host {
+                        link.send_surface_order(surface_id, 0, 0, layer.root_id as u32);
+                    }
                 }
                 (created, key)
             };
@@ -2400,6 +2433,38 @@ fn handle(
             }
         }
 
+        Message::WindowScene { surface_id, planes } => {
+            let valid = !planes.is_empty()
+                && planes.len() <= pengudroid_proto::MAX_SCENE_WINDOWS
+                && planes.iter().any(|p| p.root == 0)
+                && planes.iter().enumerate().all(|(i, p)| {
+                    !planes[..i].iter().any(|prev| prev.root == p.root)
+                })
+                && daemon.owns_surface(surface_id, peer.pid)
+                && daemon.graphics.lock().unwrap().as_ref()
+                    .is_some_and(|gfx| gfx.is_toplevel(surface_id));
+            let sent = valid && daemon.qt_host.as_ref()
+                .is_some_and(|link| link.send_window_scene(surface_id, &planes).is_ok());
+            let reply = if sent { Message::Ack } else {
+                Message::Error { code: -22, message: "invalid or unavailable Qt window scene".into() }
+            };
+            (Some(reply), vec![], false)
+        }
+
+        Message::SetSurfaceViewRect { surface_id, rect } => {
+            let ok = daemon.owns_surface(surface_id, peer.pid)
+                && daemon.graphics.lock().unwrap().as_mut()
+                    .is_some_and(|gfx| gfx.set_surface_view_rect(surface_id, rect));
+            if ok {
+                (Some(Message::Ack), vec![], false)
+            } else {
+                (Some(Message::Error {
+                    code: -22,
+                    message: "invalid or unowned Qt surface destination".into(),
+                }), vec![], false)
+            }
+        }
+
         Message::SetSubsurfacePosition { surface_id, x, y } => {
             let mut guard = daemon.graphics.lock().unwrap();
             let ok = match guard.as_mut() {
@@ -2624,7 +2689,7 @@ fn handle(
             vec![],
             false,
         ),
-        Message::PresentDmabuf { .. } | Message::PresentShm { .. } => (
+        Message::PresentDmabuf { .. } | Message::PresentShm { .. } | Message::PresentYv12 { .. } => (
             Some(Message::Error {
                 code: -22,
                 message: "buffer presentation must carry an fd".into(),
@@ -3563,7 +3628,10 @@ mod tests {
         };
         assert_eq!(host.recv_frame().unwrap().0[0], 0x02);
         let create = |parent, control, sub_layer| Message::CreateSurfaceView {
-            parent, control, sub_layer, rect: [0, 0, 720, 1440],
+            parent, control,
+            layout: pengudroid_proto::SurfaceViewLayout {
+                sub_layer, rect: [0, 0, 720, 1440], window_root: 42,
+            },
         };
         let draw = |control: u32, z: i32| {
             let (reply, _, _) = call(&d, &p, create(base, control, z));
@@ -3580,6 +3648,7 @@ mod tests {
             assert_eq!(&order[1..5], &surface_id.to_le_bytes());
             assert_eq!(&order[5..9], &z.to_le_bytes());
             assert_eq!(&order[9..13], &control.to_le_bytes());
+            assert_eq!(&order[13..17], &42u32.to_le_bytes());
             d.submit_wlegl_frame(0, p.pid, PendingWleglFrame {
                 surface_id, fds: vec![], ints: vec![], width: 720, height: 1440,
                 stride: 2880, format: pengudroid_proto::abi::WLEGL_FD_FLAG | 1,
@@ -3593,6 +3662,34 @@ mod tests {
         let overlay = draw(65, -1);
         let map = draw(51, -2);
         assert_ne!(overlay, map);
+        let scene = |surface_id, ids: &[u32]| Message::WindowScene {
+            surface_id,
+            planes: ids.iter().map(|&root| pengudroid_proto::WindowPlane {
+                root, opacity: if root == 0 { 255 } else { 128 },
+            }).collect(),
+        };
+        assert!(matches!(call(&d, &p, scene(map, &[0])).0, Some(Message::Error { .. })));
+        assert!(matches!(call(&d, &p, scene(base, &[0, 0])).0, Some(Message::Error { .. })));
+        assert!(matches!(call(&d, &p, scene(base, &[42])).0, Some(Message::Error { .. })));
+        assert!(matches!(call(&d, &p, scene(base, &[0, 42])).0, Some(Message::Ack)));
+        let snapshot = host.recv_frame().unwrap().0;
+        assert_eq!(snapshot[0], 0x12);
+        assert_eq!(&snapshot[1..5], &base.to_le_bytes());
+        assert_eq!(&snapshot[5..], &[0, 0, 0, 0, 255, 42, 0, 0, 0, 128]);
+
+        let move_view = |surface_id, rect| Message::SetSurfaceViewRect { surface_id, rect };
+        for rect in [[-8, 24, 712, 984], [0; 4], [0, 0, 720, 1440]] {
+            assert!(matches!(call(&d, &p, move_view(map, rect)).0, Some(Message::Ack)));
+            let layout = host.recv_frame().unwrap().0;
+            let [x, y, r, b] = rect;
+            assert_eq!(layout[0], 0x09);
+            assert_eq!(&layout[1..5], &map.to_le_bytes());
+            assert_eq!(&layout[5..9], &base.to_le_bytes());
+            assert_eq!(layout[9..], [x, y, r - x, b - y].map(i32::to_le_bytes).concat());
+        }
+        for (id, rect) in [(base, [0, 0, 1, 1]), (map, [1, 2, 0, 0]), (map, [0, 0, i32::MAX, 1])] {
+            assert!(matches!(call(&d, &p, move_view(id, rect)).0, Some(Message::Error { .. })));
+        }
         assert!(matches!(call(&d, &p, create(map, 77, 1)).0, Some(Message::Error { .. })));
         assert!(matches!(call(&d, &p, create(base, 0, 1)).0, Some(Message::Error { .. })));
     }
@@ -3678,6 +3775,7 @@ mod tests {
         };
         assert_ne!(popup, base);
         receive(0x09, popup); // LAYOUT
+        receive(0x11, popup); // ORDER with owning ViewRoot
         receive(0x03, popup); // queued FRAME
         assert!(d.pending_wlegl_frames.lock().unwrap().is_empty());
         submit(anw, 3);

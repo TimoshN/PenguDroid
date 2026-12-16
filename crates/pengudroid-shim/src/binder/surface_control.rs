@@ -9,6 +9,7 @@ use super::{
     after_interface_token, read_string16, u32_at, BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE,
     NEXT_HANDLE,
 };
+use pengudroid_proto::SurfaceViewLayout;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{atomic::Ordering, LazyLock, Mutex};
 
@@ -49,9 +50,11 @@ pub(crate) struct Layer {
 #[derive(Clone, Copy)]
 struct Producer {
     control: u32,
-    // SurfaceView.mSubLayer followed by mScreenRect. A BLAST producer
-    // without an owning SurfaceView (e.g. a ViewRoot) has no layout here.
-    layout: Option<[i32; 5]>,
+    // A ViewRoot producer has no SurfaceView layout.
+    layout: Option<SurfaceViewLayout>,
+    // Final HWUI position, including ancestor transforms, independent
+    // of the provisional destination captured during Java layout.
+    render_rect: Option<[i32; 4]>,
 }
 
 #[derive(Default)]
@@ -163,6 +166,7 @@ pub(crate) fn attach_surface(surface: usize, id: u32) {
                 Producer {
                     control: id,
                     layout: None,
+                    render_rect: None,
                 },
             );
     }
@@ -187,26 +191,61 @@ pub extern "C" fn __pengudroid_blast_surface_layer(window: usize) -> u32 {
     scene.producer(window).map_or(0, |p| p.control)
 }
 
-pub(crate) fn set_view_layout(surface: usize, layout: [i32; 5]) {
+pub(crate) fn set_view_layout(surface: usize, layout: SurfaceViewLayout) {
     let mut scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(producer) = scene.surfaces.get_mut(&surface) {
         producer.layout = Some(layout);
     }
 }
 
-/// # Safety
-/// `out` must point to a writable array of five i32s.
+/// RenderThread callback. Coalesce to the latest rect; never wait for IPC
+/// here. Late callbacks for a detached producer must not move its successor.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_surface_view_layout(
-    window: usize,
-    out: *mut [i32; 5],
-) -> u32 {
+pub extern "C" fn __pengudroid_report_surface_position(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    control: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    let rect = if right <= left || bottom <= top {
+        [0; 4]
+    } else {
+        [left, top, right, bottom]
+    };
+    let mut scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    for producer in scene.surfaces.values_mut() {
+        if producer.control == control {
+            producer.render_rect = Some(rect);
+        }
+    }
+}
+
+pub(crate) fn video_rect(surface: usize, control: u32) -> Option<[i32; 4]> {
     let scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Producer {
-        control,
-        layout: Some(layout),
-    }) = scene.producer(window)
-    else {
+    let producer = scene.surfaces.get(&surface)?;
+    if producer.control != control {
+        return None;
+    }
+    producer.render_rect.or_else(|| producer.layout.map(|l| l.rect))
+}
+
+pub(crate) fn view_layout(window: usize) -> Option<(u32, SurfaceViewLayout)> {
+    let scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    let producer = scene.producer(window)?;
+    Some((producer.control, producer.layout?))
+}
+
+/// # Safety
+/// `out` must point to a writable SurfaceViewLayout.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_surface_view_layout_v2(
+    window: usize,
+    out: *mut SurfaceViewLayout,
+) -> u32 {
+    let Some((control, layout)) = view_layout(window) else {
         return 0;
     };
     out.write(layout);
@@ -221,16 +260,20 @@ mod tests {
     fn only_a_matched_view_gets_order_and_replacement_drops_old_geometry() {
         let surface = 0x1234_5670;
         let window = surface + 2 * std::mem::size_of::<usize>();
-        let layout = [-2, 0, 0, 1080, 2460];
-        let mut out = [0; 5];
+        let layout = SurfaceViewLayout {
+            sub_layer: -2,
+            rect: [0, 270, 1080, 2190],
+            window_root: 42,
+        };
+        let mut out = SurfaceViewLayout::default();
         attach_surface(surface, 51);
         assert_eq!(
-            unsafe { __pengudroid_surface_view_layout(window, &mut out) },
+            unsafe { __pengudroid_surface_view_layout_v2(window, &mut out) },
             0
         );
         set_view_layout(surface, layout);
         assert_eq!(
-            unsafe { __pengudroid_surface_view_layout(window, &mut out) },
+            unsafe { __pengudroid_surface_view_layout_v2(window, &mut out) },
             51
         );
         assert_eq!(layout, out);
@@ -238,11 +281,32 @@ mod tests {
         detach_surface(surface, 51);
         assert_eq!(__pengudroid_blast_surface_layer(window), 65);
         assert_eq!(
-            unsafe { __pengudroid_surface_view_layout(window, &mut out) },
+            unsafe { __pengudroid_surface_view_layout_v2(window, &mut out) },
             0
         );
         detach_surface(surface, 65);
         assert_eq!(__pengudroid_blast_surface_layer(window), 0);
+    }
+
+    #[test]
+    fn render_position_is_coalesced_and_scoped_to_the_live_control() {
+        let surface = 0x3456_7800;
+        let report = |control, y| __pengudroid_report_surface_position(
+            std::ptr::null_mut(), std::ptr::null_mut(), control, 0, y, 1080, y + 1920
+        );
+        attach_surface(surface, 9001);
+        let layout = SurfaceViewLayout { rect: [0, 270, 1080, 2190], ..Default::default() };
+        set_view_layout(surface, layout);
+        assert_eq!(video_rect(surface, 9001), Some(layout.rect));
+        report(9001, 320);
+        report(9001, 600);
+        assert_eq!(video_rect(surface, 9001), Some([0, 600, 1080, 2520]));
+        attach_surface(surface, 9002);
+        set_view_layout(surface, layout);
+        report(9001, 800);
+        assert_eq!(video_rect(surface, 9001), None);
+        assert_eq!(video_rect(surface, 9002), Some(layout.rect));
+        detach_surface(surface, 9002);
     }
 
     #[test]

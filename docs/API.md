@@ -44,6 +44,27 @@ example, `PENGUDROID_AUDIO_BACKEND=pulseaudio pengudroid audio-test` opens a
 PulseAudio stream and plays half a second of silence. The setting is shared by
 AudioTrack, AAudio, OpenSL ES, the daemon ring, and the direct CLI test.
 
+## Guest memory and presentation defaults
+
+These are runtime defaults, not additions to the prefix file. Existing
+prefixes pick them up on the next launch with an updated runtime. Put an
+override in `pengudroid.env` and restart the app to change one setting.
+
+| Setting | Default | Scope and opt-out |
+| --- | --- | --- |
+| `PENGUDROID_MALLOC_TUNING` | `1` | ART and native guests on glibc. Set `0` to skip PenguDroid's allocator defaults. |
+| `PENGUDROID_BOOT_DEX_ON_DEMAND` | `1` | ART guests with a visible activity. Set `0` to keep the original framework working set. |
+| `PENGUDROID_QT_DMA_HEAP_ASYNC` | `1` | Qt DMA-heap SurfaceViews only. Set `0` to wait synchronously for each GPU copy. |
+| `PENGUDROID_STREAMCAMERA` | On for supported ARMv7 MTK Qt player packages | H.264 playback through the StreamCamera decoder. Set `0` to opt out. This does not open the camera. |
+| `PENGUDROID_VIDEO_ZERO_COPY` | `1` with that player profile; `window` on other packages using the tested ARMv7 Hybris gralloc; otherwise off | `window`: direct YV12 EGLImage import for Qt CPU window producers. `1`: also import gralloc-backed Codec2 output. `0`: use memfd. This controls presentation, not hardware decode. |
+
+The allocator defaults are `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`
+and `MALLOC_TRIM_THRESHOLD_=131072`. Explicit values, including the corresponding
+`glibc.malloc.*` settings in `GLIBC_TUNABLES`, take precedence individually.
+The launcher adds defaults only to the final guest command, not the broker or
+Qt host. The APK asset reader always uses file-backed access. MOVE batching
+and the additional overlay FPS cap remain opt-in.
+
 ## Runtime keymapper preference
 
 ART launches load the package's saved keymap automatically. Set
@@ -120,6 +141,7 @@ Frames use a length prefix: `[u32 body_len][body]`, where `body = [kind u8][fiel
 | `SetWindowState { surface_id, state }` → `Ack` | CLI → daemon | Ask the compositor to maximize (`WINDOW_MAXIMIZED`), fullscreen (`WINDOW_FULLSCREEN`), or leave both. `state` may combine only those two bits; anything else is `Error { code: -22 }`, and an unknown surface is `-3`. The resulting `configure` keeps the guest buffer and only moves the window, which is what makes "resize without losing internal resolution" work. Used by `pengudroid window` (see [LIMITATIONS.md](LIMITATIONS.md) §4.2). |
 | `SurfaceGeometry { surface_id, … }` → `SurfaceGeometry { width, height, display_width, display_height }` | CLI/guest → daemon | Ask what a surface is showing: the guest's own buffer size versus the window it is scaled into. Send it with `Message::query_surface_geometry`. `Error { code: -3 }` means the daemon has no such surface, which happens normally while an app replaces its window; `-19` means there is no compositor. Used by `PENGUDROID_FOLLOW_RESIZE` to follow a live window resize (see [LIMITATIONS.md](LIMITATIONS.md) §4.2). |
 | `PresentFrame { surface_id }` → `Ack` | Guest → daemon | Commit the shared buffer. |
+| `PresentYv12` + native fds + lease socket → `Ack` | Guest → daemon → Qt | v27. Gralloc allocation size, stride, usage, allocation ID, crop and handle words. Ack only confirms forwarding; Qt writes `I` on import and closes the socket on release. EOF without import requests SHM fallback. |
 | `PresentShm { surface_id, width, height, stride, format }` + fd → `Ack` | Guest → daemon | Snapshot a CPU memfd buffer and present it through `wl_shm`. Android formats 1/2/4/5 are supported; stride is in bytes. `Ack` means the source buffer may be reused; it does not prove that the frame appeared on screen. |
 | `GetProp` / `SetProp` / `ListProps` | CLI/guest | Access the property store. |
 | `Shutdown` → `Goodbye` | CLI → daemon | Shut down cleanly. |

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Summarize one profiled Qt-host run (ui.log and MaxNext.launch.log delta).
+"""Summarize a profiled Qt-host run (ui.log and guest launch log deltas).
 
-Rates count successful async presents / Qt root swaps *during contact*, not
+Contact rates count successful async presents / Qt swaps per surface, not
 idle time or scanout. Qt samples are reported in 60-frame batches, so a touch
 with partial Qt coverage is excluded from Qt rates, not treated as 0 FPS.
+The first 500 ms after UP are reported separately for long enough pauses.
+Stage timings and replacement counts cover whole log batches, including
+warm-up and fling frames. Do not sum layer rates: one swap can update both.
 """
 
 import argparse
@@ -18,7 +21,10 @@ BUTTON = re.compile(r"\[gleshim:input\] ts=(\d+) (recv|poll) PointerButton \{ bu
 MOTION = re.compile(r"\[gleshim:input\] ts=(\d+) poll PointerMotion")
 PRESENT = re.compile(r"\[gleshim:async\] ts=(\d+) frame=(\d+) success=true touch_seq=(\d+) kind=(\w+) touch_to_present_ms=(\d+) fence_wait_us=(\d+) present_us=(\d+)")
 TOUCH = re.compile(r"touch (down|up) slot=\d+ .* mono_us=([1-9]\d*)")
-PROFILE = re.compile(r"guest-frame-profile received=(\d+) replaced=(\d+) samples_us=queue/import/swap(/mono)? (.*)")
+HEAP = re.compile(r"\[gleshim:heap\] surface=(\d+) alloc_us=(\d+) setup_us=(\d+) finish_us=(\d+) ipc_us=(\d+) pace_us=(\d+) swap_us=(\d+)")
+HEAP_ASYNC = re.compile(r"\[gleshim:heap-async\] surface=(\d+) alloc_us=(\d+) setup_us=(\d+) wait_us=(\d+) ipc_us=(\d+)")
+MOVE_BATCH = re.compile(r"input: MOVE batch n=(\d+) latest_age_ms=(\d+)")
+PROFILE = re.compile(r"guest-(?:frame-profile|layer-profile surface=(\d+)) received=(\d+) replaced=(\d+) samples_us=queue/import/swap(/mono)? (.*)")
 
 
 def gestures(boundaries):
@@ -56,19 +62,62 @@ def timing(values):
             f"ms p50/p95 (n={len(ordered)})")
 
 
-def rate(label, windows, timestamps, unit="FPS"):
+def rate(label, windows, timestamps, unit="FPS", arrivals=None):
     duration = sum(end - start for start, end in windows)
     if not duration:
         print(f"  {label}: no fully sampled gestures")
         return
     rates, gaps, count = [], [], 0
+    arrival_gaps = []
     for start, end in windows:
-        frames = timestamps[bisect.bisect_left(timestamps, start):bisect.bisect_left(timestamps, end)]
+        lo, hi = bisect.bisect_left(timestamps, start), bisect.bisect_left(timestamps, end)
+        frames = timestamps[lo:hi]
+        if arrivals is not None:
+            arrival_gaps.extend(arrivals[i] - arrivals[i - 1] for i in range(lo + 1, hi))
         count += len(frames)
         rates.append(len(frames) * 1000 / (end - start))
         gaps.extend(b - a for a, b in zip(frames, frames[1:]))
     print(f"  {label}: {count * 1000 / duration:.1f} {unit}, min/max per gesture "
           f"{min(rates):.1f}/{max(rates):.1f}, gaps {timing(gaps)}; {len(windows)} gestures")
+    if gaps and unit == "FPS":
+        p99 = sorted(gaps)[math.ceil(len(gaps) * 0.99) - 1]
+        slow = sum(gap > 25 for gap in gaps)
+        print(f"    p99 {p99:.2f} ms, max {max(gaps):.2f} ms, "
+              f">25 ms: {slow}/{len(gaps)} ({100 * slow / len(gaps):.1f}%)")
+        if arrival_gaps:
+            print(f"    Host arrival gaps for these swaps: {timing(arrival_gaps)}")
+
+
+def qt_profile(surface, batches, windows):
+    label = f"Qt layer {surface}" if surface else "Qt"
+    received = replaced = 0
+    samples, timed = [], []
+    for batch_received, batch_replaced, mono, batch in batches:
+        received += int(batch_received)
+        replaced += int(batch_replaced)
+        for sample in batch.split():
+            seq = tuple(int(field) for field in sample.split("/"))
+            samples.append(seq[:3])
+            if mono:
+                # Recover the host arrival of the frame that reached this swap.
+                # This excludes replaced frames and is not the producer rate.
+                timed.append((seq[3] / 1000, (seq[3] - sum(seq[:3])) / 1000))
+    if timed:
+        swaps, arrivals = zip(*sorted(timed))
+        covered = [(a, b) for a, b in windows if swaps[0] <= a < b <= swaps[-1]]
+        rate(f"{label} swaps" if surface else "Qt root swaps", covered, swaps, arrivals=arrivals)
+        # Compare drag with inertia without counting idle time from long pauses.
+        # Require a following gesture so the log is known to cover the interval.
+        after = [(up, up + 500) for (_, up), (down, _) in zip(windows, windows[1:])
+                 if swaps[0] <= up and up + 500 <= min(down, swaps[-1])]
+        if after:
+            rate(f"{label} first 500 ms after UP", after, swaps)
+    if received:
+        print(f"  {label} frames replaced before sync: {replaced}/{received} ({100 * replaced / received:.1f}%)")
+    if samples:
+        for i, stage in enumerate(("host → QSG sync", "import", "import → swap")):
+            print(f"  {label} {stage}: {timing([s[i] / 1000 for s in samples])}")
+        print(f"  {label} host → swap: {timing([sum(s) / 1000 for s in samples])}")
 
 
 def summarize(ui_text, guest_text, skip_gestures):
@@ -76,17 +125,9 @@ def summarize(ui_text, guest_text, skip_gestures):
     recv, poll = [], []
     for ts, action, pressed in BUTTON.findall(guest_text):
         (recv if action == "recv" else poll).append((pressed == "true", int(ts)))
-    received = replaced = 0
-    samples, swaps = [], []
-    for batch_received, batch_replaced, mono, batch in PROFILE.findall(ui_text):
-        received += int(batch_received)
-        replaced += int(batch_replaced)
-        for sample in batch.split():
-            seq = tuple(int(field) for field in sample.split("/"))
-            samples.append(seq[:3])
-            if mono:
-                swaps.append(seq[3] / 1000)
-    swaps.sort()
+    profiles = {}
+    for surface, *batch in PROFILE.findall(ui_text):
+        profiles.setdefault(surface, []).append(batch)
     presents = {int(frame): (int(ts), int(seq), kind, int(touch), int(fence), int(ack))
                 for ts, frame, seq, kind, touch, fence, ack in PRESENT.findall(guest_text)}
     # The guest's concurrently written log can truncate individual receipt
@@ -102,19 +143,27 @@ def summarize(ui_text, guest_text, skip_gestures):
     motion = sorted(map(int, MOTION.findall(guest_text)))
     if motion:
         rate("Guest pointer motion polled", windows, motion, "events/s")
+    moves = MOVE_BATCH.findall(guest_text)
+    if moves:
+        count = sum(int(n) for n, _ in moves)
+        ages = [int(age) for _, age in moves]
+        print(f"  Guest MOVE: {count} samples in {len(moves)} batches; latest sample age {timing(ages)}")
     if presents:
         rate("Guest async presents", windows, sorted(frame[0] for frame in presents.values()))
-    elif recv or poll:
+    elif (recv or poll) and not (HEAP.search(guest_text) or HEAP_ASYNC.search(guest_text)):
         print("  Guest async presents: no successful async samples in trace")
-    if swaps:
-        covered = [(a, b) for a, b in windows if swaps[0] <= a < b <= swaps[-1]]
-        rate("Qt root swaps", covered, swaps)
-    if received:
-        print(f"  Qt frames replaced before sync: {replaced}/{received} ({100 * replaced / received:.1f}%)")
-    if samples:
-        for i, stage in enumerate(("host → QSG sync", "import", "import → swap")):
-            print(f"  Qt {stage}: {timing([s[i] / 1000 for s in samples])}")
-        print(f"  Qt host → swap: {timing([sum(s) / 1000 for s in samples])}")
+    for surface, batches in sorted(profiles.items()):
+        qt_profile(surface, batches, windows)
+    for pattern, mode, stages in (
+        (HEAP, "DMA heap", ("alloc", "setup", "finish", "IPC", "pace", "swap")),
+        (HEAP_ASYNC, "async DMA heap", ("alloc", "setup", "worker wait", "IPC")),
+    ):
+        heap = {}
+        for surface, *values in pattern.findall(guest_text):
+            heap.setdefault(surface, []).append([int(v) / 1000 for v in values])
+        for surface, frames in sorted(heap.items()):
+            for stage, values in zip(stages, zip(*frames)):
+                print(f"  Guest {mode} {surface} {stage}: {timing(values)}")
     if presents:
         frames = sorted(presents.values())
         unique_moves = {}

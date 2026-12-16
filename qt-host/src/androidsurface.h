@@ -52,8 +52,9 @@ public:
     // Opt-in host-stage timing; enabled before the first guest frame.
     void startFrameProfile();
     void startStartupTiming();
+    void setWindowScene(quint32 activity, const std::vector<WindowComposition::Plane> &planes);
     /** A popup's rectangle in guest display coordinates (parent 0 = base). */
-    void setSurfaceOrder(quint32 surface, qint32 subLayer, quint32 control);
+    void setSurfaceOrder(quint32 surface, qint32 subLayer, quint32 control, quint32 windowRoot);
     void setSurfaceLayout(quint32 surface, quint32 parent,
                           qint32 x, qint32 y, quint32 width, quint32 height);
     void applyStatus(quint32 surface, bool isError, const QString &text);
@@ -93,7 +94,7 @@ signals:
     void dmabufResult(quint32 frame, int result);
     void keyboardVisibleChanged();
     void textMenuChanged();
-    void frameProfileReport(int received, int replaced, const QByteArray &samples);
+    void frameProfileReport(quint32 layer, int received, int replaced, const QByteArray &samples);
     /** Forwarded from the daemon link: the guest wants a file picked. */
     void filePickRequested(const QString &action, const QString &mime);
 
@@ -143,13 +144,17 @@ private:
     // One Android window = one layer. The base window (the chat, the login
     // screen) is full-screen; popups/context menus are separate full-screen
     // windows with a translucent scrim that must blend OVER the base window
-    // instead of replacing it. Layers are composited in m_layerOrder.
+    // instead of replacing it.
     struct Layer
     {
         // Written on the main thread, consumed during scene-graph sync.
         GuestFrame pending;
         bool pendingValid = false;
+        bool closing = false;
+        int heldSyncs = 0;
         qint64 pendingNs = 0;
+        int received = 0;
+        int replaced = 0;
         // Render-thread state.
         QSGTexture *texture = nullptr;
         unsigned textureGlId = 0;
@@ -157,9 +162,13 @@ private:
         bool isCpu = false;
         bool isDmabuf = false;
         bool dmabufTopDown = false;
+        quint64 videoTicket = 0;
+        int videoLease = -1;
+        QRect videoCrop;
         bool hasFrame = false;
         // Popup geometry in parent buffer pixels (parent == 0 for a root).
         quint32 parent = 0;
+        quint32 windowRoot = 0; // popup ViewRoot and its SurfaceViews share this ID
         qint32 subLayer = 0;
         quint32 control = 0; // nonzero for a SurfaceView, not an independent popup
         QRect rect;
@@ -168,6 +177,7 @@ private:
     /** Import a layer's pending frame on the render thread. */
     bool importPending(Layer &layer);
     void discardPending(Layer &layer);
+    void releaseVideo(Layer &layer);
     void invalidateDmabufTextures();
     unsigned importGralloc(const GuestFrame &frame);
     QSGTexture *importCpu(const GuestFrame &frame);
@@ -180,13 +190,19 @@ private:
 
     HostLink *m_link = nullptr;
     GrallocImporter m_gralloc;
+    quint64 m_videoTicket = 0;
     bool m_loggedDmabuf = false;
     QMetaObject::Connection m_dmabufInvalidation;
 
     QMap<quint32, Layer> m_layers;
-    // Arrival order is only a tie-breaker within the same Android layer.
+    // Arrival order is a fallback for windows not yet in the Android stack.
     QList<quint32> m_layerOrder;
-    // Surfaces closed on the main thread, textures freed on the render one.
+    QMap<quint32, std::vector<WindowComposition::Plane>> m_windowScenes;
+    std::vector<WindowComposition::Draw> m_drawList;
+    bool m_sceneDirty = true;
+    void rebuildScene();
+    // Closed producers cannot receive new frames. A retiring popup can
+    // retain its last texture until the next producer takes over at sync.
     QList<quint32> m_pendingClose;
 
     // Gralloc texture cache with the daemon's recycling policy.
@@ -198,15 +214,18 @@ private:
     bool m_startupSwapLogged = false;
     QMetaObject::Connection m_startupSwapConnection;
     bool m_profileFrames = false;
-    int m_profileReceived = 0;
-    int m_profileReplaced = 0;
-    int m_renderReceived = 0;
-    int m_renderReplaced = 0;
-    qint64 m_frameArrivalNs = 0;
-    qint64 m_frameImportNs = 0;
-    qint64 m_frameImportUs = 0;
-    QByteArray m_profileSamples;
-    int m_profileCount = 0;
+    struct FrameProfile
+    {
+        int received = 0;
+        int replaced = 0;
+        qint64 arrivalNs = 0;
+        qint64 importNs = 0;
+        qint64 importUs = 0;
+        QByteArray samples;
+        int count = 0;
+    };
+    // Key 0 preserves the original root stream across activity changes.
+    QMap<quint32, FrameProfile> m_renderProfiles;
 
     // Self-test producer.
     QTimer *m_selfTestTimer = nullptr;

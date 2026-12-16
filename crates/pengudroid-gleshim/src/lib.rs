@@ -32,13 +32,13 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use pengudroid_proto::abi::ANDROID_RGBA_8888;
-use pengudroid_proto::{default_socket_path, BufferCrop, Message, Role, PROTO_VERSION};
+use pengudroid_proto::{default_socket_path, BufferCrop, Message, Role, SurfaceViewLayout, PROTO_VERSION};
 use pengudroid_socket::Connection;
 
 include!(concat!(env!("OUT_DIR"), "/gl_forwarders.rs"));
@@ -1272,6 +1272,7 @@ struct SurfaceRec {
     layer_resolved: bool,
     child_of_early: bool,
     surface_view: Option<SurfaceView>,
+    heap_presenter: Option<dmabuf::presenter::Presenter>,
     /// Android ViewRoot window type; separates main and popup recycling pools.
     window_type: i32,
     /// Popup buffer origin in the parent window, including surface insets.
@@ -1289,8 +1290,7 @@ struct SurfaceRec {
 struct SurfaceView {
     parent: u32,
     control: u32,
-    sub_layer: i32,
-    rect: [i32; 4],
+    layout: SurfaceViewLayout,
 }
 
 impl SurfaceRec {
@@ -2031,25 +2031,23 @@ fn is_blast_surface(window: usize) -> bool {
 }
 
 fn surface_view(window: usize, parent: u32, width: u32, height: u32) -> Option<SurfaceView> {
-    type Lookup = unsafe extern "C" fn(usize, *mut [i32; 5]) -> u32;
+    type Lookup = unsafe extern "C" fn(usize, *mut SurfaceViewLayout) -> u32;
     static LOOKUP: OnceLock<Option<Lookup>> = OnceLock::new();
     let lookup = LOOKUP.get_or_init(|| unsafe {
-        sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_surface_view_layout").and_then(cast_fn)
+        sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_surface_view_layout_v2").and_then(cast_fn)
     }).as_ref()?;
-    let mut layout = [0; 5];
+    let mut layout = SurfaceViewLayout::default();
     let control = unsafe { lookup(window, &mut layout) };
     if control == 0 {
         return None;
     }
-    let [sub_layer, x, y, right, bottom] = layout;
+    let [x, y, right, bottom] = layout.rect;
     // During initial attachment Android may not have computed the destination
     // rect yet. Never change the render buffer to match the destination.
-    let rect = if right > x && bottom > y {
-        [x, y, right, bottom]
-    } else {
-        [x, y, x.saturating_add(width as i32), y.saturating_add(height as i32)]
-    };
-    Some(SurfaceView { parent, control, sub_layer, rect })
+    if right <= x || bottom <= y {
+        layout.rect = [x, y, x.saturating_add(width as i32), y.saturating_add(height as i32)];
+    }
+    Some(SurfaceView { parent, control, layout })
 }
 
 /// Resolve Android's window metadata before presenting a recyclable GL target.
@@ -2240,8 +2238,8 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
     }
 
     let (w, h) = (rec.w, rec.h);
-    let request = if let Some(SurfaceView { parent, control, sub_layer, rect }) = rec.surface_view {
-        Message::CreateSurfaceView { parent, control, sub_layer, rect }
+    let request = if let Some(SurfaceView { parent, control, layout }) = rec.surface_view {
+        Message::CreateSurfaceView { parent, control, layout }
     } else if rec.child_of_early {
         Message::CreateSubsurface {
             parent_pid: std::process::id() as i32,
@@ -2286,7 +2284,7 @@ fn ensure_surface_id(st: &mut State, rec: &mut SurfaceRec) -> Result<u32, String
             rec.surface_id = surface_id;
             rec.owns_surface = true;
             if let Some(view) = rec.surface_view {
-                eprintln!("[gleshim] SurfaceView control={} sub_layer={} rect={:?} -> surface {surface_id}", view.control, view.sub_layer, view.rect);
+                eprintln!("[gleshim] SurfaceView control={} sub_layer={} rect={:?} -> surface {surface_id}", view.control, view.layout.sub_layer, view.layout.rect);
             }
             // The host's resize follower lives in this same process and has to
             // know which surface the window manager is scaling. It gets its own
@@ -4844,6 +4842,7 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         layer_resolved: texture_window,
         child_of_early: surface_view.is_some(),
         surface_view,
+        heap_presenter: None,
         window_type: 0,
         window_x: 0,
         window_y: 0,
@@ -5032,7 +5031,11 @@ pub unsafe extern "C" fn eglDestroySurface(_dpy: EGLDisplay, surface: EGLSurface
         return EGL_FALSE;
     }
     eprintln!("[gleshim] eglDestroySurface surface={surface:p}");
-    video_texture::disconnect_window(&mut *(surface as *mut SurfaceRec));
+    let rec = &mut *(surface as *mut SurfaceRec);
+    if let Some(mut presenter) = rec.heap_presenter.take() {
+        presenter.drain();
+    }
+    video_texture::disconnect_window(rec);
     {
         live_surfaces()
             .lock()
@@ -5127,6 +5130,7 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         layer_resolved: true,
         child_of_early: false,
         surface_view: None,
+        heap_presenter: None,
         window_type: 0,
         window_x: 0,
         window_y: 0,
@@ -5688,6 +5692,9 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     // this is the other moment deferred GL deletes can be flushed.
     flush_gl_deletes(host);
     let rec = &mut *(surface as *mut SurfaceRec);
+    if let Some(presenter) = rec.heap_presenter.as_mut() {
+        presenter.drain();
+    }
     #[cfg(target_arch = "aarch64")]
     if !rec.texture_window && rec.w >= 600 && rec.h >= 600 {
         gralloc::video_fd_probe::maybe_run(host);
@@ -5886,9 +5893,43 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         };
     }
 
+    static PROFILE_HEAP: OnceLock<bool> = OnceLock::new();
+    let mut timing = (heap_snapshot
+        && *PROFILE_HEAP.get_or_init(|| env_truthy("PENGUDROID_PROFILE_DMA_HEAP")))
+    .then(dmabuf::heap::SnapshotTiming::default);
+    let rec = &mut *(surface as *mut SurfaceRec);
+    let overlay_fps = if heap_snapshot && rec.surface_view.is_some_and(|v| v.layout.sub_layer == -1) {
+        static LIMIT: OnceLock<u64> = OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("PENGUDROID_QT_MEDIA_OVERLAY_MAX_FPS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        })
+    } else {
+        0
+    };
     let export = if heap_snapshot {
-        let rec = &*(surface as *const SurfaceRec);
-        dmabuf::heap::snapshot(host, rec.w, rec.h)
+        // First submission resolves the owned SurfaceView ID and probes Qt
+        // import synchronously. Roots may be rebound; never queue them by ID.
+        static ASYNC: OnceLock<bool> = OnceLock::new();
+        if rec.surface_view.is_some() && rec.owns_surface && rec.surface_id != 0
+            && rec.heap_presenter.is_none()
+            && *ASYNC.get_or_init(|| {
+                const KEY: &str = "PENGUDROID_QT_DMA_HEAP_ASYNC";
+                std::env::var_os(KEY).is_none() || env_truthy(KEY)
+            })
+        {
+            rec.heap_presenter = dmabuf::presenter::Presenter::start(rec.surface_id);
+        }
+        match dmabuf::heap::snapshot(host, rec.w, rec.h, timing.as_mut(), rec.heap_presenter.as_mut()) {
+            Ok(None) => {
+                pace_swap_with_limit(surface as usize, overlay_fps);
+                return EGL_TRUE;
+            }
+            Ok(Some(frame)) => Ok(frame),
+            Err(error) => Err(error),
+        }
     } else if qt_snapshot {
         dmabuf::export_qt_snapshot(surface, host)
     } else {
@@ -5930,26 +5971,23 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
             };
         }
     };
-    let rec = &*(surface as *const SurfaceRec);
-
     // Take ownership so the fd is closed no matter how presentation ends; the
     // daemon receives its own descriptor via SCM_RIGHTS.
     // SAFETY: `exported.fd` is a freshly exported descriptor we own.
-    let fd = OwnedFd::from_raw_fd(exported.fd);
-
-    match dmabuf::present_dmabuf(
-        surface,
-        rec.w,
-        rec.h,
-        exported.stride,
-        exported.fourcc,
-        exported.modifier,
-        exported.offset,
-        qt_snapshot,
-        fd.as_raw_fd(),
-    ) {
-        Ok(()) => {
-            pace_swap(surface as usize);
+    let _fd = OwnedFd::from_raw_fd(exported.fd);
+    let before_ipc = timing.as_ref().map(|_| std::time::Instant::now());
+    match dmabuf::present_dmabuf(surface, &exported, qt_snapshot) {
+        Ok(surface_id) => {
+            let before_pace = timing.as_ref().map(|_| std::time::Instant::now());
+            pace_swap_with_limit(surface as usize, overlay_fps);
+            if let (Some(t), Some(ipc), Some(pace)) = (timing, before_ipc, before_pace) {
+                eprintln!(
+                    "[gleshim:heap] surface={} alloc_us={} setup_us={} finish_us={} ipc_us={} pace_us={} swap_us={}",
+                    surface_id, t.alloc_us, t.setup_us, t.finish_us,
+                    (pace - ipc).as_micros(), pace.elapsed().as_micros(),
+                    profile_started.elapsed().as_micros()
+                );
+            }
             notify_frame_presented_vsync();
             EGL_TRUE
         }
@@ -5975,12 +6013,14 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
 
 /// Minimum interval between two swaps, in microseconds, for a given cap.
 /// `0` means "no cap" (the historical behaviour).
-fn frame_gap_micros(max_fps: u64) -> Option<u64> {
-    if max_fps == 0 {
-        None
-    } else {
-        Some(1_000_000u64.div_ceil(max_fps))
-    }
+fn frame_gap_micros(max_fps: u64, extra_limit: u64) -> Option<u64> {
+    // An overlay budget can only tighten the normal per-surface limit.
+    let fps = match (max_fps, extra_limit) {
+        (0, 0) => return None,
+        (fps, 0) | (0, fps) => fps,
+        (a, b) => a.min(b),
+    };
+    Some(1_000_000u64.div_ceil(fps))
 }
 
 /// How long to sleep so that `now + sleep` lands on `last + gap`. A swap that
@@ -6020,6 +6060,10 @@ fn reserve_frame_slot(previous_next: Option<u64>, now_us: u64, gap_us: u64) -> (
 /// one 60 Hz budget, so an app with an hwui window and a game surface (Beach
 /// Buggy Racing 2 has four) slowed each of them down.
 fn pace_swap(surface: usize) {
+    pace_swap_with_limit(surface, 0);
+}
+
+fn pace_swap_with_limit(surface: usize, extra_limit: u64) {
     use std::time::{Duration, Instant};
     static LAST_US: OnceLock<Mutex<std::collections::HashMap<usize, u64>>> = OnceLock::new();
     static MAX_FPS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -6030,7 +6074,7 @@ fn pace_swap(surface: usize) {
             .or_else(|| hud::mangohud_config_value("fps_limit").and_then(|v| v.parse().ok()))
             .unwrap_or(60)
     });
-    let Some(gap) = frame_gap_micros(max_fps) else {
+    let Some(gap) = frame_gap_micros(max_fps, extra_limit) else {
         return;
     };
     // `Instant` has no absolute epoch; anchor our own clock at the first call
@@ -6385,10 +6429,13 @@ mod tests {
     #[test]
     fn frame_pacing_math() {
         // 0 disables the cap entirely.
-        assert_eq!(frame_gap_micros(0), None);
+        assert_eq!(frame_gap_micros(0, 0), None);
+        assert_eq!(frame_gap_micros(60, 15), Some(66_667));
+        assert_eq!(frame_gap_micros(15, 60), Some(66_667));
+        assert_eq!(frame_gap_micros(0, 15), Some(66_667));
         // 60 fps -> 16667 us (rounded up, never shorter than the frame budget).
-        assert_eq!(frame_gap_micros(60), Some(16_667));
-        assert_eq!(frame_gap_micros(1), Some(1_000_000));
+        assert_eq!(frame_gap_micros(60, 0), Some(16_667));
+        assert_eq!(frame_gap_micros(1, 0), Some(1_000_000));
         // On time or late swap: nothing to sleep.
         assert_eq!(micros_to_sleep(1_000, 1_000, 16_667), 16_667);
         assert_eq!(micros_to_sleep(1_000, 17_667, 16_667), 0);

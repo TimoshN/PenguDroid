@@ -325,6 +325,31 @@ fn nal_units(data: &[u8]) -> Vec<(u8, &[u8])> {
     }
     units
 }
+/// MTK's StreamCamera accepts out-of-band codec data at open but may not
+/// produce any frames unless SPS/PPS also precede the first IDR in-band.
+/// Preserve the original access unit, including a leading AUD, if it already
+/// carries both sets. This affects the vendor packet, not libavc's consumed
+/// byte count or the Codec2 work ordinal.
+#[cfg(any(test, target_arch = "arm"))]
+fn armv7_first_idr(prefix: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut have_sps = false;
+    let mut have_pps = false;
+    let mut insert = 0;
+    for (kind, bytes) in nal_units(data) {
+        match kind {
+            1 | 5 => break,
+            7 => have_sps = true,
+            8 => have_pps = true,
+            9 => insert = bytes.as_ptr() as usize + bytes.len() - data.as_ptr() as usize,
+            _ => {}
+        }
+    }
+    if (have_sps && have_pps) || prefix.is_empty() {
+        return data.to_vec();
+    }
+    [&data[..insert], prefix, &data[insert..]].concat()
+}
+
 fn sequence_parameter_set(data: &[u8]) -> Option<&[u8]> {
     nal_units(data)
         .into_iter()
@@ -848,6 +873,18 @@ mod tests {
         assert!(!prefer_software_for_square_clip(1080, 1080));
         assert!(!prefer_software_for_square_clip(426, 180));
         assert!(!prefer_software_for_square_clip(1920, 810));
+    }
+
+    #[test]
+    fn armv7_streamcamera_seeds_the_first_idr_after_an_optional_aud() {
+        let csd = &[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2][..];
+        let idr = &[0, 0, 1, 0x65, 3][..];
+        let aud = &[0, 0, 0, 1, 9, 0xf0][..];
+        let complete = [aud, csd, idr].concat();
+        assert_eq!(armv7_first_idr(csd, idr), [csd, idr].concat());
+        assert_eq!(armv7_first_idr(csd, &[aud, idr].concat()), complete);
+        assert_eq!(armv7_first_idr(csd, &complete), complete);
+        assert_eq!(armv7_first_idr(&[], idr), idr);
     }
 
     #[test]

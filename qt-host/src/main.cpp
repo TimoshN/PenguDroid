@@ -187,7 +187,7 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         } else if (argument == QStringLiteral("--location")) {
             options.location = true;
         } else if (argument == QStringLiteral("--media-codec2")) {
-#if defined(Q_PROCESSOR_ARM_64)
+#if defined(Q_PROCESSOR_ARM_64) || defined(Q_PROCESSOR_ARM_32)
             options.mediaCodec2 = true;
 #endif
         } else if (argument == QStringLiteral("--no-daemon")) {
@@ -470,6 +470,7 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                              QTimer::singleShot(250, []() { qApp->quit(); });
                      });
     QObject::connect(link, &HostLink::surfaceOrder, surface, &AndroidSurfaceItem::setSurfaceOrder);
+    QObject::connect(link, &HostLink::windowScene, surface, &AndroidSurfaceItem::setWindowScene);
     QObject::connect(link, &HostLink::surfaceLayout, surface,
                      [surface](quint32 id, quint32 parent, qint32 x, qint32 y,
                                quint32 w, quint32 h) {
@@ -538,8 +539,8 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     qunsetenv("PENGUDROID_LOCATION");
     if (options.location && options.launchGuest && !options.selfTest)
         qputenv("PENGUDROID_LOCATION", "1");
-    // Generated ARM64 packages ship the stock software Codec2 store; do not
-    // assume a device-specific StreamCamera hardware decoder is available.
+    // Request the Qt player profile. The launcher checks the device and
+    // packaged codec bridges before enabling ARMv7 StreamCamera.
     if (options.mediaCodec2 && options.launchGuest && !options.selfTest
             && !qEnvironmentVariableIsSet("PENGUDROID_CODEC2_AVC"))
         qputenv("PENGUDROID_CODEC2_AVC", "1");

@@ -238,8 +238,16 @@ fn compile_math_shim(out_dir: &PathBuf) {
 
     // Unlike round/rint, these return integers in both ABIs. WebRTC uses
     // llround(double) to construct its pacing DataRate from a floating factor.
-    const DOUBLE_TO_INTEGER: &[&str] = &["llround", "lrint"];
+    const DOUBLE_TO_INTEGER: &[&str] = &["llround", "lround", "lrint"];
     const FLOAT_TO_INTEGER: &[&str] = &["lrintf"];
+
+    // The second argument is one core word: an output pointer (frexp,
+    // modf) or a signed exponent (ldexp, scalbn). On ARM32 long double
+    // has the same representation and calling convention as double.
+    const DOUBLE_WITH_WORD: &[&str] = &[
+        "frexp", "frexpl", "modf", "modfl", "ldexp", "ldexpl", "scalbn", "scalbnl",
+    ];
+    const FLOAT_WITH_WORD: &[&str] = &["frexpf", "modff", "ldexpf", "scalbnf"];
 
     let mut assembly =
         String::from(".syntax unified\n.arch armv7-a\n.fpu vfpv3-d16\n.arm\n.text\n");
@@ -252,6 +260,8 @@ fn compile_math_shim(out_dir: &PathBuf) {
         (BINARY_FLOAT, 3u8),
         (DOUBLE_TO_INTEGER, 4u8),
         (FLOAT_TO_INTEGER, 5u8),
+        (DOUBLE_WITH_WORD, 6u8),
+        (FLOAT_WITH_WORD, 7u8),
     ] {
         for name in names {
             writeln!(rust, "    \"{name}\",").unwrap();
@@ -272,12 +282,15 @@ fn compile_math_shim(out_dir: &PathBuf) {
                 1 => assembly.push_str("    vldr d0, [sp, #0]\n    vldr d1, [sp, #8]\n"),
                 2 | 5 => assembly.push_str("    vldr s0, [sp, #0]\n"),
                 3 => assembly.push_str("    vldr s0, [sp, #0]\n    vldr s1, [sp, #4]\n"),
+                // softfp (r0:r1, r2) -> hard-float (d0, r0), or (r0, r1) -> (s0, r0).
+                6 => assembly.push_str("    vldr d0, [sp, #0]\n    ldr r0, [sp, #8]\n"),
+                7 => assembly.push_str("    vldr s0, [sp, #0]\n    ldr r0, [sp, #4]\n"),
                 _ => unreachable!(),
             }
             assembly.push_str("    blx r12\n");
             match kind {
-                0 | 1 => assembly.push_str("    vmov r0, r1, d0\n"),
-                2 | 3 => assembly.push_str("    vmov r0, s0\n"),
+                0 | 1 | 6 => assembly.push_str("    vmov r0, r1, d0\n"),
+                2 | 3 | 7 => assembly.push_str("    vmov r0, s0\n"),
                 // long or long long already returned in r0 or r0:r1.
                 4 | 5 => (),
                 _ => unreachable!(),

@@ -26,6 +26,8 @@ use crate::camera_discovery;
 mod location;
 #[path = "max_camera.rs"]
 mod max_camera;
+#[path = "motion_batch.rs"]
+mod motion_batch;
 #[path = "notifications.rs"]
 mod notifications;
 #[path = "power.rs"]
@@ -34,6 +36,8 @@ mod power;
 mod rotation;
 #[path = "surface_view.rs"]
 mod surface_view;
+#[path = "window_scene.rs"]
+mod window_scene;
 #[path = "telecom.rs"]
 mod telecom;
 #[path = "text_menu.rs"]
@@ -4532,6 +4536,7 @@ pub fn loop_forever(env: &JniEnv) {
     let webview_software = webview::software_enabled();
     let mut next_webview_scan = std::time::Instant::now();
     let mut popup_screen_origins = Vec::new();
+    let mut membership = window_scene::Membership::observe(env);
     let mut rotation = rotation::Rotation::default();
     loop {
         theme::sync(env);
@@ -4550,7 +4555,8 @@ pub fn loop_forever(env: &JniEnv) {
             next_webview_scan = now + std::time::Duration::from_millis(500);
             let _ = webview::software_window_tick(env);
         }
-        register_window_layers(env, &mut popup_screen_origins);
+        let stack_changed = membership.as_mut().is_some_and(|m| m.changed(env));
+        register_window_layers(env, &mut popup_screen_origins, stack_changed);
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);
         text_menu::drain(env);
@@ -6581,7 +6587,13 @@ fn spawn_input_pump(env: &JniEnv) {
         };
 
         // Deliver a single-pointer event (`TOOL_TYPE_FINGER` for touch, `ACTION_HOVER_MOVE` via 6-arg).
-        let inject = |action: i32, x: f32, y: f32, down_time: i64| {
+        use motion_batch::{MotionBatch, Sample};
+        let batch_ms = std::env::var("PENGUDROID_QT_MOVE_BATCH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| (1..=50).contains(ms) && std::env::var_os("PENGUDROID_QT_HOST").is_some());
+        let add_batch = batch_ms.and_then(|_| env.method_id(motion_class, "addBatch", "(JFFFFI)V"));
+        let inject_samples = |action: i32, x: f32, y: f32, down_time: i64, samples: &[Sample]| {
             let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
                 return;
             };
@@ -6623,33 +6635,47 @@ fn spawn_input_pump(env: &JniEnv) {
                     "input: window origin {origin_x:.0},{origin_y:.0}; local {local_x:.0},{local_y:.0}"
                 );
             }
-            let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
-            let event = if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE) {
-                multi_touch.as_ref().and_then(|multi| {
-                    let frame = crate::keymap_gesture::Frame {
-                        action,
-                        starts_gesture: action == ACTION_DOWN,
-                        pointers: vec![crate::keymap_gesture::Pointer { id: 0, x, y }],
-                    };
-                    multi.obtain(&env, motion_class, &frame, down_time, now)
+            let obtain_event = |x: f32, y: f32, now: i64| {
+                if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE) {
+                    multi_touch.as_ref().and_then(|multi| {
+                        let frame = crate::keymap_gesture::Frame {
+                            action,
+                            starts_gesture: action == ACTION_DOWN,
+                            pointers: vec![crate::keymap_gesture::Pointer { id: 0, x, y }],
+                        };
+                        multi.obtain(&env, motion_class, &frame, down_time, now)
+                    })
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    env.call_static_object(
+                        motion_class,
+                        obtain,
+                        &[
+                            JValue { j: down_time },
+                            JValue { j: now },
+                            JValue { i: action },
+                            JValue { f: x },
+                            JValue { f: y },
+                            JValue { i: 0 },
+                        ],
+                    )
                 })
+            };
+            // Build history in raw display coordinates. offsetLocation below
+            // localizes the whole batch once, preserving raw coordinates.
+            let event = if let (Some((first, rest)), Some(add)) = (samples.split_first(), add_batch) {
+                let initial = obtain_event(first.x, first.y, first.time);
+                initial.filter(|&event| !event.is_null() && rest.iter().all(|s| {
+                    env.call_void(event, add, &[
+                        JValue { j: s.time }, JValue { f: s.x }, JValue { f: s.y },
+                        JValue { f: 1.0 }, JValue { f: 1.0 }, JValue { i: 0 },
+                    ])
+                })).or_else(|| obtain_event(x, y, samples.last().unwrap().time))
             } else {
-                None
-            }
-            .or_else(|| {
-                env.call_static_object(
-                    motion_class,
-                    obtain,
-                    &[
-                        JValue { j: down_time },
-                        JValue { j: now },
-                        JValue { i: action },
-                        JValue { f: x },
-                        JValue { f: y },
-                        JValue { i: 0 },
-                    ],
-                )
-            });
+                obtain_event(x, y, env.call_static_long(clock_class, uptime, &[]).unwrap_or(0))
+            };
             if let Some(event) = event {
                 if !event.is_null() {
                     localize_motion(event, origin_x, origin_y);
@@ -6669,6 +6695,8 @@ fn spawn_input_pump(env: &JniEnv) {
                 gesture_root.set(0);
             }
         };
+
+        let inject = |action, x, y, down_time| inject_samples(action, x, y, down_time, &[]);
 
         // Mouse wheel scroll using `PointerCoords.setAxisValue(AXIS_VSCROLL = 9, delta)`.
         let inject_scroll = |x: f32, y: f32, delta: f32| {
@@ -6898,7 +6926,7 @@ fn spawn_input_pump(env: &JniEnv) {
         let gesture_down = std::cell::Cell::new(0i64);
         let outside_focus_armed = std::cell::Cell::new(false);
         let webview_stub_touch_active = std::cell::Cell::new(false);
-        let deliver_touch_event = |event: crate::keymap_gesture::TouchEvent| {
+        let deliver_samples = |event: crate::keymap_gesture::TouchEvent, samples: &[Sample]| {
             use crate::keymap_gesture::TouchEvent;
             if webview_stub_touch_active.get() {
                 if matches!(event, TouchEvent::Up { .. }) {
@@ -6984,7 +7012,7 @@ fn spawn_input_pump(env: &JniEnv) {
                             .set(env.call_static_long(clock_class, uptime, &[]).unwrap_or(0));
                         inject(ACTION_DOWN, x, y, gesture_down.get());
                     }
-                    TouchEvent::Move { x, y, .. } => inject(ACTION_MOVE, x, y, gesture_down.get()),
+                    TouchEvent::Move { x, y, .. } => inject_samples(ACTION_MOVE, x, y, gesture_down.get(), samples),
                     TouchEvent::Up { x, y, .. } => inject(ACTION_UP, x, y, gesture_down.get()),
                 }
                 return;
@@ -7005,7 +7033,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 match frame.action {
                     0 => inject(ACTION_DOWN, pointer.x, pointer.y, gesture_down.get()),
                     1 => inject(ACTION_UP, pointer.x, pointer.y, gesture_down.get()),
-                    2 => inject(ACTION_MOVE, pointer.x, pointer.y, gesture_down.get()),
+                    2 => inject_samples(ACTION_MOVE, pointer.x, pointer.y, gesture_down.get(), samples),
                     _ => {}
                 }
                 return;
@@ -7040,6 +7068,8 @@ fn spawn_input_pump(env: &JniEnv) {
                 );
             }
         };
+
+        let deliver_touch_event = |event| deliver_samples(event, &[]);
 
         // Universal native kernel touch setup:
         // 1. Open all hardware kernel touchscreens via `/dev/input/event*`.
@@ -7093,6 +7123,12 @@ fn spawn_input_pump(env: &JniEnv) {
             println!("input: hardware kernel touch is primary; compositor touch deduplicated");
         }
 
+        // Hardware and virtual evdev contacts already have a separate
+        // coalescing path; only batch the direct Qt single-pointer bridge.
+        let mut moves = batch_ms
+            .filter(|_| add_batch.is_some() && !kernel_touch_primary && virtual_touch.is_none())
+            .map(MotionBatch::new);
+        let trace_moves = std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some();
         let mut kernel_pointer_ids = crate::keymap_gesture::KernelPointerIds::default();
         let mut drain_kernel_touches = || {
             let (sw, sh) = (surface_w().max(1) as f32, surface_h().max(1) as f32);
@@ -7417,7 +7453,26 @@ fn spawn_input_pump(env: &JniEnv) {
                     }
                 }
             }
-            if unsafe { poll(buf.as_mut_ptr()) } == 0 {
+            let received = unsafe { poll(buf.as_mut_ptr()) } != 0;
+            if let Some(batch) = &mut moves {
+                let event = received.then(|| (
+                    u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                ));
+                let samples = batch.poll(monotonic_ms() as u64, event);
+                if let Some(&Sample { time, x, y }) = samples.last() {
+                    let Some(_refs) = env.local_frame(64) else { return };
+                    if trace_moves {
+                        let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(time);
+                        eprintln!("input: MOVE batch n={} latest_age_ms={}", samples.len(), now - time);
+                    }
+                    deliver_samples(crate::keymap_gesture::TouchEvent::Move {
+                        id: crate::keymap_gesture::MOUSE_POINTER, x, y,
+                    }, samples);
+                    batch.clear();
+                }
+            }
+            if !received {
                 if gamepad_state.look_nonzero() && last_look_motion.elapsed() >= LOOK_IDLE {
                     if let Some(_frame) = env.local_frame(64) {
                         let out = gamepad_state.decay_look();
@@ -7622,6 +7677,12 @@ fn spawn_input_pump(env: &JniEnv) {
                 1 | 3 => {
                     last = (a, b);
                     if pressed {
+                        if let (3, Some(batch)) = (tag, &mut moves) {
+                            let surface = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                            let time = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
+                            batch.push(surface, Sample { time, x: a, y: b });
+                            continue;
+                        }
                         if let Some(vt) = virtual_touch.as_mut() {
                             let _ = vt.touch_move(0, a, b);
                         }
@@ -9846,6 +9907,7 @@ fn keyboard_root_for_input(
     let change_focus = env.method_id(root_class, "windowFocusChanged", "(Z)V")?;
     let stopped = env.field_id(root_class, "mStopped", "Z")?;
     let count = env.call_int(roots, size, &[])?;
+    let order = window_scene::InputOrder::current(env, roots, count);
     let mut windows = Vec::new();
     let mut target = None;
     for i in 0..count {
@@ -9873,15 +9935,16 @@ fn keyboard_root_for_input(
         {
             continue;
         }
-        let rank = (env.int_field(params, type_field), i);
-        if target.as_ref().map_or(true, |(best, _)| rank > *best) {
-            target = Some((rank, root));
+        let kind = env.int_field(params, type_field);
+        let rank = order.rank(kind, i);
+        if target.as_ref().map_or(true, |(best, _, _)| rank > *best) {
+            target = Some((rank, root, kind));
         }
     }
-    let (rank, target) = target?;
+    let (rank, target, kind) = target?;
     println!(
-        "input: keyboard_root selected {target:p} type={} index={} among {count}",
-        rank.0, rank.1
+        "input: keyboard_root selected {target:p} type={kind} index={} among {count}",
+        rank.1
     );
     for (root, view) in windows {
         let focused = env.is_same_object(root, target);
@@ -9937,8 +10000,10 @@ fn touchable_popup_at(
     let stopped = env.field_id(root_class, "mStopped", "Z")?;
     let system = env.find_class("java/lang/System")?;
     let identity = env.static_method_id(system, "identityHashCode", "(Ljava/lang/Object;)I")?;
+    let count = env.call_int(roots, size, &[])?;
+    let order = window_scene::InputOrder::current(env, roots, count);
     let mut best = None;
-    for i in 0..env.call_int(roots, size, &[])? {
+    for i in 0..count {
         let Some(root) = env.call_object(roots, get, &[JValue { i }]).filter(|r| !r.is_null()) else {
             continue;
         };
@@ -9968,7 +10033,7 @@ fn touchable_popup_at(
             };
             Some(rect_contains([0, 0, dimension("getWidth", "width")?, dimension("getHeight", "height")?], point))
         });
-        let rank = (window_type, i);
+        let rank = order.rank(window_type, i);
         if hit == Some(true) && best.as_ref().is_none_or(|(previous, _)| rank > *previous) {
             best = Some((rank, root));
         }
@@ -12993,7 +13058,11 @@ impl Drop for PopupScreenOrigin<'_> {
 /// Publish real ViewRoot/Surface identities for gleshim. This observer runs on
 /// the main Looper, so type/visibility and Surface.mNativeObject are read at
 /// Android's ownership boundary rather than guessed from EGL creation order.
-fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScreenOrigin<'a>>) {
+fn register_window_layers<'a>(
+    env: &'a JniEnv,
+    popup_origins: &mut Vec<PopupScreenOrigin<'a>>,
+    stack_changed: bool,
+) {
     use std::collections::HashMap;
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     // The last field is a global Surface reference retained until retirement.
@@ -13006,7 +13075,7 @@ fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScre
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
+        if !stack_changed && last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
             // A traversal can write the placeholder origin back into AttachInfo.
             // Publish the current anchor before the next Looper message (which
             // could open an anchored panel), not after the regular scan delay.
@@ -13036,7 +13105,7 @@ fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScre
         if result.is_err() {
             *slot = None;
         }
-        result.is_ok()
+        matches!(result, Ok((pengudroid_proto::Message::Ack, _)))
     }
     let _ = (|| -> Option<()> {
         let _frame = env.local_frame(128)?;
@@ -13110,19 +13179,16 @@ fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScre
         let mut current = Vec::new();
         let mut regions = HashMap::new();
         let mut current_origins = Vec::new();
+        let mut scene = if qt_host {
+            window_scene::Capture::new(env, root_class, params_class)
+        } else {
+            None
+        };
         for i in 0..env.call_int(roots, size, &[])? {
             let Some(root) = env.call_object(roots, get, &[JValue { i }]) else {
                 continue;
             };
             if root.is_null() {
-                continue;
-            }
-            let surface = env.object_field(root, surface_field);
-            if surface.is_null() {
-                continue;
-            }
-            let native = env.long_field(surface, native_field) as u64;
-            if native == 0 {
                 continue;
             }
             let params = env.object_field(root, params_field);
@@ -13138,6 +13204,18 @@ fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScre
             let root_id = env
                 .call_static_int(system, identity, &[JValue { l: root }])
                 .unwrap_or(0) as u32 as u64;
+            if let Some(scene) = &mut scene {
+                scene.add(env, root, params, root_id as u32, window_type, visible);
+            }
+            // Logical window lifetime is independent of BLAST attachment.
+            let surface = env.object_field(root, surface_field);
+            if surface.is_null() {
+                continue;
+            }
+            let native = env.long_field(surface, native_field) as u64;
+            if native == 0 {
+                continue;
+            }
             let attach = env.object_field(root, attach_field);
             let renderer = if attach.is_null() {
                 std::ptr::null_mut()
@@ -13211,6 +13289,9 @@ fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScre
                     .unwrap_or([0; 4]),
             ));
         }
+        if let Some(scene) = scene {
+            scene.publish(env, roots, send);
+        }
         if qt_host {
             *popup_origins = current_origins;
             *popup_touch_regions().lock().unwrap_or_else(|e| e.into_inner()) = regions;
@@ -13257,6 +13338,9 @@ fn register_window_layers<'a>(env: &'a JniEnv, popup_origins: &mut Vec<PopupScre
                 surface_insets,
             }) {
                 println!("apphost: layer native={native:#x} root={root_id} type={window_type} visible={visible} frame={frame:?} surface_insets={surface_insets:?}");
+                if visible && window_type == 1 {
+                    crate::boot_dex_paging::activity_layer_visible();
+                }
                 let surface_ref = registered
                     .get(&native)
                     .map(|entry| entry.3)
@@ -16970,6 +17054,10 @@ fn install_display_replies(env: &JniEnv, enumerate_display: bool) {
 
     if let Some(data) = marshal_object(env, info, "android/view/DisplayInfo") {
         install_reply(&data, "__pengudroid_binder_set_display_info");
+        if install_wifi_display_status(env).is_none() {
+            env.exception_clear();
+            eprintln!("apphost: could not install IDisplayManager.getWifiDisplayStatus reply");
+        }
         if enumerate_display && install_display_ids(env).is_none() {
             env.exception_clear();
             eprintln!("apphost: could not install IDisplayManager.getDisplayIds reply");
@@ -16977,24 +17065,39 @@ fn install_display_replies(env: &JniEnv, enumerate_display: bool) {
     }
 }
 
-/// The probe enumerates the same enabled default display as getDisplayInfo.
-fn install_display_ids(env: &JniEnv) -> Option<()> {
+fn install_display_reply(env: &JniEnv, method: &str, body: &[u8]) -> Option<()> {
     let _frame = env.local_frame(8)?;
     let stub = env.find_class("android/hardware/display/IDisplayManager$Stub")?;
-    let field = env.static_field_id(stub, "TRANSACTION_getDisplayIds", "I")?;
+    let field = env.static_field_id(stub, &format!("TRANSACTION_{method}"), "I")?;
     let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
     let setter = shim_symbol("__pengudroid_binder_set_reply")?;
     let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
         unsafe { std::mem::transmute(setter) };
-    // Java AIDL int[]: element count followed by DEFAULT_DISPLAY (0).
-    // The shim supplies the no-exception status word before this body.
-    let body = [1i32.to_le_bytes(), 0i32.to_le_bytes()].concat();
     let service = b"display";
     if !unsafe { setter(service.as_ptr(), service.len(), code, body.as_ptr(), body.len()) } {
         return None;
     }
-    println!("apphost: IDisplayManager.getDisplayIds exposes display 0 (transaction {code})");
+    println!("apphost: installed IDisplayManager.{method} reply (transaction {code})");
     Some(())
+}
+
+/// MediaRouter reads the Wi-Fi display status even for local playback.
+/// The framework's default status reports FEATURE_STATE_UNAVAILABLE and
+/// an empty display list. A null result aborts MediaRouteButton construction.
+fn install_wifi_display_status(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(16)?;
+    let class = "android/hardware/display/WifiDisplayStatus";
+    let (_, status) = new_instance(env, class)?;
+    let mut body = 1u32.to_ne_bytes().to_vec(); // AIDL typed object present
+    body.extend(marshal_object(env, status, class)?);
+    install_display_reply(env, "getWifiDisplayStatus", &body)
+}
+
+/// The probe enumerates the same enabled default display as getDisplayInfo.
+fn install_display_ids(env: &JniEnv) -> Option<()> {
+    // Java AIDL int[]: element count followed by DEFAULT_DISPLAY (0).
+    let body = [1i32.to_le_bytes(), 0i32.to_le_bytes()].concat();
+    install_display_reply(env, "getDisplayIds", &body)
 }
 
 /// Install what the window session needs.

@@ -3150,6 +3150,7 @@ name = "pengudroid-shim"
 version = "0.2.1"
 dependencies = [
  "libc",
+ "memmap2",
  "miniz_oxide 0.8.9",
  "pengudroid-audio",
  "pengudroid-device",

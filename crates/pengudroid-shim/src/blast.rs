@@ -43,7 +43,7 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 use std::sync::Mutex;
 
-use pengudroid_proto::BufferCrop;
+use pengudroid_proto::{BufferCrop, SurfaceViewLayout};
 
 use crate::ahardwarebuffer::{GetNativeBuffer, GRAPHIC_BUFFER_GET_NATIVE_BUFFER};
 use crate::audiotrack::{jni_find_class, jni_slot, NativeMethod};
@@ -294,6 +294,17 @@ const _: () = {
 unsafe fn buffer_item_metadata(item: *const c_void) -> (*mut c_void, BufferCrop) {
     let prefix = &*item.cast::<BufferItemPrefix>();
     (prefix.graphic_buffer, prefix.crop)
+}
+
+// Surface::unlockAndPost can queue Rect::EMPTY_RECT when no producer
+// crop was set. Resolve that sentinel to visible buffer dimensions (never
+// the padded stride or View bounds). Keep malformed explicit crops invalid.
+fn producer_crop(crop: BufferCrop, width: u32, height: u32) -> BufferCrop {
+    if crop == BufferCrop::full(0, 0) {
+        BufferCrop::full(width as i32, height as i32)
+    } else {
+        crop
+    }
 }
 
 /// One disengaged libc++ `optional<std::function<void(const sp<GraphicBuffer>&)>>`.
@@ -1156,7 +1167,10 @@ unsafe extern "C" fn native_update(
     // SurfaceView.setBufferSize can update an existing queue without
     // Surface.copyFrom. API 37 has already set mScreenRect here. Refresh the
     // destination before the client recreates EGL, outside the queue lock.
-    if resized && std::env::var_os("PENGUDROID_QT_ROTATE").is_some() && !env.is_null() {
+    if !env.is_null() && SURFACE_VIEW_LOOKUP.get().is_some()
+        && (crate::binder::surface_control::view_layout(blast.surface as usize).is_some()
+            || (resized && std::env::var_os("PENGUDROID_QT_ROTATE").is_some()))
+    {
         update_view_layout(env, ptr, blast.surface as usize);
     }
     eprintln!("[blast] update {w}x{h} fmt={format:#x}");
@@ -1337,18 +1351,19 @@ unsafe extern "C" fn surface_native_release(_env: *mut c_void, _class: *mut c_vo
     }
 }
 
-type SurfaceViewLookup = unsafe extern "C" fn(*mut c_void, i64, *mut [i32; 5]) -> bool;
+type SurfaceViewLookup = unsafe extern "C" fn(*mut c_void, i64, u32, *mut SurfaceViewLayout) -> bool;
 static SURFACE_VIEW_LOOKUP: std::sync::OnceLock<SurfaceViewLookup> = std::sync::OnceLock::new();
 
 #[no_mangle]
-pub extern "C" fn __pengudroid_set_surface_view_lookup(lookup: SurfaceViewLookup) {
+pub extern "C" fn __pengudroid_set_surface_view_lookup_v3(lookup: SurfaceViewLookup) {
     let _ = SURFACE_VIEW_LOOKUP.set(lookup);
 }
 
 unsafe fn update_view_layout(env: *mut c_void, queue_ptr: i64, surface: usize) {
     if let Some(lookup) = SURFACE_VIEW_LOOKUP.get() {
-        let mut layout = [0; 5];
-        let found = lookup(env, queue_ptr, &mut layout);
+        let mut layout = SurfaceViewLayout::default();
+        let control = crate::binder::surface_control::__pengudroid_blast_surface_layer(surface);
+        let found = lookup(env, queue_ptr, control, &mut layout);
         if found {
             crate::binder::surface_control::set_view_layout(surface, layout);
         }
@@ -1833,7 +1848,39 @@ fn video_origin() -> (i32, i32) {
 #[derive(Default)]
 struct VideoLayer {
     id: u32,
-    layout: (u32, u32),
+    placement: Option<VideoPlacement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoPlacement {
+    Legacy { x: i32, y: i32, width: u32, height: u32 },
+    View { parent: u32, control: u32, layout: SurfaceViewLayout },
+}
+
+impl VideoPlacement {
+    fn resolve(parent: Option<u32>, view: Option<(u32, SurfaceViewLayout)>,
+               size: (u32, u32), origin: (i32, i32)) -> Self {
+        if let (Some(parent), Some((control, layout))) = (parent, view) {
+            let [x, y, right, bottom] = layout.rect;
+            if right > x && bottom > y {
+                return Self::View { parent, control, layout };
+            }
+        }
+        Self::Legacy { x: origin.0, y: origin.1, width: size.0, height: size.1 }
+    }
+
+    fn request(self) -> pengudroid_proto::Message {
+        use pengudroid_proto::Message;
+        match self {
+            Self::View { parent, control, layout } => Message::CreateSurfaceView {
+                parent, control, layout,
+            },
+            Self::Legacy { x, y, width, height } => Message::CreateSubsurface {
+                parent_pid: std::process::id() as i32,
+                x, y, width, height, native_window: 0,
+            },
+        }
+    }
 }
 
 impl VideoLayer {
@@ -1858,38 +1905,67 @@ impl VideoLayer {
         }
     }
 
+    /// A drag can move a paused video: drive geometry independently of
+    /// decoder frames. Keep the same layer and texture across each update.
+    fn sync_rect(&mut self, conn: &pengudroid_socket::Connection, surface: usize) -> Result<(), String> {
+        use pengudroid_proto::Message;
+        let Some(VideoPlacement::View { control, ref mut layout, .. }) = self.placement else {
+            return Ok(());
+        };
+        let Some(rect) = crate::binder::surface_control::video_rect(surface, control) else {
+            return Ok(());
+        };
+        if self.id == 0 || rect == layout.rect {
+            return Ok(());
+        }
+        let [x, y, right, bottom] = rect;
+        if rect != [0; 4] && (!(1..=32768).contains(&right.saturating_sub(x))
+            || !(1..=32768).contains(&bottom.saturating_sub(y))) {
+            return Ok(());
+        }
+        conn.send_message(&Message::SetSurfaceViewRect { surface_id: self.id, rect }, &[])
+            .map_err(|e| e.to_string())?;
+        match conn.recv_message().map_err(|e| e.to_string())?.0 {
+            Message::Ack => {
+                layout.rect = rect;
+                if std::env::var_os("PENGUDROID_TRACE_SURFACE_GRAPH").is_some() {
+                    eprintln!("[blast] video move surface={} control={control} rect={rect:?}", self.id);
+                }
+                Ok(())
+            }
+            reply => Err(format!("SetSurfaceViewRect: {reply:?}")),
+        }
+    }
+
     fn ensure(
         &mut self,
         conn: &pengudroid_socket::Connection,
-        layout: (u32, u32),
-        x: i32,
-        y: i32,
+        placement: VideoPlacement,
     ) -> Result<(), String> {
         use pengudroid_proto::Message;
-        if self.id != 0 && self.layout == layout {
-            return Ok(());
+        if self.id != 0 {
+            // sync_rect owns the live destination. The initial layout can
+            // differ for every single frame of an animation.
+            if let (Some(VideoPlacement::View { parent, control, layout }),
+                    VideoPlacement::View { parent: p, control: c, layout: l }) =
+                (self.placement, placement)
+            {
+                if parent == p && control == c && layout.window_root == l.window_root
+                    && layout.sub_layer == l.sub_layer {
+                    return Ok(());
+                }
+            } else if self.placement == Some(placement) {
+                return Ok(());
+            }
         }
         self.retire(conn)?;
-        conn.send_message(
-            &Message::CreateSubsurface {
-                parent_pid: std::process::id() as i32,
-                x,
-                y,
-                width: layout.0,
-                height: layout.1,
-                native_window: 0,
-            },
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
+        conn.send_message(&placement.request(), &[])
+            .map_err(|e| e.to_string())?;
         match conn.recv_message().map_err(|e| e.to_string())?.0 {
             Message::SubsurfaceCreated { surface_id } => {
                 self.id = surface_id;
-                self.layout = layout;
-                eprintln!(
-                    "[blast] video surface {surface_id} at {x},{y} layout={}x{}",
-                    layout.0, layout.1
-                );
+                self.placement = Some(placement);
+                eprintln!("[blast] video surface {surface_id} {placement:?}");
                 Ok(())
             }
             reply => Err(format!("CreateSubsurface: {reply:?}")),
@@ -1918,6 +1994,33 @@ unsafe fn start_consumer(blast: *mut Blast) {
             .consumer_done
             .store(true, std::sync::atomic::Ordering::Release);
     }
+}
+
+mod yv12;
+
+fn new_item(gui: &Gui) -> Vec<u64> {
+    let mut item = vec![0u64; 512];
+    unsafe { (gui.item_ctor)(item.as_mut_ptr().cast()) };
+    item
+}
+
+fn release_item(gui: &Gui, blast: &Blast, item: &mut [u64]) {
+    let item_ptr = item.as_mut_ptr().cast();
+    // Let libgui read mSlot from its own BufferItem; there is no Rust slot
+    // offset to maintain. Call after the snapshot ACK or after the renderer
+    // has finished sampling a gralloc lease. An empty sp<Fence> is
+    // not Fence::NO_FENCE: pass the real static to addReleaseFenceLocked.
+    // sp<Fence> is one pointer in Android 17. Pass its address opaquely;
+    // do not form a two-word Rust reference over the guest's static.
+    let no_fence = if gui.no_fence == 0 {
+        EMPTY_SP.as_ptr() as *const c_void
+    } else {
+        gui.no_fence as *const c_void
+    };
+    unsafe {
+        let mut unused = UnusedOptional::empty();
+        (gui.release)(blast.item_consumer, item_ptr, no_fence, &mut unused)
+    };
 }
 
 fn consumer_loop(addr: usize) {
@@ -1965,9 +2068,8 @@ fn consumer_loop(addr: usize) {
 
     // Opaque BufferItem storage, constructed once and assigned by libgui.
     // This existing 4 KiB capacity also needs target-build sizeof validation.
-    let mut item = vec![0u64; 512];
-    let item_ptr = item.as_mut_ptr() as *mut c_void;
-    unsafe { (gui.item_ctor)(item_ptr) };
+    let mut item = new_item(gui);
+    let mut videos = yv12::Queue::default();
     if trace {
         let vtable = unsafe { *(blast.item_consumer as *const usize) };
         eprintln!(
@@ -1976,13 +2078,33 @@ fn consumer_loop(addr: usize) {
         );
     }
 
-    let (x, y) = video_origin();
+    let origin = video_origin();
+    // Only the Qt host can compose a SurfaceView relative to a ViewRoot.
+    // Keep explicit diagnostic coordinates and the direct Wayland path.
+    let parent = if std::env::var_os("PENGUDROID_QT_HOST").is_some()
+        && std::env::var_os("PENGUDROID_VIDEO_X").is_none()
+        && std::env::var_os("PENGUDROID_VIDEO_Y").is_none()
+    {
+        std::env::var("PENGUDROID_SURFACE_ID").ok()
+            .and_then(|s| s.parse::<u32>().ok()).filter(|&id| id != 0)
+    } else {
+        None
+    };
     let mut layer = VideoLayer::default();
     let mut announced = false;
     let mut presented = 0u64;
     let mut reported_rejection = false;
 
     while !blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if let Err(e) = layer.sync_rect(&conn, blast.surface as usize) {
+            eprintln!("[blast] video: position update failed: {e}");
+            break;
+        }
+        if !videos.ready(gui, blast, &conn) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        let item_ptr = item.as_mut_ptr().cast();
         let rc = unsafe {
             let mut unused = UnusedOptional::empty();
             (gui.acquire)(blast.item_consumer, item_ptr, 0, true, &mut unused)
@@ -2000,7 +2122,47 @@ fn consumer_loop(addr: usize) {
         if !gb.is_null() {
             let handle =
                 unsafe { crate::ahardwarebuffer::graphicbuffer_handle(gb, gui.get_native_buffer) };
-            if !handle.is_null() {
+            let gralloc = if handle.is_null() {
+                unsafe { (gui.get_native_buffer)(gb).as_ref() }
+                    .filter(|b| b.common.magic == crate::ahardwarebuffer::NATIVE_BUFFER_MAGIC
+                        && b.format == 0x3231_5659 && crate::gralloc_buffer::owns(b.handle.cast()))
+                    .map(|b| b.handle.cast())
+            } else {
+                None
+            };
+            if handle.is_null() && gralloc.is_none() {
+                release_item(gui, blast, &mut item);
+                continue;
+            }
+            let display = blast
+                .display_size
+                .load(std::sync::atomic::Ordering::Acquire);
+            let layout = (((display >> 32) as u32).max(1), (display as u32).max(1));
+            let view = parent.and_then(|_| {
+                crate::binder::surface_control::view_layout(blast.surface as usize)
+            });
+            let placement = VideoPlacement::resolve(parent, view, layout, origin);
+            let surface_id = match layer.ensure(&conn, placement) {
+                Ok(()) => layer.id,
+                Err(e) => {
+                    eprintln!("[blast] video: layer setup failed: {e}");
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    0
+                }
+            };
+            blast
+                .video_surface
+                .store(surface_id, std::sync::atomic::Ordering::Release);
+
+            if let Some(native) = gralloc {
+                if surface_id != 0 {
+                    match videos.present(gui, &mut item, &conn, &layer, native, crop) {
+                        Ok(true) => continue, // Retained until Qt releases the lease.
+                        Ok(false) => {}
+                        Err(e) => eprintln!("[blast] video: gralloc frame failed: {e}"),
+                    }
+                }
+            } else {
                 let h = unsafe { &*handle };
                 if h.num_fds >= 1 {
                     let fd = h.data[0];
@@ -2008,23 +2170,8 @@ fn consumer_loop(addr: usize) {
                     let format = h.data[2];
                     let width = h.data[3].max(1) as u32;
                     let height = h.data[4].max(1) as u32;
+                    let crop = producer_crop(crop, width, height);
                     let (_fourcc, bpp) = fourcc_for(format);
-
-                    let display = blast
-                        .display_size
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    let layout = (((display >> 32) as u32).max(1), (display as u32).max(1));
-                    let surface_id = match layer.ensure(&conn, layout, x, y) {
-                        Ok(()) => layer.id,
-                        Err(e) => {
-                            eprintln!("[blast] video: layer setup failed: {e}");
-                            std::thread::sleep(std::time::Duration::from_millis(150));
-                            0
-                        }
-                    };
-                    blast
-                        .video_surface
-                        .store(surface_id, std::sync::atomic::Ordering::Release);
 
                     // A block the hooked AVC component tagged holds no pixels:
                     // it names a frame the daemon decoded on the GPU.
@@ -2117,26 +2264,10 @@ fn consumer_loop(addr: usize) {
                         }
                     }
                 }
-            } else if trace {
-                eprintln!("[blast] video: no supported shim-owned native handle for {gb:p}");
             }
         }
 
-        // Let libgui read mSlot from its own BufferItem; there is no Rust slot
-        // offset to maintain. The acquired item keeps the borrowed handle/fd
-        // alive through PresentShm's snapshot ACK above. An empty sp<Fence> is
-        // not Fence::NO_FENCE: pass the real static to addReleaseFenceLocked.
-        // sp<Fence> is one pointer in Android 17. Pass its address opaquely;
-        // do not form a two-word Rust reference over the guest's static.
-        let no_fence = if gui.no_fence == 0 {
-            EMPTY_SP.as_ptr() as *const c_void
-        } else {
-            gui.no_fence as *const c_void
-        };
-        unsafe {
-            let mut unused = UnusedOptional::empty();
-            (gui.release)(blast.item_consumer, item_ptr, no_fence, &mut unused)
-        };
+        release_item(gui, blast, &mut item);
         if transport_failed {
             break;
         }
@@ -2147,7 +2278,8 @@ fn consumer_loop(addr: usize) {
     blast
         .video_surface
         .store(0, std::sync::atomic::Ordering::Release);
-    unsafe { (gui.item_dtor)(item_ptr) };
+    videos.finish(gui, blast);
+    unsafe { (gui.item_dtor)(item.as_mut_ptr().cast()) };
     if trace {
         eprintln!("[blast] video: consumer stopped");
     }
@@ -2509,6 +2641,15 @@ mod tests {
     }
 
     #[test]
+    fn no_producer_crop_uses_buffer_width_but_not_stride_or_view_width() {
+        let full = BufferCrop::full(720, 1280);
+        assert_eq!(producer_crop(BufferCrop::full(0, 0), 720, 1280), full);
+        for crop in [BufferCrop::full(426, 240), BufferCrop::full(0, 240), BufferCrop::full(-1, -1)] {
+            assert_eq!(producer_crop(crop, 512, 240), crop);
+        }
+    }
+
+    #[test]
     fn acquired_metadata_copies_each_frames_crop_without_caching_or_clamping() {
         let mut item = BufferItemPrefix {
             graphic_buffer: 0x1234usize as *mut c_void,
@@ -2557,6 +2698,71 @@ mod tests {
     }
 
     #[test]
+    fn video_uses_owning_windows_rect_not_buffer_size_or_first_swap_order() {
+        let layout = SurfaceViewLayout {
+            sub_layer: -2,
+            rect: [0, 270, 1080, 2190],
+            window_root: 73,
+        };
+        let view = Some((74, layout));
+        let resolve = |size| VideoPlacement::resolve(Some(1), view, size, (0, 0));
+        assert_eq!(resolve((720, 1280)), resolve((1080, 1920)));
+        assert_eq!(
+            resolve((720, 1280)).request(),
+            Message::CreateSurfaceView { parent: 1, control: 74, layout }
+        );
+        let moved = SurfaceViewLayout { rect: [0, 0, 1080, 1920], ..layout };
+        assert_ne!(
+            resolve((720, 1280)),
+            VideoPlacement::resolve(Some(1), Some((74, moved)), (720, 1280), (0, 0))
+        );
+        assert_eq!(
+            VideoPlacement::resolve(None, view, (720, 1280), (1, 2)),
+            VideoPlacement::Legacy { x: 1, y: 2, width: 720, height: 1280 }
+        );
+    }
+
+    #[test]
+    fn paused_video_moves_and_scales_without_replacing_its_texture() {
+        use crate::binder::surface_control as scene;
+        let (client, server) = pair();
+        let surface = 0x34aa_6700;
+        let control = 9003;
+        let layout = SurfaceViewLayout {
+            sub_layer: -2,
+            rect: [0, 270, 1080, 2190],
+            window_root: 73,
+        };
+        scene::attach_surface(surface, control);
+        scene::set_view_layout(surface, layout);
+        let placement = VideoPlacement::View { parent: 1, control, layout };
+        let rects = [[80, 650, 1000, 2285], [0; 4], layout.rect];
+        let peer = std::thread::spawn(move || {
+            for rect in rects {
+                assert_eq!(
+                    server.recv_message().unwrap().0,
+                    Message::SetSurfaceViewRect { surface_id: 7, rect }
+                );
+                server.send_message(&Message::Ack, &[]).unwrap();
+            }
+        });
+        let mut layer = VideoLayer { id: 7, placement: Some(placement) };
+        for [l, t, r, b] in rects {
+            scene::__pengudroid_report_surface_position(
+                std::ptr::null_mut(), std::ptr::null_mut(), control, l, t, r, b,
+            );
+            layer.sync_rect(&client, surface).unwrap();
+            // The decoder may be idle, or submit the next frame using the
+            // original layout. Neither may undo the render transform.
+            layer.sync_rect(&client, surface).unwrap();
+            layer.ensure(&client, placement).unwrap();
+            assert_eq!(layer.id, 7);
+        }
+        scene::detach_surface(surface, control);
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn layout_change_retires_old_layer_before_creating_replacement() {
         let (client, server) = pair();
         let peer = std::thread::spawn(move || {
@@ -2591,10 +2797,11 @@ mod tests {
             }
         });
         let mut layer = VideoLayer::default();
-        layer.ensure(&client, (720, 405), 3, 4).unwrap();
+        let placement = |size| VideoPlacement::resolve(None, None, size, (3, 4));
+        layer.ensure(&client, placement((720, 405))).unwrap();
         // Ordinary video frames must reuse their layer, with no IPC here.
-        layer.ensure(&client, (720, 405), 3, 4).unwrap();
-        layer.ensure(&client, (1280, 720), 3, 4).unwrap();
+        layer.ensure(&client, placement((720, 405))).unwrap();
+        layer.ensure(&client, placement((1280, 720))).unwrap();
         assert_eq!(layer.id, 11);
         layer.retire(&client).unwrap();
         layer.retire(&client).unwrap();
@@ -2631,11 +2838,12 @@ mod tests {
         });
         let mut layer = VideoLayer {
             id: 9,
-            layout: (720, 405),
+            placement: Some(VideoPlacement::resolve(None, None, (720, 405), (0, 0))),
         };
-        assert!(layer.ensure(&client, (1280, 720), 0, 0).is_err());
+        let next = VideoPlacement::resolve(None, None, (1280, 720), (0, 0));
+        assert!(layer.ensure(&client, next).is_err());
         assert_eq!(layer.id, 0);
-        layer.ensure(&client, (1280, 720), 0, 0).unwrap();
+        layer.ensure(&client, next).unwrap();
         assert_eq!(layer.id, 12);
         peer.join().unwrap();
     }

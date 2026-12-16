@@ -1521,6 +1521,27 @@ fn aurora_hybris_pthread_search_path(arch: &str, lib: &Path) -> Option<String> {
     ))
 }
 
+/// The ARMv7 store uses a source-built AVC bridge, not the AArch64 plugin.
+/// Check the packaged dynamic symbol strings before replacing in-process AAC.
+fn has_armv7_player(lib: &Path) -> bool {
+    use std::io::Read;
+    let contains = |name: &str, symbols: &[&[u8]]| {
+        let Ok(file) = std::fs::File::open(lib.join(name)) else { return false };
+        let mut bytes = Vec::new();
+        file.take(128 * 1024).read_to_end(&mut bytes).is_ok()
+            && symbols.iter().all(|symbol| bytes.windows(symbol.len()).any(|s| s == *symbol))
+    };
+    ["libcodec2_soft_common.so", "libcodec2_soft_aacdec.so", "libFraunhoferAAC.so"]
+        .iter().all(|name| lib.join(name).is_file())
+        && contains("libcodec2_soft_avcdec.so", &[b"pengudroid_avc_armv7_bridge_v1\0"])
+        && contains("libcodec2_hidl@1.0.so", &[
+            b"pengudroid_codec2_arm32_store\0",
+            b"pengudroid_codec2_arm32_allocate\0",
+            b"pengudroid_codec2_arm32_import\0",
+            b"PENGUDROID_CODEC2_AAC\0",
+        ])
+}
+
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
     package: &str,
@@ -1651,6 +1672,28 @@ fn apply_aurora_package_env(
             }
         }
     }
+    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+    let mtk_armv7 = cfg!(target_arch = "arm") && qt_host && hybris
+        && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file();
+    // --media-codec2 opts the package into the player profile. Preserve
+    // explicit opt-outs and keep other drivers and incomplete packages on
+    // their previous codec store. No camera device or capture grant is used.
+    let streamcamera = mtk_armv7
+        && flagged("PENGUDROID_CODEC2_AVC")
+        && !flagged("PENGUDROID_NO_CODEC2_SERVICE")
+        && ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_ARM32", "PENGUDROID_CODEC2_AAC"]
+            .iter().all(|key| !overridden(key) || flagged(key))
+        && Path::new("/usr/lib/libstreamcamera.so.0").is_file()
+        && has_armv7_player(&lib);
+    if streamcamera {
+        for key in ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_ARM32",
+                    "PENGUDROID_CODEC2_AAC", "PENGUDROID_VIDEO_TEXTURES"] {
+            if !overridden(key) {
+                cmd.env(key, "1");
+            }
+        }
+        println!("pengudroid launch: ARMv7 StreamCamera AVC + Codec2 AAC");
+    }
     let force_shm = overridden("PENGUDROID_FORCE_SHM") && !overridden("PENGUDROID_FORCE_DMABUF");
     if hybris && !force_shm && !overridden("PENGUDROID_FORCE_DMABUF") {
         // This Lipstick exposes neither linux-dmabuf nor wl_drm. Native gralloc
@@ -1660,6 +1703,13 @@ fn apply_aurora_package_env(
         }
         if !overridden("PENGUDROID_GRALLOC_SHM") {
             cmd.env("PENGUDROID_GRALLOC_SHM", "1");
+        }
+        // Include Codec2 output blocks only with the tested player store.
+        if mtk_armv7
+            && !overridden("PENGUDROID_VIDEO_ZERO_COPY")
+            && (!overridden("PENGUDROID_GRALLOC") || flagged("PENGUDROID_GRALLOC"))
+        {
+            cmd.env("PENGUDROID_VIDEO_ZERO_COPY", if streamcamera { "1" } else { "window" });
         }
         // The daemon's WLEGL path imports guest gralloc buffers as EGLImages
         // and presents through its own EGLSurface/eglSwapBuffers. Use it by
@@ -1708,13 +1758,11 @@ fn apply_aurora_package_env(
         cmd.env("PENGUDROID_SUPPRESS_DESTRUCTORS", "1");
     }
     if !overridden("PENGUDROID_NO_CODEC2_SERVICE")
-        && !(cfg!(target_arch = "aarch64")
-            && std::env::var_os("PENGUDROID_QT_HOST").is_some()
+        && !(cfg!(target_arch = "aarch64") && qt_host
             && (flagged("PENGUDROID_STREAMCAMERA") || flagged("PENGUDROID_CODEC2_AVC")))
     {
-        cmd.env("PENGUDROID_NO_CODEC2_SERVICE", "1");
+        cmd.env("PENGUDROID_NO_CODEC2_SERVICE", if streamcamera { "0" } else { "1" });
     }
-    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
     let read_inset = !overridden("PENGUDROID_STATUSBAR_HEIGHT");
     let read_theme = qt_host && !overridden(NIGHT_MODE_ENV);
     if read_inset || read_theme {
@@ -2483,6 +2531,25 @@ mod tests {
         let p = default_prefix("com.example.game");
         assert!(p.ends_with("com.example.game"));
         assert!(p.to_string_lossy().contains("pengudroid/prefixes"));
+    }
+
+    #[test]
+    fn armv7_player_requires_both_bridges_and_audio() {
+        let dir = std::env::temp_dir().join(format!("pd-armv7-player-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["libcodec2_soft_common.so", "libcodec2_soft_aacdec.so", "libFraunhoferAAC.so"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        std::fs::write(dir.join("libcodec2_hidl@1.0.so"),
+            b"pengudroid_codec2_arm32_store\0pengudroid_codec2_arm32_allocate\0pengudroid_codec2_arm32_import\0PENGUDROID_CODEC2_AAC\0").unwrap();
+        std::fs::write(dir.join("libcodec2_soft_avcdec.so"), b"stock").unwrap();
+        assert!(!has_armv7_player(&dir));
+        std::fs::write(dir.join("libcodec2_soft_avcdec.so"), b"pengudroid_avc_armv7_bridge_v1\0").unwrap();
+        assert!(has_armv7_player(&dir));
+        std::fs::remove_file(dir.join("libFraunhoferAAC.so")).unwrap();
+        assert!(!has_armv7_player(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

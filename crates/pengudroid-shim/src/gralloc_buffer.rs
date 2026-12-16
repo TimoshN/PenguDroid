@@ -143,10 +143,25 @@ fn api() -> Option<&'static Api> {
     }
 }
 
+thread_local! {
+    static WINDOW_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// GraphicBufferAllocator is called synchronously during Surface::lock.
+/// Keep the CPU producer scope local to the thread performing that lock.
+pub(crate) fn with_window_lock(f: impl FnOnce() -> i32) -> i32 {
+    WINDOW_LOCK.with(|active| {
+        let saved = active.replace(true);
+        let rc = f();
+        active.set(saved);
+        rc
+    })
+}
+
 fn flag_set() -> bool {
     std::env::var("PENGUDROID_VIDEO_ZERO_COPY").is_ok_and(|value| {
         let value = value.trim();
-        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        value == "window" || value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
     })
 }
 
@@ -198,6 +213,9 @@ struct Allocation {
     stride: u32,
     format: i32,
     usage: u32,
+    // A vendor handle address is reusable; it cannot identify Qt cache entries.
+    id: u32,
+    storage_width: u32,
     /// One duplicate of every descriptor, to recognise copies by `kcmp`.
     identity: Vec<OwnedFd>,
     copies: usize,
@@ -313,14 +331,28 @@ pub fn allocate(width: u32, height: u32, format: i32, usage: u64) -> Option<(*mu
     }
     let api = api()?;
     // The host gralloc takes the classic 32-bit producer usage.
-    let usage32 = usage as u32;
+    let window = WINDOW_LOCK.with(|active| active.get())
+        && std::env::var_os("PENGUDROID_QT_HOST").is_some();
+    if !window && std::env::var("PENGUDROID_VIDEO_ZERO_COPY").as_deref() == Ok("window") {
+        return None;
+    }
+    // Android YV12 CPU writers require 16-byte chroma pitch. Request a
+    // 32-aligned backing width and retain the logical width for the crop.
+    if window && height % 2 != 0 {
+        return None;
+    }
+    let storage_width = if window { width.next_multiple_of(32) } else { width };
+    let usage32 = if window { 0x133 } else { usage as u32 };
     let mut info = GrallocInfo::default();
     // SAFETY: `info` is writable for the call; the export duplicates nothing.
-    let mut rc = unsafe { (api.allocate)(width, height, format, usage32, &mut info) };
+    let mut rc = unsafe { (api.allocate)(storage_width, height, format, usage32, &mut info) };
     if rc != 0 {
         trace(format_args!(
             "allocate {width}x{height} usage={usage32:#x} rc={rc}"
         ));
+        if usage32 == 0x133 {
+            return None;
+        }
         // SW_WRITE_OFTEN | SW_READ_OFTEN | HW_TEXTURE: what a decoder output
         // buffer needs; verified to give a linear, CPU-writable YV12.
         info = GrallocInfo::default();
@@ -331,8 +363,16 @@ pub fn allocate(width: u32, height: u32, format: i32, usage: u64) -> Option<(*mu
     }
     let fds = &info.fds[..info.num_fds as usize];
     let ints = &info.ints[..info.num_ints as usize];
-    let identity = duplicate(fds)?;
     let cookie = info.cookie;
+    if window && (info.stride < storage_width || info.stride % 32 != 0 || info.stride > 16384) {
+        unsafe { (api.release)(cookie) };
+        return None;
+    }
+    let Some(identity) = duplicate(fds) else {
+        unsafe { (api.release)(cookie) };
+        return None;
+    };
+    static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let result = state(|state| {
         if state.allocations.contains_key(&cookie) {
             return None;
@@ -340,7 +380,9 @@ pub fn allocate(width: u32, height: u32, format: i32, usage: u64) -> Option<(*mu
         state.allocations.insert(
             cookie,
             Allocation {
-                width: info.width,
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                storage_width,
+                width,
                 height: info.height,
                 stride: info.stride,
                 format: info.format,
@@ -417,6 +459,18 @@ pub fn find(handle: *const c_void) -> Option<GrallocView> {
                 usage: allocation.usage,
             })
     })
+}
+
+/// Borrow the registered handle's wire words while BLAST holds the item.
+/// Do not reinterpret a vendor's opaque ints as memfd metadata.
+pub(crate) unsafe fn export(handle: *const c_void) -> Option<(u32, u32, Vec<i32>, Vec<i32>)> {
+    let (id, width) = state(|s| {
+        let copy = s.copies.get(&(handle as usize))?;
+        let allocation = s.allocations.get(&copy.cookie)?;
+        Some((allocation.id, allocation.storage_width))
+    })?;
+    let (fds, ints) = words_of(handle)?;
+    Some((id, width, fds, ints))
 }
 
 /// A new guest handle for the buffer `handle` refers to, as `importBuffer`
@@ -587,6 +641,8 @@ mod tests {
             state.allocations.insert(
                 cookie,
                 Allocation {
+                    id: 1,
+                    storage_width: width,
                     width,
                     height,
                     stride: width,
@@ -608,6 +664,9 @@ mod tests {
         let second = state(|state| unsafe { copy_of(state, cookie, &identity, &ints) }).unwrap();
         assert!(find(handle).is_some_and(|view| view.cookie == cookie && view.stride == 1920));
         assert!(find(second).is_some_and(|view| view.cookie == cookie));
+        let (id, width, fds, opaque) = unsafe { export(handle).unwrap() };
+        assert_eq!((width, fds.len(), &opaque), (1920, identity.len(), &ints));
+        assert_eq!(unsafe { export(second).unwrap() }.0, id);
         // A handle this module never made, with a duplicated descriptor of
         // the same buffer, is recognised by its open file description.
         let (foreign, foreign_fds) = unsafe {
@@ -616,6 +675,7 @@ mod tests {
             (build_handle(&owned, &copied), owned)
         };
         assert!(find(foreign.0).is_some_and(|view| view.cookie == cookie));
+        assert!(unsafe { export(foreign.0) }.is_none());
         // SAFETY: test handles.
         unsafe {
             assert!(free(second));

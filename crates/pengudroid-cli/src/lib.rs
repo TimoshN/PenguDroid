@@ -17,6 +17,7 @@ mod aurora_settings;
 mod battery;
 mod audio;
 mod bind_trace;
+mod boot_dex_paging;
 mod broker;
 mod bundle;
 mod camera_discovery;

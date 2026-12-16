@@ -117,7 +117,11 @@ fn api() -> Result<&'static GrallocApi, String> {
 
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| env_truthy("PENGUDROID_VIDEO_ZERO_COPY") && api().is_ok())
+    *ENABLED.get_or_init(|| {
+        (env_truthy("PENGUDROID_VIDEO_ZERO_COPY")
+            || std::env::var("PENGUDROID_VIDEO_ZERO_COPY").as_deref() == Ok("window"))
+            && api().is_ok()
+    })
 }
 
 /// Whether the graphics shim can serve gralloc-backed buffers right now.

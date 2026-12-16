@@ -2007,6 +2007,27 @@ mod imp {
             true
         }
 
+        /// RenderNode transforms affect only where Qt samples the existing
+        /// texture. Do not resize the decoder's buffer or the Wayland surface.
+        pub fn set_surface_view_rect(&mut self, id: u32, rect: [i32; 4]) -> bool {
+            let Some(link) = &self.state.qt_host else { return false };
+            let Some(s) = self.state.surfaces.get_mut(&id) else { return false };
+            let Some(parent) = s.parent_id else { return false };
+            let [x, y, right, bottom] = rect;
+            let width = right.saturating_sub(x);
+            let height = bottom.saturating_sub(y);
+            if s.closed || (rect != [0; 4]
+                && (!(1..=32768).contains(&width) || !(1..=32768).contains(&height)))
+            {
+                return false;
+            }
+            s.position = (x, y);
+            s.display_width = width as u32;
+            s.display_height = height as u32;
+            link.send_surface_layout(id, parent, x, y, s.display_width, s.display_height);
+            true
+        }
+
         /// Move an existing subsurface inside its parent.
         pub fn set_subsurface_position(&mut self, id: u32, x: i32, y: i32) -> bool {
             let Some(s) = self.state.surfaces.get_mut(&id) else {
@@ -4870,6 +4891,9 @@ mod imp {
             _h: u32,
         ) -> Option<u32> {
             None
+        }
+        pub fn set_surface_view_rect(&mut self, _id: u32, _rect: [i32; 4]) -> bool {
+            false
         }
         pub fn set_subsurface_position(&mut self, _id: u32, _x: i32, _y: i32) -> bool {
             false

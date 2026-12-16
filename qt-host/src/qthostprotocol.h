@@ -32,7 +32,10 @@ enum HostTags {
     TagTelecomUpdate = 0x0e,
     TagPowerState = 0x0f,
     TagDmabufFrame = 0x10,
-    TagSurfaceOrder = 0x11, // surface, Android sub-layer, SurfaceControl id
+    TagSurfaceOrder = 0x11, // surface, Android sub-layer, SurfaceControl id, optional popup root
+
+    TagWindowScene = 0x12, // activity, ordered (window root, effective alpha) pairs
+    TagYv12Frame = 0x13, // frame + release socket after the native handle fds
 
     TagReady = 0x81,
     TagTouch = 0x82,
@@ -109,6 +112,7 @@ struct GuestFrame
     quint32 offset = 0;
     quint64 modifier = 0;
     bool topDown = false;
+    QRect videoCrop; // Nonempty for leased gralloc YV12 frames only.
     QList<qint32> ints;
     /** Raw descriptors; the receiver owns them and must close every one. */
     QList<int> fds;
