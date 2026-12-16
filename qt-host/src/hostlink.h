@@ -41,6 +41,7 @@ public:
     void sendTelecomReady(bool ready);
     bool sendTelecomAction(qint32 pid, quint32 id, quint8 action);
     void sendTouch(quint32 surface, int phase, quint32 slot, float x, float y);
+    void sendWheel(quint32 surface, float x, float y, float horizontal, float vertical);
     void sendKey(quint32 surface, quint32 keycode, bool pressed);
     void sendText(quint32 surface, int kind, const QString &text);
     /** A key press from the host keyboard. */

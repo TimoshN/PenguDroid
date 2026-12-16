@@ -57,7 +57,8 @@ use std::fmt;
 /// v26 commits Android's ordered window stack and effective alpha in one message.
 /// v27 transports leased, reusable YV12 gralloc frames to the Qt renderer.
 /// v28 reports actual on-screen keyboard occlusion, separately from editor focus.
-pub const PROTO_VERSION: u16 = 28;
+/// v29 carries mouse wheel position and both scroll axes in one input event.
+pub const PROTO_VERSION: u16 = 29;
 
 pub const MAX_SCENE_WINDOWS: usize = 128;
 
@@ -400,6 +401,9 @@ pub enum InputKind {
         axis: u8,
         value: f32,
     },
+    /// One mouse wheel event, in guest pixels and fractional Android scroll
+    /// units (positive right/up). The position is independent of touch motion.
+    PointerScroll { x: f32, y: f32, horizontal: f32, vertical: f32 },
     /// `keycode` is a Linux input keycode (`KEY_*`).
     Key {
         keycode: u32,
@@ -463,6 +467,7 @@ impl InputKind {
             InputKind::Vsync { .. } => 13,
             InputKind::TextMenu { .. } => 14,
             InputKind::ImeGeometry { .. } => 15,
+            InputKind::PointerScroll { .. } => 16,
         }
     }
 }
@@ -1690,6 +1695,12 @@ impl Message {
                         e.u32(*button);
                         e.u8(if *pressed { 1 } else { 0 });
                     }
+                    InputKind::PointerScroll { x, y, horizontal, vertical } => {
+                        e.f32(*x);
+                        e.f32(*y);
+                        e.f32(*horizontal);
+                        e.f32(*vertical);
+                    }
                     InputKind::PointerAxis { axis, value } => {
                         e.u8(*axis);
                         e.f32(*value);
@@ -2188,6 +2199,9 @@ impl Message {
                     11 => InputKind::ClipboardAction { action: d.u8()? },
                     14 => InputKind::TextMenu { request: d.u32()?, action: d.u8()? },
                     15 => InputKind::ImeGeometry { covered: d.u32()?, viewport: d.u32()? },
+                    16 => InputKind::PointerScroll {
+                        x: d.f32()?, y: d.f32()?, horizontal: d.f32()?, vertical: d.f32()?,
+                    },
                     12 => InputKind::WindowVisibility {
                         visible: d.u8()? != 0,
                     },
@@ -2673,6 +2687,16 @@ mod tests {
         assert_eq!(len, frame.len() - 4, "length prefix must match body");
         let decoded = Message::from_body(&frame[4..]).unwrap();
         assert_eq!(m, decoded);
+    }
+
+    #[test]
+    fn wheel_preserves_fractional_axes_and_location() {
+        roundtrip(Message::InputEvent {
+            surface_id: 3,
+            event: InputKind::PointerScroll {
+                x: 243.5, y: 911.75, horizontal: -0.5, vertical: 1.25,
+            },
+        });
     }
 
     #[test]

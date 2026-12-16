@@ -2663,6 +2663,7 @@ fn follow_enabled() -> bool {
 struct FollowResize {
     client: Option<crate::client::Client>,
     surface_id: Option<u32>,
+    tablet_viewport: rotation::Viewport,
     /// Last `display_width`/`display_height` published to the environment.
     applied: Option<(u32, u32)>,
     /// Consecutive failed polls, so a surface that goes away reports once and
@@ -2675,6 +2676,7 @@ impl FollowResize {
         FollowResize {
             client: None,
             surface_id: None,
+            tablet_viewport: rotation::Viewport::default(),
             applied: None,
             failures: 0,
         }
@@ -2730,18 +2732,17 @@ impl FollowResize {
                 return;
             }
         };
-        if display_w == 0 || display_h == 0 {
+        self.failures = 0;
+        if tablet {
+            if self.tablet_viewport.changed(display_w, display_h) {
+                rotation::request(display_w, display_h);
+            }
             return;
         }
-        self.failures = 0;
-        if self.applied == Some((display_w, display_h)) {
+        if display_w == 0 || display_h == 0 || self.applied == Some((display_w, display_h)) {
             return;
         }
         self.applied = Some((display_w, display_h));
-        if tablet {
-            rotation::request(display_w, display_h);
-            return;
-        }
         let g = geometry().for_resize(display_w, display_h);
         for (key, value) in g.export() {
             std::env::set_var(key, value);
@@ -4900,6 +4901,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
         &request.package,
         &request.class,
         entry.theme,
+        entry.config_changes,
         &entry.meta,
         intent,
         false,
@@ -6260,16 +6262,11 @@ fn spawn_input_pump(env: &JniEnv) {
     std::thread::spawn(move || {
         let vm = vm_addr as *mut c_void;
         // The gleshim is in `LD_PRELOAD`, so its poller is in the global scope.
-        let sym = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"pengudroid_input_poll\0".as_ptr() as *const libc::c_char,
-            )
-        };
-        if sym.is_null() {
-            eprintln!("apphost: input pump: pengudroid_input_poll not found");
+        let Some(sym) = shim_symbol("pengudroid_input_poll_v2")
+            .or_else(|| shim_symbol("pengudroid_input_poll"))
+        else {
             return;
-        }
+        };
         type Poll = unsafe extern "C" fn(*mut u8) -> i32;
         let poll: Poll = unsafe { std::mem::transmute(sym) };
         let wait_sym = unsafe {
@@ -6569,7 +6566,7 @@ fn spawn_input_pump(env: &JniEnv) {
         let down_time = 0i64;
         let mut pressed = false;
         let mut last = (0.0f32, 0.0f32);
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 24];
         // A tap is one gesture even when Android replaces the popup's native
         // Surface between DOWN and UP. Keep the same ViewRootImpl for the whole
         // gesture; selecting the current root independently for each event
@@ -6697,45 +6694,35 @@ fn spawn_input_pump(env: &JniEnv) {
 
         let inject = |action, x, y, down_time| inject_samples(action, x, y, down_time, &[]);
 
-        // Mouse wheel scroll using `PointerCoords.setAxisValue(AXIS_VSCROLL = 9, delta)`.
-        let inject_scroll = |x: f32, y: f32, delta: f32| {
+        // Wheel events are generic mouse motion, not finger gestures. Use the
+        // same foreground root / accessory ordering as DOWN, but never capture
+        // the gesture or broadcast to every window behind a dialog.
+        let inject_scroll = |x: f32, y: f32, horizontal: f32, vertical: f32| {
+            let Some(multi) = multi_touch.as_ref() else { return };
             let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
                 return;
             };
             let roots = env.object_field(wmg, roots_field);
-            if roots.is_null() {
+            if roots.is_null() || (horizontal == 0.0 && vertical == 0.0) {
                 return;
             }
-            let count = env.call_int(roots, size_m, &[]).unwrap_or(0);
-            for i in 0..count {
-                let Some(root) = env.call_object(roots, get_m, &[JValue { i }]) else {
-                    continue;
-                };
-                if root.is_null() {
-                    continue;
-                }
-                let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
-                let event = multi_touch.as_ref().and_then(|multi| {
-                    multi.obtain_single_axis(
-                        &env,
-                        motion_class,
-                        ACTION_SCROLL,
-                        x,
-                        y,
-                        0,
-                        0x2002, // SOURCE_MOUSE | SOURCE_CLASS_POINTER
-                        3,      // TOOL_TYPE_MOUSE
-                        &[(9, delta)],
-                        now,
-                        now,
-                    )
-                });
-                if let Some(event) = event {
-                    if !event.is_null() {
-                        env.call_void(root, dispatch, &[JValue { l: event }]);
-                    }
-                }
-            }
+            let Some((focused, rank)) =
+                keyboard_root_for_input(&env, roots, root_class, size_m, get_m)
+            else { return };
+            let root = touchable_popup_at(&env, roots, root_class, size_m, get_m, [x, y])
+                .filter(|(popup_rank, _)| *popup_rank > rank)
+                .map_or(focused, |(_, popup)| popup);
+            let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
+            let Some(event) = multi.obtain_single_axis(
+                &env, motion_class, ACTION_SCROLL, x, y, 0,
+                0x2002, // SOURCE_MOUSE
+                3,      // TOOL_TYPE_MOUSE
+                &[(9, vertical), (10, horizontal)], // AXIS_VSCROLL, AXIS_HSCROLL
+                now, now,
+            ) else { return };
+            let (origin_x, origin_y) = window_origin(&env, root_class, root);
+            localize_motion(event, origin_x, origin_y);
+            env.call_void(root, dispatch, &[JValue { l: event }]);
         };
 
         // `PENGUDROID_SYNTH_CLICK="x,y[@delayMs][;x,y[@delayMs]]…"` injects a
@@ -7551,11 +7538,19 @@ fn spawn_input_pump(env: &JniEnv) {
                     .push_back((text, mode));
                 continue;
             }
-            // Mouse wheel: Wayland's axis value is positive when scrolling down,
-            // while `MotionEvent.AXIS_VSCROLL` is positive when scrolling up, so
-            // sign flips.
-            if tag == 5 && a as u8 == 0 {
-                inject_scroll(last.0, last.1, -b);
+            if tag == 16 {
+                let horizontal = f32::from_le_bytes(buf[16..20].try_into().unwrap());
+                let vertical = f32::from_le_bytes(buf[20..24].try_into().unwrap());
+                inject_scroll(a, b, horizontal, vertical);
+                continue;
+            }
+            // Direct Wayland axes use the last pointer position and positive down.
+            if tag == 5 {
+                match a as u8 {
+                    0 => inject_scroll(last.0, last.1, 0.0, -b),
+                    1 => inject_scroll(last.0, last.1, b, 0.0),
+                    _ => {}
+                }
                 continue;
             }
             // Keyboard: `a` is the Linux keycode, `b` is 1 for press.
@@ -11355,6 +11350,7 @@ fn ensure_looper(env: &JniEnv) {
 struct ActivityEntry {
     name: String,
     exported: bool,
+    config_changes: u32,
     /// The component's theme, already falling back to the application theme.
     theme: Option<u32>,
     meta: Vec<(String, crate::apk::MetaValue)>,
@@ -11645,11 +11641,7 @@ fn launch_activity(
         }
     }
 
-    let meta = spec
-        .activities
-        .iter()
-        .find(|activity| activity.name == activity_name)
-        .map_or(&[][..], |activity| activity.meta.as_slice());
+    let component = spec.activities.iter().find(|activity| activity.name == activity_name);
     let Some(record) = launch_hosted_activity(
         env,
         thread_class,
@@ -11659,7 +11651,8 @@ fn launch_activity(
         spec.package,
         activity_name,
         spec.theme,
-        meta,
+        component.map_or(0, |activity| activity.config_changes),
+        component.map_or(&[][..], |activity| activity.meta.as_slice()),
         intent,
         initial_launch,
     ) else {
@@ -11673,6 +11666,7 @@ fn launch_activity(
             name: component.name.clone(),
             exported: component.exported,
             theme: component.theme.or(spec.application_theme),
+            config_changes: component.config_changes,
             meta: component.meta.clone(),
         })
         .collect();
@@ -11776,6 +11770,7 @@ fn launch_hosted_activity(
     package: &str,
     activity_name: &str,
     theme: Option<u32>,
+    config_changes: u32,
     meta: &[(String, crate::apk::MetaValue)],
     intent: JObject,
     initial_launch: bool,
@@ -11797,6 +11792,10 @@ fn launch_hosted_activity(
     ) {
         env.set_object_field(activity_info, id, app_info);
     }
+    // ActivityThread.shouldReportChange consults this mask before calling
+    // Activity.onConfigurationChanged, even if Resources already resized.
+    let changes = env.field_id(ai_class, "configChanges", "I")?;
+    env.set_int_field(activity_info, changes, config_changes as i32);
     if let Some(id) = env.field_id(ai_class, "exported", "Z") {
         env.set_boolean_field(activity_info, id, true);
     }
@@ -16852,6 +16851,8 @@ fn install_view_scheme_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'
         if let Some(theme) = activity.theme {
             env.set_int_field(info, env.field_id(class, "theme", "I")?, theme as i32);
         }
+        let changes = env.field_id(class, "configChanges", "I")?;
+        env.set_int_field(info, changes, activity.config_changes as i32);
         if let Some(orientation) = activity.screen_orientation {
             env.set_int_field(info, env.field_id(class, "screenOrientation", "I")?, orientation);
         }
@@ -17320,6 +17321,23 @@ fn build_window_relayout_result(env: &JniEnv, insets: JObject) -> Option<JObject
         if merged.is_null() || !env.call_void(merged, set, &[JValue { l: config }]) {
             return None;
         }
+        // A hosted task fills the guest viewport and is not embedded. Without
+        // this Android 17 reuses the previous task bounds after a display move.
+        let (info_class, info) = new_instance(env, "android/window/ActivityWindowInfo")?;
+        let frames_class = env.find_class("android/window/ClientWindowFrames")?;
+        let bounds = env.object_field(frames, env.field_id(
+            frames_class, "displayFrame", "Landroid/graphics/Rect;",
+        )?);
+        let set_bounds = env.method_id(
+            info_class, "set", "(ZLandroid/graphics/Rect;Landroid/graphics/Rect;)V",
+        )?;
+        if bounds.is_null() || !env.call_void(info, set_bounds, &[
+            JValue { z: 0 }, JValue { l: bounds }, JValue { l: bounds },
+        ]) {
+            return None;
+        }
+        let field = env.field_id(class, "activityWindowInfo", "Landroid/window/ActivityWindowInfo;")?;
+        env.set_object_field(result, field, info);
     }
     Some(result)
 }

@@ -562,6 +562,17 @@ void HostLink::sendTouch(quint32 surface, int phase, quint32 slot, float x, floa
     sendFrame(body, QList<int>());
 }
 
+void HostLink::sendWheel(quint32 surface, float x, float y, float horizontal, float vertical)
+{
+    QByteArray body(1, char(Protocol::TagWheel));
+    append<quint32>(&body, surface);
+    append<float>(&body, x);
+    append<float>(&body, y);
+    append<float>(&body, horizontal);
+    append<float>(&body, vertical);
+    sendFrame(body, QList<int>());
+}
+
 void HostLink::sendKey(quint32 surface, quint32 keycode, bool pressed)
 {
     QByteArray body;

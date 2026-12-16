@@ -87,6 +87,13 @@ int main(int argc, char **argv)
     char ime[17]{};
     require(recv(peer, ime, sizeof(ime), MSG_WAITALL) == sizeof(ime)
             && QByteArray(ime, sizeof(ime)) == wire(hidden), "hidden IME, not a focus loss");
+    link.sendWheel(7, 100.5f, 200.0f, -0.5f, 1.25f);
+    QByteArray wheel(1, char(Protocol::TagWheel));
+    put(wheel, quint32(7));
+    wheel += QByteArray::fromHex("0000c94200004843000000bf0000a03f");
+    char scroll[25]{};
+    require(recv(peer, scroll, sizeof(scroll), MSG_WAITALL) == sizeof(scroll)
+            && QByteArray(scroll, sizeof(scroll)) == wire(wheel), "wheel position and axes");
     int hello = 0;
     QObject::connect(&link, &HostLink::daemonHello, [&](int version) { hello = version; });
     writeBytes(peer, wire(QByteArray("\x01\x02\x00", 3)));

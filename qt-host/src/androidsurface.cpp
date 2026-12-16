@@ -21,6 +21,7 @@
 #include <QSGOpacityNode>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QWheelEvent>
 #include <QPainter>
 #include <QPolygonF>
 #include <QSGGeometry>
@@ -140,6 +141,7 @@ AndroidSurfaceItem::AndroidSurfaceItem(QQuickItem *parent)
     connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow *window) {
         disconnect(m_dmabufInvalidation);
         if (window) {
+            window->installEventFilter(this);
             m_dmabufInvalidation = connect(window, &QQuickWindow::sceneGraphInvalidated,
                     this, &AndroidSurfaceItem::invalidateDmabufTextures, Qt::DirectConnection);
         }
@@ -732,6 +734,43 @@ void AndroidSurfaceItem::mouseReleaseEvent(QMouseEvent *event)
 {
     event->accept();
     pushTouch(Protocol::TouchUp, kMouseSlot, event->localPos());
+}
+
+bool AndroidSurfaceItem::eventFilter(QObject *watched, QEvent *event)
+{
+    // Qt Quick 5.6 drops pixel-only wheels before item hit testing. Supply
+    // a nominal 48 px per step and let Quick map the position through Silica
+    // and pick the usual target. A nonzero angle also prevents re-entry.
+    if (event->type() == QEvent::Wheel && watched == window() && isVisible()) {
+        auto *wheel = static_cast<QWheelEvent *>(event);
+        if (wheel->angleDelta().isNull() && !wheel->pixelDelta().isNull()) {
+            const QPoint angle = (QPointF(wheel->pixelDelta())
+                    * (QWheelEvent::DefaultDeltasPerStep / 48.0)).toPoint();
+            const bool vertical = angle.y() != 0;
+            QWheelEvent normalized(wheel->posF(), wheel->globalPosF(), wheel->pixelDelta(),
+                    angle, vertical ? angle.y() : angle.x(), vertical ? Qt::Vertical : Qt::Horizontal,
+                    wheel->buttons(), wheel->modifiers(), wheel->phase(), wheel->source());
+            normalized.setTimestamp(wheel->timestamp());
+            QCoreApplication::sendEvent(watched, &normalized);
+            wheel->setAccepted(normalized.isAccepted());
+            return true;
+        }
+    }
+    return QQuickItem::eventFilter(watched, event);
+}
+
+void AndroidSurfaceItem::wheelEvent(QWheelEvent *event)
+{
+    const QPointF steps = QPointF(event->angleDelta()) / QWheelEvent::DefaultDeltasPerStep;
+    if (!m_link || !m_surface || steps.isNull()) {
+        event->ignore();
+        return;
+    }
+    // Qt wheel deltas describe content motion. Android HSCROLL is positive
+    // towards the right; VSCROLL and Qt's vertical axis are both positive up.
+    const QPointF pos = event->posF();
+    m_link->sendWheel(m_surface, pos.x(), pos.y(), -steps.x(), steps.y());
+    event->accept();
 }
 
 void AndroidSurfaceItem::pushKey(QKeyEvent *event, bool pressed)

@@ -41,6 +41,7 @@
 //!     0x81 READY    { u16 proto }
 //!     0x8e DMABUF_RESULT { u32 frame_id, u8 result }
 //!     0x8f IME_GEOMETRY { u32 surface, u32 covered, u32 viewport }
+//!     0x90 WHEEL { u32 surface, f32 x, f32 y, f32 horizontal, f32 vertical }
 //!          (0=imported, 1=failed, 2=discarded)
 //!     0x82 TOUCH    { u32 surface, u8 phase, u32 slot, f32 x, f32 y }
 //!                   (x/y are local to the Qt item; the daemon scales them
@@ -126,6 +127,7 @@ const TAG_TELECOM_READY: u8 = 0x8c;
 const TAG_TELECOM_ACTION: u8 = 0x8d;
 const TAG_DMABUF_RESULT: u8 = 0x8e;
 const TAG_IME_GEOMETRY: u8 = 0x8f;
+const TAG_WHEEL: u8 = 0x90;
 
 pub(crate) enum ClipboardOp<'a> {
     Set(&'a str),
@@ -159,6 +161,13 @@ pub enum HostEvent {
         slot: u32,
         x: f32,
         y: f32,
+    },
+    Wheel {
+        surface_id: u32,
+        x: f32,
+        y: f32,
+        horizontal: f32,
+        vertical: f32,
     },
     Key {
         surface_id: u32,
@@ -1027,6 +1036,16 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
             x: take_f32(9)?,
             y: take_f32(13)?,
         }),
+        TAG_WHEEL if rest.len() == 20 => {
+            let (x, y) = (take_f32(4)?, take_f32(8)?);
+            let (horizontal, vertical) = (take_f32(12)?, take_f32(16)?);
+            if ![x, y, horizontal, vertical].into_iter().all(f32::is_finite)
+                || (horizontal == 0.0 && vertical == 0.0)
+            {
+                return Err("invalid wheel coordinates or deltas".into());
+            }
+            Ok(HostEvent::Wheel { surface_id: take_u32(0)?, x, y, horizontal, vertical })
+        }
         TAG_KEY => Ok(HostEvent::Key {
             surface_id: take_u32(0)?,
             keycode: take_u32(4)?,
@@ -1273,6 +1292,23 @@ mod tests {
         assert_eq!(link.clipboard(ClipboardOp::Get).unwrap(), "Привет 🐧");
         assert!(link.clipboard(ClipboardOp::Get).unwrap_err().contains("UTF-8"));
         host_thread.join().unwrap();
+    }
+
+    #[test]
+    fn wheel_requires_a_position_and_finite_nonzero_deltas() {
+        let mut packet = vec![TAG_WHEEL];
+        packet.extend(7u32.to_le_bytes());
+        for v in [100.5f32, 200., -0.5, 1.25] {
+            packet.extend(v.to_le_bytes());
+        }
+        assert!(matches!(parse_event(&packet), Ok(HostEvent::Wheel {
+            surface_id: 7, x: 100.5, y: 200., horizontal: -0.5, vertical: 1.25,
+        })));
+        assert!(parse_event(&packet[..20]).is_err());
+        packet[13..].fill(0);
+        assert!(parse_event(&packet).is_err());
+        packet[17..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_event(&packet).is_err());
     }
 
     #[test]

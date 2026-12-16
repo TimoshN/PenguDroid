@@ -38,9 +38,8 @@ ApplicationWindow {
 
     // Full-screen content with the system status bar kept on top: the clock
     // and indicators stay visible while the Android surface still occupies
-    // the whole display underneath. Android lays its own content out from
-    // the guest's window insets, which the host publishes from the real
-    // statusbar/cutout heights, so nothing else may reserve space for it.
+    // the display underneath it. Android handles the top inset itself;
+    // HostPage excludes the bottom system panel from the viewport.
     displayMode: ApplicationDisplayMode.FullPortrait
     statusbarForceVisible: true
 

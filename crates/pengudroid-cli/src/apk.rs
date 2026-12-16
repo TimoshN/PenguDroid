@@ -56,6 +56,8 @@ pub struct Component {
     /// `android:screenOrientation` of an `<activity>`, as the
     /// `ActivityInfo.SCREEN_ORIENTATION_*` value (`-1` is `unspecified`).
     pub screen_orientation: Option<i32>,
+    /// Manifest bitmask of configuration changes handled by the activity itself.
+    pub config_changes: u32,
 }
 
 /// Everything PenguDroid extracts from a manifest.
@@ -1420,6 +1422,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                             service_actions: Vec::new(),
                             default_view_schemes: Vec::new(),
                             meta: Vec::new(),
+                            config_changes: attr_int(&pool, &attrs, "configChanges").unwrap_or(0),
                             screen_orientation: attr_int(&pool, &attrs, "screenOrientation")
                                 .map(|v| v as i32),
                         };
@@ -1478,6 +1481,9 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 // An alias has no orientation of its own; the
                                 // target activity's entry carries it.
                                 screen_orientation: None,
+                                config_changes: info.activities.iter()
+                                    .find(|activity| activity.name == resolved)
+                                    .map_or(0, |activity| activity.config_changes),
                             };
                             info.activities.push(component);
                             let idx = info.activities.len() - 1;
@@ -2324,6 +2330,27 @@ mod tests {
         assert_eq!(info.package, "com.example.demo");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reads_config_changes_for_activity_and_alias() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example"))]);
+        b.start("application", &[]);
+        b.start("activity", &[("name", A::Str(".Resizable")), ("configChanges", A::Int(0xfb0))]);
+        b.end("activity");
+        b.start("activity", &[("name", A::Str(".Default"))]);
+        b.end("activity");
+        b.start("activity-alias", &[
+            ("name", A::Str(".Shortcut")), ("targetActivity", A::Str(".Resizable")),
+        ]);
+        b.end("activity-alias");
+        b.end("application");
+        b.end("manifest");
+        let (info, _) = parse_axml(&b.finish()).expect("parse");
+        assert_eq!(info.activities[0].config_changes, 0xfb0);
+        assert_eq!(info.activities[1].config_changes, 0);
+        assert_eq!(info.activities[2].config_changes, 0xfb0);
     }
 
     #[test]

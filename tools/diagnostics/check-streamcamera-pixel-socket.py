@@ -11,7 +11,7 @@ import time
 
 
 START_CODE = re.compile(b"\x00\x00(?:\x00)?\x01(.)", re.S)
-PROTOCOL = 28
+PROTOCOL = 29
 
 
 def access_units(path):

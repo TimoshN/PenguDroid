@@ -2971,6 +2971,17 @@ pub extern "C" fn pengudroid_input_wait(timeout_ms: u32) {
 /// Returns 1 when an event was written, 0 when the queue is empty.
 #[no_mangle]
 pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
+    poll_input(out, false)
+}
+
+/// The caller provides 24 bytes. Tag 16 carries x/y in the original record
+/// and both wheel axes at offsets 16 and 20. Never extend the v1 buffer.
+#[no_mangle]
+pub unsafe extern "C" fn pengudroid_input_poll_v2(out: *mut u8) -> i32 {
+    poll_input(out, true)
+}
+
+unsafe fn poll_input(out: *mut u8, extended: bool) -> i32 {
     if out.is_null() {
         return 0;
     }
@@ -3009,6 +3020,18 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
             (4, button as f32, if pressed { 1.0 } else { 0.0 })
         }
         pengudroid_proto::InputKind::PointerAxis { axis, value } => (5, axis as f32, value),
+        pengudroid_proto::InputKind::PointerScroll { x, y, horizontal, vertical } => {
+            if extended {
+                let axes = std::slice::from_raw_parts_mut(out.add(16), 8);
+                axes[..4].copy_from_slice(&horizontal.to_le_bytes());
+                axes[4..].copy_from_slice(&vertical.to_le_bytes());
+                (16, x, y)
+            } else if vertical != 0.0 {
+                (5, 0.0, -vertical)
+            } else {
+                (5, 1.0, horizontal)
+            }
+        }
         pengudroid_proto::InputKind::Key { keycode, pressed } => {
             (6, keycode as f32, if pressed { 1.0 } else { 0.0 })
         }
@@ -6783,6 +6806,26 @@ mod thread_tests {
             eglDestroySurface(dpy, surface);
             eglDestroyContext(dpy, other);
             eglDestroyContext(dpy, app);
+        }
+    }
+
+    #[test]
+    fn wheel_poll_extends_only_v2_and_preserves_both_axes() {
+        let queue_scroll = || {
+            INPUT_QUEUE.lock().unwrap().push_back((7, pengudroid_proto::InputKind::PointerScroll {
+                x: 100.5, y: 200.0, horizontal: -0.5, vertical: 1.25,
+            }));
+        };
+        let mut buf = [0xaa; 24];
+        queue_scroll();
+        assert_eq!(unsafe { pengudroid_input_poll(buf.as_mut_ptr()) }, 1);
+        assert_eq!(&buf[4..8], &5u32.to_le_bytes());
+        assert_eq!(&buf[16..], &[0xaa; 8]);
+        queue_scroll();
+        assert_eq!(unsafe { pengudroid_input_poll_v2(buf.as_mut_ptr()) }, 1);
+        assert_eq!(&buf[4..8], &16u32.to_le_bytes());
+        for (bytes, expected) in buf[8..].chunks_exact(4).zip([100.5f32, 200., -0.5, 1.25]) {
+            assert_eq!(bytes, expected.to_le_bytes());
         }
     }
 

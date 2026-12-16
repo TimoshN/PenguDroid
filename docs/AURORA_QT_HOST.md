@@ -75,6 +75,14 @@ top of `qthost.rs`.
 - `NOTIFICATION`: a verified guest's local notification operation (post, cancel, or cancel all).
 - `TELECOM_UPDATE`, `TELECOM_READY`, `TELECOM_ACTION`: VoIP lifecycle and controls between the guest bridge and the Aurora Call API.
 - Touch/key/text/geometry/vsync/close/visibility travel back the same way.
+- `WHEEL` (0x90) carries the surface ID, local pointer x/y and fractional
+  horizontal/vertical steps. The daemon maps only x/y to the current guest
+  buffer, forwarding all four values as one `PointerScroll` (tag 16, IPC v29).
+  The 24-byte `pengudroid_input_poll_v2` record keeps the wheel location
+  independent of touch and drag state. The original poll ABI stays 16 bytes.
+  Android dispatches one mouse `ACTION_SCROLL` to the foreground input window
+  or a higher touchable accessory, with local coordinates and both axes.
+  See `fixtures/mouse-wheel` for the scroll-list and dialog checks.
 
 ## Web links
 
@@ -206,7 +214,7 @@ association to avoid guessing that a BLAST-backed child is a
 When Android copies a BLAST queue into a Surface, the Qt guest matches
 `SurfaceView.mBlastBufferQueue.mNativeObject` on the calling thread. It
 captures the view's `mSubLayer`, `mScreenRect` and owning popup's ViewRoot
-identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v28).
+identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v29).
 The host receives layout and order before any buffers. Each window is
 composited as a group: negative sub-layers, window, then sub-layers at Z >= 0.
 Equal sub-layers use control creation order, not the first completed swap.
@@ -1914,7 +1922,7 @@ An IME show request only requests an input session; it does not reserve
 screen space. Qt reports `IME_GEOMETRY` (0x8f: surface, bottom overlap,
 item height) on show/hide, panel geometry changes and item resizes. It maps
 the visible input-method rectangle through the Silica page transformation.
-The daemon forwards this as `InputKind::ImeGeometry` (tag 15, main IPC v28).
+The daemon forwards this as `InputKind::ImeGeometry` (tag 15, introduced in main IPC v28).
 Android scales it to display pixels for both WindowInsets and evdev hit
 filtering. An empty, hidden or floating panel reserves zero space without
 clearing editor focus. The direct Wayland fallback is unchanged.
@@ -2065,16 +2073,43 @@ precedence. On KVADRA_T the Silica theme ratio is 1.0, so 2000×1200 at
 240 dpi gives Android 1333×800 dp. `Theme.statusbarHeight` supplies the
 indicator inset even when the corresponding dconf key is absent.
 
+The desktop taskbar can overlay a full-size Silica page even when
+`SafeZoneRect.appInsets.bottom` is zero. HostPage excludes
+`SafeZoneRect.insets.bottom` from the Android item and aligns its overlays
+to that item. This is system UI, not an IME inset. On KVADRA_T the bottom
+margin was zero on the 2000×1200 tablet and 96 px on a 2560×1440 external
+display, leaving a 2560×1344 guest viewport.
+
 For `Orientation=All`, the resize follower watches the activity, not the
-last EGL producer. An exact exchange of the two axes schedules Android
-configuration, insets and ViewRoot relayout on the main Looper. Partial
-width/height updates and the keyboard do not change the guest display.
-The density remains constant. A BLAST queue resize refreshes its view
+last EGL producer. Two consecutive 250 ms polls of the same new item size
+schedule Android configuration, insets and ViewRoot relayout on the main
+Looper. This filters short-lived intermediate sizes while allowing output
+changes without an axis swap. The keyboard overlays the item without
+resizing it. The density remains constant. A BLAST queue resize refreshes its view
 rectangle; fullscreen SurfaceViews with layout-sized buffers can renew
 their producers once the new root has been laid out. Explicitly sized
-video buffers are left alone. Input switches to the rotated coordinate
-space when the activity submits its new frame. This is not arbitrary
-freeform window resizing or emulation of Android sensor events.
+video buffers are left alone. This is not arbitrary freeform window
+resizing or emulation of Android sensor events.
+
+The host applies the process configuration on the main Looper before
+dispatching the resize, supplies the task bounds in `ActivityWindowInfo`
+and preserves each activity's manifest `android:configChanges` mask.
+Android 17's `ActivityThread` then decides whether to deliver
+`onConfigurationChanged`. Updating the resource metrics alone left the
+first callback missing or subsequent callbacks one display behind.
+
+A full root redraw is not a redraw of every child. In particular, a
+fixed-size `LAYER_TYPE_SOFTWARE` view can keep its cached bitmap even
+though the viewport and configuration have changed. On each accepted
+viewport change, the main Looper calls Android 17's `ViewRootImpl.invalidateWorld`
+once per root. Normal frames, scrolling and IME updates do not trigger this
+walk. See `fixtures/resize-layers` for a color and position regression probe.
+
+Input switches to the new coordinate space when the activity submits a
+frame matching the viewport. Child buffers and old-size frames cannot
+change it. Requiring an exact exchange of axes at this step kept scaling
+a click at (491, 1300) to (384, 1161) even after a 2560×1344 frame had
+replaced a 2000×1200 frame. The same mapping is used for wheel position.
 
 Release `0.1.0-9.qt` verified the complete touch coordinate chain. The
 Silica content item was 1080x2328 inside a 1080x2460 window: its scene

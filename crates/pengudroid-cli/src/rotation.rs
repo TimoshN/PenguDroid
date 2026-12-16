@@ -1,7 +1,8 @@
-//! Silica tablet axis changes. Polling only publishes the latest size;
+//! Silica tablet viewport changes. Polling only publishes the latest size;
 //! ViewRoot, configuration and SurfaceView callbacks belong to the main Looper.
 use super::{
-    build_window_insets_state, build_window_relayout_result, geometry, install_display_replies,
+    build_window_insets_state, build_window_relayout_result, current_activity_thread, geometry,
+    install_display_replies, new_configuration,
     install_resized_payload, install_window_relayout_result, poke_relayout, surface_view,
     window_roots, JObject, JValue, JniEnv,
 };
@@ -29,11 +30,10 @@ impl Rotation {
             let size = REQUESTED.swap(0, Ordering::AcqRel);
             let (width, height) = ((size >> 32) as u32, size as u32);
             let current = geometry();
-            // The page can emit width and height changes separately. Ignore
-            // the initial echo, temporary squares and keyboard insets.
-            if tablet_rotation(current, width, height) {
+            let g = current.for_resize(width, height);
+            // Ignore the initial echo and unsupported (clamped) dimensions.
+            if g != current && (g.width as u32, g.height as u32) == (width, height) {
                 let Some(_frame) = env.local_frame(128) else { return };
-                let g = current.for_resize(width, height);
                 for (key, value) in g.export() {
                     std::env::set_var(key, value);
                 }
@@ -47,14 +47,22 @@ impl Rotation {
                 }
                 install_window_relayout_result(env);
                 install_resized_payload(env);
+                // ActivityThread builds the activity callback from its current
+                // process configuration, not the ViewRoot's frame. Publish the
+                // new base before dispatchResized, just like a system_server
+                // ConfigurationChangeItem preceding the window callbacks.
+                if update_process_configuration(env).is_none() {
+                    eprintln!("apphost: cannot update ActivityThread display configuration");
+                }
                 let roots = window_roots(env);
                 for &root in &roots {
                     if dispatch_tablet_rotation(env, root).is_none() {
                         poke_relayout(env, root);
                     }
+                    invalidate_view_tree(env, root);
                 }
                 println!(
-                    "apphost: tablet rotated to {width}x{height} ({}x{} dp), {} roots",
+                    "apphost: tablet resized to {width}x{height} ({}x{} dp), {} roots",
                     g.width_dp(), g.height_dp(), roots.len(),
                 );
                 self.awaiting_layout = Some((g.width, g.height, Instant::now() + Duration::from_secs(2)));
@@ -69,18 +77,76 @@ impl Rotation {
     }
 }
 
-fn tablet_rotation(g: crate::geometry::Geometry, width: u32, height: u32) -> bool {
-    g.width != g.height && (width, height) == (g.height as u32, g.width as u32)
+/// Silica publishes each axis separately during output handoff. Require two
+/// consecutive 250 ms polls of the same item before resizing Android. Unlike
+/// rotation, moving to a monitor need not exchange axes or change orientation.
+/// The keyboard overlays the item (_resizeContent: false), so it is not a resize.
+#[derive(Default)]
+pub(super) struct Viewport {
+    previous: Option<(u32, u32)>,
+    published: Option<(u32, u32)>,
+}
+
+impl Viewport {
+    pub(super) fn changed(&mut self, width: u32, height: u32) -> bool {
+        let size = (width, height);
+        if self.previous.replace(size) != Some(size)
+            || self.published == Some(size)
+            || width == 0
+            || height == 0
+        {
+            return false;
+        }
+        self.published = Some(size);
+        true
+    }
 }
 
 #[test]
-fn tablet_rotation_ignores_initial_geometry_and_partial_updates() {
-    let g = crate::geometry::Geometry::for_window(2000, 1200, Some(240));
-    assert!(tablet_rotation(g, 1200, 2000));
-    assert!(tablet_rotation(g.for_resize(1200, 2000), 2000, 1200));
-    for size in [(2000, 1200), (1200, 1200), (2000, 2000), (2000, 720)] {
-        assert!(!tablet_rotation(g, size.0, size.1));
+fn tablet_viewport_follows_settled_output_and_panel_changes() {
+    let mut viewport = Viewport::default();
+    let mut published = Vec::new();
+    for (w, h) in [
+        (2000, 1200), (2000, 1200), (2000, 1200),
+        (2000, 2560), (1440, 2560), (1440, 1440), (2560, 1440),
+        (2560, 1344), (2560, 1344), (2560, 1344),
+        (2560, 1440), (2560, 1440),
+        (0, 0), (0, 0), (2000, 1200), (2000, 1200),
+        (1200, 1200), (1200, 2000), (1200, 2000),
+    ] {
+        if viewport.changed(w, h) {
+            published.push((w, h));
+        }
     }
+    assert_eq!(published, [
+        (2000, 1200), (2560, 1344), (2560, 1440), (2000, 1200), (1200, 2000),
+    ]);
+}
+
+fn update_process_configuration(env: &JniEnv) -> Option<()> {
+    let thread = current_activity_thread(env)?;
+    let class = env.find_class("android/app/ActivityThread")?;
+    let handle = env.method_id(
+        class, "handleConfigurationChanged", "(Landroid/content/res/Configuration;I)V",
+    )?;
+    let config = new_configuration(env)?;
+    env.call_void(thread, handle, &[
+        JValue { l: config },
+        JValue { i: 0 }, // Context.DEVICE_ID_DEFAULT
+    ]).then_some(())
+}
+
+// Relayout and a full EGL redraw still reuse the cached bitmap of a
+// fixed-size software layer. Invalidate descendants as well as the decor,
+// once on the main Looper before drawing into the replacement viewport.
+fn invalidate_view_tree(env: &JniEnv, root: JObject) -> Option<()> {
+    let class = env.find_class("android/view/ViewRootImpl")?;
+    let view = env.object_field(root, env.field_id(class, "mView", "Landroid/view/View;")?);
+    if view.is_null() {
+        return None;
+    }
+    let invalidate = env.method_id(class, "invalidateWorld", "(Landroid/view/View;)V")?;
+    env.call_void(root, invalidate, &[JValue { l: view }]).then_some(())
 }
 
 // Android 17 posts these callbacks to the root's own handler.

@@ -77,6 +77,9 @@ Page {
         id: androidSurface
         objectName: "androidSurface"
         anchors.fill: parent
+        // Silica's desktop taskbar overlays a FullPortrait page. Exclude it
+        // from the guest viewport, independently of the IME and status bar.
+        anchors.bottomMargin: SafeZoneRect.insets.bottom
         clip: true
         onFilePickRequested: hostPage.pickFileForGuest(action, mime)
     }
@@ -93,7 +96,7 @@ Page {
     // overlay avoids moving the full-screen surface or closing the keyboard.
     Item {
         id: textMenuOverlay
-        anchors.fill: parent
+        anchors.fill: androidSurface
         z: 10
         visible: androidSurface.textMenuActions !== 0
 
@@ -148,7 +151,7 @@ Page {
     // and fades out only after the first guest frame reaches the item.
     Rectangle {
         id: loadingPlaceholder
-        anchors.fill: parent
+        anchors.fill: androidSurface
         z: 20
         color: "#10161d"
         opacity: androidSurface.hasFrame ? 0.0 : 1.0

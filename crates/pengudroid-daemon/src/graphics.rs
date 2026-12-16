@@ -2309,6 +2309,18 @@ mod imp {
                     self.state.keyboard_key(keycode, pressed);
                     true
                 }
+                HostEvent::Wheel { surface_id, x, y, horizontal, vertical } => {
+                    if !self.is_toplevel(surface_id) {
+                        return false;
+                    }
+                    // Scale the position, not wheel steps. Do not send an extra
+                    // pointer move: it would drag any currently pressed touch.
+                    let (x, y) = self.state.guest_coordinates(surface_id, x as f64, y as f64);
+                    self.state.input.push((surface_id, InputKind::PointerScroll {
+                        x, y, horizontal, vertical,
+                    }));
+                    true
+                }
                 HostEvent::ImeGeometry { surface_id, covered, viewport } => {
                     // Ignore late panel-open notifications after the editor or
                     // surface went away. A zero must still clear the last inset.
@@ -2476,12 +2488,11 @@ mod imp {
         fn record_qt_frame(&mut self, id: u32, width: u32, height: u32) {
             if let Some(surface) = self.state.surfaces.get_mut(&id) {
                 surface.loading = false;
-                // Keep touch coordinates scaled to the old buffer during the
-                // Silica transition. Only switch axes once the activity itself
-                // submits a frame matching the new page, never for a child.
+                // Keep mapping input to the old buffer until the activity
+                // submits a frame matching the new viewport. A monitor or
+                // taskbar change need not swap axes. Ignore stale/child frames.
                 if surface.parent_id.is_none()
                     && (width, height) == (surface.display_width, surface.display_height)
-                    && (width, height) == (surface.height, surface.width)
                 {
                     (surface.width, surface.height) = (width, height);
                 }
@@ -4569,7 +4580,7 @@ mod imp {
         }
 
         #[test]
-        fn qt_rotation_changes_touch_space_only_after_new_root_frame() {
+        fn qt_wheel_scales_position_but_not_steps_or_touch_state() {
             if std::env::var_os("WAYLAND_DISPLAY").is_none() {
                 return;
             }
@@ -4577,14 +4588,55 @@ mod imp {
             let (link, _host) = crate::qthost::QtHostLink::test_pair();
             gfx.set_qt_host(link);
             let id = gfx.create_toplevel(2000, 1200, "Activity").unwrap().id;
-            for (width, height) in [(1200, 2000), (2000, 1200)] {
+            assert!(gfx.apply_qt_host_event(crate::qthost::HostEvent::Geometry {
+                surface_id: id, width: 2560, height: 1344,
+            }));
+            gfx.state.input.clear();
+            assert!(gfx.apply_qt_host_event(crate::qthost::HostEvent::Wheel {
+                surface_id: id, x: 1280., y: 672., horizontal: -0.5, vertical: 1.25,
+            }));
+            assert_eq!(gfx.state.input, vec![(id, InputKind::PointerScroll {
+                x: 1000., y: 600., horizontal: -0.5, vertical: 1.25,
+            })]);
+            gfx.record_qt_frame(id, 2560, 1344);
+            gfx.state.input.clear();
+            assert!(gfx.apply_qt_host_event(crate::qthost::HostEvent::Wheel {
+                surface_id: id, x: 1280., y: 672., horizontal: -0.5, vertical: 1.25,
+            }));
+            assert_eq!(gfx.state.input, vec![(id, InputKind::PointerScroll {
+                x: 1280., y: 672., horizontal: -0.5, vertical: 1.25,
+            })]);
+            assert!(gfx.state.touch_points.is_empty());
+        }
+
+        #[test]
+        fn qt_resize_changes_touch_space_only_after_matching_root_frame() {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return;
+            }
+            let mut gfx = Graphics::connect().expect("Wayland compositor");
+            let (link, _host) = crate::qthost::QtHostLink::test_pair();
+            gfx.set_qt_host(link);
+            let id = gfx.create_toplevel(2000, 1200, "Activity").unwrap().id;
+            let mut previous = (2000, 1200);
+            for (width, height) in [
+                (1200, 2000), (2000, 1200), // rotation
+                (2560, 1344), (2560, 1440), (2560, 1344), // monitor and taskbar
+                (2000, 1200), // back to the tablet
+            ] {
                 assert!(gfx.apply_qt_host_event(crate::qthost::HostEvent::Geometry {
                     surface_id: id, width, height,
                 }));
-                gfx.record_qt_frame(id, height, width);
-                assert_ne!(gfx.state.guest_coordinates(id, 150., 200.), (150., 200.));
+                let (x, y) = (491., 1300_f64.min(f64::from(height - 1)));
+                let point = (x as f32, y as f32);
+                gfx.record_qt_frame(id, previous.0, previous.1);
+                assert_ne!(gfx.state.guest_coordinates(id, x, y), point);
                 gfx.record_qt_frame(id, width, height);
-                assert_eq!(gfx.state.guest_coordinates(id, 150., 200.), (150., 200.));
+                assert_eq!(gfx.state.guest_coordinates(id, x, y), point);
+                // A late frame from the old layout must not undo the switch.
+                gfx.record_qt_frame(id, previous.0, previous.1);
+                assert_eq!(gfx.state.guest_coordinates(id, x, y), point);
+                previous = (width, height);
             }
         }
 
