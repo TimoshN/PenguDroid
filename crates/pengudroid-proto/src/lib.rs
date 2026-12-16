@@ -472,16 +472,15 @@ impl InputKind {
     }
 }
 
-/// Small public helpers used by the frame/vsync channel, which shares the
-/// `InputEvent` wire format with real pointer/key events but is produced by
-/// the daemon rather than by the compositor's input devices.
+/// InputEvent body for Connection::send_frame, which adds the length prefix.
+/// Do not use into_frame here: two length words hide the InputEvent tag.
 pub fn vsync_input_event(surface_id: u32, vsync_time_ns: i64, interval_ns: i64) -> Vec<u8> {
     let mut encoder = Encoder::new(MsgKind::InputEvent);
     encoder.u32(surface_id);
     encoder.u8(13); // InputKind::Vsync
     encoder.u64(vsync_time_ns as u64);
     encoder.u64(interval_ns as u64);
-    encoder.into_frame()
+    encoder.buf
 }
 
 pub fn decode_input_kind(body: &[u8]) -> Option<(u32, InputKind)> {

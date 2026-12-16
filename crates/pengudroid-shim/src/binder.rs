@@ -2923,14 +2923,6 @@ fn require_api37() -> Result<(), String> {
 
 /// The measured API-37 event layout; only the preferred timeline is populated.
 fn vsync_event(vsync_time: i64, frame: u32) -> [u8; DISPLAY_EVENT_SIZE] {
-    vsync_event_with_interval(vsync_time, frame, frame_interval_ns())
-}
-
-fn vsync_event_with_interval(
-    vsync_time: i64,
-    frame: u32,
-    interval_ns: i64,
-) -> [u8; DISPLAY_EVENT_SIZE] {
     let mut event = [0u8; DISPLAY_EVENT_SIZE];
     event[0..4].copy_from_slice(&DISPLAY_EVENT_VSYNC.to_ne_bytes());
     // displayId stays 0 (the hosted display).
@@ -2951,19 +2943,28 @@ fn vsync_event_with_interval(
 // Compositor-clocked vsync (daemon `wl_surface.frame` -> DisplayEvent)
 // ---------------------------------------------------------------------------
 
-/// Latest compositor frame pulse and how to wait for the next one.
+// A callback is only a timestamp hint for the next requested frame, not
+// permission to wake every DisplayEventConnection. A late callback (or one
+// left over from a hidden window) must never rewind the Android clock.
+#[derive(Default)]
 struct CompositorClock {
-    state: Mutex<(i64, i64, u64)>,
-    ready: Condvar,
+    edge: i64,
+    last: i64,
 }
 
-fn compositor_clock() -> &'static CompositorClock {
-    static CLOCK: OnceLock<CompositorClock> = OnceLock::new();
-    CLOCK.get_or_init(|| CompositorClock {
-        state: Mutex::new((0, VSYNC_FRAME_INTERVAL_NS, 0)),
-        ready: Condvar::new(),
-    })
+impl CompositorClock {
+    fn timestamp(&mut self, now: i64) -> i64 {
+        let edge = std::mem::take(&mut self.edge);
+        self.last = if edge > self.last && (0..=2_000_000).contains(&now.saturating_sub(edge)) {
+            edge
+        } else {
+            now.max(self.last)
+        };
+        self.last
+    }
 }
+
+static COMPOSITOR_CLOCK: Mutex<CompositorClock> = Mutex::new(CompositorClock { edge: 0, last: 0 });
 
 fn compositor_vsync_requested() -> bool {
     // Auto: on Hybris (Aurora), where the daemon presents native buffers.
@@ -2971,6 +2972,9 @@ fn compositor_vsync_requested() -> bool {
     // a desktop compositor as well.
     match std::env::var("PENGUDROID_VSYNC_COMPOSITOR") {
         Ok(value) => value != "0" && !value.is_empty(),
+        // The daemon does not own Qt's window. Its submission timestamps
+        // are not compositor callbacks; keep the timed one-shot path.
+        Err(_) if std::env::var_os("PENGUDROID_QT_HOST").is_some() => false,
         Err(_) => {
             std::env::var_os("PENGUDROID_HYBRIS").is_some()
                 || std::env::var_os("PENGUDROID_GRALLOC").is_some()
@@ -3011,89 +3015,22 @@ fn start_compositor_vsync() {
                 if conn.send_message(&hello, &[]).is_err() {
                     return;
                 }
-                let _ = conn.recv_message();
-                eprintln!("[binder] compositor vsync: welcome received");
-                let flags = unsafe { libc::fcntl(conn.as_raw_fd(), libc::F_GETFL) };
-                eprintln!("[binder] compositor vsync: handshake done fd={} flags={flags:#x}", conn.as_raw_fd());
-                let rc = unsafe {
-                    libc::setsockopt(
-                        conn.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_RCVTIMEO,
-                        std::ptr::null::<libc::c_void>(),
-                        0,
-                    )
-                };
-                eprintln!("[binder] compositor vsync: cleared SO_RCVTIMEO rc={rc}");
-                // A second connection is only a pulse receiver; the daemon
-                // still needs one surface to subscribe to, and the latest
-                // window id is a safe default.
-                let surface = std::env::var("PENGUDROID_LAST_SURFACE_ID")
-                    .ok()
-                    .or_else(|| std::env::var("PENGUDROID_SURFACE_ID").ok())
-                    .and_then(|value| value.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                if conn.send_message(&Message::SubscribeInput { surface_id: surface }, &[]).is_err() {
+                // Hello with pid 0 is the subscription. There is no separate
+                // SubscribeInput ACK: reading one would eat the first edge.
+                if !matches!(conn.recv_message(), Ok((Message::Welcome { .. }, _))) {
                     return;
                 }
-                let reply = conn.recv_message();
-                eprintln!("[binder] compositor vsync: subscribe reply: {:?}", reply.as_ref().map(|(m, _)| format!("{m:?}")));
-                eprintln!("[binder] compositor vsync: subscribed on surface {surface}");
-                // A blocking receiver is the whole point: a timeout on this
-                // socket also turns the daemon's writer non-blocking (EAGAIN),
-                // which kills the pulse stream after a few frames.
-                // recvmsg on a blocking Unix seqpacket socket must not return
-                // EAGAIN; if it ever does, the fd has a timeout/non-blocking
-                // flag from somewhere else, which is worth reporting instead
-                // of silently spinning.
-                eprintln!("[binder] compositor vsync: waiting for frames");
-                loop {
-                    let (body, fds) = match conn.recv_frame() {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            eprintln!("[binder] compositor vsync: connection closed: {error}");
-                            break;
-                        }
-                    };
-                    if body.is_empty() {
-                        continue;
-                    }
+                if conn.set_read_timeout(None).is_err() {
+                    return;
+                }
+                while let Ok((body, fds)) = conn.recv_frame() {
                     for fd in fds {
                         unsafe { libc::close(fd) };
                     }
-                    static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let frame_no = FRAMES.fetch_add(1, Ordering::Relaxed);
-                    if frame_no < 3 || frame_no % 60 == 0 {
-                        eprintln!("[binder] compositor vsync: raw frame #{frame_no} ({} bytes)", body.len());
-                    }
-                    let Some((_surface, event)) = pengudroid_proto::decode_input_kind(&body) else {
-                        continue;
-                    };
-                    if let InputKind::Vsync { vsync_time_ns, interval_ns } = event {
-                        let clock = compositor_clock();
-                        let mut state = match clock.state.lock() {
-                            Ok(state) => state,
-                            Err(poisoned) => {
-                                eprintln!("[binder] compositor vsync: clock mutex poisoned; recovering");
-                                poisoned.into_inner()
-                            }
-                        };
-                        state.0 = vsync_time_ns;
-                        state.1 = interval_ns.max(1_000_000);
-                        state.2 = state.2.wrapping_add(1);
-                        clock.ready.notify_all();
-                        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
-                        if n < 3 || n % 60 == 0 {
-                            eprintln!("[binder] compositor vsync pulse #{n} ts={vsync_time_ns} interval={interval_ns}");
-                        }
-                        // The gleshim input thread owns clock updates; only
-                        // wake any waiter here. `send_vsync_impl` is invoked by
-                        // the binder/request path itself, so one frame edge
-                        // yields exactly one DisplayEvent, not two.
-                        if let Err(error) = send_vsync_impl(false, None) {
-                            eprintln!("[binder] compositor vsync: event send failed: {error}");
-                        }
+                    if let Some((_, InputKind::Vsync { vsync_time_ns, interval_ns })) =
+                        pengudroid_proto::decode_input_kind(&body)
+                    {
+                        __pengudroid_vsync_compositor_pulse(vsync_time_ns, interval_ns);
                     }
                 }
             })
@@ -3105,34 +3042,11 @@ fn start_compositor_vsync() {
 /// frame pulse, already timestamped by the daemon's `wl_surface.frame`.
 #[no_mangle]
 pub extern "C" fn __pengudroid_vsync_compositor_pulse(vsync_time_ns: i64, interval_ns: i64) {
-    let clock = compositor_clock();
-    {
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 = vsync_time_ns;
-        state.1 = interval_ns.max(1_000_000);
-        state.2 = state.2.wrapping_add(1);
+    if vsync_time_ns <= 0 || interval_ns <= 0 {
+        return;
     }
-    clock.ready.notify_all();
-    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = LOGGED.fetch_add(1, Ordering::Relaxed);
-    if n < 3 || n % 60 == 0 {
-        eprintln!("[binder] compositor vsync pulse #{n} ts={vsync_time_ns} interval={interval_ns}");
-    }
-    unsafe { send_vsync_impl(false, None) };
-}
-
-/// Wait for the next compositor frame pulse (bounded, so a lost daemon can
-/// never deadlock the RenderThread).
-fn wait_compositor_vsync() -> bool {
-    let clock = compositor_clock();
-    let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-    let generation = state.2;
-    let timeout = std::time::Duration::from_millis(50);
-    let (state, _) = clock
-        .ready
-        .wait_timeout_while(state, timeout, |state| state.2 == generation)
-        .unwrap_or_else(|e| e.into_inner());
-    state.2 != generation
+    let mut clock = COMPOSITOR_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clock.edge = clock.edge.max(vsync_time_ns);
 }
 
 /// Deliver one vsync event on every open `BitTube`.
@@ -3224,12 +3138,9 @@ fn run_vsync_timer() {
 
 fn send_requested_vsync_to(connection: u32) -> Result<(), String> {
     static TIMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let clock_interval = compositor_clock()
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .1;
-    let minimum = clock_interval.max(frame_interval_ns()) / 2;
+    // A long gap between submissions is not a slower display. Do not
+    // feed it back into the delay of the next one-shot request.
+    let minimum = VSYNC_FRAME_INTERVAL_NS.max(frame_interval_ns()) / 2;
     let mut requests = VSYNC_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     let request = requests.entry(connection).or_default();
     match request.schedule(monotonic_ns(), minimum) {
@@ -3267,27 +3178,10 @@ fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<()
     // `CLOCK_MONOTONIC` is already monotonic, so reading it is all that is needed.
     static FRAME: AtomicU32 = AtomicU32::new(0);
 
-    // With a compositor clock the timestamp is the frame edge the compositor
-    // reported, not the time we happened to process the request; that is what
-    // Choreographer schedules its next frame against.
-    let compositor_time = {
-        let state = compositor_clock()
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (state.0 != 0).then_some((state.0, state.1))
-    };
-
-    let vsync_time = {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid `timespec` for `clock_gettime` to fill.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        (ts.tv_sec as i64) * 1_000_000_000 + ts.tv_nsec as i64
-    };
-    let vsync_time = compositor_time.map(|(time, _)| time).unwrap_or(vsync_time);
+    let vsync_time = COMPOSITOR_CLOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .timestamp(monotonic_ns());
 
     // `send_vsync` is called from the 60 Hz thread *and* on every
     // `requestNextVsync`. Emitting both puts two pulses inside one frame
@@ -3307,11 +3201,7 @@ fn send_vsync_impl(enforce_interval: bool, connection: Option<u32>) -> Result<()
 
     // Real timestamps and a populated preferred timeline keep Choreographer
     // from treating every frame as late or in the future.
-    let event = if let Some((time, interval)) = compositor_time {
-        vsync_event_with_interval(time, frame, interval)
-    } else {
-        vsync_event(vsync_time, frame)
-    };
+    let event = vsync_event(vsync_time, frame);
 
     let fds = VSYNC_SEND_FDS.lock().unwrap_or_else(|e| e.into_inner());
     let channels = fds
@@ -7878,6 +7768,20 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn compositor_edges_are_fresh_one_shot_hints_not_a_backlog() {
+        let mut clock = CompositorClock::default();
+        clock.edge = 10_000_000;
+        assert_eq!(clock.timestamp(11_000_000), 10_000_000);
+        assert_eq!(clock.timestamp(11_500_000), 11_500_000);
+        clock.edge = 11_000_000; // late relative to another connection
+        assert_eq!(clock.timestamp(12_000_000), 12_000_000);
+        clock.edge = 13_000_000; // app was paused
+        assert_eq!(clock.timestamp(900_000_000), 900_000_000);
+        clock.edge = 950_000_000; // future clock
+        assert_eq!(clock.timestamp(910_000_000), 910_000_000);
     }
 
     #[test]

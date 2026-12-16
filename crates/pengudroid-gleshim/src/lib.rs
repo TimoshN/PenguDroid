@@ -2667,7 +2667,7 @@ fn subscribe_input(surface_id: u32) {
     // Start the compositor-clock subscription as soon as a real window exists,
     // independently of the first requestNextVsync (which some apps never
     // issue, e.g. MAX).
-    if std::env::var_os("PENGUDROID_VSYNC_COMPOSITOR").is_some() {
+    if env_truthy("PENGUDROID_VSYNC_COMPOSITOR") {
         let ptr = unsafe {
             libc::dlsym(
                 libc::RTLD_DEFAULT,

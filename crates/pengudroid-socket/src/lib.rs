@@ -609,6 +609,21 @@ mod tests {
     }
 
     #[test]
+    fn compositor_vsync_has_one_length_prefix() {
+        use pengudroid_proto::{decode_input_kind, vsync_input_event, InputKind};
+        let (sender, receiver) = socketpair();
+        for stamp in [72_300_000_000_000, 72_300_016_666_667] {
+            sender.send_frame(&vsync_input_event(7, stamp, 16_666_667), &[]).unwrap();
+            let (body, fds) = receiver.recv_frame().unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(decode_input_kind(&body), Some((7, InputKind::Vsync {
+                vsync_time_ns: stamp,
+                interval_ns: 16_666_667,
+            })));
+        }
+    }
+
+    #[test]
     fn frame_roundtrip_with_fd() {
         let (a, b) = socketpair();
         // Create a memfd to pass across.

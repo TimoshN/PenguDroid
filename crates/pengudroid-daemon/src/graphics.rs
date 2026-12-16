@@ -1204,7 +1204,8 @@ mod imp {
                 // Auto: on where the native-buffer transport exists (Lipstick).
                 Err(_) => true,
             };
-            state.vsync_enabled_explicit = state.vsync_enabled;
+            state.vsync_enabled_explicit = state.vsync_enabled
+                && std::env::var_os("PENGUDROID_VSYNC_COMPOSITOR").is_some();
             state.wlegl_name = globals.contents().with_list(|list| {
                 list.iter()
                     .find(|g| g.interface == "android_wlegl")
@@ -2498,7 +2499,12 @@ mod imp {
                 }
             }
             self.record_frame(id);
-            self.host_vsync_pulse(id);
+            // Queuing an image to Qt is not a display edge. Echoing each
+            // submission to its producer forms a feedback loop. Only retain
+            // synthetic pulses for explicitly requested diagnostics.
+            if self.state.vsync_enabled_explicit {
+                self.host_vsync_pulse(id);
+            }
         }
 
         fn record_frame(&mut self, id: u32) {
