@@ -73,6 +73,24 @@ def prepare_avc_source(source, build_dir):
     return generated
 
 
+def prepare_avc_encoder(source, build_dir):
+    """Use libavc's worker pool and real-time preset on the ARMv7 camera path."""
+    text = source.read_text()
+    include = '#include <android_media_swcodec_flags.h>'
+    flag = 'android::media::swcodec::flags::avc_keep_threads_active()'
+    preset = 'mEncSpeed = DEFAULT_ENC_SPEED;'
+    if any(text.count(marker) != 1 for marker in (include, flag, preset)):
+        raise ValueError(f'Unsupported AVC encoder flag layout: {source}')
+    build_dir.mkdir(parents=True, exist_ok=True)
+    generated = build_dir / source.name
+    # Android's aconfig service isn't available here. Reuse sleeping
+    # libavc workers rather than creating/joining them on every picture.
+    # IVE_FAST retains half-pixel search and deblocking.
+    generated.write_text(text.replace(include, '').replace(flag, 'true')
+                         .replace(preset, 'mEncSpeed = IVE_FAST;'))
+    return generated
+
+
 def prepare_store_source(source, build_dir):
     """Describe real decoder params from the reflector the factories use."""
     text = source.read_text()
@@ -94,14 +112,15 @@ def prepare_store_source(source, build_dir):
     return generated
 
 
-def aac_commands(compiler, flags, codec2, aac, out, libraries):
+def aac_commands(compiler, flags, codec2, aac, out, libraries, recording):
     """Use AOSP FDK and its Codec2 client, never an ARM64 or NDK C++ DSO."""
     cpp = aac / 'cpp'
     components = [codec2 / 'components/aac' / name
                   for name in ('C2SoftAacDec.cpp', 'DrcPresModeWrap.cpp')]
     if not (cpp / 'libAACdec/include/aacdecoder_lib.h').is_file():
         raise ValueError(f'Missing external/aac FDK headers: {cpp}')
-    for path in components:
+    encoder = codec2 / 'components/aac/C2SoftAacEnc.cpp'
+    for path in [*components, *([encoder] if recording else [])]:
         if not path.is_file():
             raise ValueError(f'Missing AAC component source: {path}')
     sources = sorted(cpp.glob('*/src/*.cpp'))
@@ -125,7 +144,18 @@ def aac_commands(compiler, flags, codec2, aac, out, libraries):
     ]
     inputs = sorted(path for path in cpp.rglob('*') if path.is_file())
     inputs += sorted(path for path in components[0].parent.iterdir() if path.is_file())
-    return compile_commands, links, inputs, [fdk, plugin]
+    outputs = [fdk, plugin]
+    if recording:
+        # Each component defines CreateCodec2Factory: keep the encoder in
+        # its own DSO but reuse the same FDK implementation as the decoder.
+        obj = out / 'obj/C2SoftAacEnc.o'
+        encoder_lib = out / 'libcodec2_soft_aacenc.so'
+        compile_commands.append([str(compiler), *fdk_flags, f'-I{codec2 / "components/base/include"}',
+                                 '-c', str(encoder), '-o', str(obj)])
+        links.append([*common_link, f'-Wl,-soname,{encoder_lib.name}', str(obj), str(fdk),
+                      *(str(p) for p in libraries), '-o', str(encoder_lib)])
+        outputs.append(encoder_lib)
+    return compile_commands, links, inputs, outputs
 
 
 def run_command(command):
@@ -149,10 +179,19 @@ def main():
                              '--creation-smoke-test and media_plugin/openmax/stagefright includes')
     parser.add_argument('--aac', type=Path, help='also build AAC from this AOSP external/aac tree; '
                         'requires --creation-smoke-test')
+    parser.add_argument('--opus', type=Path, help='build Opus decoder from external/libopus')
+    parser.add_argument('--extended-decoders', type=Path, metavar='AOSP_ROOT',
+                        help='also build MP3, Vorbis, FLAC, HEVC, VP8, VP9 and dav1d AV1; '
+                             'requires --libavc and --aac')
+    parser.add_argument('--playback-only', action='store_true',
+                        help='omit AVC/AAC encoders when both source trees are supplied')
     parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
-    if (args.libavc or args.aac) and not args.creation_smoke_test:
-        parser.error('--libavc/--aac require --creation-smoke-test')
+    if (args.libavc or args.aac or args.opus) and not args.creation_smoke_test:
+        parser.error('--libavc/--aac/--opus require --creation-smoke-test')
+    if args.extended_decoders and not (args.libavc and args.aac):
+        parser.error('--extended-decoders requires --libavc and --aac')
+    recording = bool(args.libavc and args.aac and not args.playback_only)
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     root = Path(__file__).resolve().parent.parent
@@ -207,7 +246,8 @@ def main():
         raw_source = codec2 / 'components/raw/C2SoftRawDec.cpp'
         probe_source = root / 'tools/diagnostics/check-codec2-create.cpp'
         test_sources = [raw_source, probe_source,
-                        root / 'tools/diagnostics/codec2-decode-probe.h']
+                        root / 'tools/diagnostics/codec2-decode-probe.h',
+                        root / 'tools/diagnostics/codec2-encode-probe.h']
         for path in test_sources:
             if not path.is_file():
                 parser.error(f'Missing smoke-test source: {path}')
@@ -236,7 +276,7 @@ def main():
             if not path.is_file():
                 parser.error(f'Missing libavc input: {path}')
         libavc_build = out / 'libavc-build'
-        # Only the C/assembly decoder archive is used, never an NDK C++ runtime.
+        # Use the C/assembly archives, never an NDK C++ runtime.
         commands[:0] = [
             ['cmake', '-S', str(libavc), '-B', str(libavc_build), '-G', 'Ninja',
              f'-DCMAKE_TOOLCHAIN_FILE={args.ndk.resolve() / "build/cmake/android.toolchain.cmake"}',
@@ -245,7 +285,7 @@ def main():
              '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
              '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'],
             ['cmake', '--build', str(libavc_build), '--target', 'libavcdec',
-             '-j', str(args.jobs)],
+             *(['libavcenc'] if recording else []), '-j', str(args.jobs)],
         ]
         avc_source = codec2 / 'components/avc/C2SoftAvcDec.cpp'
         mapper_source = codec2 / 'sfplugin/utils/Codec2Mapper.cpp'
@@ -274,13 +314,68 @@ def main():
              '-o', str(avc_library)],
         ])
         test_outputs.append(avc_library)
+        if recording:
+            encoder = codec2 / 'components/avc/C2SoftAvcEnc.cpp'
+            if not encoder.is_file():
+                parser.error(f'Missing AVC encoder: {encoder}')
+            # RGB -> planar conversion and C2GraphicView helpers are in the
+            # 32-bit APEX's sfplugin utility library, not the decoder plugin.
+            utils = arm32_library(system, 'libsfplugin_ccodec_utils')
+            try:
+                enc_generated = prepare_avc_encoder(encoder, out / 'avc-source')
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            enc_obj = out / 'obj/avcenc.o'
+            enc_lib = out / 'libcodec2_soft_avcenc.so'
+            commands.extend([
+                [str(compiler), *flags, f'-I{codec2 / "components/base/include"}',
+                 f'-I{codec2 / "sfplugin/utils"}', f'-I{libavc / "common"}',
+                 f'-I{libavc / "encoder"}', f'-I{encoder.parent}',
+                 '-c', str(enc_generated), '-o', str(enc_obj)],
+                [str(compiler), '--target=armv7a-linux-androideabi29', '-shared',
+                 '-nostdlib++', '-Wl,--no-undefined', '-Wl,--allow-shlib-undefined',
+                 f'-Wl,-soname,{enc_lib.name}', str(enc_obj), str(mapper_obj),
+                 str(libavc_build / 'libavcenc.a'), str(utils),
+                 *(str(p) for p in test_libraries), *(str(p) for p in libraries),
+                 '-o', str(enc_lib)],
+            ])
+            test_sources.extend([encoder, enc_generated, utils])
+            test_outputs.append(enc_lib)
         libavc_sources = sorted(p for p in libavc.rglob('*')
                                 if p.is_file() and '.git' not in p.parts)
+    if args.opus:
+        opus = args.opus.resolve()
+        plugin = codec2 / 'components/opus/C2SoftOpusDec.cpp'
+        for path in [opus / 'CMakeLists.txt', opus / 'include/opus.h', plugin]:
+            if not path.is_file():
+                parser.error(f'Missing Opus input: {path}')
+        build = out / 'opus-build'
+        opus_lib = out / 'libcodec2_soft_opusdec.so'
+        commands.extend([
+            ['cmake', '-S', str(opus), '-B', str(build), '-G', 'Ninja',
+             f'-DCMAKE_TOOLCHAIN_FILE={args.ndk.resolve() / "build/cmake/android.toolchain.cmake"}',
+             '-DANDROID_ABI=armeabi-v7a', '-DANDROID_PLATFORM=android-29', '-DANDROID_STL=none',
+             '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
+             # Android 17's celt/stack_alloc.h requires the NEON padding
+             # supplied by external/libopus/Android.bp but not by CMake.
+             '-DCMAKE_C_FLAGS=-DSIMD_EXTRA_ALLOC_BYTES=16',
+             '-DBUILD_SHARED_LIBS=OFF', '-DOPUS_BUILD_SHARED_LIBRARY=OFF'],
+            ['cmake', '--build', str(build), '--target', 'opus', '-j', str(args.jobs)],
+            [str(compiler), *flags, f'-I{codec2 / "components/base/include"}',
+             f'-I{opus / "include"}', '-shared', '-nostdlib++', '-Wl,--no-undefined',
+             '-Wl,--allow-shlib-undefined', '-Wl,--exclude-libs,libopus.a',
+             f'-Wl,-soname,{opus_lib.name}', str(plugin),
+             str(build / 'libopus.a'), *(str(p) for p in test_libraries),
+             *(str(p) for p in libraries), '-o', str(opus_lib)],
+        ])
+        test_sources.append(plugin)
+        test_sources.extend(p for p in sorted(opus.rglob('*')) if p.is_file() and '.git' not in p.parts)
+        test_outputs.append(opus_lib)
     aac_builds, aac_links, aac_sources, aac_outputs = [], [], [], []
     if args.aac:
         try:
             aac_builds, aac_links, aac_sources, aac_outputs = aac_commands(
-                compiler, flags, codec2, args.aac.resolve(), out, [*test_libraries, *libraries])
+                compiler, flags, codec2, args.aac.resolve(), out, [*test_libraries, *libraries], recording)
         except ValueError as error:
             parser.error(str(error))
     manifest = {
@@ -302,6 +397,32 @@ def main():
         for command in aac_links:
             run_command(command)
         manifest['aac_output_sha256'] = {str(p): digest(p) for p in aac_outputs}
+    if args.libavc and args.aac:
+        import codec2_extra_armv7 as extra
+        plugins = [out / f'libcodec2_soft_{name}.so' for name in extra.DECODERS]
+        if args.extended_decoders:
+            utils = arm32_library(system, 'libsfplugin_ccodec_utils')
+            manifest['dependency_files'][str(utils)] = digest(utils)
+            trees = extra.build(args.extended_decoders.resolve(), codec2, args.ndk.resolve(), out,
+                                flags, [utils, *test_libraries, *libraries], args.jobs, manifest)
+            trees.extend(codec2 / 'components' / name for name in
+                         ('mp3', 'vorbis', 'flac', 'hevc', 'vpx', 'dav1d'))
+            manifest['extended_source_files'] = {
+                str(p): digest(p) for tree in trees for p in sorted(tree.rglob('*'))
+                if p.is_file() and '.git' not in p.parts}
+            test_outputs.extend(plugins)
+        else:
+            for plugin in plugins:
+                plugin.unlink(missing_ok=True)
+        # Stage a self-contained input directory for both Aurora builders.
+        # Leave the actual de-bionic transform to the staging step.
+        from shutil import copyfile
+        copyfile(arm32_library(system, 'libcodec2_soft_common'), out / 'libcodec2_soft_common.so')
+        if not recording:
+            for name in ('libcodec2_soft_avcenc.so', 'libcodec2_soft_aacenc.so'):
+                (out / name).unlink(missing_ok=True)
+        if not args.opus:
+            (out / 'libcodec2_soft_opusdec.so').unlink(missing_ok=True)
     manifest['output_sha256'] = digest(library)
     manifest['smoke_test_output_sha256'] = {str(p): digest(p) for p in test_outputs}
     (out / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')

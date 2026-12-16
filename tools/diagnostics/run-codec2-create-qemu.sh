@@ -2,7 +2,7 @@
 # Private ARM32 QEMU test; never connects to or installs on a device.
 # Usage: bash run-codec2-create-qemu.sh SDK LIBDIR SHIM BUILD GSI_SYSTEM OUT [COMPONENT]
 # BUILD comes from build-android17-codec2-hidl-armv7.py --creation-smoke-test.
-# For AVC/AAC also pass --libavc/--aac to that builder, respectively.
+# For AVC/AAC/Opus also pass --libavc/--aac/--opus to that builder, respectively.
 set -euo pipefail
 if (( $# < 6 || $# > 7 )); then
     echo "usage: $0 SDK LIBDIR SHIM BUILD GSI_SYSTEM OUT [COMPONENT]" >&2
@@ -21,6 +21,18 @@ factory=libcodec2_soft_rawdec.so
 extra=()
 case "$component" in
     c2.android.avc.decoder) factory=libcodec2_soft_avcdec.so ;;
+    c2.android.avc.encoder) factory=libcodec2_soft_avcenc.so ;;
+    c2.android.aac.encoder)
+        factory=libcodec2_soft_aacenc.so
+        extra=(libFraunhoferAAC.so)
+        ;;
+    c2.android.opus.decoder) factory=libcodec2_soft_opusdec.so ;;
+    c2.android.av1-dav1d.decoder) factory=libcodec2_soft_av1dec_dav1d.so ;;
+    c2.android.mp3.decoder|c2.android.vorbis.decoder|c2.android.flac.decoder|\
+    c2.android.hevc.decoder|c2.android.vp8.decoder|c2.android.vp9.decoder)
+        codec=${component#c2.android.}
+        factory="libcodec2_soft_${codec%.decoder}dec.so"
+        ;;
     c2.android.aac.decoder)
         factory=libcodec2_soft_aacdec.so
         extra=(libFraunhoferAAC.so)

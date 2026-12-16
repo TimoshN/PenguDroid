@@ -214,8 +214,7 @@ impl State {
             Message::StreamCameraFrame { frame, drained } => {
                 let frame = frame
                     .map(|(pts, width, height, pixels)| {
-                        let armv7 = cfg!(target_arch = "arm");
-                        let pos = streamcamera_pts::output_position(&self.pending, pts, &self.emitted_pts, armv7)
+                        let pos = streamcamera_pts::output_position(&self.pending, pts, &self.emitted_pts)
                             .ok_or_else(|| {
                                 format!("unexpected StreamCamera output timestamp {pts} (previous: {:?}, pending: {:?})", self.emitted_pts, self.pending)
                             })?;
@@ -223,7 +222,7 @@ impl State {
                         if trace() && expected != pts {
                             eprintln!("[avc-streamcamera] mapped vendor timestamp {pts} to {expected}");
                         }
-                        if self.emitted_pts.len() == streamcamera_pts::history_limit(armv7) {
+                        if self.emitted_pts.len() == streamcamera_pts::HISTORY_LIMIT {
                             self.emitted_pts.pop_front();
                         }
                         self.emitted_pts.push_back(expected);

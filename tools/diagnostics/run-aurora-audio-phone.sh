@@ -2,12 +2,14 @@
 # Private test against a signed MaxNext runtime, never the active audio sink.
 # Usage: sh run-aurora-audio-phone.sh DATA_DIR tone
 #        sh run-aurora-audio-phone.sh DATA_DIR aac FIXTURE_DIR
-# FIXTURE_DIR must hold fixture.packets and the read-only
+#        sh run-aurora-audio-phone.sh DATA_DIR opus FIXTURE_DIR
+# Opus uses fixture.ogg and read-only codec2-opus-decode-probe.jar (see
+# Codec2OpusDecodeProbe.java). AAC uses fixture.packets and the read-only
 # codec2-aac-playback-probe.jar (D8 classes.dex from Codec2AacPlaybackProbe.java).
 set -eu
 base=${1:?signed MaxNext data directory required}
-mode=${2:?tone or aac required}
-case "$mode" in tone) rate=44100 ;; aac) rate=48000 ;; *) exit 2 ;; esac
+mode=${2:?tone, aac or opus required}
+case "$mode" in tone) rate=44100 ;; aac|opus) rate=48000 ;; *) exit 2 ;; esac
 r=$(mktemp -d /tmp/pd-audio-probe.XXXXXX)
 chmod 700 "$r"
 pa= rec= app= bus=
@@ -44,12 +46,17 @@ export PENGUDROID_SELF_EXE="$base/runtime-bin/pengudroid" PENGUDROID_SPAWN_LOADE
 export PENGUDROID_ART_LIBS="$base/lib" PENGUDROID_SOCKET="$r/no-daemon.sock"
 export PENGUDROID_TRACE_AUDIO37=1 PENGUDROID_AUDIO_BACKEND=pulseaudio
 case "$mode" in
-    aac)
+    aac|opus)
         data=${3:?fixture directory required}
         export PENGUDROID_NO_CODEC2_SERVICE=0 PENGUDROID_CODEC2_ARM32=1 PENGUDROID_CODEC2_AAC=1
         export PENGUDROID_STREAMCAMERA=0 PENGUDROID_CODEC2_AVC=0 PENGUDROID_PROBE_MAIN_THREAD=1
-        export PENGUDROID_PROBE_AAC_FIXTURE="$data/fixture.packets"
-        set -- --classpath "$data/codec2-aac-playback-probe.jar" --main Codec2AacPlaybackProbe
+        if [ "$mode" = opus ]; then
+            export PENGUDROID_PROBE_OPUS_FIXTURE="$data/fixture.ogg" PENGUDROID_PROBE_OPUS_PLAYBACK=1
+            set -- --classpath "$data/codec2-opus-decode-probe.jar" --main Codec2OpusDecodeProbe
+        else
+            export PENGUDROID_PROBE_AAC_FIXTURE="$data/fixture.packets"
+            set -- --classpath "$data/codec2-aac-playback-probe.jar" --main Codec2AacPlaybackProbe
+        fi
         ;;
     tone)
         export PENGUDROID_NO_CODEC2_SERVICE=1 PENGUDROID_PROBE_AUDIO_API37=1
@@ -67,7 +74,7 @@ kill "$rec" 2>/dev/null || true
 wait "$rec" || true
 rec=
 printf 'private probe logs=%s rc=%s\n' "$r" "$rc"
-grep -E 'audio37:|audio: (API-37 AudioTrack initialized|API37 setup|host sink)|AAC→|AAC format' "$r/art.log" | tail -40
+grep -E 'audio37:|audio: (API-37 AudioTrack initialized|API37 setup|host sink)|AAC→|AAC format|Opus decoder:|Ogg/Opus decoded:|Opus→' "$r/art.log" | tail -40
 if [ "$rc" -ne 0 ]; then tail -24 "$r/art.log"; exit "$rc"; fi
 python3 - "$r/captured.pcm" "$mode" <<'PY'
 import array, sys
@@ -79,6 +86,9 @@ print('PulseAudio nonzero samples L/R=', counts, 'peak L/R=', peaks)
 if sys.argv[2] == 'tone':
     assert min(counts) >= 9000 and 5900 <= peaks[0] <= 6100 and 3900 <= peaks[1] <= 4100, \
         'expected separate JNI stereo gains'
+elif sys.argv[2] == 'opus':
+    assert min(counts) >= 45000 and 3000 <= min(peaks) and max(peaks) <= 6000, \
+        'expected decoded mono Opus tone on both channels of the isolated sink'
 else:
     assert min(counts) >= 17000 and 7500 <= min(peaks) and 8500 <= max(peaks) <= 15000, \
         'expected both decoded AAC channels in the isolated sink'

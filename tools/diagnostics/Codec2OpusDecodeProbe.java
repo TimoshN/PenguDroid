@@ -1,5 +1,9 @@
 // Decode a synthetic Ogg/Opus tone using the installed Android framework.
 // Generate it with: ffmpeg -f lavfi -i sine=frequency=997:sample_rate=48000:duration=1 -c:a libopus fixture.ogg
+import android.content.Context;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
@@ -41,6 +45,7 @@ public final class Codec2OpusDecodeProbe {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean inputEnded = false, outputEnded = false;
             int next = 2, samples = 0, peak = 0;
+            short[] decoded = new short[49000];
             long deadline = System.nanoTime() + 10_000_000_000L;
             while (!outputEnded && System.nanoTime() < deadline) {
                 if (!inputEnded) {
@@ -69,8 +74,10 @@ public final class Codec2OpusDecodeProbe {
                         ByteBuffer pcm = ((ByteBuffer) getOutputBuffer.invoke(codec, slot)).order(ByteOrder.LITTLE_ENDIAN);
                         require(pcm.remaining() == info.size && (info.size & 1) == 0, "bad PCM bounds");
                         while (pcm.hasRemaining()) {
-                            peak = Math.max(peak, Math.abs((int) pcm.getShort()));
-                            samples++;
+                            require(samples < decoded.length, "too many PCM samples");
+                            short value = pcm.getShort();
+                            decoded[samples++] = value;
+                            peak = Math.max(peak, Math.abs((int) value));
                         }
                     }
                     outputEnded = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
@@ -80,8 +87,35 @@ public final class Codec2OpusDecodeProbe {
             require(outputEnded && samples >= 47000 && samples <= 49000 && peak > 1000,
                     "incomplete Opus decode: EOS=" + outputEnded + ", samples=" + samples + ", peak=" + peak);
             System.out.println("Ogg/Opus decoded: samples=" + samples + ", peak=" + peak);
+            if ("1".equals(System.getenv("PENGUDROID_PROBE_OPUS_PLAYBACK"))) play(decoded, samples);
         } finally {
             codec.release();
+        }
+    }
+
+    // Opt-in: run-aurora-audio-phone.sh provides a private null sink and
+    // standalone framework context. No user APK or microphone is involved.
+    private static void play(short[] pcm, int count) throws Exception {
+        Class<?> type = Class.forName("android.app.ActivityThread");
+        Object thread = type.getMethod("currentActivityThread").invoke(null);
+        require(thread != null, "set PENGUDROID_PROBE_MAIN_THREAD=1");
+        Context context = (Context) type.getMethod("getSystemContext").invoke(thread);
+        AudioTrack track = new AudioTrack.Builder().setContext(context)
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(4800).build();
+        try {
+            track.play();
+            require(track.write(pcm, 0, count, AudioTrack.WRITE_BLOCKING) == count, "short PCM write");
+            for (int i = 0; i < 80 && track.getPlaybackHeadPosition() != count; i++) Thread.sleep(25);
+            require(track.getPlaybackHeadPosition() == count, "stalled Opus playback");
+            System.out.println("Opus→AudioTrack: mono playback head=" + count);
+            track.stop();
+        } finally {
+            track.release();
         }
     }
 

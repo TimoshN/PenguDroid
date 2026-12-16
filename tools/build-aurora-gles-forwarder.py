@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an AArch64 GLES loader facade for an Aurora APK package.
+"""Build an ARMv7 or AArch64 GLES loader facade for an Aurora APK package.
 
 Android's libGLESv2 exports Bionic dispatch trampolines, not the host driver
 entry points. A guest that dlopens it and dlsyms a GL function bypasses ELF
@@ -112,33 +112,51 @@ def assembly(names):
     return "\n".join(out) + "\n"
 
 
+def arm_facade(names, shim):
+    # The ARM shim already exports softfp -> hardfp thunks. eglGetProcAddress
+    # can return *host* hardfp pointers, so do not use the AArch64 resolver.
+    # dlsym(handle, name) searches DT_NEEDED dependencies. Link only libEGL
+    # and reuse its one preloaded instance, with no second GL dispatch table.
+    symbols = subprocess.check_output(["readelf", "--dyn-syms", "--wide", shim], text=True)
+    provided = {match.group(1) for line in symbols.splitlines() if (match := EXPORT.match(line))}
+    missing = set(names) - provided
+    if missing:
+        raise ValueError(f"ARM EGL shim lacks GLES exports: {sorted(missing)}")
+    # The loader rejects assembly-only DSOs marked soft-float on armv7hl.
+    return ('.eabi_attribute 28, 1\n.section .rodata\n    .asciz "PENGUDROID_ARMV7_GLES_FORWARDER_1"\n'
+            '.section .note.GNU-stack,"",%progbits\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("guest_gles", type=Path, help="original AArch64 libGLESv2.so (symbol list)")
+    parser.add_argument("guest_gles", type=Path, help="original libGLESv2.so (symbol list)")
     parser.add_argument("shim_egl", type=Path, help="staged PenguDroid libEGL.so")
     parser.add_argument("output", type=Path)
-    parser.add_argument("--cc", default=os.environ.get("CC", "aarch64-linux-gnu-gcc"))
+    parser.add_argument("--cc", default=os.environ.get("CC"))
     args = parser.parse_args()
     headers = subprocess.check_output(["readelf", "-hW", args.guest_gles], text=True)
-    if not re.search(r"Machine:\s+AArch64", headers):
-        parser.error("guest GLES library is not AArch64")
+    arm = bool(re.search(r"Machine:\s+ARM\b", headers))
+    if not arm and not re.search(r"Machine:\s+AArch64", headers):
+        parser.error("guest GLES library is neither ARM nor AArch64")
+    cc = args.cc or ("arm-linux-gnueabihf-gcc" if arm else "aarch64-linux-gnu-gcc")
     if args.shim_egl.name != "libEGL.so":
         parser.error("pass the staged libEGL.so so DT_NEEDED names the guest shim")
     try:
         names = gl_symbols(subprocess.check_output(["readelf", "--dyn-syms", "--wide", args.guest_gles], text=True))
+        code = arm_facade(names, args.shim_egl) if arm else assembly(names)
     except ValueError as exc:
         parser.error(str(exc))
     with tempfile.TemporaryDirectory() as work:
         source = Path(work) / "forward.S"
-        source.write_text(assembly(names), encoding="ascii")
+        source.write_text(code, encoding="ascii")
         temp_output = Path(work) / "libGLESv2.so"
         subprocess.run([
-            *shlex.split(args.cc), "-nostdlib", "-shared", "-Wl,-z,now,-z,defs,-soname,libGLESv2.so",
+            *shlex.split(cc), "-nostdlib", "-shared", "-Wl,--no-as-needed", "-Wl,-z,now,-z,defs,-soname,libGLESv2.so",
             "-o", temp_output, source, "-L", args.shim_egl.parent, "-l:libEGL.so",
         ], check=True)
         # Read and link the original export list before replacing any staged file.
         args.output.write_bytes(temp_output.read_bytes())
-    print(f"Forwarding {len(names)} AArch64 GLES functions in {args.output}")
+    print(f"Forwarding {len(names)} {'ARMv7' if arm else 'AArch64'} GLES functions in {args.output}")
 
 
 if __name__ == "__main__":

@@ -171,7 +171,12 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
     const unsigned width = dimension("PENGUDROID_CODEC2_PROBE_WIDTH", 160);
     const unsigned height = dimension("PENGUDROID_CODEC2_PROBE_HEIGHT", 96);
     if (!width || !height) return 30;
-    const bool audio = std::strcmp(name, "c2.android.aac.decoder") == 0;
+    const bool opus = std::strcmp(name, "c2.android.opus.decoder") == 0;
+    const bool mp3 = std::strcmp(name, "c2.android.mp3.decoder") == 0;
+    const bool vorbis = std::strcmp(name, "c2.android.vorbis.decoder") == 0;
+    const bool audio = opus || mp3 || vorbis || std::strcmp(name, "c2.android.flac.decoder") == 0
+            || std::strcmp(name, "c2.android.aac.decoder") == 0;
+    const unsigned headers = !audio || mp3 ? 0u : opus ? 3u : vorbis ? 2u : 1u;
     auto listener = std::make_shared<DecodeListener>(out.get(), width, height, audio);
     auto status = store->createComponent(name, &component);
     if (status != C2_OK || !component) return 31;
@@ -196,10 +201,12 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
         auto block = _C2BlockFactory::CreateLinearBlock(allocation);
         if (!block) return 37;
         auto item = std::make_unique<C2Work>();
-        // AAC fixture starts with a raw MPEG-4 AudioSpecificConfig access unit.
-        const bool config = audio && inputs == 0;
+        // AAC has one AudioSpecificConfig. Opus has OpusHead, codec delay
+        // and seek pre-roll in ns. Supply post-pre-skip PTS for Opus data.
+        const bool config = inputs < headers;
         item->input.flags = config ? C2FrameData::FLAG_CODEC_CONFIG : C2FrameData::flags_t(0);
-        if (!config) expected_pts.push_back(pts);
+        // The first Vorbis packet primes overlap-add and yields no PCM.
+        if (!config && !(vorbis && inputs == headers)) expected_pts.push_back(pts);
         item->input.ordinal.timestamp = pts;
         item->input.ordinal.frameIndex = inputs++;
         item->input.buffers.push_back(C2Buffer::CreateLinearBuffer(block->share(0, size, C2Fence())));
@@ -214,6 +221,9 @@ static int check_native_decode(const std::shared_ptr<C2ComponentStore>& store,
     }
     in.reset();
     if (expected_pts.empty()) return 34;
+    // The 48 kHz MPEG-1 Layer III fixture has 1152 samples per frame.
+    // PacketVideo trims 529 samples initially and drains that delay at EOS.
+    if (mp3) expected_pts.push_back((inputs * 1152ll - 529) * 1000000 / 48000);
     auto end = std::make_unique<C2Work>();
     end->input.flags = C2FrameData::FLAG_END_OF_STREAM;
     end->input.ordinal.frameIndex = inputs;

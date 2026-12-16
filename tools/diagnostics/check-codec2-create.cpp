@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <hidl/HidlTransportSupport.h>
 #include "codec2-decode-probe.h"
+#include "codec2-encode-probe.h"
 
 namespace hidl_c2 = android::hardware::media::c2::V1_0;
 using Store = hidl_c2::utils::ComponentStore;
@@ -118,12 +119,13 @@ extern "C" int pengudroid_check_codec2_create(const char* name) {
             std::fflush(stdout);
         });
     if (!create.isOk() || !created) return 14;
-    if (std::strcmp(name, "c2.android.aac.decoder") == 0) {
+    const bool opus = std::strcmp(name, "c2.android.opus.decoder") == 0;
+    if (opus || std::strcmp(name, "c2.android.aac.decoder") == 0) {
         // Native decoded blocks alone do not prove MediaCodec can publish
         // the AudioFormat keys. Its HIDL reflector must see the real factory
         // descriptors as well as the restricted store's own descriptors.
         C2StreamSampleRateInfo::output rate(0u, 48000);
-        C2StreamChannelCountInfo::output channels(0u, 2);
+        C2StreamChannelCountInfo::output channels(0u, opus ? 1 : 2);
         android::hardware::hidl_vec<uint32_t> indices = {
             rate.coreIndex().coreIndex(), channels.coreIndex().coreIndex()
         };
@@ -133,8 +135,8 @@ extern "C" int pengudroid_check_codec2_create(const char* name) {
             for (size_t i = 0; described && i < descs.size(); ++i) {
                 described = descs[i].type == indices[i] && descs[i].fields.size() != 0;
             }
-            std::printf("AAC output descriptors: status=%d count=%zu valid=%d\n",
-                        int(status), descs.size(), described);
+            std::printf("%s output descriptors: status=%d count=%zu valid=%d\n",
+                        opus ? "Opus" : "AAC", int(status), descs.size(), described);
         });
         if (!query.isOk() || !described) return 22;
     }
@@ -163,6 +165,9 @@ extern "C" int pengudroid_check_codec2_create(const char* name) {
     if (listener->errors.load() != 0) return 20;
     store.clear();
     std::puts("Store/create/start/stop/release smoke test passed");
+    if (const char* output = std::getenv("PENGUDROID_CODEC2_ENCODE_OUTPUT")) {
+        return check_native_encode(platform, name, output);
+    }
     if (const char* input = std::getenv("PENGUDROID_CODEC2_PROBE_INPUT")) {
         return check_native_decode(platform, name, input,
             std::getenv("PENGUDROID_CODEC2_PROBE_OUTPUT"));

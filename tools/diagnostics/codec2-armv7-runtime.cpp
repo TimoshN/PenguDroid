@@ -9,7 +9,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unistd.h>
+
+// Filled by the store's thread-safe static initializer, before publication.
+static bool recordingReady = false;
 
 extern "C" void* pengudroid_codec2_arm32_store() {
     using Store = android::hardware::media::c2::V1_0::utils::ComponentStore;
@@ -45,11 +49,35 @@ extern "C" void* pengudroid_codec2_arm32_store() {
             add("libcodec2_soft_avcdec.so");
         }
         if (enabled("PENGUDROID_CODEC2_AAC")) add("libcodec2_soft_aacdec.so");
+        // Older playback-only packages omit these plugins. Do not look for
+        // optional components in an application's own library directory.
+        if (const char* dir = std::getenv("PENGUDROID_ART_LIBS")) {
+            for (const char* name : {"libcodec2_soft_opusdec.so", "libcodec2_soft_avcenc.so",
+                                     "libcodec2_soft_aacenc.so", "libcodec2_soft_mp3dec.so",
+                                     "libcodec2_soft_vorbisdec.so", "libcodec2_soft_flacdec.so",
+                                     "libcodec2_soft_hevcdec.so", "libcodec2_soft_vp8dec.so",
+                                     "libcodec2_soft_vp9dec.so", "libcodec2_soft_av1dec_dav1d.so"}) {
+                std::string path = std::string(dir) + "/" + name;
+                if (access(path.c_str(), R_OK) == 0) add(path.c_str());
+            }
+        }
         if (factories.empty()) return nullptr;
         auto platform = android::GetTestComponentStore(std::move(factories));
-        return platform ? new Store(platform) : nullptr;
+        if (!platform) return nullptr;
+        bool avc = false, aac = false;
+        for (const auto& traits : platform->listComponents()) {
+            if (!traits) continue;
+            avc |= traits->name == "c2.android.avc.encoder";
+            aac |= traits->name == "c2.android.aac.encoder";
+        }
+        recordingReady = avc && aac;
+        return new Store(platform);
     }();
     return store.get();
+}
+
+extern "C" bool pengudroid_codec2_arm32_recording_ready() {
+    return pengudroid_codec2_arm32_store() && recordingReady;
 }
 
 // Called only by the ARM32 shim's explicit experimental-player interposition.

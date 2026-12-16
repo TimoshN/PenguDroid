@@ -411,18 +411,37 @@ bool Template::webViewPresent() const
     return true;
 }
 
-bool Template::codec2Available() const
+Codec2Profile Template::codec2Profile() const
 {
-    if (deviceArch() != QLatin1String("aarch64"))
-        return false;
-    for (const char *library : {"libcodec2_hidl@1.0.so", "libcodec2_soft_common.so",
-                                "libcodec2_soft_avcdec.so", "libcodec2_soft_avcenc.so",
-                                "libcodec2_soft_aacdec.so", "libcodec2_soft_aacenc.so",
-                                "libcodec2_soft_opusdec.so"}) {
-        if (!hasFile(libDir + QLatin1Char('/') + QLatin1String(library)))
-            return false;
+    const auto present = [this](const char *name) {
+        return hasFile(libDir + QLatin1Char('/') + QLatin1String(name));
+    };
+    for (const char *name : {"libcodec2_hidl@1.0.so", "libcodec2_soft_common.so",
+                             "libcodec2_soft_avcdec.so", "libcodec2_soft_aacdec.so"}) {
+        if (!present(name))
+            return Codec2Profile::Disabled;
     }
-    return true;
+    const bool encoders = present("libcodec2_soft_avcenc.so") && present("libcodec2_soft_aacenc.so");
+    if (deviceArch() == QLatin1String("armv7hl")) {
+        // The ARM32 GSI lacks these factories. Require the source-built
+        // bridge, not just DSOs with the same names in a custom template.
+        QFile store(libDir + QStringLiteral("/libcodec2_hidl@1.0.so"));
+        QFile avc(libDir + QStringLiteral("/libcodec2_soft_avcdec.so"));
+        if (!present("libFraunhoferAAC.so") || !store.open(QIODevice::ReadOnly)
+                || !avc.open(QIODevice::ReadOnly)
+                || !avc.read(128 * 1024).contains("pengudroid_avc_armv7_bridge_v1"))
+            return Codec2Profile::Disabled;
+        const QByteArray symbols = store.read(128 * 1024);
+        for (const char *symbol : {"pengudroid_codec2_arm32_store", "pengudroid_codec2_arm32_allocate",
+                                   "pengudroid_codec2_arm32_import", "PENGUDROID_CODEC2_AAC"}) {
+            if (!symbols.contains(symbol))
+                return Codec2Profile::Disabled;
+        }
+        return encoders && symbols.contains("pengudroid_codec2_arm32_recording_ready")
+            ? Codec2Profile::Recording : Codec2Profile::Playback;
+    }
+    return deviceArch() == QLatin1String("aarch64") && encoders && present("libcodec2_soft_opusdec.so")
+        ? Codec2Profile::Recording : Codec2Profile::Disabled;
 }
 
 QJsonObject Template::toJson() const
@@ -433,7 +452,9 @@ QJsonObject Template::toJson() const
     out.insert(QStringLiteral("pengudroidBinaryPresent"), QFileInfo::exists(pengudroidBinary));
     out.insert(QStringLiteral("qtHostPresent"), hasFile(qtHostBinary));
     out.insert(QStringLiteral("webViewPresent"), webViewPresent());
-    out.insert(QStringLiteral("codec2Available"), codec2Available());
+    const Codec2Profile profile = codec2Profile();
+    out.insert(QStringLiteral("codec2Available"), profile != Codec2Profile::Disabled);
+    out.insert(QStringLiteral("recordingAvailable"), profile == Codec2Profile::Recording);
     out.insert(QStringLiteral("libDir"), libDir);
     out.insert(QStringLiteral("libDirPresent"), QFileInfo::exists(libDir));
     out.insert(QStringLiteral("runtimeDir"), runtimeDir);
@@ -679,7 +700,7 @@ QString desktopValue(const QString &value)
 }
 
 QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStringList &auroraPermissions,
-                              bool codec2)
+                              Codec2Profile profile)
 {
     const bool microphone = androidPermissions.contains(QStringLiteral("android.permission.RECORD_AUDIO"))
                          && auroraPermissions.contains(QStringLiteral("Microphone"));
@@ -689,7 +710,7 @@ QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStri
     if (androidPermissions.contains(QStringLiteral("android.permission.MANAGE_OWN_CALLS"))
             && auroraPermissions.contains(QStringLiteral("Call")))
         flags.append(QStringLiteral("--calls"));
-    if (codec2)
+    if (profile != Codec2Profile::Disabled)
         flags.append(QStringLiteral("--media-codec2"));
     if (microphone)
         flags.append(QStringLiteral("--microphone"));
@@ -697,7 +718,8 @@ QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStri
             && auroraPermissions.contains(QStringLiteral("Location")))
         flags.append(QStringLiteral("--location"));
     if (camera)
-        flags.append(codec2 && microphone ? QStringLiteral("--camera2-video") : QStringLiteral("--camera2-photo"));
+        flags.append(profile == Codec2Profile::Recording && microphone
+                     ? QStringLiteral("--camera2-video") : QStringLiteral("--camera2-photo"));
     return flags;
 }
 
@@ -997,8 +1019,8 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     ResourceTable table;
     table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
     log(QStringLiteral("APK %1 %2 (%3)").arg(manifest.package, manifest.versionName, cfg.apkPath));
-    const bool codec2 = qtHost && tpl.codec2Available();
-    const QStringList qtArgs = qtHost ? qtLaunchArguments(manifest.permissions, cfg.permissions, codec2) : QStringList();
+    const QStringList qtArgs = qtHost ? qtLaunchArguments(manifest.permissions, cfg.permissions, tpl.codec2Profile())
+                                      : QStringList();
     if (qtHost)
         log(QStringLiteral("Qt host: %1; WebView: %2").arg(qtArgs.join(QLatin1Char(' ')),
                                                            includeWebView ? QStringLiteral("on") : QStringLiteral("off")));

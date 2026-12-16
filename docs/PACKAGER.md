@@ -9,9 +9,8 @@ PenguDroid, the minimized Android 17 runtime, and its own launcher entry and
 icon. The whole flow runs on the phone; no build host or `rpmbuild` is needed.
 
 - The Qt host provides the PenguDroid loading screen, Android window and input
-  integration, and the Aurora file picker. An AArch64 template with the required
-  codecs enables the software HIDL Codec2 path (AVC, AAC and Opus); ARMv7 keeps
-  its existing media path.
+  integration, and the Aurora file picker. Templates with the required libraries
+  enable HIDL Codec2 (AVC and AAC; Opus is optional on ARMv7).
 - System WebView is on by default and can be turned off in the form. It uses
   the original signed provider APK, separate prepared native libraries, and an
   **in-process renderer** (not an isolated Android renderer). ARMv7 can still
@@ -19,7 +18,7 @@ icon. The whole flow runs on the phone; no build host or `rpmbuild` is needed.
 - Packager adds microphone and Camera2 launch options only if the Android APK
   requests those permissions and the corresponding Sailjail checkboxes are
   selected. Camera2 photo/preview uses a foreground grant; video additionally
-  needs AArch64 Codec2 and microphone access. This is not a full Android camera
+  needs Codec2 AVC/AAC encoders and microphone access. This is not a full Android camera
   HAL or MediaRecorder implementation. NFC remains limited to the supported
   read-only bridge and requires the APK and Sailjail permissions.
 - For foreground GPS, the APK must declare `ACCESS_FINE_LOCATION` and the
@@ -71,6 +70,56 @@ tools/build-aurora-packager.sh --arch aarch64
 #                       version of the device, e.g. 5.1.3.85 for a 5.1.x phone:
 PENGUDROID_AURORA_SDK=~/AuroraPlatformSDK-5.1.3.85 tools/build-aurora-packager.sh --arch armv7hl
 ```
+
+### ARMv7 multimedia
+
+The multilib GSI lacks the 32-bit HIDL store and codec plugins. Both Aurora
+builders pick up `target/aurora/codec2-armv7-runtime/` automatically, or accept
+`--codec2-armv7-runtime DIR` / `PENGUDROID_CODEC2_ARMV7_RUNTIME`. Set
+`PENGUDROID_GSI_ROOT` to the extracted multilib GSI root for Packager if not
+using the default location. The codecs must match the runtime's API-37 ABI.
+
+Use [the ARM32 source builder](../tools/build-android17-codec2-hidl-armv7.py)
+with the [platform headers and GSI](AURORA_QT_HOST.md#armv7-qt-player-selection-and-h264-configuration),
+`--creation-smoke-test --libavc PATH/TO/external/libavc --aac PATH/TO/external/aac`
+and `--out target/aurora/codec2-armv7-runtime`. This builds the AVC and AAC
+decoder/encoder pairs. Add `--opus PATH/TO/external/libopus` for Ogg/Opus
+voice messages (see [libopus license](licenses/libopus.txt)). This also works
+with `--playback-only`: the Opus decoder does not require either encoder.
+Use the HIDL store and Opus plugin from the same build. The older AAC/AVC-only
+store cannot register Opus just by copying a plugin into the package.
+The Aurora staging tool
+checks the 32-bit ELF and factory exports and prepares the libraries for glibc.
+Do not substitute AArch64 plugins.
+
+For the additional software decoders, pass `--extended-decoders AOSP_ROOT`.
+The builder reads `external/{tremolo,flac,libhevc,libvpx,libdav1d}`,
+`frameworks/av/media/module/codecs` and `system/media/audio_utils/include`
+under that root. Use Android 17 sources including the generated architecture
+configs shipped with libvpx and dav1d. The [binary notices](licenses/android-media-armv7.txt)
+accompany these builds. This profile requires ARMv7 NEON. It adds MP3, Vorbis,
+FLAC, HEVC, VP8, VP9 and AV1 (dav1d), not additional recording formats.
+An AVC/AAC-only build does not depend on these trees. The shim uses only
+registered components; do not combine new plugins with an older store.
+
+With the matching ARMv7 SDK sysroot, staged library directory, ARM shim, raw
+source build output and original GSI system directory, check native audio and
+video, including the two encoders, without starting an APK:
+
+```sh
+python3 tools/diagnostics/check-codec2-extended.py SDK LIBDIR SHIM BUILD GSI_SYSTEM OUT
+```
+
+This compares synthetic decodes with FFmpeg (including exact I420 frames),
+and decodes the resulting H.264 and AAC streams independently. It does not
+test camera grants, the app's input surface, real-time speed or MP4 muxing.
+
+Without a runtime, Packager warns and retains Camera2 photo/preview. With the
+five playback libraries it adds `--media-codec2` even on non-MTK devices.
+Only an updated ARM32 store and both encoders qualify for `--camera2-video`;
+the runtime also checks that the actual components registered before exposing
+recording profiles. An explicit video request in the Qt host builder fails
+if the required set is missing. This does not grant capture to a player.
 
 The result of the armv7hl build is written to
 `target/aurora-packager/armv7hl/rpm/rpm/RPMS/armv7hl/` (path in

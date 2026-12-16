@@ -16,6 +16,7 @@
 #
 # Usage:
 #   tools/build-aurora-packager.sh [--arch aarch64|armv7hl] [--release N]
+#                                  [--codec2-armv7-runtime DIR]
 #                                  [--target NAME] [--skip-cargo] [--skip-qt]
 #                                  [--skip-runtime] [--no-embed-key] [--no-sign]
 #
@@ -44,6 +45,7 @@ RELEASE=1
 SKIP_CARGO=0
 SKIP_QT=0
 SKIP_RUNTIME=0
+CODEC2_ARMV7_RUNTIME=${PENGUDROID_CODEC2_ARMV7_RUNTIME:-}
 EMBED_KEY=1
 SIGN=1
 KEY=""
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do
         --skip-cargo) SKIP_CARGO=1 ;;
         --skip-qt) SKIP_QT=1 ;;
         --skip-runtime) SKIP_RUNTIME=1 ;;
+        --codec2-armv7-runtime) shift; CODEC2_ARMV7_RUNTIME=${1:?--codec2-armv7-runtime needs a directory} ;;
         --no-embed-key) EMBED_KEY=0 ;;
         --no-sign) SIGN=0 ;;
         *) echo "error: unknown option $1" >&2; exit 2 ;;
@@ -100,6 +103,14 @@ case "$ARCH" in
         ;;
     *) echo "error: unsupported arch: $ARCH" >&2; exit 2 ;;
 esac
+GSI_ROOT=${PENGUDROID_GSI_ROOT:-$GSI_ROOT}
+if [ "$ARCH" = armv7hl ]; then
+    if [ -z "$CODEC2_ARMV7_RUNTIME" ] && [ -d "$ROOT/target/aurora/codec2-armv7-runtime" ]; then
+        CODEC2_ARMV7_RUNTIME="$ROOT/target/aurora/codec2-armv7-runtime"
+    fi
+elif [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
+    echo 'error: Codec2 ARM32 runtime requires armv7hl' >&2; exit 2
+fi
 CC=${PENGUDROID_AURORA_CC:-$DEFAULT_CC}
 AR=${PENGUDROID_AURORA_AR:-$DEFAULT_AR}
 command -v "$CC" >/dev/null || { echo "error: missing $CC" >&2; exit 1; }
@@ -281,12 +292,15 @@ for dir in $dirs; do
         chmod 0644 "$PAYLOAD/template/lib/$name"
     done
 done
-if [ "$ARCH" = aarch64 ]; then
-    # A guest's dlsym(libGLESv2, "gl*") must get the same driver dispatch
-    # as a regular GL import, rather than a Bionic libEGL TLS trampoline.
-    python3 "$ROOT/tools/build-aurora-gles-forwarder.py" --cc "$CC" \
-        "$PAYLOAD/template/lib/libGLESv2.so" "$PAYLOAD/template/lib/libEGL.so" \
-        "$PAYLOAD/template/lib/libGLESv2.so"
+# Route guest dlsym(libGLESv2, "gl*") through the same shim as ELF imports.
+python3 "$ROOT/tools/build-aurora-gles-forwarder.py" --cc "$CC" \
+    "$PAYLOAD/template/lib/libGLESv2.so" "$PAYLOAD/template/lib/libEGL.so" \
+    "$PAYLOAD/template/lib/libGLESv2.so"
+if [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
+    python3 "$ROOT/tools/stage-aurora-codec2-armv7.py" --host-bin "$HOST_BIN" \
+        "$CODEC2_ARMV7_RUNTIME" "$PAYLOAD/template/lib"
+elif [ "$ARCH" = armv7hl ]; then
+    echo 'warning: no ARM32 Codec2 runtime; building without media playback profile and recording' >&2
 fi
 echo "prepared libraries: $(find "$PAYLOAD/template/lib" -maxdepth 1 -type f | wc -l)"
 

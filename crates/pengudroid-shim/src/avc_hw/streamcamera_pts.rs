@@ -3,24 +3,32 @@ use std::collections::VecDeque;
 const RECENT: usize = 16;
 const PTS_TOLERANCE_US: u64 = 1_000;
 const MAX_RECOVERY_STEP_US: u64 = 100_000;
-// The MTK ARMv7 decoder can report an exact PTS from about 18 outputs ago.
-// Keep enough history for high-FPS playback, bounded both by count and age.
-const ARMV7_HISTORY: usize = 64;
-const MAX_ARMV7_REPEAT_AGE_US: u64 = 500_000;
+// MT6765 can repeat an old PTS 108 outputs later at 60 fps. Retain two
+// seconds at that rate, but never carry recovery across a timeline gap.
+pub(super) const HISTORY_LIMIT: usize = 128;
+const MAX_REPEAT_AGE_US: u64 = 2_000_000;
 
-pub(super) fn history_limit(armv7: bool) -> usize {
-    if armv7 {
-        ARMV7_HISTORY
-    } else {
-        RECENT
+fn known_repeat(emitted: &VecDeque<u64>, pts: u64, last: u64) -> bool {
+    if pts > last || last - pts > MAX_REPEAT_AGE_US {
+        return false;
     }
+    let mut next = last;
+    for &time in emitted.iter().rev() {
+        if time > next || next - time > MAX_RECOVERY_STEP_US {
+            return false;
+        }
+        if time == pts {
+            return true;
+        }
+        next = time;
+    }
+    false
 }
 
 pub(super) fn output_position(
     pending: &VecDeque<(u64, u32)>,
     pts: u64,
     emitted: &VecDeque<u64>,
-    armv7: bool,
 ) -> Option<usize> {
     if let Some(pos) = pending.iter().position(|(time, _)| *time == pts) {
         return Some(pos);
@@ -41,11 +49,7 @@ pub(super) fn output_position(
         .any(|time| time.abs_diff(pts) <= PTS_TOLERANCE_US);
     // Do not widen clock tolerance or accept an arbitrary backward timestamp.
     // Older values must exactly match a work completed on this same session.
-    let known_armv7_repeat = armv7
-        && last
-            .checked_sub(pts)
-            .is_some_and(|age| age <= MAX_ARMV7_REPEAT_AGE_US && emitted.contains(&pts));
-    if !recent && !known_armv7_repeat {
+    if !recent && !known_repeat(emitted, pts, last) {
         return None;
     }
     // Consume only the next display ordinal, never FIFO decode order (B frames).
@@ -78,27 +82,39 @@ mod tests {
     }
 
     #[test]
-    fn armv7_post_seek_stale_exact_stamp_uses_next_display_slot() {
+    fn post_seek_stale_exact_stamp_uses_next_display_slot() {
         let (pending, emitted) = post_seek();
-        assert_eq!(
-            output_position(&pending, 10_050_000, &emitted, true),
-            Some(1)
-        );
-        assert_eq!(output_position(&pending, 10_050_000, &emitted, false), None);
-        assert_eq!(history_limit(true), 64);
-        assert_eq!(history_limit(false), 16);
+        assert_eq!(output_position(&pending, 10_050_000, &emitted), Some(1));
     }
 
     #[test]
-    fn reject_unknown_stale_or_discontinuous_armv7_stamp() {
+    fn mtk_long_repeat_uses_display_order_only_in_continuous_history() {
+        // MaxNext, 1920x810 @ 60 Hz. The vendor timestamps alternate
+        // between the three rounded fractional offsets shown in the log.
+        let emitted: VecDeque<_> = (177 - HISTORY_LIMIT..177)
+            .map(|n| 10_000_000 + n as u64 / 3 * 50_000 + [0, 16_667, 33_322][n % 3])
+            .collect();
+        let pending = [(12_966_667, 585), (12_950_000, 587), (12_983_322, 588)].into();
+        assert_eq!(emitted.back(), Some(&12_933_322));
+        assert_eq!(output_position(&pending, 11_133_322, &emitted), Some(1));
+        assert_eq!(output_position(&pending, 11_133_323, &emitted), None);
+        assert_eq!(output_position(&pending, 10_933_322, &emitted), Some(1));
+        assert_eq!(output_position(&pending, 10_916_667, &emitted), None);
+        let mut interrupted = emitted;
+        interrupted.drain(45..55);
+        assert_eq!(output_position(&pending, 11_133_322, &interrupted), None);
+    }
+
+    #[test]
+    fn reject_unknown_stale_or_discontinuous_stamp() {
         let (pending, mut emitted) = post_seek();
-        assert_eq!(output_position(&pending, 10_050_001, &emitted, true), None);
+        assert_eq!(output_position(&pending, 10_050_001, &emitted), None);
         emitted.push_front(9_000_000);
-        assert_eq!(output_position(&pending, 9_000_000, &emitted, true), None);
+        assert_eq!(output_position(&pending, 9_000_000, &emitted), None);
         let gap = [(10_450_001, 1529)].into();
-        assert_eq!(output_position(&gap, 10_050_000, &emitted, true), None);
+        assert_eq!(output_position(&gap, 10_050_000, &emitted), None);
         assert_eq!(
-            output_position(&pending, 10_050_000, &VecDeque::new(), true),
+            output_position(&pending, 10_050_000, &VecDeque::new()),
             None
         );
     }
@@ -106,17 +122,8 @@ mod tests {
     #[test]
     fn prefer_pending_exact_then_near_match_and_keep_short_repeat_recovery() {
         let (pending, emitted) = post_seek();
-        assert_eq!(
-            output_position(&pending, 10_433_322, &emitted, true),
-            Some(2)
-        );
-        assert_eq!(
-            output_position(&pending, 10_433_333, &emitted, false),
-            Some(2)
-        );
-        assert_eq!(
-            output_position(&pending, 10_300_100, &emitted, false),
-            Some(1)
-        );
+        assert_eq!(output_position(&pending, 10_433_322, &emitted), Some(2));
+        assert_eq!(output_position(&pending, 10_433_333, &emitted), Some(2));
+        assert_eq!(output_position(&pending, 10_300_100, &emitted), Some(1));
     }
 }

@@ -32,6 +32,8 @@ typedef std::function<void(const QString &stage, const QString &message, qint64 
     ProgressCallback;
 typedef std::function<void(const QString &message)> LogCallback;
 
+enum class Codec2Profile { Disabled, Playback, Recording };
+
 /** Where the bundled pieces live (below `/usr/share/<packager>`). */
 struct Template {
     QString root;
@@ -49,7 +51,7 @@ struct Template {
     static Template discover(const QString &root);
     bool validate(QString *error) const;
     bool webViewPresent() const;
-    bool codec2Available() const;
+    Codec2Profile codec2Profile() const;
     QJsonObject toJson() const;
 };
 
@@ -175,7 +177,7 @@ QString orientationFromAndroid(qint32 screenOrientation);
 
 /** The `.desktop` file of a generated package. */
 QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStringList &auroraPermissions,
-                              bool codec2);
+                              Codec2Profile profile);
 QString desktopFile(const BuildConfig &config, const QStringList &qtArguments = {});
 
 /** Image formats this build can decode for icons (PNG, JPEG, WebP, ...). */

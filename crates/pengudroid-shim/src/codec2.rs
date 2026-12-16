@@ -255,6 +255,9 @@ fn qt_codec(name: &[u8], recording: bool) -> bool {
     matches!(
         name,
         b"c2.android.avc.decoder" | b"c2.android.aac.decoder" | b"c2.android.opus.decoder"
+        | b"c2.android.mp3.decoder" | b"c2.android.vorbis.decoder" | b"c2.android.flac.decoder"
+        | b"c2.android.hevc.decoder" | b"c2.android.vp8.decoder" | b"c2.android.vp9.decoder"
+        | b"c2.android.av1-dav1d.decoder"
     ) || (recording && matches!(name, b"c2.android.avc.encoder" | b"c2.android.aac.encoder"))
 }
 
@@ -699,6 +702,23 @@ pub(crate) fn available() -> bool {
     api().is_some()
 }
 
+// A playback-only ARM32 store must not advertise camcorder profiles. Check
+// the registered component traits, not just the presence of the encoder DSOs.
+#[cfg(target_arch = "arm")]
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_codec2_recording_available() -> bool {
+    if !qt_player_codec2() || !available() {
+        return false;
+    }
+    let Some(ready) = sym(
+        b"libcodec2_hidl@1.0.so\0",
+        b"pengudroid_codec2_arm32_recording_ready\0",
+    ) else {
+        return false;
+    };
+    std::mem::transmute::<_, unsafe extern "C" fn() -> bool>(ready)()
+}
+
 /// Diagnostic entry for the real ARM32 service and Rust callback/traits path.
 /// Never invoked by normal startup; the signed private loader opts in.
 #[cfg(target_arch = "arm")]
@@ -991,6 +1011,10 @@ mod abi_tests {
 
     #[test]
     fn qt_player_exposes_voice_messages_alongside_video_codecs() {
+        for codec in ["mp3", "vorbis", "flac", "hevc", "vp8", "vp9", "av1-dav1d"] {
+            assert!(qt_codec(format!("c2.android.{codec}.decoder").as_bytes(), false));
+            assert!(!qt_codec(format!("c2.android.{codec}.encoder").as_bytes(), true));
+        }
         assert!(qt_codec(b"c2.android.opus.decoder", false));
         assert!(qt_codec(b"c2.android.aac.decoder", false));
         assert!(qt_codec(b"c2.android.avc.decoder", false));

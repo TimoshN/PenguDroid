@@ -57,7 +57,7 @@ PACK_ONLY=0
 ANDROID_WEBVIEW=0
 STREAMCAMERA_POOL_GUARD=0
 CODEC2_ARMV7_PROBE=
-CODEC2_ARMV7_RUNTIME=
+CODEC2_ARMV7_RUNTIME=${PENGUDROID_CODEC2_ARMV7_RUNTIME:-}
 GRAPHIC_BUFFER_PROBE=
 ZERO_COPY_PROBE=
 ARMV7_JUMP_PROBE=
@@ -112,9 +112,9 @@ case "$ARCH" in
         [ "$PACKAGE" = io.github.denizomer10.MaxNext ] || {
             echo 'error: ARMv7hl payload is currently staged for MaxNext only' >&2; exit 2;
         }
-        [ "$CAMERA2_MODE" != --camera2-video ] || {
-            echo 'error: Camera2 video requires AArch64' >&2; exit 2;
-        }
+        if [ -z "$CODEC2_ARMV7_RUNTIME" ] && [ -d "$AURORA/codec2-armv7-runtime" ] && [ "$PACK_ONLY" -eq 0 ]; then
+            CODEC2_ARMV7_RUNTIME="$AURORA/codec2-armv7-runtime"
+        fi
         [ "$STREAMCAMERA_POOL_GUARD" -eq 0 ] || {
             echo 'error: the StreamCamera diagnostic guard requires AArch64' >&2; exit 2;
         }
@@ -184,6 +184,8 @@ DEST="$STAGE/usr/share/$PACKAGE"
 if [ "$PACK_ONLY" -eq 0 ] && [ "$ARCH" = armv7hl ]; then
     tools/build-aurora-maxnext-armv7hl.sh --skip-build --stage-only
     mv -f "$DEST/lib/libpengudroid_gleshim.so" "$DEST/lib/libEGL.so"
+    python3 tools/build-aurora-gles-forwarder.py --cc "${PENGUDROID_AURORA_CC:-arm-linux-gnueabihf-gcc}" \
+        "$DEST/lib/libGLESv2.so" "$DEST/lib/libEGL.so" "$DEST/lib/libGLESv2.so"
 elif [ "$PACK_ONLY" -eq 0 ]; then
     # Reuse the AArch64 development payload and overlay our fresh shims.
     PAYLOAD="$AURORA/maxnext-rpm/stage/pengudroid-aurora/usr/share/io.github.denizomer10.MaxNext"
@@ -316,27 +318,21 @@ if [ "$STREAMCAMERA_POOL_GUARD" -eq 1 ]; then
         tools/diagnostics/streamcamera-pool-guard.c tools/diagnostics/streamcamera-pool-guard.S -ldl
     chmod 0644 "$GUARD"
 fi
-# Library presence alone does not enable the ARM32 player. It additionally
-# requires the explicit experimental profile flags; defaults remain unchanged.
+ARM_PLAYER=
+if [ "$ARCH" = armv7hl ] && [ -z "$CODEC2_ARMV7_RUNTIME" ] && [ -f "$DEST/lib/libcodec2_hidl@1.0.so" ]; then
+    CODEC2_ARMV7_RUNTIME="$DEST/lib"
+fi
 if [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
     [ "$ARCH" = armv7hl ] || { echo 'error: Codec2 ARM32 runtime requires armv7hl' >&2; exit 2; }
-    set -- libcodec2_hidl@1.0.so libcodec2_soft_avcdec.so libcodec2_soft_common.so
-    if [ -e "$CODEC2_ARMV7_RUNTIME/libcodec2_soft_aacdec.so" ] ||
-            [ -e "$CODEC2_ARMV7_RUNTIME/libFraunhoferAAC.so" ]; then
-        set -- "$@" libcodec2_soft_aacdec.so libFraunhoferAAC.so
-    fi
-    for input do
-        install -m 0644 "$CODEC2_ARMV7_RUNTIME/$input" "$DEST/lib/$input"
-    done
-    python3 - "$DEST/lib" "$@" <<'PY'
-from pathlib import Path
-import sys
-for name in sys.argv[2:]:
-    path = Path(sys.argv[1]) / name
-    header = path.read_bytes()[:20]
-    if header[:6] != b'\x7fELF\x01\x01' or int.from_bytes(header[18:20], 'little') != 40:
-        raise SystemExit(f'Not ELF32 ARM: {path}')
-PY
+    HOST_BIN=${PENGUDROID_HOST_BIN:-$TARGET/debug/pengudroid}
+    [ -x "$HOST_BIN" ] || HOST_BIN="$TARGET/release/pengudroid"
+    set -- --allow-avc-only
+    [ "$CAMERA2_MODE" != --camera2-video ] || set -- --require-video
+    ARM_PLAYER=$(python3 tools/stage-aurora-codec2-armv7.py "$CODEC2_ARMV7_RUNTIME" "$DEST/lib" \
+        --host-bin "$HOST_BIN" "$@")
+elif [ "$ARCH" = armv7hl ] && [ "$CAMERA2_MODE" = --camera2-video ]; then
+    echo 'error: --camera2-video requires an ARM32 Codec2 runtime with AVC and AAC encoders' >&2
+    exit 2
 fi
 # The decoder check is inert and outside the app's library search path.
 # Aurora refuses mmap(PROT_EXEC) for unsigned scratch ELF files, even in /tmp.
@@ -412,6 +408,9 @@ rm -f "$STAGE/usr/bin/$PACKAGE"
 install -m 0755 "$APP_BIN" "$STAGE/usr/bin/$PACKAGE"
 DESKTOP_DEST="$STAGE/usr/share/applications/$PACKAGE.desktop"
 install -m 0644 "$DESKTOP" "$DESKTOP_DEST"
+if [ "$ARM_PLAYER" = playback ] || [ "$ARM_PLAYER" = recording ]; then
+    sed -i '/^Exec=/s/$/ --media-codec2/' "$DESKTOP_DEST"
+fi
 if [ -n "$CAMERA2_MODE" ]; then
     # Sailjail only admits arguments present in the signed desktop Exec.
     # This applies to this test RPM only, not the normal desktop entry.

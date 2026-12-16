@@ -1542,6 +1542,34 @@ fn has_armv7_player(lib: &Path) -> bool {
         ])
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ArmPlayer {
+    Disabled,
+    Software,
+    StreamCamera,
+}
+
+fn arm_player(
+    lib: &Path,
+    auto_streamcamera: bool,
+    setting: impl Fn(&str) -> Option<bool>,
+) -> ArmPlayer {
+    // Opting out of the hardware backend still permits software AVC/AAC.
+    let hardware = setting("PENGUDROID_STREAMCAMERA");
+    if (setting("PENGUDROID_CODEC2_AVC") != Some(true) && hardware != Some(true))
+        || setting("PENGUDROID_NO_CODEC2_SERVICE") == Some(true)
+        || setting("PENGUDROID_CODEC2_ARM32") == Some(false)
+        || setting("PENGUDROID_CODEC2_AAC") == Some(false)
+        || !has_armv7_player(lib)
+    {
+        ArmPlayer::Disabled
+    } else if hardware.unwrap_or(auto_streamcamera) {
+        ArmPlayer::StreamCamera
+    } else {
+        ArmPlayer::Software
+    }
+}
+
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
     package: &str,
@@ -1596,7 +1624,11 @@ fn apply_aurora_package_env(
         // SurfaceTextures. Do not expose a working current context to a
         // 2GIS still bundled with Bionic's non-forwarded GLES trampolines:
         // the engine then calls their glGetString through an invalid table.
-        let marker = b"PENGUDROID_AARCH64_GLES_FORWARDER_1\0";
+        let marker: &[u8] = if cfg!(target_arch = "arm") {
+            b"PENGUDROID_ARMV7_GLES_FORWARDER_1\0"
+        } else {
+            b"PENGUDROID_AARCH64_GLES_FORWARDER_1\0"
+        };
         if !overridden("PENGUDROID_VIDEO_TEXTURES")
             && std::fs::read(lib.join("libGLESv2.so"))
                 .is_ok_and(|bytes| bytes.windows(marker.len()).any(|part| part == marker))
@@ -1675,24 +1707,28 @@ fn apply_aurora_package_env(
     let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
     let mtk_armv7 = cfg!(target_arch = "arm") && qt_host && hybris
         && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file();
-    // --media-codec2 opts the package into the player profile. Preserve
-    // explicit opt-outs and keep other drivers and incomplete packages on
-    // their previous codec store. No camera device or capture grant is used.
-    let streamcamera = mtk_armv7
-        && flagged("PENGUDROID_CODEC2_AVC")
-        && !flagged("PENGUDROID_NO_CODEC2_SERVICE")
-        && ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_ARM32", "PENGUDROID_CODEC2_AAC"]
-            .iter().all(|key| !overridden(key) || flagged(key))
-        && Path::new("/usr/lib/libstreamcamera.so.0").is_file()
-        && has_armv7_player(&lib);
-    if streamcamera {
-        for key in ["PENGUDROID_STREAMCAMERA", "PENGUDROID_CODEC2_ARM32",
-                    "PENGUDROID_CODEC2_AAC", "PENGUDROID_VIDEO_TEXTURES"] {
+    // Only the hardware default and zero-copy transport are MT6765 specific.
+    // The source-built software components also run without a camera driver.
+    let player = if cfg!(target_arch = "arm") && qt_host {
+        arm_player(
+            &lib,
+            mtk_armv7 && Path::new("/usr/lib/libstreamcamera.so.0").is_file(),
+            |key| overridden(key).then(|| flagged(key)),
+        )
+    } else {
+        ArmPlayer::Disabled
+    };
+    let streamcamera = player == ArmPlayer::StreamCamera;
+    if player != ArmPlayer::Disabled {
+        for key in ["PENGUDROID_CODEC2_ARM32", "PENGUDROID_CODEC2_AAC", "PENGUDROID_VIDEO_TEXTURES"] {
             if !overridden(key) {
                 cmd.env(key, "1");
             }
         }
-        println!("pengudroid launch: ARMv7 StreamCamera AVC + Codec2 AAC");
+        if streamcamera && !overridden("PENGUDROID_STREAMCAMERA") {
+            cmd.env("PENGUDROID_STREAMCAMERA", "1");
+        }
+        println!("pengudroid launch: ARMv7 {player:?} AVC + Codec2 AAC");
     }
     let force_shm = overridden("PENGUDROID_FORCE_SHM") && !overridden("PENGUDROID_FORCE_DMABUF");
     if hybris && !force_shm && !overridden("PENGUDROID_FORCE_DMABUF") {
@@ -1761,7 +1797,7 @@ fn apply_aurora_package_env(
         && !(cfg!(target_arch = "aarch64") && qt_host
             && (flagged("PENGUDROID_STREAMCAMERA") || flagged("PENGUDROID_CODEC2_AVC")))
     {
-        cmd.env("PENGUDROID_NO_CODEC2_SERVICE", if streamcamera { "0" } else { "1" });
+        cmd.env("PENGUDROID_NO_CODEC2_SERVICE", if player == ArmPlayer::Disabled { "1" } else { "0" });
     }
     let read_inset = !overridden("PENGUDROID_STATUSBAR_HEIGHT");
     let read_theme = qt_host && !overridden(NIGHT_MODE_ENV);
@@ -2547,7 +2583,19 @@ mod tests {
         assert!(!has_armv7_player(&dir));
         std::fs::write(dir.join("libcodec2_soft_avcdec.so"), b"pengudroid_avc_armv7_bridge_v1\0").unwrap();
         assert!(has_armv7_player(&dir));
+        let profile = |auto, key: &str, value| arm_player(&dir, auto, |name| {
+            if name == key { Some(value) } else { (name == "PENGUDROID_CODEC2_AVC").then_some(true) }
+        });
+        assert_eq!(arm_player(&dir, true, |_| None), ArmPlayer::Disabled);
+        assert_eq!(profile(false, "", false), ArmPlayer::Software);
+        assert_eq!(profile(true, "", false), ArmPlayer::StreamCamera);
+        assert_eq!(profile(true, "PENGUDROID_STREAMCAMERA", false), ArmPlayer::Software);
+        assert_eq!(profile(false, "PENGUDROID_STREAMCAMERA", true), ArmPlayer::StreamCamera);
+        assert_eq!(profile(true, "PENGUDROID_CODEC2_ARM32", false), ArmPlayer::Disabled);
+        assert_eq!(profile(true, "PENGUDROID_CODEC2_AAC", false), ArmPlayer::Disabled);
+        assert_eq!(profile(true, "PENGUDROID_NO_CODEC2_SERVICE", true), ArmPlayer::Disabled);
         std::fs::remove_file(dir.join("libFraunhoferAAC.so")).unwrap();
+        assert_eq!(profile(true, "", false), ArmPlayer::Disabled);
         assert!(!has_armv7_player(&dir));
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -52,12 +52,12 @@ QJsonObject parseObject(const QString &json, bool *ok)
     return *ok ? doc.object() : QJsonObject();
 }
 
-int info()
+int info(const QString &root)
 {
     using namespace Packager;
     QJsonObject out;
     out.insert(QStringLiteral("event"), QStringLiteral("info"));
-    out.insert(QStringLiteral("template"), Template::discover(defaultTemplateRoot()).toJson());
+    out.insert(QStringLiteral("template"), Template::discover(root.isEmpty() ? defaultTemplateRoot() : root).toJson());
     out.insert(QStringLiteral("defaultOutputDir"), defaultOutputDir());
     out.insert(QStringLiteral("defaultWorkDir"), defaultWorkDir());
     out.insert(QStringLiteral("documents"), QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
@@ -317,18 +317,22 @@ int selftest()
     const QStringList voip{QStringLiteral("android.permission.MANAGE_OWN_CALLS")};
     const QStringList callPermission{QStringLiteral("Call")};
     using Packager::qtLaunchArguments;
-    const bool profilesOk = qtLaunchArguments(requested, allowed, true)
+    using Packager::Codec2Profile;
+    const bool profilesOk = qtLaunchArguments(requested, allowed, Codec2Profile::Recording)
                              == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--microphone"),
                                              QStringLiteral("--camera2-video")})
-                         && qtLaunchArguments(requested, allowed, false)
+                         && qtLaunchArguments(requested, allowed, Codec2Profile::Playback)
+                             == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--microphone"),
+                                             QStringLiteral("--camera2-photo")})
+                         && qtLaunchArguments(requested, allowed, Codec2Profile::Disabled)
                              == QStringList({QStringLiteral("--microphone"), QStringLiteral("--camera2-photo")})
-                         && qtLaunchArguments(requested, {QStringLiteral("Camera")}, true)
+                         && qtLaunchArguments(requested, {QStringLiteral("Camera")}, Codec2Profile::Recording)
                              == QStringList({QStringLiteral("--media-codec2"), QStringLiteral("--camera2-photo")})
-                         && qtLaunchArguments({}, allowed, false).isEmpty()
-                         && qtLaunchArguments(requested, {}, false).isEmpty()
-                         && qtLaunchArguments(voip, callPermission, false) == QStringList({QStringLiteral("--calls")})
-                         && qtLaunchArguments(voip, allowed, false).isEmpty()
-                         && qtLaunchArguments(requested, callPermission, false).isEmpty();
+                         && qtLaunchArguments({}, allowed, Codec2Profile::Disabled).isEmpty()
+                         && qtLaunchArguments(requested, {}, Codec2Profile::Disabled).isEmpty()
+                         && qtLaunchArguments(voip, callPermission, Codec2Profile::Disabled) == QStringList({QStringLiteral("--calls")})
+                         && qtLaunchArguments(voip, allowed, Codec2Profile::Disabled).isEmpty()
+                         && qtLaunchArguments(requested, callPermission, Codec2Profile::Disabled).isEmpty();
     out.insert(QStringLiteral("qtProfilesOk"), profilesOk);
     const bool headerOk = !out.contains(QStringLiteral("encodeError")) && !out.contains(QStringLiteral("parseError"));
     emitJson(out);
@@ -405,7 +409,7 @@ int run(int argc, char *argv[])
     }
     const QString command = positional.first();
     if (command == QLatin1String("info"))
-        return info();
+        return info(parser.value(templateOption));
     if (command == QLatin1String("analyze")) {
         if (parser.value(apkOption).isEmpty()) {
             emitError(QStringLiteral("--apk is required"));

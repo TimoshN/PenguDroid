@@ -26,7 +26,8 @@ pub(super) fn take_inherited_grant() -> Option<Grant> {
     let value = std::env::var_os(PREVIEW_FD);
     let photo = std::env::var(PHOTO).as_deref() == Ok("1");
     let video =
-        photo && cfg!(target_arch = "aarch64") && std::env::var(VIDEO).as_deref() == Ok("1");
+        photo && cfg!(any(target_arch = "aarch64", target_arch = "arm"))
+            && std::env::var(VIDEO).as_deref() == Ok("1");
     // SAFETY: the command handlers call this before creating any threads.
     unsafe {
         for key in [PREVIEW_FD, PHOTO, VIDEO] {
@@ -143,7 +144,8 @@ pub(super) fn install(env: &JniEnv) -> Installed {
     let grant = ART_GRANT.lock().unwrap().take();
     let fd = grant.as_ref().map_or(-1, |grant| grant.fd.as_raw_fd());
     let photo = grant.as_ref().is_some_and(|grant| grant.photo);
-    let requested_video = grant.as_ref().is_some_and(|grant| grant.video);
+    let requested_video = grant.as_ref().is_some_and(|grant| grant.video)
+        && recording_available();
     let Some(preview) = publish(env, &modes, fd, photo, requested_video) else {
         env.describe_exception();
         env.exception_clear();
@@ -166,6 +168,17 @@ pub(super) fn install(env: &JniEnv) -> Installed {
         discovery: true,
         video,
     }
+}
+
+fn recording_available() -> bool {
+    if !cfg!(target_arch = "arm") {
+        return cfg!(target_arch = "aarch64");
+    }
+    // Only the ART process has the final profile and a loaded guest shim.
+    crate::apphost::shim_symbol("__pengudroid_codec2_recording_available")
+        .is_some_and(|symbol| unsafe {
+            std::mem::transmute::<_, unsafe extern "C" fn() -> bool>(symbol)()
+        })
 }
 
 fn recording_profiles(modes: &str) -> Option<String> {
