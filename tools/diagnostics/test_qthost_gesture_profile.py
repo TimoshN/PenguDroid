@@ -29,6 +29,16 @@ class GestureProfileTest(unittest.TestCase):
         self.assertIn("Qt root swaps: 40.0 FPS", output.getvalue())
         self.assertIn("Qt frames replaced before sync: 1/5", output.getvalue())
 
+    def test_first_batch_distinguishes_late_arrival_from_slow_qt_sync(self):
+        ui = "guest-frame-profile received=4 replaced=1 samples_us=queue/import/swap/mono " \
+             "5000/100/4900/1000000 6000/100/4900/1501000 200000/100/4900/1711000"
+        output = io.StringIO()
+        with redirect_stdout(output):
+            TOOL["summarize"](ui, "", 0)
+        self.assertIn("3 swaps, replaced 1/4, max queue 200.00 ms", output.getvalue())
+        self.assertIn("swap gap 501.00 ms, arrival gap 500.00 ms", output.getvalue())
+        self.assertIn("swap gap 210.00 ms, arrival gap 16.00 ms", output.getvalue())
+
     def test_async_wait_is_not_render_thread_time(self):
         guest = "\n".join([
             "input: MOVE batch n=3 latest_age_ms=4",

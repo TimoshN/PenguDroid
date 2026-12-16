@@ -88,6 +88,31 @@ def rate(label, windows, timestamps, unit="FPS", arrivals=None):
             print(f"    Host arrival gaps for these swaps: {timing(arrival_gaps)}")
 
 
+def first_root_batch(batch):
+    """Separate gaps in root arrivals from work after receipt, without
+    matching guest ACK numbers to Qt swaps (they can cover other layers).
+    Supply a fresh log delta from before launch for startup measurements.
+    """
+    received, replaced, mono, raw = batch
+    if not mono:
+        return
+    samples = [tuple(map(int, sample.split("/"))) for sample in raw.split()]
+    if len(samples) < 2:
+        return
+    print(f"  First Qt root batch: {len(samples)} swaps, replaced {replaced}/{received}, "
+          f"max queue {max(sample[0] for sample in samples) / 1000:.2f} ms")
+    for pos, (prev, curr) in enumerate(zip(samples, samples[1:]), 1):
+        gap = curr[3] - prev[3]
+        if gap < 100_000:
+            continue
+        # Both endpoints are observed swaps. A frame's arrival is its
+        # swap timestamp minus the three stages recorded by the host.
+        arrival_gap = gap - sum(curr[:3]) + sum(prev[:3])
+        print(f"    After swap {pos}: swap gap {gap / 1000:.2f} ms, "
+              f"arrival gap {arrival_gap / 1000:.2f} ms, "
+              f"next queue/import/swap {curr[0]/1000:.2f}/{curr[1]/1000:.2f}/{curr[2]/1000:.2f} ms")
+
+
 def qt_profile(surface, batches, windows):
     label = f"Qt layer {surface}" if surface else "Qt"
     received = replaced = 0
@@ -153,6 +178,8 @@ def summarize(ui_text, guest_text, skip_gestures):
     elif (recv or poll) and not (HEAP.search(guest_text) or HEAP_ASYNC.search(guest_text)):
         print("  Guest async presents: no successful async samples in trace")
     for surface, batches in sorted(profiles.items()):
+        if not surface:
+            first_root_batch(batches[0])
         qt_profile(surface, batches, windows)
     for pattern, mode, stages in (
         (HEAP, "DMA heap", ("alloc", "setup", "finish", "IPC", "pace", "swap")),

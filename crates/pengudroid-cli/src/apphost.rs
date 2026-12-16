@@ -13397,12 +13397,20 @@ fn register_window_layers<'a>(
             .copied()
             .filter(|native| !current.iter().any(|(n, ..)| n == native))
             .collect();
-        let mut retired_any = false;
+        let mut retired_owner = false;
         for native in retired {
-            retired_any = true;
             if let Some((root_id, window_type, _, surface, renderer, renderer_proxy, _)) =
                 registered.remove(&native)
             {
+                // Relayout can replace the BLAST surface several times while
+                // the same ViewRoot and HWUI renderer are still drawing the
+                // first screen. Release the old references as usual, but
+                // don't request a full-heap collection for a live owner.
+                retired_owner |= !same_render_owner(
+                    root_id,
+                    renderer_proxy,
+                    current.iter().map(|entry| (entry.1, entry.6)),
+                );
                 if send(pengudroid_proto::Message::RegisterWindowLayer {
                     native_window: native,
                     root_id,
@@ -13447,11 +13455,19 @@ fn register_window_layers<'a>(
         let trim_on_root = std::env::var("PENGUDROID_TRIM_ON_ROOT")
             .map(|value| value.trim() != "0")
             .unwrap_or(true);
-        if retired_any && trim_on_root {
+        if retired_owner && trim_on_root {
             request_art_gc_and_heap_trim(env, "root retirement");
         }
         Some(())
     })();
+}
+
+fn same_render_owner(
+    root: u64,
+    proxy: u64,
+    mut current: impl Iterator<Item = (u64, u64)>,
+) -> bool {
+    root != 0 && proxy != 0 && current.any(|owner| owner == (root, proxy))
 }
 
 fn request_art_gc_and_heap_trim(env: &JniEnv, reason: &str) {
@@ -18290,6 +18306,16 @@ pub fn attach_current_thread(vm: *mut c_void) -> Option<JniEnv> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_live_root_with_the_same_renderer_skips_retirement_gc() {
+        let owners = [(1, 21), (2, 22), (0, 0), (3, 0), (0, 25)];
+        assert!(same_render_owner(2, 22, owners.into_iter()));
+        assert!(!same_render_owner(2, 21, owners.into_iter()));
+        assert!(!same_render_owner(3, 0, owners.into_iter()));
+        assert!(!same_render_owner(0, 25, owners.into_iter()));
+        assert!(!same_render_owner(2, 22, std::iter::empty()));
+    }
 
     #[test]
     fn surface_view_recovery_does_not_replace_valid_or_app_owned_geometry() {

@@ -886,6 +886,13 @@ pub fn launch(args: &[String]) -> i32 {
                 for option in extra.split_whitespace() {
                     cmd.arg("--vm-option").arg(option);
                 }
+            } else if aot && mt6765_qt_host() && info.package == "ru.oneme.app" {
+                // The APK has AOT code, but this ARM32 runtime still starts
+                // without a compatible boot image. Compile hot framework
+                // methods sooner instead of repeatedly interpreting UI work.
+                for option in ["-Xjitwarmupthreshold:512", "-Xjitthreshold:4096"] {
+                    cmd.arg("--vm-option").arg(option);
+                }
             }
             if !app_args.is_empty() {
                 cmd.arg("--").args(&app_args);
@@ -1570,6 +1577,27 @@ fn arm_player(
     }
 }
 
+fn mt6765_qt_host() -> bool {
+    cfg!(target_arch = "arm")
+        && std::env::var_os("PENGUDROID_QT_HOST").is_some()
+        && aurora_hybris_host()
+        && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file()
+}
+
+fn use_default_ring(package: &str, mtk_armv7: bool, overridden: impl Fn(&str) -> bool) -> bool {
+    // The three-slot ring requires at most two frames in flight. Leave
+    // custom presentation profiles alone, even if they only change depth.
+    mtk_armv7 && package == "ru.oneme.app"
+        && ![
+            "PENGUDROID_GRALLOC_RING",
+            "PENGUDROID_ASYNC_DEPTH",
+            "PENGUDROID_GRALLOC_ASYNC",
+            "PENGUDROID_GRALLOC_WLEGL",
+            "PENGUDROID_WLEGL_BUFFER",
+            "PENGUDROID_FORCE_DMABUF",
+        ].into_iter().any(overridden)
+}
+
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
     package: &str,
@@ -1705,8 +1733,10 @@ fn apply_aurora_package_env(
         }
     }
     let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
-    let mtk_armv7 = cfg!(target_arch = "arm") && qt_host && hybris
-        && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file();
+    let mtk_armv7 = mt6765_qt_host();
+    if use_default_ring(package, mtk_armv7, overridden) {
+        cmd.env("PENGUDROID_GRALLOC_RING", "1");
+    }
     // Only the hardware default and zero-copy transport are MT6765 specific.
     // The source-built software components also run without a camera driver.
     let player = if cfg!(target_arch = "arm") && qt_host {
@@ -2567,6 +2597,19 @@ mod tests {
         let p = default_prefix("com.example.game");
         assert!(p.ends_with("com.example.game"));
         assert!(p.to_string_lossy().contains("pengudroid/prefixes"));
+    }
+
+    #[test]
+    fn gralloc_ring_default_is_limited_to_the_measured_qt_profile() {
+        let max = "ru.oneme.app";
+        assert!(use_default_ring(max, true, |_| false));
+        assert!(!use_default_ring(max, false, |_| false));
+        assert!(!use_default_ring("other", true, |_| false));
+        for key in ["PENGUDROID_GRALLOC_RING", "PENGUDROID_ASYNC_DEPTH",
+                    "PENGUDROID_GRALLOC_WLEGL", "PENGUDROID_GRALLOC_ASYNC",
+                    "PENGUDROID_WLEGL_BUFFER", "PENGUDROID_FORCE_DMABUF"] {
+            assert!(!use_default_ring(max, true, |name| name == key));
+        }
     }
 
     #[test]
