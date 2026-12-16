@@ -27,7 +27,7 @@ public final class NotificationBridge implements InvocationHandler {
                                     int visibility, boolean silent);
 
     private final String appPackage;
-    private final boolean messagesOnly;
+    private final NotificationPolicy policy;
     private final Object original;
     private final Field extras = Notification.class.getField("extras");
     private final Field visibility = Notification.class.getField("visibility");
@@ -35,6 +35,7 @@ public final class NotificationBridge implements InvocationHandler {
     private final Class<?> channelType = Class.forName("android.app.NotificationChannel");
     private final Method channelId = channelType.getMethod("getId");
     private final Method importance = channelType.getMethod("getImportance");
+    private final Method channelGroup = channelType.getMethod("getGroup");
     private final Parcelable.Creator<?> channelCreator =
             (Parcelable.Creator<?>) channelType.getField("CREATOR").get(null);
     private final Class<?> slice = Class.forName("android.content.pm.ParceledListSlice");
@@ -45,7 +46,7 @@ public final class NotificationBridge implements InvocationHandler {
     private NotificationBridge(String appPackage, boolean messagesOnly, Object original)
             throws ReflectiveOperationException {
         this.appPackage = appPackage;
-        this.messagesOnly = messagesOnly;
+        this.policy = new NotificationPolicy(System.currentTimeMillis(), messagesOnly, System::getenv);
         this.original = original;
     }
 
@@ -120,24 +121,67 @@ public final class NotificationBridge implements InvocationHandler {
         }
     }
 
+    @SuppressWarnings("deprecation") // Bundle.get and getParcelableArray also work before API 33.
     private void post(int id, String tag, Notification notification) throws ReflectiveOperationException {
         if (notification == null) return;
-        if (Notification.CATEGORY_TRANSPORT.equals(notification.category)
-                || (messagesOnly && !Notification.CATEGORY_MESSAGE.equals(notification.category))) {
-            // A filtered update can replace a previously forwarded message
-            // with the same key. Remove that entry instead of leaving it stale.
+        String channelName = (String) notificationChannel.invoke(notification);
+        Parcelable channel = channels.get(channelName);
+        int level = channel == null ? 3 : (int) importance.invoke(channel);
+        String group = channel == null ? null : (String) channelGroup.invoke(channel);
+        Bundle fields = (Bundle) extras.get(notification);
+        Boolean isGroup = null;
+        String chatType = null;
+        Parcelable[] messages = null;
+        if (fields != null) {
+            Object groupFlag = fields.get("android.isGroupConversation");
+            if (groupFlag instanceof Boolean) isGroup = (Boolean) groupFlag;
+            Object type = fields.get("chat_type");
+            if (!(type instanceof String)) type = fields.get("chatType");
+            if (type instanceof String) chatType = (String) type;
+            messages = fields.getParcelableArray("android.messages");
+        }
+        NotificationPolicy.Kind kind = NotificationPolicy.classify(appPackage, notification.category,
+                notification.flags, channelName, group, chatType, isGroup, messages != null);
+        // MessagingStyle can be rebuilt with a fresh Notification.when on
+        // every launch. Its newest actual message is the relevant event.
+        long latest = 0;
+        if (messages != null && messages.length != 0) {
+            // Compare only local MessagingStyle attribution, never the message
+            // body. Missing or mixed senders cannot establish a broadcast.
+            CharSequence conversation = NotificationPolicy.mayBeMaxFeed(
+                    appPackage, kind, isGroup, channelName, chatType)
+                    ? fields.getCharSequence("android.conversationTitle") : null;
+            boolean allFromConversation = conversation != null && conversation.length() > 0;
+            for (Parcelable message : messages) {
+                if (!(message instanceof Bundle)) {
+                    allFromConversation = false;
+                    continue;
+                }
+                Bundle entry = (Bundle) message;
+                latest = Math.max(latest, entry.getLong("time"));
+                if (allFromConversation)
+                    allFromConversation = android.text.TextUtils.equals(conversation, entry.getCharSequence("sender"));
+            }
+            if (allFromConversation) kind = NotificationPolicy.Kind.CHANNEL;
+        }
+        NotificationPolicy.Decision decision = policy.decide(kind, notification.category,
+                notification.flags, level, latest > 0 ? latest : notification.when);
+        if (policy.trace) {
+            System.err.println("notifications: kind=" + kind + " decision=" + decision
+                    + " category=" + NotificationPolicy.categoryName(notification.category)
+                    + " importance=" + level + " messagingStyle=" + (messages != null)
+                    + " group=" + isGroup + " messageTime=" + (latest > 0));
+        }
+        if (decision != NotificationPolicy.Decision.POST) {
+            // A filtered replacement must also withdraw the old banner.
             send(CANCEL, id, tag, null, null, PRIVATE, true);
             return;
         }
-        Parcelable channel = channels.get(notificationChannel.invoke(notification));
-        int level = channel == null ? 3 : (int) importance.invoke(channel);
-        if (level == 0) return;
         int androidVisibility = visibility.getInt(notification); // -1 secret, 0 private, 1 public
         if (androidVisibility == -1) {
             send(POST, id, tag, "", "", SECRET, true);
             return;
         }
-        Bundle fields = (Bundle) extras.get(notification);
         String title = text(fields, "android.title", 512);
         String body = text(fields, "android.bigText", 4096);
         if (body.isEmpty()) body = text(fields, "android.text", 4096);
