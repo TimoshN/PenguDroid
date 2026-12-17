@@ -882,17 +882,10 @@ pub fn launch(args: &[String]) -> i32 {
                             .map(|(_, value)| value.clone())
                     })
             };
-            if let Some(extra) = setting("PENGUDROID_ART_VM_OPTIONS") {
-                for option in extra.split_whitespace() {
-                    cmd.arg("--vm-option").arg(option);
-                }
-            } else if aot && mt6765_qt_host() && info.package == "ru.oneme.app" {
-                // The APK has AOT code, but this ARM32 runtime still starts
-                // without a compatible boot image. Compile hot framework
-                // methods sooner instead of repeatedly interpreting UI work.
-                for option in ["-Xjitwarmupthreshold:512", "-Xjitthreshold:4096"] {
-                    cmd.arg("--vm-option").arg(option);
-                }
+            let extra = setting("PENGUDROID_ART_VM_OPTIONS");
+            let options = extra.as_deref().or_else(|| default_jit_options(&info.package, aot));
+            for option in options.unwrap_or_default().split_whitespace() {
+                cmd.arg("--vm-option").arg(option);
             }
             if !app_args.is_empty() {
                 cmd.arg("--").args(&app_args);
@@ -1582,6 +1575,18 @@ fn mt6765_qt_host() -> bool {
         && std::env::var_os("PENGUDROID_QT_HOST").is_some()
         && aurora_hybris_host()
         && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file()
+}
+
+fn default_jit_options(package: &str, aot: bool) -> Option<&'static str> {
+    // AOT covers the APK, not hot framework methods. On AArch64 opt in only
+    // the dedicated MaxNext build, not other wrappers of the same APK.
+    if !aot || package != "ru.oneme.app" {
+        return None;
+    }
+    let maxnext64 = cfg!(target_arch = "aarch64")
+        && option_env!("PENGUDROID_AURORA_PACKAGE") == Some("io.github.denizomer10.MaxNext")
+        && std::env::var_os("PENGUDROID_QT_HOST").is_some();
+    (maxnext64 || mt6765_qt_host()).then_some("-Xjitwarmupthreshold:512 -Xjitthreshold:4096")
 }
 
 fn use_default_ring(package: &str, mtk_armv7: bool, overridden: impl Fn(&str) -> bool) -> bool {
@@ -2597,6 +2602,21 @@ mod tests {
         let p = default_prefix("com.example.game");
         assert!(p.ends_with("com.example.game"));
         assert!(p.to_string_lossy().contains("pengudroid/prefixes"));
+    }
+
+    #[test]
+    fn early_jit_requires_max_and_automatic_aot() {
+        assert_eq!(default_jit_options("other", true), None);
+        assert_eq!(default_jit_options("ru.oneme.app", false), None);
+        if cfg!(target_arch = "aarch64") {
+            let dedicated = option_env!("PENGUDROID_AURORA_PACKAGE")
+                == Some("io.github.denizomer10.MaxNext");
+            let hosted = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+            assert_eq!(
+                default_jit_options("ru.oneme.app", true),
+                (dedicated && hosted).then_some("-Xjitwarmupthreshold:512 -Xjitthreshold:4096")
+            );
+        }
     }
 
     #[test]

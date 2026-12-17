@@ -22,6 +22,9 @@
 #                                 [--armv7-jump-probe FILE] [--armv7-boot-image-from SYSROOT]
 #                                 [--camera2-discovery|--camera2-preview|--camera2-photo|--camera2-video] [--no-sign]
 #
+# Set PENGUDROID_AOT=1 to compile the MaxNext APK for AArch64 and enable
+# automatic JIT warm-up in the dedicated Qt build. ARMv7 defaults to AOT.
+#
 # The Rust cross-build and base staging reuse tools/build-aurora-rpm.sh
 # (--no-rpm) under the package name; this script then adds the MaxNext
 # payload, the Silica binary as /usr/bin/<package> plus the multi-call
@@ -216,6 +219,13 @@ elif [ "$PACK_ONLY" -eq 0 ]; then
     install -m 0444 "$PAYLOAD/apps/MaxNext.apk" "$DEST/apps/MaxNext.apk"
     rm -rf "$DEST/runtime/android17-arm64"
     cp -a "$MIN_RUNTIME" "$DEST/runtime/android17-arm64"
+    if [ "${PENGUDROID_AOT:-0}" = 1 ]; then
+        OAT="$DEST/apps/oat/arm64/MaxNext"
+        PENGUDROID_AOT_RUNTIME="$DEST/runtime/android17-arm64" \
+            tools/aot-compile-apk.sh --arch arm64 "$DEST/apps/MaxNext.apk" "$OAT"
+        test -s "$OAT/000-classes.odex"
+        rm -f "$OAT/dex2oat.log"
+    fi
 fi
 
 if [ "$PACK_ONLY" -eq 0 ]; then
