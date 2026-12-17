@@ -75,9 +75,10 @@ credentials, grant or remove privileges, or provide a security sandbox. It
 refuses a real/effective root host UID and does not conceal later root
 credentials. Native code still observes host identities; this is not universal
 identity virtualization, root detection evasion, or attestation. WebView's
-privilege/provider checks remain intact, and WebView is not advertised without
-a working hosted provider. The API-37 CheckJNI gate checks the Java mapping and
-unchanged host identities separately; see [STATUS.md](STATUS.md).
+privilege/provider checks remain intact. The optional lazy WebView mode may
+advertise the installed payload before checking its APK, but must verify it
+before publishing the provider. The API-37 CheckJNI gate checks the Java
+mapping and unchanged host identities separately; see [STATUS.md](STATUS.md).
 
 Removing `pengudroid-device` does not remove this process-identity adapter, just
 as removing that adapter does not alter the profile's properties.

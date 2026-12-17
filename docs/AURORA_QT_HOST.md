@@ -2553,6 +2553,16 @@ looper and, on Hybris, sets `LAYER_TYPE_SOFTWARE` on attached WebViews only.
 The ordinary Android windows are still hardware accelerated. Set
 `PENGUDROID_WEBVIEW_SOFTWARE=0` to diagnose the hardware WebView path.
 
+For startup A/B tests, set `PENGUDROID_WEBVIEW_LAZY=1` in the app's
+`pengudroid.env` profile. The provider APK is verified and its loader installed
+at the first WebView provider request, including requests from
+`Application.onCreate`. A feature check alone does not read the archive; it
+reports the presence of the configured provider payload, and the feature is
+withdrawn if preparation fails. No provider metadata or executable loader is
+published before signature verification. `PENGUDROID_WEBVIEW_LAZY=0` keeps
+the eager path (the default), and `PENGUDROID_WEBVIEW_PREWARM` takes precedence.
+See the [headless regression probe](../fixtures/webview/lazy/).
+
 `PENGUDROID_PROBE_WEBVIEW=1` is test-only: it replaces the Activity content
 with local HTML once the main looper is running. The built-in SVG must
 actually draw, and the image load handler must update the visible message

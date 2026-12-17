@@ -974,10 +974,12 @@ fn digital_id_uses_stub(
 
 fn webview_stub_enabled() -> bool {
     APP_PACKAGE.get().is_some_and(|package| {
+        let available = (WEBVIEW_PROVIDER_READY.load(std::sync::atomic::Ordering::Acquire)
+            || webview::lazy_may_be_available())
+            && std::env::var_os("PENGUDROID_QT_HOST").is_some();
         digital_id_uses_stub(
             package,
-            WEBVIEW_PROVIDER_READY.load(std::sync::atomic::Ordering::Acquire)
-                && std::env::var_os("PENGUDROID_QT_HOST").is_some(),
+            available,
             std::env::var_os("PENGUDROID_WEBVIEW_REAL").as_deref(),
         )
     })
@@ -1543,7 +1545,10 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         spec.providers.len()
     );
     let wants_webview = std::env::var_os("PENGUDROID_WEBVIEW").is_some_and(|value| value != "0");
-    let mut webview_job = wants_webview.then(|| webview::ArchiveJob::start(env, thread)).flatten();
+    let lazy_webview = wants_webview && webview::arm_lazy(env, thread, spec);
+    let mut webview_job = (wants_webview && !lazy_webview)
+        .then(|| webview::ArchiveJob::start(env, thread))
+        .flatten();
     report_runtime_environment(env);
     let bind_started = std::time::Instant::now();
     let bind_trace = crate::bind_trace::BindTrace::start(env, bind_started, spec.providers);
@@ -1562,7 +1567,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         if qt_host && !attachments_installed {
             attachment_provider::install(env, thread, None, app_info, spec.package, spec.data_dir);
         }
-        if wants_webview {
+        if wants_webview && !lazy_webview {
             let ready = webview::prepare(env, spec, webview_job.as_mut()).is_some();
             WEBVIEW_PROVIDER_READY.store(ready, std::sync::atomic::Ordering::Release);
             if !ready {
@@ -16598,15 +16603,24 @@ fn install_install_source_reply(env: &JniEnv) -> Option<()> {
 /// Firebase discovers its registrars through ComponentDiscoveryService's
 /// ServiceInfo.metaData, before any service instance is actually started.
 fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'_>) -> Option<()> {
+    publish_service_info_replies(env, app_info, spec.package, spec.services)
+}
+
+fn publish_service_info_replies(
+    env: &JniEnv,
+    app_info: JObject,
+    package: &str,
+    services: &[crate::apk::Component],
+) -> Option<()> {
     let stub = env.find_class("android/content/pm/IPackageManager$Stub")?;
     let field = env.static_field_id(stub, "TRANSACTION_getServiceInfo", "I")?;
     let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
     let symbol = shim_symbol("__pengudroid_binder_set_service_entry_v2")?;
     let publish: unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize, bool) =
         unsafe { std::mem::transmute(symbol) };
-    for service in spec.services {
+    for service in services {
         let _frame = env.local_frame(32)?;
-        let info = manifest_service_info(env, app_info, spec.package, service)?;
+        let info = manifest_service_info(env, app_info, package, service)?;
         let bytes = marshal_object(env, info, "android/content/pm/ServiceInfo")?;
         unsafe {
             publish(
@@ -16621,7 +16635,7 @@ fn install_service_info_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<
     }
     println!(
         "apphost: published {} manifest ServiceInfo entries",
-        spec.services.len()
+        services.len()
     );
     Some(())
 }

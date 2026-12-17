@@ -1,5 +1,12 @@
 //! Load provider metadata with Android's own APK parser and signature verifier.
 use super::*;
+use crate::jni::JNativeMethod;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const PROVIDER_VERSION: &str = "145.0.7632.218";
+const FEATURE: &str = "android.software.webview";
 
 fn publish_file(path: &std::path::Path, bytes: &[u8]) -> Option<()> {
     // A different hosted app process may still have the previous ELF mapped.
@@ -416,27 +423,125 @@ impl Drop for ArchiveJob<'_> {
     }
 }
 
-pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut ArchiveJob<'_>>) -> Option<()> {
+struct ProviderPaths {
+    root: PathBuf,
+    apk: PathBuf,
+    libdir: PathBuf,
+    packaged: bool,
+    data: PathBuf,
+    uid: i32,
+}
+
+impl ProviderPaths {
+    fn new(spec: &AppSpec<'_>) -> Option<Self> {
+        let root = PathBuf::from(std::env::var_os("ANDROID_ROOT")?);
+        let apk = root.join("product/app/webview/webview.apk");
+        if !apk.is_file() {
+            return None;
+        }
+        // Sailjail mounts the home prefix noexec. Prefer installed libraries;
+        // desktop launchers can prepare an extracted copy on first use.
+        let installed = crate::launcher::aurora_package_data_dir()
+            .and_then(|data| {
+                crate::launcher::aurora_webview_provider_dir(&data.join("lib").join(spec.package))
+            })
+            .or_else(|| {
+                spec.native_lib_dir
+                    .starts_with("/opt/app/")
+                    .then(|| spec.native_lib_dir.to_path_buf())
+            });
+        let data = spec.data_dir.join("webview-provider");
+        let packaged = installed.is_some();
+        let libdir = installed.unwrap_or_else(|| data.join("lib"));
+        Some(Self {
+            root,
+            apk,
+            libdir,
+            packaged,
+            data,
+            uid: spec.uid,
+        })
+    }
+}
+
+fn single_process() -> bool {
+    std::env::var_os("PENGUDROID_WEBVIEW_SINGLE_PROCESS").is_some()
+}
+
+fn transaction_code(env: &JniEnv, stub: &str, name: &str) -> Option<i32> {
+    let class = env.find_class(stub)?;
+    let code = env.static_int_field(class, env.static_field_id(class, name, "I")?);
+    (code > 0).then_some(code)
+}
+
+const PACKAGE_STUB: &str = "android/content/pm/IPackageManager$Stub";
+const UPDATE_STUB: &str = "android/webkit/IWebViewUpdateService$Stub";
+
+fn update_codes(env: &JniEnv) -> Option<[i32; 3]> {
+    Some([
+        transaction_code(env, UPDATE_STUB, "TRANSACTION_waitForAndGetProvider")?,
+        transaction_code(env, UPDATE_STUB, "TRANSACTION_getCurrentWebViewPackageName")?,
+        transaction_code(env, UPDATE_STUB, "TRANSACTION_getCurrentWebViewPackage")?,
+    ])
+}
+
+pub(super) fn prepare(
+    env: &JniEnv,
+    spec: &AppSpec<'_>,
+    job: Option<&mut ArchiveJob<'_>>,
+) -> Option<()> {
     let _frame = env.local_frame(64)?;
-    let root = std::path::PathBuf::from(std::env::var_os("ANDROID_ROOT")?);
-    let apk = root.join("product/app/webview/webview.apk");
-    if !apk.is_file() { return None; }
+    let paths = ProviderPaths::new(spec)?;
     let info = {
         let _span = crate::launcher::launch_span("webview.await_verified_archive");
         if let Some(info) = job.and_then(ArchiveJob::result) {
             info
         } else {
             let globals = env.find_class("android/app/AppGlobals")?;
-            let get = env.static_method_id(globals, "getInitialApplication", "()Landroid/app/Application;")?;
+            let get = env.static_method_id(
+                globals,
+                "getInitialApplication",
+                "()Landroid/app/Application;",
+            )?;
             let app = env.call_static_object(globals, get, &[])?;
-            match verify_archive(env, archive_package_manager(env, app)?, &apk) {
-                Some(info) => info,
-                None => { eprintln!("webview: framework rejected provider APK"); return None; }
-            }
+            verify_archive(env, archive_package_manager(env, app)?, &paths.apk).or_else(|| {
+                eprintln!("webview: framework rejected provider APK");
+                None
+            })?
         }
     };
-    let _publish_span = crate::launcher::launch_span("webview.publish_provider");
-    let pm_class = env.find_class("android/content/pm/PackageManager")?;
+    let loaded = publish_provider(env, &paths, info, false)?;
+    set_feature(env, true)?;
+    if single_process() {
+        let factory = env.find_class("android/webkit/WebViewFactory")?;
+        let get_provider = env.static_method_id(
+            factory,
+            "getProvider",
+            "()Landroid/webkit/WebViewFactoryProvider;",
+        )?;
+        if env
+            .call_static_object(factory, get_provider, &[])?
+            .is_null()
+        {
+            return None;
+        }
+        configure_renderer(env, loaded)?;
+    }
+    if std::env::var_os("PENGUDROID_WEBVIEW_PREWARM").is_some() {
+        prewarm(env)?;
+    }
+    Some(())
+}
+
+// Publish only verified package data and the loader; don't enter WebViewFactory
+// here. The lazy path runs this while the caller is already inside the factory.
+fn publish_provider(
+    env: &JniEnv,
+    paths: &ProviderPaths,
+    info: JObject,
+    retain: bool,
+) -> Option<JObject> {
+    let _span = crate::launcher::launch_span("webview.publish_provider");
     let class = env.find_class("android/content/pm/PackageInfo")?;
     let name = env.get_string(env.object_field(
         info,
@@ -454,6 +559,10 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         eprintln!("webview: unexpected package or missing verified signatures");
         return None;
     }
+    if single_process() && version != PROVIDER_VERSION {
+        eprintln!("webview: unsupported single-process provider version {version}");
+        return None;
+    }
     println!(
         "webview: framework verified {name} {version}, {} signer(s)",
         env.array_length(signatures)
@@ -467,20 +576,19 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         )?,
     );
     let ai = env.find_class("android/content/pm/ApplicationInfo")?;
-    // Sailjail mounts the home prefix noexec. Keep using installed, prepared
-    // libraries, preferring the provider directory over anything in the APK.
-    // Standalone desktop builds retain the existing cache/extraction path.
-    let packaged_libdir = crate::launcher::aurora_package_data_dir()
-        .and_then(|data| crate::launcher::aurora_webview_provider_dir(&data.join("lib").join(spec.package)))
-        .or_else(|| {
-            spec.native_lib_dir
-                .starts_with("/opt/app/")
-                .then(|| spec.native_lib_dir.to_path_buf())
-        });
-    let packaged = packaged_libdir.is_some();
-    let libdir = packaged_libdir.unwrap_or_else(|| spec.data_dir.join("webview-provider/lib"));
+    if application.is_null() {
+        return None;
+    }
+    let ProviderPaths {
+        root,
+        apk,
+        libdir,
+        packaged,
+        data,
+        uid,
+    } = paths;
     let native = libdir.join("libwebviewchromium.so");
-    let metadata = std::fs::metadata(&apk).ok()?;
+    let metadata = std::fs::metadata(apk).ok()?;
     let identity = format!(
         "{version}:{}:{:?}",
         metadata.len(),
@@ -491,10 +599,10 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         && (!native.is_file()
             || std::fs::read_to_string(&marker).ok().as_deref() != Some(identity.as_str()))
     {
-        let rawdir = spec.data_dir.join("webview-provider/raw");
+        let rawdir = data.join("raw");
         let prefix = format!("lib/{}/", crate::nativelib::host_abi());
         crate::apk::extract_prefix(&apk.display().to_string(), &prefix, &rawdir).ok()?;
-        std::fs::create_dir_all(&libdir).ok()?;
+        std::fs::create_dir_all(libdir).ok()?;
         for entry in std::fs::read_dir(&rawdir).ok()? {
             let entry = entry.ok()?;
             let bytes = std::fs::read(entry.path()).ok()?;
@@ -515,18 +623,9 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         ("sourceDir", apk.display().to_string()),
         ("publicSourceDir", apk.display().to_string()),
         ("nativeLibraryDir", libdir.display().to_string()),
-        (
-            "dataDir",
-            spec.data_dir.join("webview-provider").display().to_string(),
-        ),
-        (
-            "deviceProtectedDataDir",
-            spec.data_dir.join("webview-provider").display().to_string(),
-        ),
-        (
-            "credentialProtectedDataDir",
-            spec.data_dir.join("webview-provider").display().to_string(),
-        ),
+        ("dataDir", data.display().to_string()),
+        ("deviceProtectedDataDir", data.display().to_string()),
+        ("credentialProtectedDataDir", data.display().to_string()),
         ("primaryCpuAbi", crate::nativelib::host_abi().to_string()),
     ] {
         env.set_object_field(
@@ -541,18 +640,13 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         flags,
         env.int_field(application, flags) | 0x800000 | 4,
     );
-    env.set_int_field(application, env.field_id(ai, "uid", "I")?, spec.uid);
+    env.set_int_field(application, env.field_id(ai, "uid", "I")?, *uid);
     env.set_boolean_field(application, env.field_id(ai, "enabled", "Z")?, true);
     let manifest = {
         let _span = crate::launcher::launch_span("webview.read_service_metadata");
         crate::apk::read_apk(&apk.display().to_string()).ok()?
     };
-    let provider_spec = AppSpec {
-        package: &name,
-        services: &manifest.services,
-        ..*spec
-    };
-    install_service_info_replies(env, application, &provider_spec)?;
+    publish_service_info_replies(env, application, &name, &manifest.services)?;
     let response_class = env.find_class("android/webkit/WebViewProviderResponse")?;
     let ctor = env.method_id(
         response_class,
@@ -561,28 +655,14 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
     )?;
     // No shared RELRO is prepared: use the platform's documented fallback.
     let response = env.new_object(response_class, ctor, &[JValue { l: info }, JValue { i: 3 }])?;
-    let code = |class: &str, field: &str| -> Option<u32> {
-        let class = env.find_class(class)?;
-        u32::try_from(env.static_int_field(class, env.static_field_id(class, field, "I")?)).ok()
-    };
+    let [wait, name_code, package] = update_codes(env)?;
     let codes = [
-        code(
-            "android/content/pm/IPackageManager$Stub",
-            "TRANSACTION_hasSystemFeature",
-        )?,
-        code(
-            "android/webkit/IWebViewUpdateService$Stub",
-            "TRANSACTION_waitForAndGetProvider",
-        )?,
-        code(
-            "android/webkit/IWebViewUpdateService$Stub",
-            "TRANSACTION_getCurrentWebViewPackageName",
-        )?,
-        code(
-            "android/webkit/IWebViewUpdateService$Stub",
-            "TRANSACTION_getCurrentWebViewPackage",
-        )?,
-    ];
+        transaction_code(env, PACKAGE_STUB, "TRANSACTION_hasSystemFeature")?,
+        wait,
+        name_code,
+        package,
+    ]
+    .map(|code| code as u32);
     let package_bytes = marshal_object(env, info, "android/content/pm/PackageInfo")?;
     let app_bytes = marshal_object(env, application, "android/content/pm/ApplicationInfo")?;
     let response_bytes = marshal_object(env, response, "android/webkit/WebViewProviderResponse")?;
@@ -624,8 +704,8 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
     if !install_class_loader_on(
         env,
         loaded,
-        &apk,
-        &libdir,
+        apk,
+        libdir,
         &name,
         None,
         None,
@@ -638,6 +718,13 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
     if !env.call_static_void(loader_class, reserve, &[]) {
         return None;
     }
+    // ActivityThread caches LoadedApk weakly. Keep it alive until the
+    // framework creates the provider context, possibly much later.
+    let loaded = if retain {
+        env.new_global_ref(loaded)?
+    } else {
+        loaded
+    };
     unsafe {
         publish(
             codes.as_ptr(),
@@ -649,8 +736,14 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
             response_bytes.len(),
         )
     };
-    // API 37 answers SDK feature queries from the bootstrapped shared cache,
-    // before IPC. Publish the newly prepared provider there as well.
+    println!("webview: verified provider package, loader and update service installed");
+    Some(loaded)
+}
+
+fn set_feature(env: &JniEnv, available: bool) -> Option<()> {
+    // API 37 answers SDK feature queries from the shared cache before IPC.
+    let _frame = env.local_frame(16)?;
+    let pm_class = env.find_class("android/content/pm/PackageManager")?;
     let features = env.find_class("android/content/pm/SystemFeaturesCache")?;
     let get = env.static_method_id(
         features,
@@ -666,7 +759,7 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
         pm_class,
         index,
         &[JValue {
-            l: env.new_string("android.software.webview"),
+            l: env.new_string(FEATURE),
         }],
     )?;
     if index < 0 {
@@ -677,7 +770,13 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
     if !env.call_static_void(
         array,
         set,
-        &[JValue { l: versions }, JValue { i: index }, JValue { i: 0 }],
+        &[
+            JValue { l: versions },
+            JValue { i: index },
+            JValue {
+                i: if available { 0 } else { i32::MIN },
+            },
+        ],
     ) {
         return None;
     }
@@ -686,96 +785,270 @@ pub(super) fn prepare(env: &JniEnv, spec: &AppSpec<'_>, job: Option<&mut Archive
     let factory = env.find_class("android/webkit/WebViewFactory")?;
     let supported = env.static_field_id(factory, "sWebViewSupported", "Ljava/lang/Boolean;")?;
     env.set_static_object_field(factory, supported, std::ptr::null_mut());
-    println!("webview: verified provider package, loader and update service installed");
-    if std::env::var_os("PENGUDROID_WEBVIEW_SINGLE_PROCESS").is_some() {
-        // This pinned provider's CommandLine class is R8-renamed WV.iu. Use
-        // its real switch API, before browser startup, rather than impersonating
-        // Android's isolated renderer service in the browser process.
-        if version != "145.0.7632.218" {
-            return None;
-        }
-        let get_provider = env.static_method_id(
-            factory,
-            "getProvider",
-            "()Landroid/webkit/WebViewFactoryProvider;",
-        )?;
-        let provider = env.call_static_object(factory, get_provider, &[])?;
-        if provider.is_null() {
-            return None;
-        }
-        let loaded_class = env.find_class("android/app/LoadedApk")?;
-        let loader = env.object_field(
-            loaded,
-            env.field_id(loaded_class, "mClassLoader", "Ljava/lang/ClassLoader;")?,
-        );
-        let cl = env.find_class("java/lang/ClassLoader")?;
-        let load = env.method_id(cl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")?;
-        let command = env.call_object(
-            loader,
-            load,
-            &[JValue {
-                l: env.new_string("WV.iu"),
-            }],
-        )?;
-        let instance =
-            env.static_object_field(command, env.static_field_id(command, "d", "LWV/iu;")?);
-        // WebView selects its renderer mode with its own switch, independently
-        // of content's generic single-process flag (AwBrowserProcess.java).
-        let remove = env.method_id(command, "e", "(Ljava/lang/String;)V")?;
-        if !env.call_void(
-            instance,
-            remove,
-            &[JValue {
-                l: env.new_string("webview-sandboxed-renderer"),
-            }],
-        ) {
-            return None;
-        }
-        let append = env.method_id(command, "a", "(Ljava/lang/String;Ljava/lang/String;)V")?;
-        if !env.call_void(
-            instance,
-            append,
-            &[
-                JValue {
-                    l: env.new_string("single-process"),
-                },
-                JValue {
-                    l: std::ptr::null_mut(),
-                },
-            ],
-        ) {
-            return None;
-        }
-        println!("webview: Chromium single-process renderer switch installed");
-        // `PENGUDROID_WEBVIEW_SWITCHES=name[=value];...`: extra Chromium switches.
-        if let Ok(list) = std::env::var("PENGUDROID_WEBVIEW_SWITCHES") {
-            for item in list.split(';').map(str::trim).filter(|i| !i.is_empty()) {
-                let (name, value) = match item.split_once('=') {
-                    Some((name, value)) => (name, Some(value)),
-                    None => (item, None),
-                };
-                let value = value
-                    .map(|v| env.new_string(v))
-                    .unwrap_or(std::ptr::null_mut());
-                if env.call_void(
-                    instance,
-                    append,
-                    &[
-                        JValue {
-                            l: env.new_string(name),
-                        },
-                        JValue { l: value },
-                    ],
-                ) {
-                    println!("webview: Chromium switch --{item}");
-                }
+    Some(())
+}
+
+fn configure_renderer(env: &JniEnv, loaded: JObject) -> Option<()> {
+    // This pinned provider's CommandLine class is R8-renamed WV.iu. Use
+    // its switch API before Chromium starts the browser process.
+    let _frame = env.local_frame(32)?;
+    let loaded_class = env.find_class("android/app/LoadedApk")?;
+    let loader = env.object_field(
+        loaded,
+        env.field_id(loaded_class, "mClassLoader", "Ljava/lang/ClassLoader;")?,
+    );
+    let cl = env.find_class("java/lang/ClassLoader")?;
+    let load = env.method_id(cl, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;")?;
+    let command = env.call_object(
+        loader,
+        load,
+        &[JValue {
+            l: env.new_string("WV.iu"),
+        }],
+    )?;
+    let instance = env.static_object_field(command, env.static_field_id(command, "d", "LWV/iu;")?);
+    // WebView selects its renderer mode with its own switch, independently
+    // of content's generic single-process flag (AwBrowserProcess.java).
+    let remove = env.method_id(command, "e", "(Ljava/lang/String;)V")?;
+    if !env.call_void(
+        instance,
+        remove,
+        &[JValue {
+            l: env.new_string("webview-sandboxed-renderer"),
+        }],
+    ) {
+        return None;
+    }
+    let append = env.method_id(command, "a", "(Ljava/lang/String;Ljava/lang/String;)V")?;
+    if !env.call_void(
+        instance,
+        append,
+        &[
+            JValue {
+                l: env.new_string("single-process"),
+            },
+            JValue {
+                l: std::ptr::null_mut(),
+            },
+        ],
+    ) {
+        return None;
+    }
+    println!("webview: Chromium single-process renderer switch installed");
+    // `PENGUDROID_WEBVIEW_SWITCHES=name[=value];...`: extra Chromium switches.
+    if let Ok(list) = std::env::var("PENGUDROID_WEBVIEW_SWITCHES") {
+        for item in list.split(';').map(str::trim).filter(|i| !i.is_empty()) {
+            let (name, value) = match item.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (item, None),
+            };
+            let value = value
+                .map(|v| env.new_string(v))
+                .unwrap_or(std::ptr::null_mut());
+            if env.call_void(
+                instance,
+                append,
+                &[
+                    JValue {
+                        l: env.new_string(name),
+                    },
+                    JValue { l: value },
+                ],
+            ) {
+                println!("webview: Chromium switch --{item}");
             }
         }
     }
-    if std::env::var_os("PENGUDROID_WEBVIEW_PREWARM").is_some() {
-        prewarm(env)?;
-    }
     Some(())
+}
+
+// A single ActivityThread and VM live for the lifetime of this guest. JNI
+// globals in this state belong to that VM, never to the requesting thread.
+struct LazyProvider {
+    paths: ProviderPaths,
+    package_manager: usize,
+    loaded: OnceLock<Option<usize>>,
+    armed: AtomicBool,
+}
+
+static LAZY_PROVIDER: OnceLock<LazyProvider> = OnceLock::new();
+
+thread_local! {
+    static PREPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn arm_lazy(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bool {
+    if std::env::var_os("PENGUDROID_WEBVIEW_LAZY").as_deref() != Some(std::ffi::OsStr::new("1"))
+        || std::env::var_os("PENGUDROID_WEBVIEW_PREWARM").is_some()
+    {
+        return false;
+    }
+    let armed = install_lazy_listener(env, thread, spec).is_some();
+    if !armed {
+        eprintln!("webview: lazy bootstrap unavailable, using eager preparation");
+    }
+    armed
+}
+
+fn install_lazy_listener(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> Option<()> {
+    const DEX: &[u8] = include_bytes!("../../../runtime/webview/classes.dex");
+    const LISTENER: &str = "Landroid/os/Binder$ProxyTransactListener;";
+    let _frame = env.local_frame(32)?;
+    let paths = ProviderPaths::new(spec)?;
+    if paths.packaged && !paths.libdir.join("libwebviewchromium.so").is_file() {
+        return None;
+    }
+    let activity = env.find_class("android/app/ActivityThread")?;
+    let system = env.method_id(activity, "getSystemContext", "()Landroid/app/ContextImpl;")?;
+    let system = env.call_object(thread, system, &[])?;
+    let pm = archive_package_manager(env, system)?;
+    let services = env.find_class("android/os/ServiceManager")?;
+    let get = env.static_method_id(
+        services,
+        "getService",
+        "(Ljava/lang/String;)Landroid/os/IBinder;",
+    )?;
+    let service = |name| {
+        let binder = env.call_static_object(
+            services,
+            get,
+            &[JValue {
+                l: env.new_string(name),
+            }],
+        )?;
+        (!binder.is_null()).then_some(binder)
+    };
+    let update = service("webviewupdate")?;
+    let packages = service("package")?;
+    let proxy = env.find_class("android/os/BinderProxy")?;
+    let previous = env.static_field_id(proxy, "sTransactListener", LISTENER)?;
+    let previous = env.static_object_field(proxy, previous);
+    let binder = env.find_class("android/os/Binder")?;
+    let set = env.static_method_id(
+        binder,
+        "setProxyTransactListener",
+        "(Landroid/os/Binder$ProxyTransactListener;)V",
+    )?;
+    let [wait, name, package] = update_codes(env)?;
+    let component = if single_process() {
+        transaction_code(env, PACKAGE_STUB, "TRANSACTION_getComponentEnabledSetting")?
+    } else {
+        0
+    };
+    let class = env.load_embedded_class(DEX, "org.pengudroid.runtime.LazyWebView")?;
+    if !env.register_natives(
+        class,
+        &[
+            JNativeMethod::new(
+                c"prepareProvider",
+                c"()Z",
+                prepare_provider_jni as *mut c_void,
+            ),
+            JNativeMethod::new(
+                c"configureRenderer",
+                c"()Z",
+                configure_renderer_jni as *mut c_void,
+            ),
+        ],
+    ) {
+        return None;
+    }
+    let ctor = env.method_id(
+        class,
+        "<init>",
+        "(Landroid/os/Binder$ProxyTransactListener;Landroid/os/IBinder;Landroid/os/IBinder;IIII)V",
+    )?;
+    let listener = env.new_object(
+        class,
+        ctor,
+        &[
+            JValue { l: previous },
+            JValue { l: update },
+            JValue { l: packages },
+            JValue { i: wait },
+            JValue { i: name },
+            JValue { i: package },
+            JValue { i: component },
+        ],
+    )?;
+    let pm = env.new_global_ref(pm)?;
+    if LAZY_PROVIDER
+        .set(LazyProvider {
+            paths,
+            package_manager: pm as usize,
+            loaded: OnceLock::new(),
+            armed: AtomicBool::new(false),
+        })
+        .is_err()
+    {
+        env.delete_global_ref(pm);
+        return None;
+    }
+    // The feature means a provider is present in the hosted runtime, not that
+    // it has been authenticated yet. No package data or executable loader is
+    // exposed before verifier success. Withdraw the feature on failure.
+    if set_feature(env, true).is_none()
+        || !env.call_static_void(binder, set, &[JValue { l: listener }])
+    {
+        let _ = set_feature(env, false);
+        env.delete_global_ref(pm);
+        return None;
+    }
+    LAZY_PROVIDER.get()?.armed.store(true, Ordering::Release);
+    println!("webview: provider preparation deferred until first request");
+    Some(())
+}
+
+// A coordinate hit-test in the MAX input fallback must not start WebView.
+// A pending request can take the real route; only a known failure needs the stub.
+pub(super) fn lazy_may_be_available() -> bool {
+    LAZY_PROVIDER.get().is_some_and(|state| {
+        state.armed.load(Ordering::Acquire) && state.loaded.get() != Some(&None)
+    })
+}
+
+fn prepare_lazy_if_armed(env: &JniEnv) -> bool {
+    let Some(state) = LAZY_PROVIDER
+        .get()
+        .filter(|s| s.armed.load(Ordering::Acquire))
+    else {
+        return false;
+    };
+    // A recursive provider lookup cannot wait on its own initializer.
+    if PREPARING.with(std::cell::Cell::get) {
+        return false;
+    }
+    state
+        .loaded
+        .get_or_init(|| {
+            let _span = crate::launcher::launch_span("webview.prepare_on_request");
+            PREPARING.with(|preparing| preparing.set(true));
+            let loaded = (|| {
+                let _frame = env.local_frame(64)?;
+                let info = verify_archive(env, state.package_manager as JObject, &state.paths.apk)?;
+                publish_provider(env, &state.paths, info, true).map(|object| object as usize)
+            })();
+            PREPARING.with(|preparing| preparing.set(false));
+            if loaded.is_none() {
+                eprintln!("webview: deferred provider preparation failed");
+                let _ = set_feature(env, false);
+            }
+            loaded
+        })
+        .is_some()
+}
+
+extern "C" fn prepare_provider_jni(env: *mut c_void, _: JClass) -> u8 {
+    u8::from(prepare_lazy_if_armed(&JniEnv(env)))
+}
+
+extern "C" fn configure_renderer_jni(env: *mut c_void, _: JClass) -> u8 {
+    let loaded = LAZY_PROVIDER
+        .get()
+        .and_then(|state| state.loaded.get().copied().flatten());
+    u8::from(
+        loaded.is_some_and(|loaded| configure_renderer(&JniEnv(env), loaded as JObject).is_some()),
+    )
 }
 
 fn prewarm(env: &JniEnv) -> Option<()> {
