@@ -36,6 +36,8 @@ mod notifications;
 mod power;
 #[path = "rotation.rs"]
 mod rotation;
+#[path = "service_connections.rs"]
+mod service_connections;
 #[path = "surface_view.rs"]
 mod surface_view;
 #[path = "window_scene.rs"]
@@ -1320,6 +1322,10 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: warning: could not install the virtual Xbox 360 gamepad");
     }
     let nfc = crate::nfc::install(env, spec.package, spec.declares_nfc);
+    if !spec.services.is_empty() && service_connections::install(env).is_none() {
+        env.describe_exception();
+        eprintln!("apphost: service connection bridge unavailable; hosted binds will be rejected");
+    }
     let (connected, wifi) = install_connectivity(env).unwrap_or_default();
     if !connected {
         env.exception_check();
@@ -5413,18 +5419,12 @@ const SERVICE_POLL_MS: u64 = 100;
 /// One broker record: a 20-byte header, two names, and the raw transaction.
 const SERVICE_RECORD_CAP: usize = 8192;
 
-/// Which lifecycle the app asked for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ServiceOp {
-    Start,
-    Bind,
-}
-
 /// One `startService`/`bindService` request popped from the binder broker.
 struct ServiceRequest {
     package: String,
     class: String,
-    op: ServiceOp,
+    /// Zero for a start, otherwise the single-use IServiceConnection route.
+    route: i32,
     /// The transaction's data buffer, and where the `Intent` starts in it.
     ///
     /// The Intent is what carries the action (`Service.onBind` branches on it)
@@ -5435,7 +5435,7 @@ struct ServiceRequest {
     intent_offset: usize,
 }
 
-/// `__pengudroid_binder_take_service_request`'s signature.
+/// `__pengudroid_binder_take_service_request_v2`'s signature.
 type TakeServiceRequest = unsafe extern "C" fn(*mut u8, usize, *mut usize) -> i32;
 
 /// The host's miniature `ActiveServices`.
@@ -5451,7 +5451,6 @@ struct ServiceHost {
     env: JniEnv,
     thread: JObject,
     thread_class: JClass,
-    loaded_apk: JObject,
     app_info: JObject,
     compat: JObject,
     take: TakeServiceRequest,
@@ -5509,7 +5508,6 @@ impl ServiceHost {
             env,
             thread,
             thread_class,
-            loaded_apk,
             app_info,
             compat,
             take,
@@ -5538,7 +5536,7 @@ impl ServiceHost {
                 record[i * 4 + 3],
             ]) as usize
         };
-        let bind = word(0) != 0;
+        let route = word(0) as i32;
         let package_len = word(1);
         let class_len = word(2);
         let intent_offset = word(3);
@@ -5558,86 +5556,62 @@ impl ServiceHost {
         Some(ServiceRequest {
             package,
             class,
-            op: if bind {
-                ServiceOp::Bind
-            } else {
-                ServiceOp::Start
-            },
+            route,
             parcel,
             intent_offset,
         })
     }
 
     fn dispatch(&mut self, request: ServiceRequest) {
-        // Play Billing binds with `Intent.setPackage("com.android.vending")`
-        // and no component, so there is no in-app Service to create. Answer
-        // with the broker-hosted IInAppBillingService binder instead.
+        let binder = self.handle_request(&request);
+        if request.route == 0 {
+            return;
+        }
+        match service_connections::complete(
+            &self.env,
+            request.route,
+            || self.component_name(&request),
+            binder,
+        ) {
+            Some(true) => println!("service: connected one binding for {}", request.class),
+            Some(false) => {} // cancelled or no binder
+            None => eprintln!("service: failed to deliver connection for {}", request.class),
+        }
+    }
+
+    fn handle_request(&mut self, request: &ServiceRequest) -> Option<JObject> {
         if request.package == "com.android.vending" {
-            match self.service_manager_binder(BILLING_SERVICE_NAME) {
-                Some(binder) if !binder.is_null() => {
-                    println!("service: answering com.android.vending bind with the hosted billing binder");
-                    self.connect_dispatchers(&request, binder);
-                }
-                _ => eprintln!(
-                    "service: hosted billing binder unavailable for {}",
-                    request.class
-                ),
-            }
-            return;
+            // Billing is hosted by the broker rather than an in-app Service.
+            return self
+                .service_manager_binder(BILLING_SERVICE_NAME)
+                .filter(|b| !b.is_null());
         }
-        let Some(intent) = self.request_intent(&request) else {
-            return;
-        };
-        let Some((service, token)) = self.ensure_service(&request, intent) else {
-            return;
-        };
-        let Some(service_class) = self.env.find_class("android/app/Service") else {
-            return;
-        };
-        match request.op {
-            ServiceOp::Start => {
-                // `onStartCommand` is `H.SERVICE_ARGS` on a device. It has to run
-                // on the main thread for the same reason `onCreate` does: NewPipe
-                // builds its `Player` there, and that creates `Handler`s.
-                if self.post_service_args(token, intent) {
-                    println!("service: posted SERVICE_ARGS for {}", request.class);
-                } else {
-                    eprintln!("service: could not post SERVICE_ARGS for {}", request.class);
-                }
+        let intent = self.request_intent(request)?;
+        let (service, token) = self.ensure_service(request, intent)?;
+        if request.route == 0 {
+            // Service.onStartCommand must run on the main thread.
+            if self.post_service_args(token, intent) {
+                println!("service: posted SERVICE_ARGS for {}", request.class);
+            } else {
+                eprintln!("service: could not post SERVICE_ARGS for {}", request.class);
             }
-            ServiceOp::Bind => {
-                let Some(on_bind) = self.env.method_id(
-                    service_class,
-                    "onBind",
-                    "(Landroid/content/Intent;)Landroid/os/IBinder;",
-                ) else {
-                    eprintln!("service: Service.onBind not found");
-                    return;
-                };
-                // `onBind` runs on a device's main thread too, but unlike
-                // `onCreate` it is not allowed to block on anything here, and the
-                // binder it returns is needed *now* to call `connected`. NewPipe's
-                // `onBind` only inspects the action and returns a field.
-                let binder = match self
-                    .env
-                    .call_object(service, on_bind, &[JValue { l: intent }])
-                {
-                    Some(b) => b,
-                    None => {
-                        eprintln!("service: {}.onBind threw", request.class);
-                        return;
-                    }
-                };
-                if binder.is_null() {
-                    // A null binder is "this service does not support binding",
-                    // so a real system server never calls `connected`.
-                    println!("service: {}.onBind returned null", request.class);
-                    return;
-                }
-                println!("service: {}.onBind returned a binder", request.class);
-                self.connect_dispatchers(&request, binder);
-            }
+            return None;
         }
+        let service_class = self.env.find_class("android/app/Service")?;
+        let on_bind = self.env.method_id(
+            service_class,
+            "onBind",
+            "(Landroid/content/Intent;)Landroid/os/IBinder;",
+        )?;
+        let binder = self
+            .env
+            .call_object(service, on_bind, &[JValue { l: intent }])?;
+        if binder.is_null() {
+            println!("service: {}.onBind returned null", request.class);
+            return None;
+        }
+        println!("service: {}.onBind returned a binder", request.class);
+        Some(binder)
     }
 
     /// Bind one Telecom service without posting to unrelated ServiceDispatchers.
@@ -5647,7 +5621,7 @@ impl ServiceHost {
             let request = ServiceRequest {
                 package: APP_PACKAGE.get()?.to_string(),
                 class,
-                op: ServiceOp::Bind,
+                route: 0, // Telecom delivers through its own bind_complete.
                 parcel: Vec::new(),
                 intent_offset: 0,
             };
@@ -6032,111 +6006,6 @@ impl ServiceHost {
         self.env.call_object(map, get, &[JValue { l: token }])
     }
 
-    /// Fire the connection callbacks the app registered before `bindService`.
-    ///
-    /// `ContextImpl.bindServiceCommon` puts the `IServiceConnection` into
-    /// `LoadedApk.mServices` *before* transacting with the activity manager, and
-    /// keeps it there because the broker's reply says the bind was accepted. The
-    /// value is a `LoadedApk$ServiceDispatcher`, whose `connected` posts the
-    /// app's `ServiceConnection.onServiceConnected` onto the main thread — the
-    /// same thing `ActiveServices` does after `publishService`.
-    fn connect_dispatchers(&self, request: &ServiceRequest, binder: JObject) {
-        let Some(component) = self.component_name(request) else {
-            return;
-        };
-        let Some(apk_class) = self.env.find_class("android/app/LoadedApk") else {
-            return;
-        };
-        let Some(field) = self
-            .env
-            .field_id(apk_class, "mServices", "Landroid/util/ArrayMap;")
-        else {
-            eprintln!("service: LoadedApk.mServices not found");
-            return;
-        };
-        let outer = self.env.object_field(self.loaded_apk, field);
-        if outer.is_null() {
-            eprintln!("service: LoadedApk.mServices is null");
-            return;
-        }
-        let Some(map_class) = self.env.find_class("android/util/ArrayMap") else {
-            return;
-        };
-        let (Some(size_m), Some(value_at)) = (
-            self.env.method_id(map_class, "size", "()I"),
-            self.env
-                .method_id(map_class, "valueAt", "(I)Ljava/lang/Object;"),
-        ) else {
-            return;
-        };
-        let Some(dispatcher_class) = self
-            .env
-            .find_class("android/app/LoadedApk$ServiceDispatcher")
-        else {
-            eprintln!("service: LoadedApk$ServiceDispatcher not found");
-            return;
-        };
-        // Hard-locked to Android 17: `connected` takes a nullable
-        // `IBinderSession` before `dead` so a binding created with
-        // `BIND_ALLOW_FREEZE` can keep the remote unfrozen. Ordinary binds pass
-        // null, and `ServiceConnection` forwards to the two-argument
-        // `onServiceConnected` in that case. There is no API-33 three-argument
-        // form to fall back to.
-        let Some(connected) = self.env.method_id(
-            dispatcher_class,
-            "connected",
-            "(Landroid/content/ComponentName;Landroid/os/IBinder;Landroid/app/IBinderSession;Z)V",
-        ) else {
-            eprintln!("service: LoadedApk$ServiceDispatcher.connected not found");
-            return;
-        };
-        // `mServices` is `ArrayMap<Context, ArrayMap<IServiceConnection,
-        // ServiceDispatcher>>`; the inner maps hold the dispatchers.
-        let contexts = self.env.call_int(outer, size_m, &[]).unwrap_or(0);
-        let mut dispatched = 0;
-        for i in 0..contexts {
-            let Some(inner) = self.env.call_object(outer, value_at, &[JValue { i }]) else {
-                continue;
-            };
-            if inner.is_null() {
-                continue;
-            }
-            let bindings = self.env.call_int(inner, size_m, &[]).unwrap_or(0);
-            for j in 0..bindings {
-                let Some(dispatcher) = self.env.call_object(inner, value_at, &[JValue { i: j }])
-                else {
-                    continue;
-                };
-                if dispatcher.is_null() {
-                    continue;
-                }
-                if self.env.call_void(
-                    dispatcher,
-                    connected,
-                    &[
-                        JValue { l: component },
-                        JValue { l: binder },
-                        JValue {
-                            l: std::ptr::null_mut(),
-                        },
-                        JValue { z: 0 },
-                    ],
-                ) {
-                    dispatched += 1;
-                }
-            }
-        }
-        println!(
-            "service: connected {dispatched} pending binding(s) for {}",
-            request.class
-        );
-        if dispatched == 0 {
-            eprintln!(
-                "service: no ServiceDispatcher was registered for {}",
-                request.class
-            );
-        }
-    }
 }
 
 /// Act on the `startService`/`bindService` requests the binder broker records.
@@ -6149,7 +6018,7 @@ fn spawn_service_host(env: &JniEnv) {
     let Some(vm) = env.get_java_vm() else {
         return;
     };
-    let Some(sym) = shim_symbol("__pengudroid_binder_take_service_request") else {
+    let Some(sym) = shim_symbol("__pengudroid_binder_take_service_request_v2") else {
         eprintln!("service: the binder broker has no service request queue");
         return;
     };

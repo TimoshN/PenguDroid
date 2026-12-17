@@ -2565,6 +2565,15 @@ Verified in `target/newpipe-api37-player-final/app.log`:
 `service: connected 1 pending binding(s) for .../PlayerService`. A
 `MediaSessionCompat` media-button warning is expected with no system UI.
 
+**Update: concurrent service binding.** The original single-service test did
+not catch that every dispatcher received every service's Binder. The
+[service bridge](../runtime/services/src/org/pengudroid/runtime/ServiceConnections.java)
+now retains the exact `IServiceConnection` from each API-37 bind until its
+one-shot route is consumed or cancelled. The [routing fixture](../fixtures/service-routing/)
+checks incompatible interfaces, a second connection to the same service and
+unbinding before delivery. Rebuild the CLI and shim together: the service
+queue now uses the v2 record with a route instead of a boolean.
+
 **Playback and `MediaCodec` remain unverified on API 37.** No ExoPlayer,
 `MediaCodec` or Codec2 activity appeared in this bounded run (the synthetic tap
 ended on the feed/drawer, not in a playing stream), so no decode, frame or A/V

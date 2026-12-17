@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.pengudroid.servicerouting">
+    <application android:name=".RoutingApp" android:label="Service routing">
+        <service android:name=".RoutingApp$Messages" android:exported="false"/>
+        <service android:name=".RoutingApp$Database" android:exported="false"/>
+    </application>
+</manifest>

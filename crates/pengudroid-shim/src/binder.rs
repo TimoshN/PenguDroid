@@ -4775,7 +4775,17 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         } else {
             &[][..]
         };
-        let component = service_component(data, tr.code != start_service);
+        let bind = tr.code != start_service;
+        let route = if bind {
+            SERVICE_ROUTE.with(|slot| slot.replace(0))
+        } else {
+            0
+        };
+        // A bind without an exact recipient cannot be delivered. Reject it
+        // synchronously rather than reporting success and guessing a callback.
+        let component = service_component(data, bind).filter(|(pkg, cls, _)| {
+            (!bind || route != 0) && service_record_fits(pkg, cls, data)
+        });
         if trace_enabled() {
             diag(&format!(
                 "[binder]   -> {} component={component:?}\n",
@@ -4802,13 +4812,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         if let Some((pkg, cls, intent_offset)) = component {
             // The host unmarshals the original Intent so onBind sees its action
             // and onStartCommand receives the original extras.
-            note_service_request(
-                &pkg,
-                &cls,
-                tr.code == bind_service || tr.code == bind_service_instance,
-                data,
-                intent_offset,
-            );
+            note_service_request(pkg, cls, route, data, intent_offset);
         }
     }
     let lifecycle = *ACTIVITY_LIFECYCLE_CODES
@@ -6823,57 +6827,57 @@ pub unsafe extern "C" fn __pengudroid_binder_set_window_relayout_result(
         .unwrap_or_else(|e| e.into_inner()) = bytes;
 }
 
-/// `void __pengudroid_binder_set_activity_info(const uint8_t *bytes, size_t len)`
-///
-/// # Safety
-/// `ptr` must point to `len` readable bytes.
-#[no_mangle]
-/// A service the app asked the (absent) system server to start or bind.
-///
-/// Nothing schedules these inside the app, so the request is recorded here for
-/// the host to pick up; `apphost` turns it into an `ActivityThread` call.
-#[derive(Clone)]
-pub struct ServiceRequest {
-    pub package: String,
-    pub class: String,
-    /// `true` for `bindService`, `false` for `startService`.
-    pub bind: bool,
-    /// The transaction's data buffer, verbatim, so the host can unmarshall the
-    /// `Intent` with the framework's own `Parcel.unmarshall`.
-    pub parcel: Vec<u8>,
-    /// Offset of the `Intent` inside `parcel`, or 0 when it was not located.
-    pub intent_offset: usize,
+thread_local! {
+    // Binder's synchronous write runs on the Java caller's thread. Nested
+    // calls restore the previous route in ServiceConnections.invoke's finally.
+    static SERVICE_ROUTE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
-/// Cap on one recorded request, including the raw transaction buffer.
-///
-/// `bindService`/`startForegroundService` requests are a few hundred bytes and
-/// their extras are small; anything bigger is not a request this host can use.
-pub const SERVICE_REQUEST_CAP: usize = 8192;
+/// Registered as ServiceConnections.swapRoute(int). No Java object addresses
+/// or borrowed Binder cookies survive the transaction.
+#[no_mangle]
+pub extern "system" fn __pengudroid_binder_swap_service_route(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    route: i32,
+) -> i32 {
+    SERVICE_ROUTE.with(|slot| slot.replace(route))
+}
 
+struct ServiceRequest {
+    package: String,
+    class: String,
+    /// Zero for startService, otherwise the single-use IServiceConnection key.
+    route: i32,
+    parcel: Vec<u8>,
+    intent_offset: usize,
+}
+
+const SERVICE_RECORD_CAP: usize = 8192;
 static SERVICE_REQUESTS: Mutex<Vec<ServiceRequest>> = Mutex::new(Vec::new());
 
-fn note_service_request(package: &str, class: &str, bind: bool, data: &[u8], intent_offset: usize) {
+fn service_record_fits(package: &str, class: &str, data: &[u8]) -> bool {
+    20 + package.len() + class.len() + data.len() <= SERVICE_RECORD_CAP
+}
+
+fn note_service_request(package: String, class: String, route: i32, data: &[u8], intent_offset: usize) {
     let mut queue = SERVICE_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
-    // Log each distinct request once, but *queue every occurrence*: a rebind
-    // after `unbindService` is a real new bind the host has to answer, and the
-    // first `connected` callback does not carry over to it.
-    if !queue
-        .iter()
-        .any(|r| r.package == package && r.class == class && r.bind == bind)
-    {
+    // Each binding, including a rebind to the same component, has its own route.
+    if !queue.iter().any(|r| {
+        r.package == package && r.class == class && (r.route == 0) == (route == 0)
+    }) {
         unsafe {
             diag(&format!(
                 "[binder] service request: {} {package}/{class}\n",
-                if bind { "bind" } else { "start" }
+                if route == 0 { "start" } else { "bind" }
             ));
         }
     }
     queue.push(ServiceRequest {
-        package: package.to_string(),
-        class: class.to_string(),
-        bind,
-        parcel: data[..data.len().min(SERVICE_REQUEST_CAP)].to_vec(),
+        package,
+        class,
+        route,
+        parcel: data.to_vec(),
         intent_offset,
     });
 }
@@ -6885,7 +6889,7 @@ fn note_service_request(package: &str, class: &str, bind: bool, data: &[u8], int
 ///
 /// Record layout (all integers little-endian):
 /// ```text
-/// [u32 bind][u32 pkg_len][u32 cls_len][u32 intent_offset][u32 parcel_len]
+/// [i32 route][u32 pkg_len][u32 cls_len][u32 intent_offset][u32 parcel_len]
 /// [pkg bytes][class bytes][parcel bytes]
 /// ```
 /// The host calls this from its service thread; see
@@ -6895,7 +6899,7 @@ fn note_service_request(package: &str, class: &str, bind: bool, data: &[u8], int
 /// `out` must point at `cap` writable bytes and `out_len` at a writable
 /// `usize`.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_binder_take_service_request(
+pub unsafe extern "C" fn __pengudroid_binder_take_service_request_v2(
     out: *mut u8,
     cap: usize,
     out_len: *mut usize,
@@ -6923,7 +6927,7 @@ pub unsafe extern "C" fn __pengudroid_binder_take_service_request(
         return -1;
     }
     let mut record = Vec::with_capacity(total);
-    record.extend_from_slice(&u32::from(request.bind).to_ne_bytes());
+    record.extend_from_slice(&request.route.to_ne_bytes());
     record.extend_from_slice(&(pkg.len() as u32).to_ne_bytes());
     record.extend_from_slice(&(cls.len() as u32).to_ne_bytes());
     record.extend_from_slice(&(request.intent_offset as u32).to_ne_bytes());
@@ -7247,6 +7251,8 @@ pub unsafe extern "C" fn __pengudroid_binder_take_activity_request(
     0
 }
 
+/// # Safety
+/// `ptr` must point to `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_binder_set_activity_info(ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
@@ -8181,6 +8187,82 @@ mod tests {
         assert!(unsafe { all_files_access_reply(&transaction(activity, 264, &photos)) }.is_none());
     }
 
+    fn service_parcel(bind: bool, pkg: &str, cls: &str) -> (Vec<u8>, usize) {
+        let mut data = vec![0; 8];
+        data.extend_from_slice(b"TSYS");
+        write_string16(&mut data, Some("android.app.IActivityManager"));
+        for i in 0..if bind { 2 } else { 1 } {
+            data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
+            data.extend_from_slice(&[0; 20]);
+            data.extend_from_slice(&(if i == 0 { 0xcu32 } else { 0u32 }).to_ne_bytes());
+        }
+        data.extend_from_slice(&1u32.to_ne_bytes());
+        let at = data.len();
+        data.extend_from_slice(&api37_intent(Some("session"), pkg, cls));
+        (data, at)
+    }
+
+    #[test]
+    fn service_requests_keep_their_own_connection_across_threads_and_rebinds() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let package = "com.example.app";
+        let names = ["com.example.Messages", "com.example.Database"];
+        let _host = reset_table(&HOSTED_PACKAGE, Some(package.into()));
+        let entries = names.map(|class| {
+            (class.into(), PackageServiceEntry { bytes: Vec::new(), isolated_process: false })
+        });
+        let _services = reset_table(&SERVICE_ENTRIES, (1, entries.into()));
+        let _codes = reset_table(&APPLICATION_TRANSACTION_CODES, [101, 203, 307, 409, 503]);
+        let _queue = reset_table(&SERVICE_REQUESTS, Vec::new());
+        let activity = handle_for("activity");
+        let swap = |route| {
+            __pengudroid_binder_swap_service_route(std::ptr::null_mut(), std::ptr::null_mut(), route)
+        };
+        let send = |code, bytes: &[u8]| unsafe {
+            make_reply(&transaction(activity, code, bytes), 1).parcel
+        };
+        let (first, _) = service_parcel(true, package, names[0]);
+        let (second, _) = service_parcel(true, package, names[1]);
+        let (start, _) = service_parcel(false, package, names[0]);
+        let success = [0i32.to_ne_bytes(), 1i32.to_ne_bytes()].concat();
+        // An unscoped transaction must never be broadcast to all clients.
+        assert_eq!(send(409, &first), [0; 8]);
+        assert_eq!(swap(71), 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(swap(72), 0);
+                assert_eq!(send(503, &second), success);
+                assert_eq!(swap(0), 0);
+            });
+        });
+        // A nested bind must restore its caller; startService has no connection.
+        let previous = swap(73);
+        assert_eq!(previous, 71);
+        assert_eq!(send(409, &first), success);
+        assert_eq!(swap(previous), 0);
+        send(307, &start);
+        assert_eq!(send(503, &first), success);
+        assert_eq!(send(503, &first), [0; 8]);
+        let mut too_large = second.clone();
+        too_large.resize(SERVICE_RECORD_CAP, 0);
+        assert_eq!(swap(74), 0);
+        assert_eq!(send(409, &too_large), [0; 8]);
+        assert_eq!(swap(0), 0);
+
+        let mut buf = [0u8; SERVICE_RECORD_CAP];
+        let mut len = 0;
+        for (route, class) in [(72, names[1]), (73, names[0]), (0, names[0]), (71, names[0])] {
+            let rc = unsafe {
+                __pengudroid_binder_take_service_request_v2(buf.as_mut_ptr(), buf.len(), &mut len)
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(i32::from_ne_bytes(buf[..4].try_into().unwrap()), route);
+            let at = 20 + package.len();
+            assert_eq!(&buf[at..at + class.len()], class.as_bytes());
+        }
+        assert!(SERVICE_REQUESTS.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn hosted_services_must_be_declared_and_must_not_require_isolation() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8192,32 +8274,18 @@ mod tests {
             (name.into(), PackageServiceEntry { bytes: Vec::new(), isolated_process })
         });
         let _services = reset_table(&SERVICE_ENTRIES, (1, entries.into()));
-        let parcel = |bind, pkg, cls| {
-            let mut data = vec![0; 8];
-            data.extend_from_slice(b"TSYS");
-            write_string16(&mut data, Some("android.app.IActivityManager"));
-            for i in 0..if bind { 2 } else { 1 } {
-                data.extend_from_slice(&BINDER_TYPE_BINDER.to_ne_bytes());
-                data.extend_from_slice(&[0; 20]);
-                data.extend_from_slice(&(if i == 0 { 0xcu32 } else { 0u32 }).to_ne_bytes());
-            }
-            data.extend_from_slice(&1u32.to_ne_bytes());
-            let at = data.len();
-            data.extend_from_slice(&api37_intent(Some("session"), pkg, cls));
-            (data, at)
-        };
         for bind in [false, true] {
-            let (data, at) = parcel(bind, package, class);
+            let (data, at) = service_parcel(bind, package, class);
             assert_eq!(service_component(&data, bind), Some((package.into(), class.into(), at)));
-            assert!(service_component(&parcel(bind, "com.other.app", class).0, bind).is_none());
-            assert!(service_component(&parcel(bind, package, "com.example.app.Undeclared").0, bind).is_none());
-            assert!(service_component(&parcel(bind, package, isolated).0, bind).is_none());
+            assert!(service_component(&service_parcel(bind, "com.other.app", class).0, bind).is_none());
+            assert!(service_component(&service_parcel(bind, package, "com.example.app.Undeclared").0, bind).is_none());
+            assert!(service_component(&service_parcel(bind, package, isolated).0, bind).is_none());
         }
 
         let _codes = reset_table(&APPLICATION_TRANSACTION_CODES, [101, 203, 307, 409, 503]);
         let _queue = reset_table(&SERVICE_REQUESTS, Vec::new());
         for (code, bind) in [(307, false), (409, true), (503, true)] {
-            let (data, _) = parcel(bind, package, isolated);
+            let (data, _) = service_parcel(bind, package, isolated);
             let reply = unsafe { make_reply(&transaction(handle_for("activity"), code, &data), 1) };
             // No exception, followed by null ComponentName (start) or zero (bind).
             assert_eq!(reply.parcel.as_slice(), &[0u8; 8]);
