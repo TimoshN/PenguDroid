@@ -53,6 +53,46 @@ packager also uses that binary's `de-bionic` command for the APK's native
 libraries. `--tool build --standalone` explicitly selects the legacy launcher;
 `--no-webview` leaves the Qt launcher in place but omits WebView.
 
+### Opt-in compact templates and split WebView
+
+The layout above is the default. To build the smaller template for a known app:
+
+```sh
+export PENGUDROID_WEBVIEW_KEY=/path/to/provider.pk8    # Android PKCS#8 DER
+export PENGUDROID_WEBVIEW_CERT=/path/to/provider.pem   # matching X.509 certificate
+tools/build-aurora-packager.sh --arch aarch64 --release N --compact-runtime --split-webview
+```
+
+Use a dedicated Android identity, not the Aurora RPM signing key. Keep it outside
+staging, reuse it for upgrades and put `apksigner` on PATH. The flags affect the
+build host only. They do not change the guest app APK or require a signing key on
+the phone for WebView.
+
+* `--split-webview` verifies the pinned Android 17 GSI provider, prepares just the
+  selected ABI's two native libraries and places them next to the two platform
+  helpers in the template. It produces a **newly signed** `com.android.webview`
+  APK without `lib/`, checks its signature, stored-entry alignment and all remaining
+  entries against the original. This is not the original Android signing identity.
+  Keep the APK and libraries from the same build together; never
+  install the compact APK by itself. Android provider verification stays enabled.
+* `--compact-runtime` filters archive members without editing the GSI. It retains
+  the measured baseline, public NDK APIs, media/graphics/WebView groups, all 52
+  boot JARs, and native dependencies including literal `.so` references. It omits
+  unselected libraries, non-boot system-server JARs outside the protected groups,
+  their profiles and fs-verity sidecars. The per-architecture `runtime-exclusions.txt`
+  in the RPM work directory lists exact paths. Computed library names or features
+  in other applications may need more files. For an app-specific audit, pass
+  `--trace` and `--extra` (APK and prepared DSOs) to `tools/aurora-runtime-exclusions.py`
+  and compare its output with the template exclusions before deployment.
+
+In the Telegram 13.4.6-35 test, the resource APK shrank from 215.98 to 14.68 MiB.
+The template excluded another 111.52 MiB on AArch64 and 38.00 MiB on ARMv7.
+The archive-based QEMU Packager workers produced a fixture RPM with the compact APK and four
+matching libraries. On the AArch64 phone `.110`, Android verified WebView
+145.0.7632.218 inside Telegram, loaded the separate Chromium DSO and passed the
+offline `tools/diagnostics/webview-fonts.html` probe. This is not a test of every
+Telegram Mini App or an ARMv7 device test.
+
 ## Building the application
 
 ```sh

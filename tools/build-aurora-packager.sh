@@ -19,6 +19,9 @@
 #                                  [--codec2-armv7-runtime DIR]
 #                                  [--target NAME] [--skip-cargo] [--skip-qt]
 #                                  [--skip-runtime] [--no-embed-key] [--no-sign]
+#                                  [--compact-runtime] [--split-webview]
+# --split-webview requires apksigner and a dedicated Android signing identity:
+# PENGUDROID_WEBVIEW_KEY (PKCS#8 DER) and PENGUDROID_WEBVIEW_CERT (PEM).
 #
 # PENGUDROID_AURORA_SDK=/path/to/AuroraPlatformSDK-X picks the SDK generation
 # (defaults to the newest); the bundled rpmsign-external and the signing of the
@@ -45,6 +48,8 @@ RELEASE=1
 SKIP_CARGO=0
 SKIP_QT=0
 SKIP_RUNTIME=0
+COMPACT_RUNTIME=0
+SPLIT_WEBVIEW=0
 CODEC2_ARMV7_RUNTIME=${PENGUDROID_CODEC2_ARMV7_RUNTIME:-}
 EMBED_KEY=1
 SIGN=1
@@ -61,6 +66,8 @@ while [ $# -gt 0 ]; do
         --skip-cargo) SKIP_CARGO=1 ;;
         --skip-qt) SKIP_QT=1 ;;
         --skip-runtime) SKIP_RUNTIME=1 ;;
+        --compact-runtime) COMPACT_RUNTIME=1 ;;
+        --split-webview) SPLIT_WEBVIEW=1 ;;
         --codec2-armv7-runtime) shift; CODEC2_ARMV7_RUNTIME=${1:?--codec2-armv7-runtime needs a directory} ;;
         --no-embed-key) EMBED_KEY=0 ;;
         --no-sign) SIGN=0 ;;
@@ -308,25 +315,45 @@ rm -rf "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 cp -a "$MIN_RUNTIME" "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 chmod -R u+rwX,go+rX "$PAYLOAD/template/runtime"
 
-# Ship the original signed provider plus its matching executable libraries
-# from the pinned GSI. Native libraries must live inside the installed RPM;
-# extracting them into the guest's data directory would put them on noexec.
+# Both profiles ship a verifiable provider. In split mode the two Chromium
+# libraries go into the template directory, not into the resource APK.
 WEBVIEW_APK="$GSI_ROOT/system/product/app/webview/webview.apk"
 WEBVIEW_DIR="$PAYLOAD/template/webview/lib"
-install -D -m 0444 "$WEBVIEW_APK" \
-    "$PAYLOAD/template/runtime/$RUNTIME_NAME/system/product/app/webview/webview.apk"
-mkdir -p "$WEBVIEW_DIR"
-SCRATCH=$(mktemp -d)
-trap 'rm -rf -- "$SCRATCH"' EXIT
-for library in libwebviewchromium.so libcrashpad_handler_trampoline.so; do
-    unzip -p "$WEBVIEW_APK" "lib/$ABI/$library" > "$SCRATCH/$library"
-    "$HOST_BIN" de-bionic "$SCRATCH/$library" "$WEBVIEW_DIR/$library" >/dev/null
-    chmod 0644 "$WEBVIEW_DIR/$library"
-done
+WEBVIEW_TARGET_DIR="$PAYLOAD/template/runtime/$RUNTIME_NAME/system/product/app/webview"
+mkdir -p "$WEBVIEW_TARGET_DIR" "$WEBVIEW_DIR"
+rm -f "$WEBVIEW_TARGET_DIR/webview.apk"
+if [ "$SPLIT_WEBVIEW" -eq 1 ]; then
+    python3 "$ROOT/tools/split-aurora-webview.py" "$WEBVIEW_APK" "$PAYLOAD/template/webview" \
+        --abi "$ABI" --host-bin "$HOST_BIN" \
+        --key "${PENGUDROID_WEBVIEW_KEY:?set the Android provider signing key}" \
+        --cert "${PENGUDROID_WEBVIEW_CERT:?set the Android provider certificate}"
+else
+    install -m 0444 "$WEBVIEW_APK" "$PAYLOAD/template/webview/webview.apk"
+    SCRATCH=$(mktemp -d)
+    trap 'rm -rf -- "$SCRATCH"' EXIT
+    for library in libwebviewchromium.so libcrashpad_handler_trampoline.so; do
+        unzip -p "$WEBVIEW_APK" "lib/$ABI/$library" > "$SCRATCH/$library"
+        "$HOST_BIN" de-bionic "$SCRATCH/$library" "$WEBVIEW_DIR/$library" >/dev/null
+        chmod 0644 "$WEBVIEW_DIR/$library"
+    done
+fi
 for library in libwebviewchromium_plat_support.so libwebviewchromium_loader.so; do
     "$HOST_BIN" de-bionic "$GSI_ROOT/system/$GSI_LIBDIR/$library" "$WEBVIEW_DIR/$library" >/dev/null
     chmod 0644 "$WEBVIEW_DIR/$library"
 done
+
+EXCLUSIONS="$WORK/runtime-exclusions.txt"
+mkdir -p "$WORK"
+: > "$EXCLUSIONS"
+if [ "$COMPACT_RUNTIME" -eq 1 ]; then
+    python3 "$ROOT/tools/aurora-runtime-exclusions.py" "$PAYLOAD/template" \
+        --host-bin "$HOST_BIN" --runtime "$RUNTIME_NAME" > "$EXCLUSIONS"
+fi
+# Loose templates keep the provider APK at the Android system path.
+mv "$PAYLOAD/template/webview/webview.apk" "$WEBVIEW_TARGET_DIR/webview.apk"
+# The outer tar uses paths relative to the parent of STAGE.
+awk -v prefix="pengudroid-packager/usr/share/$PKG/template/" \
+    '{print prefix $0}' "$EXCLUSIONS" > "$WORK/rpm-exclusions.txt"
 
 # Signing tool from the Platform SDK target and the public regular test key.
 install -m 0644 "$SYSROOT/usr/bin/rpmsign-external" "$PAYLOAD/bin/rpmsign-external"
@@ -354,6 +381,7 @@ echo "=== $ARCH: pack RPM ==="
 rm -rf "$WORK/rpm/RPMS"
 mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/BUILD"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+    --anchored --no-wildcards --exclude-from="$WORK/rpm-exclusions.txt" \
     -C "$(dirname "$STAGE")" -czf "$WORK/rpm/SOURCES/pengudroid-packager.tar.gz" \
     pengudroid-packager
 rpmbuild -bb "$SPEC" --target "$RPM_TARGET" \
