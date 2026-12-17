@@ -2179,9 +2179,15 @@ mod imp {
                 return false;
             }
             surface.loading = true;
+            let progress = text
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.split_once('/'))
+                .and_then(|(step, total)| Some((step.parse::<u32>().ok()?, total.parse::<u32>().ok()?)))
+                .is_some_and(|(step, total)| step > 0 && step <= total);
             self.state.loading_status = text;
             if let Some(link) = self.state.qt_host.clone() {
-                link.send_status(id, true, &self.state.loading_status.clone());
+                link.send_status(id, !progress, &self.state.loading_status);
             }
             self.state.repaint_loading();
             self.repaint_loading_egl();

@@ -24,6 +24,17 @@ ApplicationWindow {
     }
     cover: Qt.resolvedUrl("cover/CoverPage.qml")
 
+    Connections {
+        target: hostDiagnostics
+        onInfoRequested: {
+            var current = window.pageStack.currentPage
+            if (current && current.objectName === "pengudroidLogsPage")
+                window.pageStack.pop()
+            else if (!current || current.objectName !== "pengudroidInfoPage")
+                window.pageStack.push(Qt.resolvedUrl("pages/HostInfoPage.qml"))
+        }
+    }
+
     // Partial WakeLock is independent of window focus and never asks to
     // light up the display. The QML object releases it with the host.
     Power.KeepAlive { enabled: hostLink.partialWakeLock }

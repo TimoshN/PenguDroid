@@ -2,6 +2,10 @@
     <qresource prefix="/qml">
         <file alias="qthost.qml">qthost.qml</file>
         <file alias="pages/HostPage.qml">pages/HostPage.qml</file>
+        <file alias="pages/HostInfoPage.qml">pages/HostInfoPage.qml</file>
+        <file alias="pages/HostLogsPage.qml">pages/HostLogsPage.qml</file>
+        <file alias="pages/HostLogActions.qml">pages/HostLogActions.qml</file>
+        <file alias="pages/HostStartupPanel.qml">pages/HostStartupPanel.qml</file>
         <file alias="pages/GuestFilePickerPage.qml">pages/GuestFilePickerPage.qml</file>
         <file alias="pages/GuestImagePickerPage.qml">pages/GuestImagePickerPage.qml</file>
         <file alias="pages/GuestCameraPage.qml">pages/GuestCameraPage.qml</file>

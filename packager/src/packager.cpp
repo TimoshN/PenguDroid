@@ -18,21 +18,24 @@
 #include <QFileInfo>
 #include <QImageReader>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QSysInfo>
+#include <QTemporaryDir>
 #include <QVector>
 
 #include <algorithm>
+#include <memory>
 
 namespace Packager {
 
 using namespace Apk;
 using namespace Rpm;
 
-const char *const kVersion = "0.3.0";
+const char *const kVersion = PENGUDROID_PACKAGER_VERSION;
 const char *const kPackageName = "io.github.denizomer10.PenguDroidPackager";
 
 namespace {
@@ -41,10 +44,33 @@ const int kChunk = 256 * 1024;
 const int kIconSizes[] = {86, 108, 128, 172};
 const int kIconPreviewSize = 256;
 const char *const kWebViewApk = "system/product/app/webview/webview.apk";
-const char *const kWebViewLibraries[] = {
-    "libwebviewchromium.so", "libwebviewchromium_plat_support.so",
-    "libwebviewchromium_loader.so", "libcrashpad_handler_trampoline.so"
-};
+const char *const kWebViewApkLibraries[] = {"libwebviewchromium.so", "libcrashpad_handler_trampoline.so"};
+const char *const kWebViewPlatformLibraries[] = {"libwebviewchromium_plat_support.so", "libwebviewchromium_loader.so"};
+const qint64 kMaxNativeLibrary = 512 << 20;
+
+QString webViewLibPath(const char *library)
+{
+    return QStringLiteral("webview/lib/") + QLatin1String(library);
+}
+
+QString webViewZipPath(const char *library)
+{
+    return QStringLiteral("lib/") + hostAbi() + QLatin1Char('/') + QLatin1String(library);
+}
+
+FileSource looseFile(const QString &path)
+{
+    const QFileInfo file(path);
+    return {path, 0, file.isFile() ? file.size() : -1};
+}
+
+QByteArray readPrefix(const FileSource &source, qint64 limit)
+{
+    QFile file(source.path);
+    if (source.size < 0 || !file.open(QIODevice::ReadOnly) || !file.seek(source.offset))
+        return {};
+    return file.read(qMin(source.size, limit));
+}
 
 bool hasFile(const QString &path)
 {
@@ -119,17 +145,26 @@ bool writeFile(const QString &path, const QByteArray &bytes, QString *error)
     return true;
 }
 
-/** All regular files below `root`, relative paths sorted, with directories
- *  created implicitly in order (a parent sorts before its children). */
+/** All members below a template directory, parents before children. */
 struct TreeEntry {
     QString relativePath;
-    QString absolutePath;
+    FileSource source;
     bool isDir;
 };
 
-QVector<TreeEntry> walkTree(const QString &root, QString *error)
+QVector<TreeEntry> templateTree(const Template &tpl, const QString &dir, QString *error)
 {
     QVector<TreeEntry> out;
+    if (!tpl.archivePath.isEmpty()) {
+        const QString prefix = dir + QLatin1Char('/');
+        for (auto it = tpl.archiveMembers.lowerBound(prefix); it != tpl.archiveMembers.cend()
+                && it.key().startsWith(prefix); ++it) {
+            out.append(TreeEntry{it.key().mid(prefix.size()),
+                                 {tpl.archivePath, it->offset, it->size}, it->isDir});
+        }
+        return out;
+    }
+    const QString root = tpl.root + QStringLiteral("/template/") + dir;
     QDirIterator it(root, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
@@ -142,11 +177,11 @@ QVector<TreeEntry> walkTree(const QString &root, QString *error)
             }
             info = QFileInfo(target);
         }
-        TreeEntry entry;
-        entry.absolutePath = info.absoluteFilePath();
-        entry.relativePath = QDir(root).relativeFilePath(entry.absolutePath);
-        entry.isDir = info.isDir();
-        out.append(entry);
+        if (!info.isFile() && !info.isDir()) {
+            *error = QStringLiteral("not a regular template file: %1").arg(it.filePath());
+            return {};
+        }
+        out.append(TreeEntry{QDir(root).relativeFilePath(it.filePath()), looseFile(info.absoluteFilePath()), info.isDir()});
     }
     std::sort(out.begin(), out.end(), [](const TreeEntry &a, const TreeEntry &b) {
         return a.relativePath < b.relativePath;
@@ -159,7 +194,7 @@ qint64 treeSize(const QVector<TreeEntry> &entries)
     qint64 total = 0;
     for (const TreeEntry &entry : entries)
         if (!entry.isDir)
-            total += QFileInfo(entry.absolutePath).size();
+            total += entry.source.size;
     return total;
 }
 
@@ -256,7 +291,8 @@ QString defaultTemplateRoot()
     // Inside the application sandbox the package data lives below /opt/app;
     // outside it (ssh, developer shell) the RPM install path is visible.
     const QString packaged = QStringLiteral("/opt/app/%1/current/data").arg(QLatin1String(kPackageName));
-    if (QFileInfo::exists(packaged + QStringLiteral("/template")))
+    if (QFileInfo::exists(packaged + QStringLiteral("/template.tar"))
+            || QFileInfo::exists(packaged + QStringLiteral("/template")))
         return packaged;
     return QStringLiteral("/usr/share/%1").arg(QLatin1String(kPackageName));
 }
@@ -285,14 +321,17 @@ bool validatePackageId(const QString &id, QString *error)
                      "three dot-separated parts, each starting with a letter");
         return false;
     }
+    if (id.section(QLatin1Char('.'), -1).compare(QLatin1String("AndroidApp"), Qt::CaseInsensitive) == 0) {
+        *error = QStringLiteral("AndroidApp is a reserved placeholder; choose a unique package id");
+        return false;
+    }
     return true;
 }
 
 QString suggestPackageId(const QString &label, const QString &androidPackage)
 {
-    QString source = label;
-    if (source.isEmpty())
-        source = androidPackage.section(QLatin1Char('.'), -1);
+    const QString prefix = QStringLiteral("io.github.denizomer10.");
+    const QString source = label.isEmpty() ? androidPackage.section(QLatin1Char('.'), -1) : label;
     QString camel;
     bool upper = true;
     for (const QChar c : source) {
@@ -303,9 +342,23 @@ QString suggestPackageId(const QString &label, const QString &androidPackage)
             upper = true;
         }
     }
-    if (camel.isEmpty() || !camel.at(0).isLetter())
-        camel = QStringLiteral("AndroidApp");
-    return QStringLiteral("io.github.denizomer10.%1").arg(camel);
+    QString error;
+    const QString fromLabel = prefix + camel;
+    if (validatePackageId(fromLabel, &error))
+        return fromLabel;
+    if (androidPackage.isEmpty())
+        return {};
+
+    // Preserve the Android namespace when the label cannot make an ID. For
+    // names Aurora cannot represent (e.g. underscores or oversized IDs),
+    // use a stable digest instead of a lossy rewrite or a shared placeholder.
+    const QString digestNamespace = QStringLiteral("apkid.");
+    const QString fromManifest = prefix + androidPackage;
+    if (androidPackage.contains(QLatin1Char('.')) && !androidPackage.startsWith(digestNamespace)
+            && validatePackageId(fromManifest, &error))
+        return fromManifest;
+    const QByteArray hash = QCryptographicHash::hash(androidPackage.toUtf8(), QCryptographicHash::Sha256);
+    return prefix + digestNamespace + QLatin1Char('h') + QString::fromLatin1(hash.toHex());
 }
 
 QString sanitizeVersion(const QString &versionName, quint64 versionCode)
@@ -369,18 +422,51 @@ Template Template::discover(const QString &root)
                                                               : QStringLiteral("android17-arm64");
     t.pengudroidBinary = root + QStringLiteral("/template/pengudroid");
     t.qtHostBinary = root + QStringLiteral("/template/qt-host");
-    t.webViewLibDir = root + QStringLiteral("/template/webview/lib");
     t.licenseFile = root + QStringLiteral("/template/LICENSE");
     t.libDir = root + QStringLiteral("/template/lib");
-    t.runtimeDir = root + QStringLiteral("/template/runtime/") + t.runtimeName;
+    t.runtimeDir = root + QStringLiteral("/template/") + t.runtimePrefix();
+    const QString archive = root + QStringLiteral("/template.tar");
+    if (QFileInfo::exists(archive)) {
+        t.archivePath = archive;
+        indexTemplateArchive(archive, &t.archiveMembers, &t.archiveError);
+    }
+    t.webViewApk = t.archivePath.isEmpty() ? t.runtimeDir + QLatin1Char('/') + QLatin1String(kWebViewApk)
+                                         : root + QStringLiteral("/template/webview/webview.apk");
     t.signTool = root + QStringLiteral("/bin/rpmsign-external");
     t.keyFile = root + QStringLiteral("/keys/regular_key.pem");
     t.certFile = root + QStringLiteral("/keys/regular_cert.pem");
     return t;
 }
 
+FileSource Template::member(const QString &relativePath) const
+{
+    if (archivePath.isEmpty())
+        return looseFile(root + QStringLiteral("/template/") + relativePath);
+    const auto it = archiveMembers.constFind(relativePath);
+    if (it == archiveMembers.cend() || it->isDir)
+        return {};
+    return {archivePath, it->offset, it->size};
+}
+
+bool Template::memberDir(const QString &relativePath) const
+{
+    if (archivePath.isEmpty())
+        return QFileInfo(root + QStringLiteral("/template/") + relativePath).isDir();
+    const auto it = archiveMembers.constFind(relativePath);
+    return it != archiveMembers.cend() && it->isDir;
+}
+
+QString Template::runtimePrefix() const
+{
+    return QStringLiteral("runtime/") + runtimeName;
+}
+
 bool Template::validate(QString *error) const
 {
+    if (!archiveError.isEmpty()) {
+        *error = archiveError;
+        return false;
+    }
     if (!QFileInfo(pengudroidBinary).isFile()) {
         *error = QStringLiteral("PenguDroid binary %1 is missing").arg(pengudroidBinary);
         return false;
@@ -389,11 +475,11 @@ bool Template::validate(QString *error) const
         *error = QStringLiteral("license file %1 is missing").arg(licenseFile);
         return false;
     }
-    if (!QFileInfo(libDir).isDir()) {
+    if (!memberDir(QStringLiteral("lib"))) {
         *error = QStringLiteral("library directory %1 is missing").arg(libDir);
         return false;
     }
-    if (!QFileInfo::exists(runtimeDir + QStringLiteral("/system/framework/framework.jar"))) {
+    if (member(runtimePrefix() + QStringLiteral("/system/framework/framework.jar")).size <= 0) {
         *error = QStringLiteral("Android runtime %1 is incomplete").arg(runtimeDir);
         return false;
     }
@@ -402,10 +488,22 @@ bool Template::validate(QString *error) const
 
 bool Template::webViewPresent() const
 {
-    if (!hasFile(runtimeDir + QLatin1Char('/') + QLatin1String(kWebViewApk)))
+    if (!hasFile(webViewApk)
+            || !memberDir(runtimePrefix() + QStringLiteral("/system/product/app/webview")))
         return false;
-    for (const char *library : kWebViewLibraries) {
-        if (!hasFile(webViewLibDir + QLatin1Char('/') + QLatin1String(library)))
+    for (const char *library : kWebViewPlatformLibraries) {
+        if (member(webViewLibPath(library)).size <= 0)
+            return false;
+    }
+    ZipReader provider;
+    for (const char *library : kWebViewApkLibraries) {
+        if (member(webViewLibPath(library)).size > 0) // legacy loose template
+            continue;
+        QString error;
+        if (!provider.isOpen() && !provider.open(webViewApk, &error))
+            return false;
+        const ZipEntry *entry = provider.entry(webViewZipPath(library));
+        if (!entry || !entry->uncompressedSize || entry->uncompressedSize > quint64(kMaxNativeLibrary))
             return false;
     }
     return true;
@@ -414,7 +512,7 @@ bool Template::webViewPresent() const
 Codec2Profile Template::codec2Profile() const
 {
     const auto present = [this](const char *name) {
-        return hasFile(libDir + QLatin1Char('/') + QLatin1String(name));
+        return member(QStringLiteral("lib/") + QLatin1String(name)).size > 0;
     };
     for (const char *name : {"libcodec2_hidl@1.0.so", "libcodec2_soft_common.so",
                              "libcodec2_soft_avcdec.so", "libcodec2_soft_aacdec.so"}) {
@@ -425,13 +523,11 @@ Codec2Profile Template::codec2Profile() const
     if (deviceArch() == QLatin1String("armv7hl")) {
         // The ARM32 GSI lacks these factories. Require the source-built
         // bridge, not just DSOs with the same names in a custom template.
-        QFile store(libDir + QStringLiteral("/libcodec2_hidl@1.0.so"));
-        QFile avc(libDir + QStringLiteral("/libcodec2_soft_avcdec.so"));
-        if (!present("libFraunhoferAAC.so") || !store.open(QIODevice::ReadOnly)
-                || !avc.open(QIODevice::ReadOnly)
-                || !avc.read(128 * 1024).contains("pengudroid_avc_armv7_bridge_v1"))
+        if (!present("libFraunhoferAAC.so")
+                || !readPrefix(member(QStringLiteral("lib/libcodec2_soft_avcdec.so")), 128 * 1024)
+                       .contains("pengudroid_avc_armv7_bridge_v1"))
             return Codec2Profile::Disabled;
-        const QByteArray symbols = store.read(128 * 1024);
+        const QByteArray symbols = readPrefix(member(QStringLiteral("lib/libcodec2_hidl@1.0.so")), 128 * 1024);
         for (const char *symbol : {"pengudroid_codec2_arm32_store", "pengudroid_codec2_arm32_allocate",
                                    "pengudroid_codec2_arm32_import", "PENGUDROID_CODEC2_AAC"}) {
             if (!symbols.contains(symbol))
@@ -456,10 +552,12 @@ QJsonObject Template::toJson() const
     out.insert(QStringLiteral("codec2Available"), profile != Codec2Profile::Disabled);
     out.insert(QStringLiteral("recordingAvailable"), profile == Codec2Profile::Recording);
     out.insert(QStringLiteral("libDir"), libDir);
-    out.insert(QStringLiteral("libDirPresent"), QFileInfo::exists(libDir));
+    out.insert(QStringLiteral("libDirPresent"), memberDir(QStringLiteral("lib")));
     out.insert(QStringLiteral("runtimeDir"), runtimeDir);
     out.insert(QStringLiteral("runtimePresent"),
-               QFileInfo::exists(runtimeDir + QStringLiteral("/system/framework/framework.jar")));
+               member(runtimePrefix() + QStringLiteral("/system/framework/framework.jar")).size > 0);
+    out.insert(QStringLiteral("archivePath"), archivePath);
+    out.insert(QStringLiteral("archiveError"), archiveError);
     out.insert(QStringLiteral("licensePresent"), QFileInfo::exists(licenseFile));
     out.insert(QStringLiteral("signTool"), signTool);
     out.insert(QStringLiteral("signToolPresent"), QFileInfo::exists(signTool));
@@ -785,9 +883,8 @@ QStringList commandLine(const QString &program, const QStringList &args)
 {
     if (QFileInfo(program).isExecutable())
         return QStringList() << program << args;
-    QString loader = QStringLiteral("/lib/ld-linux-aarch64.so.1");
-    if (!QFileInfo::exists(loader))
-        loader = QStringLiteral("/lib/ld-linux-armhf.so.3");
+    const QString loader = deviceArch() == QLatin1String("armv7hl") ? QStringLiteral("/lib/ld-linux-armhf.so.3")
+                                                                    : QStringLiteral("/lib/ld-linux-aarch64.so.1");
     return QStringList() << loader << program << args;
 }
 
@@ -822,6 +919,21 @@ bool runProcess(const QString &program, const QStringList &args, const QString &
     return true;
 }
 
+namespace {
+
+bool runRpmSigner(const QString &rpm, const QString &signTool, QStringList args,
+                  QByteArray *output, QString *error)
+{
+    // Some Aurora builds of rpmsign-external lose non-ASCII characters in
+    // path arguments (e.g. Documents/PenguDroid/СберБанк). Let QProcess
+    // enter the directory and pass only the ASCII RPM filename to the tool.
+    const QFileInfo target(rpm);
+    args.append(QStringLiteral("./") + target.fileName());
+    return runProcess(QFileInfo(signTool).absoluteFilePath(), args, target.absolutePath(), output, error);
+}
+
+} // namespace
+
 bool signRpm(const QString &rpm, const QString &signTool, const QString &key, const QString &cert,
              QString *output, QString *error)
 {
@@ -834,9 +946,10 @@ bool signRpm(const QString &rpm, const QString &signTool, const QString &key, co
         return false;
     }
     QByteArray bytes;
-    if (!runProcess(signTool, {QStringLiteral("sign"), QStringLiteral("--force"), QStringLiteral("--key"), key,
-                               QStringLiteral("--cert"), cert, rpm},
-                    QString(), &bytes, error))
+    if (!runRpmSigner(rpm, signTool,
+                      {QStringLiteral("sign"), QStringLiteral("--force"),
+                       QStringLiteral("--key"), QFileInfo(key).absoluteFilePath(),
+                       QStringLiteral("--cert"), QFileInfo(cert).absoluteFilePath()}, &bytes, error))
         return false;
     if (output)
         *output = QString::fromUtf8(bytes).trimmed();
@@ -846,7 +959,7 @@ bool signRpm(const QString &rpm, const QString &signTool, const QString &key, co
 bool describeSignature(const QString &rpm, const QString &signTool, QString *output, QString *error)
 {
     QByteArray bytes;
-    if (!runProcess(signTool, {QStringLiteral("dump"), rpm}, QString(), &bytes, error))
+    if (!runRpmSigner(rpm, signTool, {QStringLiteral("dump")}, &bytes, error))
         return false;
     if (output)
         *output = QString::fromUtf8(bytes).trimmed();
@@ -924,6 +1037,66 @@ bool stageNativeLibs(ZipReader &zip, const Template &tpl, const QString &workDir
     return true;
 }
 
+/** Recreate WebView's ABI-specific DSOs only when packaging an app with WebView. */
+bool stageWebView(const Template &tpl, const QString &workDir, std::unique_ptr<QTemporaryDir> *scratch,
+                  QMap<QString, FileSource> *libraries, QString *error)
+{
+    for (const char *library : kWebViewPlatformLibraries)
+        libraries->insert(QLatin1String(library), tpl.member(webViewLibPath(library)));
+    ZipReader provider;
+    for (const char *library : kWebViewApkLibraries) {
+        const FileSource packaged = tpl.member(webViewLibPath(library));
+        const QString name = QLatin1String(library);
+        if (packaged.size > 0) {
+            libraries->insert(name, packaged);
+            continue;
+        }
+        if (!provider.isOpen() && !provider.open(tpl.webViewApk, error))
+            return false;
+        const QString member = webViewZipPath(library);
+        const ZipEntry *entry = provider.entry(member);
+        if (!entry || !entry->uncompressedSize || entry->uncompressedSize > quint64(kMaxNativeLibrary)) {
+            *error = QStringLiteral("Invalid or missing WebView library: %1").arg(member);
+            return false;
+        }
+        if (!*scratch) {
+            scratch->reset(new QTemporaryDir(QDir(workDir).absoluteFilePath(QStringLiteral("webview-XXXXXX"))));
+            if (!(*scratch)->isValid()) {
+                *error = QStringLiteral("Cannot create a temporary directory for WebView libraries");
+                return false;
+            }
+        }
+        const QString dir = (*scratch)->path();
+        QFile input(dir + QStringLiteral("/input.so"));
+        if (!input.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            *error = input.errorString();
+            return false;
+        }
+        quint64 written = 0;
+        if (!provider.copyEntry(*entry, &input, &written, error))
+            return false;
+        if (!input.flush()) {
+            *error = input.errorString();
+            return false;
+        }
+        input.close();
+        const QString output = dir + QLatin1Char('/') + name;
+        if (!runProcess(tpl.pengudroidBinary, {QStringLiteral("de-bionic"), input.fileName(), output}, dir,
+                        nullptr, error)) {
+            *error = QStringLiteral("Cannot prepare WebView library %1: %2").arg(name, *error);
+            return false;
+        }
+        input.remove();
+        const FileSource prepared = looseFile(output);
+        if (prepared.size <= 0) {
+            *error = QStringLiteral("Missing prepared WebView library: %1").arg(name);
+            return false;
+        }
+        libraries->insert(name, prepared);
+    }
+    return true;
+}
+
 bool hashFile(const QString &path, QByteArray *sha256, QString *error)
 {
     QFile file(path);
@@ -947,18 +1120,6 @@ bool hashFile(const QString &path, QByteArray *sha256, QString *error)
     return true;
 }
 
-bool openFile(QIODevice **device, const QString &path, QString *error)
-{
-    QFile *file = new QFile(path);
-    if (!file->open(QIODevice::ReadOnly)) {
-        *error = QStringLiteral("cannot read %1: %2").arg(path, file->errorString());
-        delete file;
-        return false;
-    }
-    *device = file;
-    return true;
-}
-
 } // namespace
 
 bool build(const BuildConfig &config, BuildResult *result, const ProgressCallback &progress,
@@ -978,7 +1139,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     }
     const bool qtHost = !config.standalone;
     const bool includeWebView = qtHost && config.webView;
-    if (qtHost && (!hasFile(tpl.qtHostBinary) || !hasFile(tpl.libDir + QStringLiteral("/libEGL.so")))) {
+    if (qtHost && (!hasFile(tpl.qtHostBinary) || tpl.member(QStringLiteral("lib/libEGL.so")).size <= 0)) {
         *error = QStringLiteral("Qt host template is incomplete; reinstall this Packager or use --standalone");
         return false;
     }
@@ -1089,15 +1250,23 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     if (libCount == 0 && !zip.entriesWithPrefix(QStringLiteral("lib/")).isEmpty())
         r.warnings.append(QStringLiteral("the APK ships no native libraries for %1; it may not run").arg(abi));
 
+    QMap<QString, FileSource> webViewLibraries;
+    std::unique_ptr<QTemporaryDir> webViewScratch;
+    if (includeWebView) {
+        progress(QStringLiteral("libraries"), QStringLiteral("Preparing WebView native libraries"), 0, 0);
+        if (!stageWebView(tpl, workDir, &webViewScratch, &webViewLibraries, error))
+            return false;
+    }
+
     // 3. Payload: cpio inside gzip inside a hashing sink.
     QString walkError;
-    QVector<TreeEntry> libTree = walkTree(tpl.libDir, &walkError);
+    QVector<TreeEntry> libTree = templateTree(tpl, QStringLiteral("lib"), &walkError);
     if (!walkError.isEmpty()) {
         *error = walkError;
         return false;
     }
     walkError.clear();
-    QVector<TreeEntry> runtimeTree = walkTree(tpl.runtimeDir, &walkError);
+    QVector<TreeEntry> runtimeTree = templateTree(tpl, tpl.runtimePrefix(), &walkError);
     if (!walkError.isEmpty()) {
         *error = walkError;
         return false;
@@ -1108,11 +1277,11 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
             return entry.relativePath == QLatin1String("libpengudroid_gleshim.so");
         }), libTree.end());
     }
-    if (!includeWebView) {
-        runtimeTree.erase(std::remove_if(runtimeTree.begin(), runtimeTree.end(), [](const TreeEntry &entry) {
-            return entry.relativePath == QLatin1String(kWebViewApk);
-        }), runtimeTree.end());
-    }
+    // Add the standalone signed APK explicitly, also for legacy templates
+    // where it was part of the loose runtime tree.
+    runtimeTree.erase(std::remove_if(runtimeTree.begin(), runtimeTree.end(), [](const TreeEntry &entry) {
+        return entry.relativePath == QLatin1String(kWebViewApk);
+    }), runtimeTree.end());
     const QString dataDir = QStringLiteral("usr/share/") + cfg.package;
     const QString payloadPath = workDir + QStringLiteral("/payload.gz");
     QFile payloadFile(payloadPath);
@@ -1136,21 +1305,27 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     if (qtHost)
         total += QFileInfo(tpl.qtHostBinary).size();
     if (includeWebView) {
-        for (const char *library : kWebViewLibraries)
-            total += QFileInfo(tpl.webViewLibDir + QLatin1Char('/') + QLatin1String(library)).size();
+        total += QFileInfo(tpl.webViewApk).size();
+        for (const FileSource &source : webViewLibraries)
+            total += source.size;
     }
     for (const StagedLibrary &lib : staged)
         total += QFileInfo(lib.path).size();
     qint64 done = 0;
-    auto addFile = [&](const QString &target, quint32 mode, const QString &source) -> bool {
-        QIODevice *device = nullptr;
-        if (!openFile(&device, source, error))
+    auto addSource = [&](const QString &target, quint32 mode, const FileSource &source) -> bool {
+        QFile file(source.path);
+        if (source.size < 0 || !file.open(QIODevice::ReadOnly) || !file.seek(source.offset)) {
+            *error = QStringLiteral("cannot read %1 from %2: %3").arg(target, source.path, file.errorString());
             return false;
-        const bool ok = cpio.addFile(target, mode, QFileInfo(source).size(), device, error);
-        delete device;
-        done += QFileInfo(source).size();
+        }
+        if (!cpio.addFile(target, mode, source.size, &file, error))
+            return false;
+        done += source.size;
         progress(QStringLiteral("payload"), target, done, total);
-        return ok;
+        return true;
+    };
+    auto addFile = [&](const QString &target, quint32 mode, const QString &path) -> bool {
+        return addSource(target, mode, looseFile(path));
     };
     auto addBytes = [&](const QString &target, quint32 mode, const QByteArray &bytes) -> bool {
         if (!cpio.addBytes(target, mode, bytes, error))
@@ -1178,6 +1353,13 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         // The launcher needs private copies when Sailjail hides the shell's desktop files.
         ok = ok && addBytes(dataDir + QStringLiteral("/qt-host.desktop"), fileMode, desktop);
         ok = ok && addBytes(dataDir + QStringLiteral("/qt-host.png"), fileMode, icons.value(172));
+        QJsonObject metadata;
+        metadata.insert(QStringLiteral("apkPackage"), manifest.package);
+        metadata.insert(QStringLiteral("apkVersion"), manifest.versionName);
+        metadata.insert(QStringLiteral("apkVersionCode"), QString::number(manifest.versionCode));
+        metadata.insert(QStringLiteral("rpmVersion"), cfg.version + QLatin1Char('-') + cfg.release);
+        ok = ok && addBytes(dataDir + QStringLiteral("/pengudroid-app.json"), fileMode,
+                            QJsonDocument(metadata).toJson(QJsonDocument::Compact));
         ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/runtime-bin"), dirMode, error);
         ok = ok && addFile(dataDir + QStringLiteral("/runtime-bin/pengudroid"), fileMode, tpl.pengudroidBinary);
     }
@@ -1192,7 +1374,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         if (entry.isDir)
             ok = cpio.addDirectory(target, dirMode, error);
         else
-            ok = addFile(target, fileMode, entry.absolutePath);
+            ok = addSource(target, fileMode, entry.source);
     }
     if (!staged.isEmpty()) {
         ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/lib/") + manifest.package, dirMode, error);
@@ -1207,22 +1389,24 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         // Never allow APK libraries with provider sonames to replace this signed provider's code.
         const QString providerDir = dataDir + QStringLiteral("/lib/webview-provider");
         ok = ok && cpio.addDirectory(providerDir, dirMode, error);
-        for (const char *library : kWebViewLibraries) {
-            const QString name = QStringLiteral("/") + QLatin1String(library);
-            ok = ok && addFile(providerDir + name, fileMode, tpl.webViewLibDir + name);
-        }
+        for (auto it = webViewLibraries.cbegin(); it != webViewLibraries.cend(); ++it)
+            ok = ok && addSource(providerDir + QLatin1Char('/') + it.key(), fileMode, it.value());
     }
+    webViewScratch.reset();
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/runtime"), dirMode, error);
+    const QString runtimeTarget = dataDir + QLatin1Char('/') + tpl.runtimePrefix();
+    ok = ok && cpio.addDirectory(runtimeTarget, dirMode, error);
     for (const TreeEntry &entry : runtimeTree) {
         if (!ok)
             break;
-        const QString target = dataDir + QStringLiteral("/runtime/") + tpl.runtimeName + QLatin1Char('/')
-                               + entry.relativePath;
+        const QString target = runtimeTarget + QLatin1Char('/') + entry.relativePath;
         if (entry.isDir)
             ok = cpio.addDirectory(target, dirMode, error);
         else
-            ok = addFile(target, fileMode, entry.absolutePath);
+            ok = addSource(target, fileMode, entry.source);
     }
+    if (includeWebView)
+        ok = ok && addFile(runtimeTarget + QLatin1Char('/') + QLatin1String(kWebViewApk), fileMode, tpl.webViewApk);
     if (!ok) {
         *error = QStringLiteral("cannot write the payload: %1").arg(*error);
         return false;

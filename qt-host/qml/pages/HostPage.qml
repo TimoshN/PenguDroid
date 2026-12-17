@@ -146,116 +146,16 @@ Page {
         }
     }
 
-    // Silica loading placeholder. It is above the scene-graph surface from
-    // the moment QML is constructed, while the daemon/ART are still starting,
-    // and fades out only after the first guest frame reaches the item.
-    Rectangle {
-        id: loadingPlaceholder
+    HostStartupPanel {
         anchors.fill: androidSurface
         z: 20
-        color: "#10161d"
-        opacity: androidSurface.hasFrame ? 0.0 : 1.0
+        opacity: !androidSurface.hasFrame || failed ? 1.0 : 0.0
         visible: opacity > 0.0
-        readonly property var milestone: /^(\d+)\/(\d+)\s+(.+)$/.exec(androidSurface.status)
 
         Behavior on opacity {
             NumberAnimation {
                 duration: 250
                 easing.type: Easing.InOutQuad
-            }
-        }
-
-        Column {
-            anchors.centerIn: parent
-            spacing: Theme.paddingLarge
-            width: parent.width - 2 * Theme.horizontalPageMargin
-
-            Image {
-                anchors.horizontalCenter: parent.horizontalCenter
-                width: 128 * Theme.pixelRatio
-                height: width
-                sourceSize.width: width
-                sourceSize.height: height
-                source: hostIconSource
-                fillMode: Image.PreserveAspectFit
-                smooth: true
-                asynchronous: true
-            }
-
-            Column {
-                width: parent.width
-                spacing: Theme.paddingSmall
-
-                Label {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: hostDisplayName
-                    font.pixelSize: Theme.fontSizeLarge
-                    color: "#f2f5f7"
-                }
-
-                Label {
-                    width: parent.width
-                    horizontalAlignment: Text.AlignHCenter
-                    text: qsTr("PenguDroid %1").arg(hostVersion)
-                    textFormat: Text.PlainText
-                    font.pixelSize: Theme.fontSizeSmall
-                    color: "#bac6cf"
-                }
-            }
-
-            BusyIndicator {
-                anchors.horizontalCenter: parent.horizontalCenter
-                visible: !cameraProbe.offered && !cameraProbe.measuring
-                running: loadingPlaceholder.visible && visible
-                size: BusyIndicatorSize.Large
-            }
-
-            Column {
-                width: parent.width
-                spacing: Theme.paddingMedium
-                visible: cameraProbe.offered || cameraProbe.measuring
-
-                Label {
-                    width: parent.width
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    color: "#f2f5f7"
-                    text: cameraProbe.measuring
-                          ? qsTr("Идёт тест фронтальной камеры. После теста приложение запустится автоматически.")
-                          : qsTr("Проверить частоту кадров фронтальной камеры до запуска приложения? 10 секунд, без сохранения кадров и без микрофона.")
-                }
-                Button {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    visible: cameraProbe.offered
-                    text: qsTr("Начать тест")
-                    onClicked: cameraProbe.choose(true)
-                }
-                Button {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: cameraProbe.measuring ? qsTr("Остановить") : qsTr("Пропустить")
-                    onClicked: cameraProbe.measuring ? cameraProbe.cancel() : cameraProbe.choose(false)
-                }
-            }
-
-            ProgressBar {
-                width: parent.width
-                visible: loadingPlaceholder.milestone !== null
-                minimumValue: 0
-                maximumValue: loadingPlaceholder.milestone ? Number(loadingPlaceholder.milestone[2]) : 1
-                value: loadingPlaceholder.milestone ? Number(loadingPlaceholder.milestone[1]) : 0
-                valueText: loadingPlaceholder.milestone ? qsTr("Stage %1 of %2").arg(value).arg(maximumValue) : ""
-            }
-
-            Label {
-                width: parent.width
-                horizontalAlignment: Text.AlignHCenter
-                font.pixelSize: Theme.fontSizeSmall
-                color: "#bac6cf"
-                wrapMode: Text.Wrap
-                visible: !cameraProbe.offered && !cameraProbe.measuring
-                text: loadingPlaceholder.milestone
-                      ? loadingPlaceholder.milestone[3]
-                      : (androidSurface.status || qsTr("Starting the Android runtime…"))
             }
         }
     }

@@ -382,6 +382,7 @@ pub fn launch(args: &[String]) -> i32 {
             return 1;
         }
     }
+    report_startup_detail("Preparing the Aurora data and cache directories");
     configure_aurora_user_dirs();
     ensure_hybris_static_tls_surplus();
     let Some(apk_path) = apk_path.map(expand_user_path).map(resolve_package_apk_path) else {
@@ -397,6 +398,7 @@ pub fn launch(args: &[String]) -> i32 {
         unsafe { std::env::set_var("PENGUDROID_SIGNATURE_APK", expand_user_path(path)) };
     }
 
+    report_startup_detail("Reading the APK manifest and choosing a launch backend");
     let (info, planned) = match plan(&apk_path) {
         Ok(v) => v,
         Err(e) => {
@@ -414,6 +416,7 @@ pub fn launch(args: &[String]) -> i32 {
         }
     };
 
+    report_startup_detail("Opening the private Android application data directory");
     let prefix = prefix_arg
         .map(PathBuf::from)
         .unwrap_or_else(|| default_prefix(&info.package));
@@ -490,6 +493,9 @@ pub fn launch(args: &[String]) -> i32 {
     println!("  package : {}", info.package);
     if let Some(v) = &info.version_name {
         println!("  version : {v}");
+    }
+    if let Some(code) = info.version_code {
+        println!("  version code : {code}");
     }
     println!("  apk     : {apk_path}");
     println!("  prefix  : {}", prefix.display());
@@ -698,6 +704,7 @@ pub fn launch(args: &[String]) -> i32 {
             } else {
                 surface_size
             };
+            report_startup_detail("Requesting an Android surface and negotiating its viewport");
             let _loading_surface = match precreate_loading_surface(
                 requested_size.0,
                 requested_size.1,
@@ -901,6 +908,7 @@ pub fn launch(args: &[String]) -> i32 {
             }
             inherit_launch_timings(&mut cmd);
             crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
+            report_startup_detail("Starting the ART helper and waiting for Android framework initialization");
             let status = crate::broker::supervise(cmd, preview_grant);
             finish_art_application(status, &_loading_surface);
             // Join the broker thread so the process cannot exit while the
@@ -965,7 +973,8 @@ fn finish_art_application(status: i32, loading_surface: &Option<(crate::Client, 
                 }
             }
         }
-        if shown {
+        // The Qt host retains the error screen independently of this surface.
+        if shown && std::env::var_os("PENGUDROID_QT_HOST").is_none() {
             std::thread::sleep(std::time::Duration::from_secs(10));
         }
     }
@@ -2299,7 +2308,14 @@ pub struct LaunchSpan {
     started_ms: u128,
 }
 
+fn report_startup_detail(detail: &str) {
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        println!("pengudroid startup step: {detail}");
+    }
+}
+
 pub fn launch_span(name: &'static str) -> LaunchSpan {
+    report_startup_detail(name);
     LaunchSpan { name, started_ms: launch_monotonic_ms() }
 }
 

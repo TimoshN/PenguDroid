@@ -8,6 +8,7 @@
 #define PENGUDROID_PACKAGER_PACKAGER_H
 
 #include "iconrenderer.h"
+#include "templatearchive.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -34,12 +35,22 @@ typedef std::function<void(const QString &message)> LogCallback;
 
 enum class Codec2Profile { Disabled, Playback, Recording };
 
+/** A regular file, or a range of bytes in the uncompressed template TAR. */
+struct FileSource {
+    QString path;
+    qint64 offset = 0;
+    qint64 size = -1;
+};
+
 /** Where the bundled pieces live (below `/usr/share/<packager>`). */
 struct Template {
     QString root;
     QString pengudroidBinary;
     QString qtHostBinary;
-    QString webViewLibDir;
+    QString webViewApk;
+    QString archivePath;
+    QString archiveError;
+    QMap<QString, TarMember> archiveMembers;
     QString licenseFile;
     QString libDir;
     QString runtimeDir;
@@ -49,6 +60,9 @@ struct Template {
     QString certFile;
 
     static Template discover(const QString &root);
+    FileSource member(const QString &relativePath) const;
+    bool memberDir(const QString &relativePath) const;
+    QString runtimePrefix() const;
     bool validate(QString *error) const;
     bool webViewPresent() const;
     Codec2Profile codec2Profile() const;

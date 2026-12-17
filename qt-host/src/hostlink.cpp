@@ -176,6 +176,7 @@ bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
     const bool abstract = !path.isEmpty() && path.at(0) == '@';
     const QByteArray name = abstract ? path.mid(1) : path;
     if (name.size() + 1 > int(sizeof(address.sun_path))) {
+        m_connectionError = tr("Слишком длинный путь к сокету: %1").arg(socketPath);
         qWarning("HostLink: socket path too long: %s", path.constData());
         return false;
     }
@@ -196,6 +197,7 @@ bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
                          abstract ? length : socklen_t(sizeof(address))) == 0) {
             break;
         }
+        m_connectionError = QString::fromLocal8Bit(strerror(errno));
         if (m_fd >= 0) {
             ::close(m_fd);
             m_fd = -1;
@@ -205,6 +207,7 @@ bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
         usleep(100 * 1000);
     }
 
+    m_connectionError.clear();
     m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
     connect(m_notifier, &QSocketNotifier::activated,
             this, &HostLink::readReady);

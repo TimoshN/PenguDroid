@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.0
+Version:        0.3.1
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,10 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.1-2
+- Show startup information and a refreshable session log preview on the guest information page.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.1-1
+- Add guest information, detailed startup and error screens, and log export.
 * Mon Dec 07 2026 PenguDroid contributors - 0.3.0-1
 - Actions moved from pulley menus to the Aurora AppBar and buttons.
 - The APK is chosen with the system file picker instead of a directory scan.

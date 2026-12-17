@@ -14,8 +14,11 @@ Everything happens on the device:
 2. The launcher icon is selected and rendered, including adaptive and vector
    icons (`src/iconrenderer.cpp`, `src/drawable.cpp`).
 3. The APK's native libraries for the device ABI are extracted and de-bionic'd
-   by the bundled PenguDroid multi-call binary.
-4. The RPM is written directly (`src/rpmwriter.cpp`: lead, headers, cpio, gzip,
+   by the bundled PenguDroid multi-call binary. With WebView on, two native
+   libraries from the signed provider APK are also prepared at this stage.
+4. The runtime and library files are streamed from the installed `template.tar`
+   into the new payload without unpacking a temporary runtime tree. The RPM
+   is written directly (`src/rpmwriter.cpp`: lead, headers, cpio, gzip and
    SHA-256/MD5/SHA-1 digests) — no `rpmbuild` is needed.
 5. The result is signed with the bundled Platform SDK `rpmsign-external` and the
    public regular developer test key.

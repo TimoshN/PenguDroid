@@ -519,8 +519,14 @@ separate guest data. Both packages install the Silica app at
 `/usr/bin/<package>` and the non-executable multi-call runtime at
 `/usr/share/<package>/runtime-bin/pengudroid`. The loading screen shows the
 PenguDroid runtime version from the Cargo workspace, not the RPM version or
-the version of the Android APK. To include MaxNext's video-message recording
-in an AArch64 release, pass `--camera2-video`. Diagnostic and experimental
+the version of the Android APK. The gear on the task-switcher cover opens
+an information page with all three versions, the startup outcome and duration,
+and a refreshable preview of recent session logs. Startup shows the numbered
+stage, elapsed time and recent substeps; a fatal error keeps the diagnostic
+screen open. Both pages export full session logs to a timestamped file under
+`Documents/PenguDroid/` when the `Documents` permission is granted. To include
+MaxNext's video-message recording in an AArch64 release, pass `--camera2-video`.
+Diagnostic and experimental
 profiles are not implied by that flag.
 
 The desktop entry runs the Qt host, which:

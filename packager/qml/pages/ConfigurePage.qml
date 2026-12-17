@@ -24,11 +24,21 @@ Page {
     readonly property var categoryLabels: [qsTr("Утилиты"), qsTr("Сеть"), qsTr("Игры"), qsTr("Офис"),
                                            qsTr("Медиа"), qsTr("Финансы"), qsTr("Графика"), qsTr("Образование"),
                                            qsTr("Разработка"), qsTr("Система"), qsTr("Настройки")]
-    readonly property var permissionValues: ["Internet", "Audio", "Downloads", "Documents", "Pictures", "Music",
-                                             "Videos", "Microphone", "Camera", "Location", "Contacts", "NFC", "Call"]
-    readonly property var permissionLabels: [qsTr("Интернет"), qsTr("Звук"), qsTr("Загрузки"), qsTr("Документы"),
-                                             qsTr("Изображения"), qsTr("Музыка"), qsTr("Видео"), qsTr("Микрофон"),
-                                             qsTr("Камера"), qsTr("Геолокация"), qsTr("Контакты"), qsTr("NFC")]
+    readonly property var permissionOptions: [
+        { "value": "Internet",   "label": qsTr("Интернет") },
+        { "value": "Audio",      "label": qsTr("Звук") },
+        { "value": "Downloads",  "label": qsTr("Загрузки") },
+        { "value": "Documents",  "label": qsTr("Документы") },
+        { "value": "Pictures",   "label": qsTr("Изображения") },
+        { "value": "Music",      "label": qsTr("Музыка") },
+        { "value": "Videos",     "label": qsTr("Видео") },
+        { "value": "Microphone", "label": qsTr("Микрофон") },
+        { "value": "Camera",     "label": qsTr("Камера") },
+        { "value": "Location",   "label": qsTr("Геолокация") },
+        { "value": "Contacts",   "label": qsTr("Контакты") },
+        { "value": "NFC",        "label": qsTr("NFC") },
+        { "value": "Call",       "label": qsTr("Звонки") }
+    ]
 
     function initialPermissions() {
         var selected = ["Internet", "Audio", "Downloads", "Documents"]
@@ -63,7 +73,8 @@ Page {
         }
     }
 
-    readonly property bool ready: !packager.busy && packageField.text.trim().length > 0
+    readonly property bool packageIdValid: packager.validPackageId(packageField.text.trim())
+    readonly property bool ready: !packager.busy && packageIdValid
                                     && nameField.text.trim().length > 0 && versionField.text.trim().length > 0
 
     AppBar {
@@ -173,8 +184,18 @@ Page {
                 label: qsTr("Идентификатор пакета (ru.example.MyApp)")
                 text: page.analysis.suggestedPackage || ""
                 inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+                EnterKey.enabled: page.packageIdValid
                 EnterKey.iconSource: "image://theme/icon-m-enter-next"
                 EnterKey.onClicked: versionField.focus = true
+            }
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * x
+                visible: !page.packageIdValid
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.errorColor
+                text: qsTr("Укажите идентификатор вида ru.example.MyApp. Имя AndroidApp зарезервировано.")
             }
             Row {
                 width: parent.width
@@ -277,11 +298,11 @@ Page {
                 width: parent.width
                 property var initial: page.initialPermissions()
                 Repeater {
-                    model: page.permissionValues.length
+                    model: page.permissionOptions
                     TextSwitch {
-                        property string value: page.permissionValues[index]
+                        property string value: modelData.value
                         width: parent.width
-                        text: page.permissionLabels[index]
+                        text: modelData.label
                         checked: permissionSwitches.initial.indexOf(value) >= 0
                     }
                 }

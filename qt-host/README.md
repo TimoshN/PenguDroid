@@ -1,6 +1,6 @@
 # PenguDroid Qt host (`pengudroid-qthost`)
 
-A Silica (Qt 5.6 / C++14 / QML) application that owns the visible window
+A Silica (Qt 5.6 / C++17 / QML) application that owns the visible window
 for an Android guest on Aurora OS and presents its frames as EGL-image
 textures. Used with the daemon's Qt-host mode (`PENGUDROID_QT_HOST=1`);
 see `docs/AURORA_QT_HOST.md` for the architecture and the wire protocol.
@@ -9,10 +9,11 @@ see `docs/AURORA_QT_HOST.md` for the architecture and the wire protocol.
 qt-host/
   pengudroid-qthost.pro     qmake project (CONFIG += auroraapp)
   qml/                      Silica UI: full-screen AndroidSurface item,
-                            status overlay, on-screen Back button, cover
+                            startup/error screen, guest info page, cover
   src/
     main.cpp                startup: daemon, link, guest launch, selftest
     hostlink.{h,cpp}        the daemon link (framing + SCM_RIGHTS)
+    hostdiagnostics.{h,cpp}  package metadata, startup progress and log export
     gralloc.{h,cpp}         hybris gralloc + EGL-image import (twin of
                             crates/pengudroid-daemon/src/egl.rs)
     androidsurface.{h,cpp}  QQuickItem: texture import, touch/key input,
@@ -31,6 +32,24 @@ pengudroid-qthost [--selftest] [--no-daemon] [--no-launch]
 Arguments after the options are forwarded verbatim to
 `pengudroid --cli launch …`. `--selftest` runs the internal gralloc
 pattern producer with no daemon and no guest.
+
+## Information and diagnostics
+
+The gear on the task-switcher cover opens the guest information page. It
+shows PenguDroid's runtime version, the Android package and APK version/code,
+and the installed Aurora RPM version. Packager-generated RPMs include this
+APK metadata before launch. Older packages can fill it from the launch log.
+The info page also retains the startup outcome, last ART stage, elapsed
+startup time and recent substeps. **Посмотреть журналы** opens a refreshable
+preview of recent messages from the current session.
+
+Startup shows the numbered ART stages, timings and recent substeps. Early
+launcher failures, ART crashes and lost daemon connections leave a detailed
+error screen instead of closing the window. Both that screen and the info
+page can close the app or save the current session's Qt, daemon and ART logs
+as `<package>-<timestamp>.log` in `Documents/PenguDroid/`. The package needs
+Sailjail's `Documents` permission for the export; no logs are sent over the
+network.
 
 ## Host camera preview
 

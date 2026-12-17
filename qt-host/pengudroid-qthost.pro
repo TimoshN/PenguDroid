@@ -9,10 +9,9 @@
 
 TARGET = pengudroid-qthost
 TEMPLATE = app
-VERSION = 0.3.0
-
 PENGUDROID_VERSION = $$system(awk -f $$shell_quote($$PWD/workspace-version.awk) $$shell_quote($$PWD/../Cargo.toml), lines)
 isEmpty(PENGUDROID_VERSION): error(Cannot read the PenguDroid workspace version)
+VERSION = $$PENGUDROID_VERSION
 DEFINES += PENGUDROID_VERSION=\\\"$$PENGUDROID_VERSION\\\"
 
 CONFIG += auroraapp auroraapp_no_deploy_qml c++17
@@ -37,6 +36,7 @@ SOURCES += \
     src/dmabuf.cpp \
     src/guestcamera.cpp \
     src/hostlink.cpp \
+    src/hostdiagnostics.cpp \
     ../native/camera-provider/streamcamera/streamcamera_backend.cpp \
     ../native/camera-provider/streamcamera/bridge.cpp
 
@@ -49,6 +49,7 @@ HEADERS += \
     src/cameraimport.h \
     src/guestcamera.h \
     src/hostlink.h \
+    src/hostdiagnostics.h \
     src/guestnotifications.h \
     src/auroracalls.h \
     src/qthostprotocol.h

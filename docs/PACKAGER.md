@@ -6,7 +6,9 @@ an installable, signed RPM from an Android APK. By default the generated package
 uses the [Qt presentation host](AURORA_QT_HOST.md). The APK is included
 unchanged, its native libraries are de-bionic'd, and the package carries
 PenguDroid, the minimized Android 17 runtime, and its own launcher entry and
-icon. The whole flow runs on the phone; no build host or `rpmbuild` is needed.
+icon. The gear on a generated app's cover opens information and log export;
+leave `Documents` enabled to write a timestamped log there. The whole flow
+runs on the phone; no build host or `rpmbuild` is needed.
 
 - The Qt host provides the PenguDroid loading screen, Android window and input
   integration, and the Aurora file picker. Templates with the required libraries
@@ -36,22 +38,31 @@ icon. The whole flow runs on the phone; no build host or `rpmbuild` is needed.
 /usr/share/<packager>/template/qt-host                    Qt launcher for generated apps
 /usr/share/<packager>/template/pengudroid                 generic PenguDroid multi-call binary
 /usr/share/<packager>/template/LICENSE
-/usr/share/<packager>/template/lib/*.so                   shims, stand-ins and the de-bionic'd GSI libraries
-/usr/share/<packager>/template/runtime/android17-arm64/   minimal runtime + WebView APK (android17-arm on ARMv7)
-/usr/share/<packager>/template/webview/lib/*.so           matching prepared WebView libraries
+/usr/share/<packager>/template.tar                       libraries, minimized runtime, WebView platform helpers
+/usr/share/<packager>/template/webview/webview.apk        original signed provider, including its native libraries
 /usr/share/<packager>/bin/rpmsign-external                 signing tool from the Platform SDK target
 /usr/share/<packager>/keys/regular_key.pem, regular_cert.pem
 ```
 
-Everything below `template/` and `bin/` is a plain `0644` file. Aurora's regular
+The installed template and signing tool are non-executable files. Aurora's regular
 security profile only allows `/usr/bin/<package>` to be executable, so the
 packager runs the two ELF files through the dynamic loader
 (`/lib/ld-linux-aarch64.so.1 <file> …`), which maps them regardless of the file
 mode. The generated app installs the Qt host as `/usr/bin/<app>` and runs
 `/usr/share/<app>/runtime-bin/pengudroid` through the dynamic loader. The
 packager also uses that binary's `de-bionic` command for the APK's native
-libraries. `--tool build --standalone` explicitly selects the legacy launcher;
-`--no-webview` leaves the Qt launcher in place but omits WebView.
+libraries. The worker seeks directly to each member of the uncompressed ustar
+`template.tar` and streams it into the generated RPM's CPIO. It doesn't create
+an unpacked runtime tree in the cache. With WebView on, it extracts only the
+current ABI's `libwebviewchromium.so` and `libcrashpad_handler_trampoline.so`
+from the signed provider APK, prepares them with `de-bionic` and includes them
+alongside the two platform helpers in `lib/webview-provider/`. The provider APK
+itself is copied unchanged. App RPMs still install normal files, with no TAR
+or first-launch extraction. Older loose templates remain usable via `--template`.
+
+`--tool build --standalone` explicitly selects the legacy launcher;
+`--no-webview` leaves the Qt launcher in place but skips WebView preparation and
+omits the provider files.
 
 ### Opt-in compact templates and split WebView
 
@@ -70,10 +81,11 @@ the phone for WebView.
 
 * `--split-webview` verifies the pinned Android 17 GSI provider, prepares just the
   selected ABI's two native libraries and places them next to the two platform
-  helpers in the template. It produces a **newly signed** `com.android.webview`
+  helpers in `template.tar`. It produces a **newly signed** `com.android.webview`
   APK without `lib/`, checks its signature, stored-entry alignment and all remaining
   entries against the original. This is not the original Android signing identity.
-  Keep the APK and libraries from the same build together; never
+  The existing Packager worker takes all four prepared libraries directly from
+  the archive. Keep the APK and libraries from the same build together; never
   install the compact APK by itself. Android provider verification stays enabled.
 * `--compact-runtime` filters archive members without editing the GSI. It retains
   the measured baseline, public NDK APIs, media/graphics/WebView groups, all 52
@@ -87,7 +99,7 @@ the phone for WebView.
 
 In the Telegram 13.4.6-35 test, the resource APK shrank from 215.98 to 14.68 MiB.
 The template excluded another 111.52 MiB on AArch64 and 38.00 MiB on ARMv7.
-The archive-based QEMU Packager workers produced a fixture RPM with the compact APK and four
+Both QEMU Packager workers produced a fixture RPM with the compact APK and four
 matching libraries. On the AArch64 phone `.110`, Android verified WebView
 145.0.7632.218 inside Telegram, loaded the separate Chromium DSO and passed the
 offline `tools/diagnostics/webview-fonts.html` probe. This is not a test of every
@@ -181,8 +193,9 @@ The script:
 2. materializes the minimized runtime with `tools/prepare-aurora-minimal-runtime.sh`;
 3. builds the application and Qt host with the Platform SDK's qmake inside
    `sb2 -t <target> -m sdk-build`;
-4. adds the unmodified WebView APK from the pinned GSI and prepares its
-   architecture-specific libraries. It stages the tree shown above, taking
+4. stages the unmodified WebView APK and prepares the two platform helpers
+   from the pinned GSI. It packs the libraries, runtime data and helpers into
+   an uncompressed `template.tar`, taking
    `rpmsign-external` from
    `~/AuroraPlatformSDK-*/targets/*/usr/bin/` and the keys from
    `~/.aurora-cli/keys/`;
@@ -190,7 +203,7 @@ The script:
    `rpmsign-external`.
 
 The aarch64 output is written to
-`target/aurora-packager/rpm/rpm/RPMS/aarch64/io.github.denizomer10.PenguDroidPackager-0.3.0-<release>.aarch64.rpm`
+`target/aurora-packager/rpm/rpm/RPMS/aarch64/io.github.denizomer10.PenguDroidPackager-<version>-<release>.aarch64.rpm`
 (the path is also stored in `target/aurora-packager/last-rpm-aarch64`). Check
 both the Packager RPM and representative generated RPMs with the Platform
 SDK's `rpm-validator -p regular`.
@@ -211,20 +224,23 @@ icon, category and permissions pre-filled from the APK is shown. "Собрать
 
 1. renders the launcher icon at 86, 108, 128 and 172 px (raster, adaptive and
    vector icons are supported; a placeholder is used when the APK has none);
-2. extracts `lib/<abi>/*.so` and de-bionic's them;
+2. extracts and de-bionic's the APK's `lib/<abi>/*.so` and, with WebView
+   enabled, its two provider libraries;
 3. streams the payload (cpio inside gzip) while computing the per-file SHA-256
    digests;
 4. writes lead, signature header and header, and rewrites the signature header
    with the final MD5 once the payload is stored;
 5. verifies every digest of the finished file;
 6. signs it with the bundled regular key (`rpmsign-external sign`) and records
-   the key id.
+   the key id. The signer runs from the output directory and receives only
+   the RPM filename, so Cyrillic display names do not affect signing.
 
 Use a distinct Aurora package ID for each Android package and keep that ID
 across updates. The Aurora ID owns the launcher entry, icon and private data;
 changing only the APK passed to an installed host (such as MaxNext) does not
-create a separate Aurora application. Check the suggested ID, especially for
-non-Latin labels where the suggestion can fall back to `AndroidApp`.
+create a separate Aurora application. If a label cannot produce a valid Latin
+name, Packager derives the suggested ID from the Android manifest package name.
+The shared `AndroidApp` name is reserved and cannot be used for new builds.
 
 The result is written to
 `~/Documents/PenguDroid/<application name>/<id>-<version>-<release>.<arch>.rpm`
@@ -292,7 +308,7 @@ compare repeated launches after the update, not just the first cache fill.
   ssh session (`BadPackage`) for every local package; open the file with the
   system installer instead (`audb -d <device> open file:///path/pkg.rpm`,
   then confirm "Установить" on the device) and wait for the asynchronous
-  installation to finish (about a minute for the 190 MB packager RPM).
+  installation to finish; it may take a few minutes for a large RPM.
 - Qt and QML diagnostics of the application are appended to
   `~/.cache/io.github.denizomer10/PenguDroidPackager/packager/ui.log` (the
   journal is not readable without developer mode); the worker log is shown

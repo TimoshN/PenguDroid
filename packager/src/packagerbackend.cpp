@@ -254,6 +254,12 @@ void PackagerBackend::processFinished(int exitCode, QProcess::ExitStatus status)
         emit buildFinished();
 }
 
+bool PackagerBackend::validPackageId(const QString &id) const
+{
+    QString error;
+    return Packager::validatePackageId(id, &error);
+}
+
 QString PackagerBackend::joinPath(const QString &dir, const QString &name) const
 {
     return QDir(dir).filePath(name);

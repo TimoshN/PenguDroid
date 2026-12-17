@@ -3033,14 +3033,14 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-audio"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengudroid-cli"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "async-io",
  "async-trait",
@@ -3067,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-daemon"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
  "pengudroid-audio",
@@ -3088,15 +3088,15 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-device"
-version = "0.2.1"
+version = "0.3.1"
 
 [[package]]
 name = "pengudroid-elf"
-version = "0.2.1"
+version = "0.3.1"
 
 [[package]]
 name = "pengudroid-gleshim"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "cc",
  "libc",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-gui"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
  "pengudroid-cli",
@@ -3117,39 +3117,39 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-hostgpu"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengudroid-hybris-pthread"
-version = "0.2.1"
+version = "0.3.1"
 
 [[package]]
 name = "pengudroid-input"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengudroid-nativebridge"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pengudroid-proto"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "pengudroid-device",
 ]
 
 [[package]]
 name = "pengudroid-shim"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
  "memmap2",
@@ -3163,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-socket"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
  "pengudroid-proto",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "pengudroid-vkshim"
-version = "0.2.1"
+version = "0.3.1"
 dependencies = [
  "libc",
  "pengudroid-proto",

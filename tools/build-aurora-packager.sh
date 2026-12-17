@@ -7,10 +7,10 @@
 #   - `template/qt-host`, the Silica launcher for a generated application,
 #   - `template/pengudroid`, the generic PenguDroid runtime and on-device
 #     `de-bionic` tool (used as the launcher only in legacy standalone mode),
-#   - `template/lib`, the shims plus the prepared (de-bionic'd) Android library
-#     set, exactly what `build-aurora-psb.sh` puts into a standalone package,
-#   - `template/runtime/android17-*`, the minimized Android runtime plus the
-#     original signed WebView APK, and `template/webview/lib` for provider ELF,
+#   - `template.tar`, an uncompressed ustar with the prepared libraries,
+#     minimized Android runtime and WebView libraries,
+#   - `template/webview/webview.apk`, the original signed provider, or a
+#     separately signed resource/DEX APK with --split-webview,
 #   - `bin/rpmsign-external` from the Platform SDK target and the public
 #     regular developer test key for signing on the device.
 #
@@ -39,6 +39,7 @@ PKG=io.github.denizomer10.PenguDroidPackager
 APP=PenguDroidPackager
 TOOLCHAIN=${PENGUDROID_RUST_TOOLCHAIN:-1.93}
 SPEC="$ROOT/rpm/aurora/packager.spec"
+VERSION=$(awk '$1 == "Version:" { print $2; exit }' "$SPEC")
 WORK_ROOT="$ROOT/target/aurora-packager"
 CARGO_TARGET="$WORK_ROOT/cargo"
 QT_BUILD=""    # decided once the Platform SDK is known
@@ -316,7 +317,7 @@ cp -a "$MIN_RUNTIME" "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 chmod -R u+rwX,go+rX "$PAYLOAD/template/runtime"
 
 # Both profiles ship a verifiable provider. In split mode the two Chromium
-# libraries go into the template directory, not into the resource APK.
+# libraries go into the template archive, not into the resource APK.
 WEBVIEW_APK="$GSI_ROOT/system/product/app/webview/webview.apk"
 WEBVIEW_DIR="$PAYLOAD/template/webview/lib"
 WEBVIEW_TARGET_DIR="$PAYLOAD/template/runtime/$RUNTIME_NAME/system/product/app/webview"
@@ -329,31 +330,15 @@ if [ "$SPLIT_WEBVIEW" -eq 1 ]; then
         --cert "${PENGUDROID_WEBVIEW_CERT:?set the Android provider certificate}"
 else
     install -m 0444 "$WEBVIEW_APK" "$PAYLOAD/template/webview/webview.apk"
-    SCRATCH=$(mktemp -d)
-    trap 'rm -rf -- "$SCRATCH"' EXIT
     for library in libwebviewchromium.so libcrashpad_handler_trampoline.so; do
-        unzip -p "$WEBVIEW_APK" "lib/$ABI/$library" > "$SCRATCH/$library"
-        "$HOST_BIN" de-bionic "$SCRATCH/$library" "$WEBVIEW_DIR/$library" >/dev/null
-        chmod 0644 "$WEBVIEW_DIR/$library"
+        unzip -Z1 "$WEBVIEW_APK" "lib/$ABI/$library" | grep -Fxq "lib/$ABI/$library" || {
+            echo "error: WebView APK lacks lib/$ABI/$library" >&2; exit 1; }
     done
 fi
 for library in libwebviewchromium_plat_support.so libwebviewchromium_loader.so; do
     "$HOST_BIN" de-bionic "$GSI_ROOT/system/$GSI_LIBDIR/$library" "$WEBVIEW_DIR/$library" >/dev/null
     chmod 0644 "$WEBVIEW_DIR/$library"
 done
-
-EXCLUSIONS="$WORK/runtime-exclusions.txt"
-mkdir -p "$WORK"
-: > "$EXCLUSIONS"
-if [ "$COMPACT_RUNTIME" -eq 1 ]; then
-    python3 "$ROOT/tools/aurora-runtime-exclusions.py" "$PAYLOAD/template" \
-        --host-bin "$HOST_BIN" --runtime "$RUNTIME_NAME" > "$EXCLUSIONS"
-fi
-# Loose templates keep the provider APK at the Android system path.
-mv "$PAYLOAD/template/webview/webview.apk" "$WEBVIEW_TARGET_DIR/webview.apk"
-# The outer tar uses paths relative to the parent of STAGE.
-awk -v prefix="pengudroid-packager/usr/share/$PKG/template/" \
-    '{print prefix $0}' "$EXCLUSIONS" > "$WORK/rpm-exclusions.txt"
 
 # Signing tool from the Platform SDK target and the public regular test key.
 install -m 0644 "$SYSROOT/usr/bin/rpmsign-external" "$PAYLOAD/bin/rpmsign-external"
@@ -375,20 +360,34 @@ test -f "$PAYLOAD/template/lib/libpengudroid_shim.so"
 test -f "$PAYLOAD/template/runtime/$RUNTIME_NAME/system/framework/framework.jar"
 test -f "$PAYLOAD/bin/rpmsign-external"
 readelf -d "$STAGE/usr/bin/$PKG" | grep -q 'libauroraapp.so.2'
-du -sh "$PAYLOAD/template" "$STAGE/usr/bin/$PKG"
+# No nested compression: the outer RPM compresses it, and on device the
+# worker seeks to each member and streams it into the output CPIO.
+EXCLUSIONS="$WORK/runtime-exclusions.txt"
+mkdir -p "$WORK"
+: > "$EXCLUSIONS"
+if [ "$COMPACT_RUNTIME" -eq 1 ]; then
+    python3 "$ROOT/tools/aurora-runtime-exclusions.py" "$PAYLOAD/template" \
+        --host-bin "$HOST_BIN" --runtime "$RUNTIME_NAME" > "$EXCLUSIONS"
+fi
+tar --format=ustar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+    --hard-dereference --anchored --no-wildcards --exclude=webview/webview.apk \
+    --exclude-from="$EXCLUSIONS" -C "$PAYLOAD/template" \
+    -cf "$PAYLOAD/template.tar" lib runtime webview
+chmod 0644 "$PAYLOAD/template.tar"
+rm -rf "$PAYLOAD/template/lib" "$PAYLOAD/template/runtime" "$WEBVIEW_DIR"
+du -sh "$PAYLOAD/template.tar" "$PAYLOAD/template" "$STAGE/usr/bin/$PKG"
 
 echo "=== $ARCH: pack RPM ==="
 rm -rf "$WORK/rpm/RPMS"
 mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/BUILD"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-    --anchored --no-wildcards --exclude-from="$WORK/rpm-exclusions.txt" \
     -C "$(dirname "$STAGE")" -czf "$WORK/rpm/SOURCES/pengudroid-packager.tar.gz" \
     pengudroid-packager
 rpmbuild -bb "$SPEC" --target "$RPM_TARGET" \
     --define "_topdir $WORK/rpm" \
     --define "_builddir $WORK/rpm/BUILD" \
     --define "packager_release $RELEASE" >/dev/null
-RPM="$WORK/rpm/RPMS/$RPM_ARCH/$PKG-0.3.0-$RELEASE.$RPM_ARCH.rpm"
+RPM="$WORK/rpm/RPMS/$RPM_ARCH/$PKG-$VERSION-$RELEASE.$RPM_ARCH.rpm"
 [ -f "$RPM" ] || { echo "error: rpmbuild did not produce $RPM" >&2; exit 1; }
 
 if [ "$SIGN" -eq 1 ]; then

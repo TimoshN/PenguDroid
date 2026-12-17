@@ -7,7 +7,8 @@
 
 TARGET = io.github.denizomer10.PenguDroidPackager
 TEMPLATE = app
-VERSION = 0.3.0
+VERSION = 0.3.1
+DEFINES += PENGUDROID_PACKAGER_VERSION=\\\"$$VERSION\\\"
 
 CONFIG += auroraapp auroraapp_no_deploy_qml c++14
 CONFIG -= app_bundle
@@ -34,6 +35,7 @@ SOURCES += \
     src/packagerbackend.cpp \
     src/resources.cpp \
     src/rpmwriter.cpp \
+    src/templatearchive.cpp \
     src/tool.cpp \
     src/zipreader.cpp
 
@@ -46,6 +48,7 @@ HEADERS += \
     src/packagerbackend.h \
     src/resources.h \
     src/rpmwriter.h \
+    src/templatearchive.h \
     src/tool.h \
     src/zipreader.h
 

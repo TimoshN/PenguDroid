@@ -52,6 +52,7 @@ public:
     Q_INVOKABLE void cancel();
     /** Clears the log and the last result. */
     Q_INVOKABLE void reset();
+    Q_INVOKABLE bool validPackageId(const QString &id) const;
     Q_INVOKABLE QString joinPath(const QString &dir, const QString &name) const;
     Q_INVOKABLE QString fileSizeText(double bytes) const;
 

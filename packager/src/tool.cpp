@@ -286,7 +286,31 @@ int dump(const QCommandLineParser &parser)
     return 0;
 }
 
-/** Debug aid: header round trip. */
+bool packageIdsSelftest()
+{
+    using Packager::suggestPackageId;
+    using Packager::validatePackageId;
+    const QString label = QStringLiteral("СберБанк");
+    const QString manifestId = QStringLiteral("ru.sberbankmobile");
+    const QString expected = QStringLiteral("io.github.denizomer10.ru.sberbankmobile");
+    const QString oddId = QStringLiteral("ru.bank_app");
+    const QString hashed = suggestPackageId(label, oddId);
+    QString error;
+    return suggestPackageId(QStringLiteral("Simple Activity"), manifestId)
+                == QLatin1String("io.github.denizomer10.SimpleActivity")
+        && suggestPackageId(label, manifestId) == expected
+        && suggestPackageId(label, QStringLiteral("ru.otherbank")) != expected
+        && suggestPackageId(QStringLiteral("Android App"), manifestId) == expected
+        && suggestPackageId(label, {}) == QString()
+        && !validatePackageId(QStringLiteral("io.github.denizomer10.AndroidApp"), &error)
+        && !validatePackageId(QStringLiteral("ru.example.androidapp"), &error)
+        && validatePackageId(expected, &error)
+        && validatePackageId(hashed, &error)
+        && hashed == suggestPackageId(label, oddId)
+        && hashed != suggestPackageId(label, QStringLiteral("ru.bankapp"));
+}
+
+/** Debug aid: header round trip, launch profiles and Aurora package IDs. */
 int selftest()
 {
     Rpm::Header header(Rpm::Tag::Headerimmutable);
@@ -334,9 +358,11 @@ int selftest()
                          && qtLaunchArguments(voip, allowed, Codec2Profile::Disabled).isEmpty()
                          && qtLaunchArguments(requested, callPermission, Codec2Profile::Disabled).isEmpty();
     out.insert(QStringLiteral("qtProfilesOk"), profilesOk);
+    const bool packageIdsOk = packageIdsSelftest();
+    out.insert(QStringLiteral("packageIdsOk"), packageIdsOk);
     const bool headerOk = !out.contains(QStringLiteral("encodeError")) && !out.contains(QStringLiteral("parseError"));
     emitJson(out);
-    return profilesOk && headerOk ? 0 : 1;
+    return profilesOk && packageIdsOk && headerOk ? 0 : 1;
 }
 
 int inspect(const QCommandLineParser &parser)

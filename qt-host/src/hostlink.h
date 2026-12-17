@@ -35,6 +35,7 @@ public:
     /** Blocking (with timeout) connect used during startup. */
     bool connectToDaemon(const QString &socketPath, int timeoutMs);
     bool isConnected() const { return m_fd >= 0; }
+    QString connectionError() const { return m_connectionError; }
 
     void sendReady();
     void sendDmabufResult(quint32 frame, int result);
@@ -94,6 +95,7 @@ private:
     QList<int> m_readFds;
     QSocketNotifier *m_notifier = nullptr;
     QString m_autoPickPath;
+    QString m_connectionError;
 
 public:
     /** Take the most recent undelivered frame (transfer of fd ownership). */

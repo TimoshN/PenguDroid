@@ -13,4 +13,11 @@ CoverBackground {
         text: hostDisplayName
         horizontalAlignment: Text.AlignHCenter
     }
+
+    CoverActionList {
+        CoverAction {
+            iconSource: "image://theme/icon-cover-main-settings"
+            onTriggered: hostDiagnostics.requestInfo()
+        }
+    }
 }

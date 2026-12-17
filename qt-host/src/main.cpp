@@ -8,6 +8,7 @@
 #include "androidsurface.h"
 #include "guestcamera.h"
 #include "hostlink.h"
+#include "hostdiagnostics.h"
 #include "guestnotifications.h"
 #include "auroracalls.h"
 #ifndef Q_MOC_RUN // Qt 5.6 moc cannot parse C++17 nested namespaces.
@@ -18,6 +19,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
+#include <functional>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -151,6 +153,7 @@ struct Options
     QString socketPath;
     QString daemonSocketPath;
     QString binary;      // the PenguDroid multi-call binary
+    QString launchLog;
     QStringList guestArgs;
 };
 
@@ -250,11 +253,34 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         if (apks.size() == 1) {
             options.guestArgs = QStringList()
                 << apks.first().absoluteFilePath()
-                << QStringLiteral("--backend") << QStringLiteral("art")
-                << QStringLiteral("--log") << applicationName() + QStringLiteral(".launch.log");
+                << QStringLiteral("--backend") << QStringLiteral("art");
         } else {
             qWarning("Expected exactly one packaged APK in %s, found %d",
                      qPrintable(apps.absolutePath()), apks.size());
+        }
+    }
+    if (options.launchGuest && !options.guestArgs.isEmpty()) {
+        int insertAt = options.guestArgs.indexOf(QStringLiteral("--"));
+        if (insertAt < 0)
+            insertAt = options.guestArgs.size();
+        int log = -1;
+        for (int i = 0; i + 1 < insertAt; ++i)
+            if (options.guestArgs.at(i) == QStringLiteral("--log"))
+                log = i + 1;
+        options.launchLog = log < 0 ? applicationName() + QStringLiteral(".launch.log") : options.guestArgs.at(log);
+        if (options.launchLog.startsWith(QLatin1String("~/")))
+            options.launchLog = QDir::home().filePath(options.launchLog.mid(2));
+        else if (options.launchLog.startsWith(QLatin1String("$HOME/")))
+            options.launchLog = QDir::home().filePath(options.launchLog.mid(6));
+        else if (!options.launchLog.contains(QLatin1Char('/')))
+            options.launchLog = QDir(hostCachePath()).filePath(options.launchLog);
+        else
+            options.launchLog = QDir::current().absoluteFilePath(options.launchLog);
+        if (log < 0) {
+            options.guestArgs.insert(insertAt, QStringLiteral("--log"));
+            options.guestArgs.insert(insertAt + 1, options.launchLog);
+        } else {
+            options.guestArgs[log] = options.launchLog;
         }
     }
     return options;
@@ -280,17 +306,29 @@ QStringList commandLine(const QString &program, const QStringList &args)
     return QStringList() << runtimeLoader() << program << args;
 }
 
-/** Start the daemon with the Qt-host mode environment. The daemon is a
- *  QProcess child of the application, running in the foreground. Its log is
- *  kept in the package's whitelisted cache directory so it survives both
- *  direct and Sailjail launches and can be pulled from the device. Keeping
- *  the child in-process also ties its lifetime to the host window instead of
- *  leaking it after a guest exit. */
-bool ensureDaemon(const Options &options)
+void stopWithHost(QProcess *process)
 {
-    if (options.binary.isEmpty()) {
-        qWarning("qthost: no PenguDroid binary found; set --pengudroid PATH");
-        return false;
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, process, [process]() {
+        process->blockSignals(true);
+        if (process->state() != QProcess::NotRunning) {
+            process->terminate();
+            if (!process->waitForFinished(750)) {
+                process->kill();
+                process->waitForFinished(250);
+            }
+        }
+    });
+}
+
+using ProcessFinished = void (QProcess::*)(int, QProcess::ExitStatus);
+
+/** Start a supervised broker with its own persistent log. */
+void ensureDaemon(const Options &options, HostDiagnostics &diagnostics)
+{
+    if (!QFileInfo(options.binary).isFile()) {
+        diagnostics.fail(QObject::tr("Не найден исполняемый файл PenguDroid: %1")
+                         .arg(options.binary.isEmpty() ? QStringLiteral("runtime-bin/pengudroid") : options.binary));
+        return;
     }
     // A dedicated control socket keeps the qt-host daemon separate from any
     // regular PenguDroid daemon already serving this user.
@@ -321,10 +359,22 @@ bool ensureDaemon(const Options &options)
                            + QStringLiteral("/cache");
     QDir().mkpath(logDir);
     const QString logPath = logDir + QStringLiteral("/pengudroid-daemon.log");
+    diagnostics.addLog(QObject::tr("Демон PenguDroid"), logPath);
+    process->setProcessChannelMode(QProcess::MergedChannels);
     process->setStandardOutputFile(logPath);
-    process->setStandardErrorFile(logPath);
+    QObject::connect(process, &QProcess::errorOccurred, &diagnostics, [process, &diagnostics](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            diagnostics.fail(QObject::tr("Не удалось запустить демон PenguDroid: %1").arg(process->errorString()));
+    });
+    QObject::connect(process, static_cast<ProcessFinished>(&QProcess::finished), &diagnostics,
+                     [&diagnostics](int code, QProcess::ExitStatus status) {
+        if (code != 0 || status == QProcess::CrashExit)
+            diagnostics.fail(QObject::tr("Демон PenguDroid завершился с кодом %1.").arg(code));
+        else
+            diagnostics.fail(QObject::tr("Демон PenguDroid завершился и закрыл соединение."));
+    });
+    stopWithHost(process);
     process->start();
-    return process->waitForStarted(3000);
 }
 
 /** Opt-in census of StreamCamera modes; never opens or streams a camera. */
@@ -511,11 +561,39 @@ private:
     int fd;
 };
 
-/** Launch the guest once the link is up. Only preview has a supervised child. */
-void launchGuest(const Options &options, CameraGrant *grant = nullptr)
+void monitorGuest(QProcess *process, HostDiagnostics &diagnostics, CameraGrant *grant = nullptr)
 {
-    if (options.binary.isEmpty() || options.guestArgs.isEmpty())
+    QObject::connect(process, &QProcess::errorOccurred, &diagnostics, [process, &diagnostics](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            diagnostics.fail(QObject::tr("Не удалось запустить загрузчик APK: %1").arg(process->errorString()));
+    });
+    QObject::connect(process, static_cast<ProcessFinished>(&QProcess::finished), &diagnostics,
+                     [process, &diagnostics, grant](int code, QProcess::ExitStatus status) {
+        if (grant)
+            grant->revoke();
+        if (status == QProcess::CrashExit || code != 0)
+            diagnostics.fail(QObject::tr("Загрузчик Android завершился с кодом %1.").arg(code));
+        else if (!diagnostics.firstFrameSeen())
+            diagnostics.fail(QObject::tr("Android-приложение завершилось, не показав первый кадр."));
+        else if (diagnostics.error().isEmpty())
+            QCoreApplication::quit();
+        process->deleteLater();
+    });
+    stopWithHost(process);
+}
+
+/** Supervise the launcher even before it opens a broker surface or launch log. */
+void launchGuest(const Options &options, HostDiagnostics &diagnostics, CameraGrant *grant = nullptr)
+{
+    if (options.binary.isEmpty() || options.guestArgs.isEmpty()) {
+        diagnostics.fail(QObject::tr("Не найден APK для запуска. В пакете должен быть один файл APK в каталоге apps/."));
         return;
+    }
+    diagnostics.note(QObject::tr("Запуск Android-загрузчика и чтение APK"));
+    const QString bootstrapLog = QDir(hostCachePath()).filePath(QStringLiteral("qthost-launcher.log"));
+    QDir().mkpath(hostCachePath());
+    diagnostics.addLog(QObject::tr("Загрузчик до открытия журнала ART"), bootstrapLog, 0, true);
+    diagnostics.addLog(QObject::tr("Приложение и ART"), options.launchLog, QFileInfo(options.launchLog).size(), true);
     QStringList arguments;
     arguments << QStringLiteral("--cli") << QStringLiteral("launch")
               << options.guestArgs;
@@ -536,18 +614,18 @@ void launchGuest(const Options &options, CameraGrant *grant = nullptr)
             if (options.cameraVideo && options.microphone)
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"), QStringLiteral("1"));
             guest->setProcessEnvironment(env);
-            guest->setProcessChannelMode(QProcess::ForwardedChannels);
+            guest->setProcessChannelMode(QProcess::MergedChannels);
+            guest->setStandardOutputFile(bootstrapLog);
             guest->start(command.first(), command.mid(1));
             const bool started = guest->waitForStarted(3000);
             close(fd);
             if (started) {
-                const auto finished = static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(
-                    &QProcess::finished);
-                QObject::connect(guest, finished, grant, [grant, guest](int, QProcess::ExitStatus) {
+                monitorGuest(guest, diagnostics, grant);
+                if (guest->state() == QProcess::NotRunning) {
                     grant->revoke();
+                    diagnostics.fail(QObject::tr("Android-загрузчик завершился сразу после запуска."));
                     guest->deleteLater();
-                });
-                if (guest->state() == QProcess::NotRunning) grant->revoke();
+                }
                 qInfo("camera2-preview: passed foreground preview grant to runtime launcher");
                 return;
             }
@@ -556,11 +634,15 @@ void launchGuest(const Options &options, CameraGrant *grant = nullptr)
         }
         qWarning("camera2-preview: preview unavailable; falling back to discovery");
     }
-    QProcess::startDetached(command.first(), command.mid(1));
+    auto *guest = new QProcess(qApp);
+    guest->setProcessChannelMode(QProcess::MergedChannels);
+    guest->setStandardOutputFile(bootstrapLog);
+    monitorGuest(guest, diagnostics);
+    guest->start(command.first(), command.mid(1));
 }
 
 /** Wire the link's signals into the surface item (called once both exist). */
-void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
+void wireSurface(HostLink *link, AndroidSurfaceItem *surface, HostDiagnostics &diagnostics, bool supervised)
 {
     surface->setLink(link);
     QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, surface,
@@ -572,18 +654,25 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
         if (link->takePendingFrame(&frame))
             surface->applyFrame(frame);
     });
+    QObject::connect(surface, &AndroidSurfaceItem::hasFrameChanged, &diagnostics, [surface, &diagnostics]() {
+        if (surface->hasFrame())
+            diagnostics.firstFrame();
+    });
     QObject::connect(link, &HostLink::statusReceived, surface,
-                     [surface](quint32 id, bool isError, const QString &text) {
+                     [surface, &diagnostics](quint32 id, bool isError, const QString &text) {
                          surface->applyStatus(id, isError, text);
+                         diagnostics.updateStatus(text, isError);
                      });
     QObject::connect(link, &HostLink::surfaceClosed, surface,
-                     [surface](quint32 id) {
+                     [surface, &diagnostics, supervised](quint32 id) {
                          surface->forgetSurface(id);
-                         // A popup (context menu) closing is NOT an app exit:
-                         // the base window is still there. Quit only when the
-                         // guest has no windows left at all.
-                         if (!surface->hasFrame())
-                             QTimer::singleShot(250, []() { qApp->quit(); });
+                         // A supervised launch reports its exit code. Losing
+                         // its last surface must not hide a fatal error page.
+                         if (!supervised && !surface->hasFrame() && diagnostics.error().isEmpty())
+                             QTimer::singleShot(250, &diagnostics, [surface, &diagnostics]() {
+                                 if (!surface->hasFrame() && diagnostics.error().isEmpty())
+                                     QCoreApplication::quit();
+                             });
                      });
     QObject::connect(link, &HostLink::surfaceOrder, surface, &AndroidSurfaceItem::setSurfaceOrder);
     QObject::connect(link, &HostLink::windowScene, surface, &AndroidSurfaceItem::setWindowScene);
@@ -603,14 +692,43 @@ void wireSurface(HostLink *link, AndroidSurfaceItem *surface)
                          surface->requestFilePick(id, action, mime);
                      });
     QObject::connect(link, &HostLink::textMenuState, surface, &AndroidSurfaceItem::applyTextMenuState);
-    QObject::connect(link, &HostLink::linkBroken, surface, [surface]() {
+    QObject::connect(link, &HostLink::linkBroken, surface, [surface, link, &diagnostics, supervised]() {
         surface->dismissTextMenu();
-        surface->applyStatus(0, true, QStringLiteral("DAEMON LINK LOST"));
+        // A normal supervised exit may close the socket just before the
+        // QProcess result arrives. Give the exit handler priority.
+        QTimer::singleShot(supervised ? 750 : 0, &diagnostics, [link, &diagnostics]() {
+            if (!link->isConnected() && diagnostics.error().isEmpty())
+                diagnostics.fail(QObject::tr("Соединение Qt-хоста с демоном PenguDroid потеряно."));
+        });
     });
     QObject::connect(surface, &AndroidSurfaceItem::selfTestMessage,
                      [surface](const QString &message) {
                          surface->applyStatus(1, false, message);
                      });
+}
+
+void connectHost(HostLink &link, HostDiagnostics &diagnostics, const QString &path,
+                 const std::function<void()> &connected)
+{
+    auto *timer = new QTimer(&diagnostics);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QObject::connect(timer, &QTimer::timeout, &diagnostics, [&, timer, elapsed, path, connected] {
+        if (!diagnostics.error().isEmpty()) {
+            timer->stop();
+            timer->deleteLater();
+        } else if (link.connectToDaemon(path, 0)) {
+            timer->stop();
+            timer->deleteLater();
+            connected();
+        } else if (elapsed.elapsed() >= 15000) {
+            timer->stop();
+            timer->deleteLater();
+            diagnostics.fail(QObject::tr("За 15 секунд не удалось подключиться к демону PenguDroid.\nСокет: %1\nПричина: %2")
+                             .arg(path, link.connectionError()));
+        }
+    });
+    timer->start(80);
 }
 
 } // namespace
@@ -619,18 +737,25 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 {
     QElapsedTimer startup;
     startup.start();
+    const QString uiLog = hostCachePath() + QStringLiteral("/ui.log");
+    const qint64 uiStart = QFileInfo(uiLog).size();
     qInstallMessageHandler(logMessage);
     QStringList rawArguments;
     for (int index = 1; index < argc; ++index)
         rawArguments.append(QString::fromLocal8Bit(argv[index]));
-    const Options options = parseOptions(rawArguments, argc > 0 ? argv[0] : "");
-
     QScopedPointer<QGuiApplication> application(
         Aurora::Application::application(argc, argv));
     application->setOrganizationName(organizationName());
     application->setApplicationName(applicationName());
     application->setApplicationDisplayName(applicationLabel());
     application->setApplicationVersion(QStringLiteral(PENGUDROID_VERSION));
+    const Options options = parseOptions(rawArguments, argc > 0 ? argv[0] : "");
+    const QString data = QDir(packagedDataPath()).exists() ? packagedDataPath()
+                         : QStringLiteral("/usr/share/") + packageName();
+    HostDiagnostics diagnostics(packageName(), application->applicationVersion(), data,
+                                HostDiagnostics::installedRpmVersion(QStringLiteral("/opt/app/") + packageName()));
+    diagnostics.addLog(QObject::tr("Интерфейс Qt-хоста"), uiLog, uiStart);
+    diagnostics.note(QObject::tr("Подготовка интерфейса Qt-хоста"));
     qInfo("startup qt: application ready at %lld ms", static_cast<long long>(startup.elapsed()));
 
     qmlRegisterType<AndroidSurfaceItem>("PenguDroid.QtHost", 1, 0, "AndroidSurface");
@@ -676,16 +801,16 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
     view->rootContext()->setContextProperty(QStringLiteral("cameraProbe"), &probe);
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
+    view->rootContext()->setContextProperty(QStringLiteral("hostDiagnostics"), &diagnostics);
+    QObject::connect(&diagnostics, &HostDiagnostics::infoRequested, view.data(), [&view]() {
+        view->raise();
+        view->requestActivate();
+    });
     view->rootContext()->setContextProperty(QStringLiteral("hostDisplayName"), application->applicationDisplayName());
     view->rootContext()->setContextProperty(QStringLiteral("hostOrientation"),
             desktopEntry(QStringLiteral("X-Aurora-Application/Orientation"), QStringLiteral("Portrait")));
     view->rootContext()->setContextProperty(QStringLiteral("hostIconSource"), applicationIcon());
     view->rootContext()->setContextProperty(QStringLiteral("hostVersion"), application->applicationVersion());
-    if (!options.selfTest) prepareCameraDiscovery(options);
-    // Only the explicit preview, photo and video profiles can grant Camera2
-    // access. Regular launches do not wait for a camera decision.
-    const bool previewConfigured = options.cameraPreview
-            && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
     view->setSource(QUrl(QStringLiteral("qrc:/qml/qthost.qml")));
     qInfo("startup qt: QML loaded at %lld ms", static_cast<long long>(startup.elapsed()));
 
@@ -699,14 +824,21 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 surface->startSelfTest();
         });
     } else {
-        if (options.startDaemon)
-            ensureDaemon(options);
-        QTimer::singleShot(0, [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, previewConfigured]() {
-            if (!link.connectToDaemon(options.socketPath, 15000)) {
-                qWarning("qthost: cannot connect to %s",
-                         qPrintable(options.socketPath));
-                return;
-            }
+        if (options.cameraDiscovery)
+            diagnostics.note(QObject::tr("Проверка доступных режимов камеры"));
+        prepareCameraDiscovery(options);
+        // Only the explicit preview, photo and video profiles can grant Camera2 access.
+        const bool previewConfigured = options.cameraPreview
+                && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
+        if (options.startDaemon) {
+            diagnostics.note(QObject::tr("Запуск демона PenguDroid"));
+            ensureDaemon(options, diagnostics);
+        }
+        if (diagnostics.error().isEmpty())
+            diagnostics.note(QObject::tr("Ожидание соединения с демоном PenguDroid"));
+        connectHost(link, diagnostics, options.socketPath,
+                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, previewConfigured]() {
+            diagnostics.note(QObject::tr("Демон подключён; подготовка окна Android"));
             qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
             if (options.calls)
                 calls.start();
@@ -716,7 +848,10 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 surface->startStartupTiming();
                 if (QFile::exists(hostCachePath() + QStringLiteral("/guest-frame-profile")))
                     surface->startFrameProfile();
-                wireSurface(&link, surface);
+                wireSurface(&link, surface, diagnostics, options.launchGuest);
+            } else {
+                diagnostics.fail(QObject::tr("Не удалось создать поверхность Android в интерфейсе Qt-хоста."));
+                return;
             }
             if (!options.launchGuest)
                 return;
@@ -739,15 +874,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 }
             }
             if (!previewConfigured || !surface) {
-                launchGuest(options);
+                launchGuest(options, diagnostics);
                 return;
             }
 
             QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
                 if (!surface->isVisible()) grant.revoke();
             });
-            const auto launch = [&options, &grant, surface]() {
-                launchGuest(options, surface->isVisible() ? &grant : nullptr);
+            const auto launch = [&options, &grant, &diagnostics, surface]() {
+                launchGuest(options, diagnostics, surface->isVisible() ? &grant : nullptr);
             };
             if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
                 grant.sink = cameraStats<false>;
