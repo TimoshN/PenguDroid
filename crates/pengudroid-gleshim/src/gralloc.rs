@@ -70,15 +70,63 @@ pub(super) fn wlegl_buffer_requested() -> bool {
     wlegl_requested() && env_truthy("PENGUDROID_WLEGL_BUFFER")
 }
 
-/// WLEGL uses fenced async presentation by default. The legacy SHM path keeps
-/// its historical opt-in; an explicit 0/false disables either async path.
-pub(super) fn async_requested() -> bool {
+// One process-lifetime EGL display. Decide before allocating flip buffers so
+// the ring, the render thread and the presenter all use the same sync mode.
+static ARM_HYBRIS_ASYNC: OnceLock<bool> = OnceLock::new();
+
+fn request_async(default: bool) -> bool {
     std::env::var("PENGUDROID_GRALLOC_ASYNC")
         .map(|value| {
             let value = value.trim();
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
         })
-        .unwrap_or_else(|_| wlegl_requested())
+        .unwrap_or(default)
+}
+
+#[cfg(any(target_arch = "arm", test))]
+fn arm_fences_available(version: (c_int, c_int), complete_api: bool) -> bool {
+    // Hybris can export EGL 1.5 wrappers even if the vendor only implements
+    // 1.4. A non-null wrapper may jump to NULL before it can return an error.
+    // EGL_KHR_fence_sync alone does not validate our core-first dispatch.
+    version >= (1, 5) && complete_api
+}
+
+#[cfg(target_arch = "arm")]
+pub(super) fn configure_arm_sync(host: &Host, version: (c_int, c_int)) {
+    ARM_HYBRIS_ASYNC.get_or_init(|| {
+        let complete = host.create_sync.is_some()
+            && host.client_wait_sync.is_some()
+            && host.destroy_sync.is_some();
+        // Compatibility packages can opt out even on a driver claiming 1.5.
+        let default =
+            wlegl_requested() && option_env!("PENGUDROID_GRALLOC_ASYNC_DEFAULT") != Some("0");
+        let enabled = arm_fences_available(version, complete) && request_async(default);
+        eprintln!(
+            "[gleshim:gralloc] ARM Hybris EGL {}.{} fence_api={} sync={}",
+            version.0,
+            version.1,
+            complete,
+            if enabled { "eglCreateSync" } else { "glFinish" },
+        );
+        enabled
+    });
+}
+
+/// WLEGL normally uses fenced async presentation. The legacy SHM path keeps
+/// its historical opt-in; an explicit 0/false disables either async path.
+pub(super) fn async_requested() -> bool {
+    ARM_HYBRIS_ASYNC
+        .get()
+        .copied()
+        .unwrap_or_else(|| request_async(wlegl_requested()))
+}
+
+#[test]
+fn arm_hybris_wrappers_are_not_proof_of_fence_support() {
+    assert!(!arm_fences_available((0, 0), true));
+    assert!(!arm_fences_available((1, 4), true));
+    assert!(!arm_fences_available((1, 5), false));
+    assert!(arm_fences_available((1, 5), true));
 }
 
 use super::{

@@ -62,7 +62,8 @@ pub fn rekey() -> Result<(), String> {
 
     let key = tls_key_address(self_or_null as *const c_void)
         .ok_or_else(|| "cannot decode gTLS from IPCThreadState::selfOrNull".to_string())?;
-    if !is_writable_word(key) {
+    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|error| error.to_string())?;
+    if !super::is_writable_word(&maps, key) {
         return Err(format!(
             "decoded gTLS address {key:p} is not a writable word"
         ));
@@ -127,38 +128,6 @@ pub fn rekey() -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn is_writable_word(address: *mut u32) -> bool {
-    if address.is_null() || (address as usize) % std::mem::align_of::<u32>() != 0 {
-        return false;
-    }
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        return false;
-    };
-    let address = address as usize;
-    maps.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        let Some(range) = fields.next() else {
-            return false;
-        };
-        let Some(permissions) = fields.next() else {
-            return false;
-        };
-        if !permissions.starts_with("rw") {
-            return false;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            return false;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
-            return false;
-        };
-        start <= address && address.saturating_add(std::mem::size_of::<u32>()) <= end
-    })
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]

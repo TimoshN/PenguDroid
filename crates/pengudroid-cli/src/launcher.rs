@@ -1713,8 +1713,8 @@ fn apply_aurora_package_env(
             cmd.env("PENGUDROID_CLEAR_FOCUS_ON_OUTSIDE", enabled);
         }
         if let Some(paths) = aurora_hybris_pthread_search_path(std::env::consts::ARCH, &lib) {
-            // Route Hybris pthread relocations to Android Binder's glibc key
-            // allocator. The linker needs the RPM payload path before EGL.
+            // Route Hybris pthread relocations to base glibc. The Android
+            // shim defaults to private guest keys when this preload is on.
             if !overridden("PENGUDROID_HYBRIS_BIONIC_PRELOAD") {
                 cmd.env("PENGUDROID_HYBRIS_BIONIC_PRELOAD", "1");
             }

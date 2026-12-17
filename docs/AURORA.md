@@ -158,6 +158,43 @@ activity class 1.1 → 0.13 s. What remains is the imageless boot class path
 8.9 s unpack of the DEX files; a warm launch with the odex reaches the resumed
 activity in 15.2 s.
 
+### Guest pthread key isolation
+
+On ARMv7 and AArch64 `libpengudroid_shim.so` isolates Android pthread keys by
+default when the launcher sets `PENGUDROID_HYBRIS_BIONIC_PRELOAD=1`. Override
+with `PENGUDROID_GUEST_TLS=1` or `0` in the prefix's `pengudroid.env` before
+launch. Restart the guest to change modes. This is separate from EGL fence
+support and does not isolate compiler TLS, change the CPU thread pointer or
+replace the host pthread implementation.
+
+Android's unversioned and `LIBC` pthread key imports use a 256-entry key
+space with Bionic's allocated bit. Each thread holds its own values. A key
+generation invalidates stale values on deletion. One glibc key schedules
+destructor passes without storing a guest pointer. Host `GLIBC_*` calls and
+Hybris' versioned bridge bindings remain with glibc. The graphics shim asks
+the loaded preload whether isolation is active; if so it skips **all** legacy
+Binder, HIDL and EGL key rewrites, including their offset probes. Expect
+`isolated guest pthread TLS; skipping Binder/HIDL/EGL rekey` in the launch log.
+The older workarounds below describe legacy mode.
+
+Run the real preload ABI test with an ARMv7 release shim (use the corresponding
+compiler, emulator, sysroot and target for AArch64):
+
+```sh
+src=crates/pengudroid-shim/tests/pthread_tls.c
+shim="$PWD/target/armv7-unknown-linux-gnueabihf/release/libpengudroid_shim.so"
+tmp=$(mktemp -d)
+arm-linux-gnueabihf-gcc -DGUEST -shared -fPIC -nostdlib "$src" -o "$tmp/guest.so"
+arm-linux-gnueabihf-gcc "$src" -o "$tmp/host" -pthread -ldl
+for mode in 1 0; do
+    qemu-arm-static -L /usr/arm-linux-gnueabihf -E LD_PRELOAD="$shim" \
+        -E PENGUDROID_HYBRIS_BIONIC_PRELOAD=1 -E PENGUDROID_GUEST_TLS="$mode" \
+        "$tmp/host" "$tmp/guest.so" "$mode"
+done
+```
+
+### Hybris pthread preload
+
 The launcher enables the Bionic pthread preload for packaged ARMv7 and
 AArch64 apps on Hybris when both bridge libraries are installed. Bionic's ARM32
 `pthread_getspecific` reads its TLS slot through the thread pointer, which is
@@ -708,8 +745,8 @@ Release 410 queues those frames for visibility and recognizes the HWUI/BLAST
 alias two pointers apart (+8 on ARM32 rather than LP64's +16), after which
 `target/aurora/tls50-psb410.log` records real `android_wlegl` buffer creation
 and presentation with layer routing enabled; the interface was then visually
-confirmed on `.50`. Legacy rekey remains enabled: these results do not
-establish universal coverage across vendor linkers.
+confirmed on `.50`. Those releases kept legacy rekey enabled: these results
+do not establish universal coverage across vendor linkers.
 
 The AArch64 MAX launcher also enables the shared pthread allocator. On the
 TrustPhone T1 (`.108`), a call teardown faulted at address `0x10` in
@@ -778,7 +815,7 @@ host EGL driver and its runtime capabilities do.
 | Export | texture → EGLImage → dma-buf plane 0 | native handle → mmap-able fd; GPU blit/flip where required |
 | Daemon message | `Message::PresentDmabuf` | `Message::PresentShm` with `NATIVE_FD_FLAG` |
 | Normal CPU readback | none | none |
-| Hybris HIDL TLS workaround | never used | used only after active Hybris gralloc support is established |
+| Legacy Hybris HIDL TLS workaround | never used | only with guest TLS isolation off and active Hybris gralloc |
 
 The dma-buf path creates an EGLImage for the current FBO texture, queries its
 format/modifier/planes, exports plane 0, closes unused plane descriptors and

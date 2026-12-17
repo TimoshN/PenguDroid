@@ -526,6 +526,14 @@ fn compile_c_shims(out_dir: &PathBuf) {
 fn write_version_script(out_dir: &PathBuf) {
     let map = out_dir.join("pengudroid-versions.map");
     let mut libc_globals = String::from("__pengudroid_ver_libc");
+    if matches!(
+        std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        Ok("aarch64" | "arm")
+    ) {
+        libc_globals.push_str(
+            "; pthread_key_create; pthread_key_delete; pthread_getspecific; pthread_setspecific",
+        );
+    }
     // On AArch64 these are the default LIBC implementations. Keeping them
     // unversioned also satisfies Android, but would additionally satisfy a
     // host DSO's GLIBC reference before its direct GLIBC alias is considered.

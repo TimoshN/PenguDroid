@@ -552,15 +552,19 @@ fn host() -> Result<&'static Host, String> {
     .map_err(Clone::clone)
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+#[cfg(target_arch = "aarch64")]
 fn mapped_elf_base(path: &str) -> Option<usize> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    elf_base_in_maps(&std::fs::read_to_string("/proc/self/maps").ok()?, path)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+fn elf_base_in_maps(maps: &str, path: &str) -> Option<usize> {
     for line in maps.lines() {
         let mut fields = line.split_whitespace();
         let range = fields.next()?;
         let _permissions = fields.next()?;
         let offset = fields.next()?;
-        if offset != "00000000" || !line.ends_with(path) {
+        if offset != "00000000" || fields.nth(2) != Some(path) {
             continue;
         }
         let start = range.split('-').next()?;
@@ -637,8 +641,8 @@ unsafe fn configure_bionic_preload(bridge: *mut c_void, host_path: &std::path::P
     .enumerate()
     {
         // This lookup is performed by gleshim in the base namespace, not by
-        // the dlmopen'd bridge. All Bionic and ART callers must share this
-        // glibc allocator rather than a second namespace-local glibc.
+        // the dlmopen'd bridge. Hybris must use the base glibc allocator,
+        // not namespace-local glibc or the Android shim's private keys.
         let address = libc::dlvsym(libc::RTLD_DEFAULT, name.as_ptr(), version.as_ptr());
         if address.is_null() {
             eprintln!("[gleshim] base glibc misses {}", name.to_string_lossy());
@@ -3378,6 +3382,26 @@ pub unsafe extern "C" fn eglInitialize(
     if hybris_host() {
         hybris_tls::rekey_linux_binder();
     }
+    // The guest may pass null for both version outputs. On ARM Hybris we
+    // still need the host's actual EGL version before choosing a fence API.
+    #[cfg(target_arch = "arm")]
+    let ok = if hybris_host() {
+        let (mut host_major, mut host_minor) = (0, 0);
+        let ok = (host.initialize)(dpy, &mut host_major, &mut host_minor);
+        if ok == EGL_TRUE {
+            if !major.is_null() {
+                *major = host_major;
+            }
+            if !minor.is_null() {
+                *minor = host_minor;
+            }
+            gralloc::configure_arm_sync(host, (host_major, host_minor));
+        }
+        ok
+    } else {
+        (host.initialize)(dpy, major, minor)
+    };
+    #[cfg(not(target_arch = "arm"))]
     let ok = (host.initialize)(dpy, major, minor);
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if hybris_host() {

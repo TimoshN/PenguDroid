@@ -1,9 +1,10 @@
 # pengudroid-hybris-pthread
 
 Bionic `LIBC` pthread boundary for PenguDroid's Hybris integration. Its purpose
-is to make ART, Android guest libraries and Hybris use the **base process'
-glibc key allocator**, rather than unrelated Bionic or namespace-local glibc
-allocators.
+is to make Hybris use the **base process' glibc key allocator** rather than
+unrelated Bionic or namespace-local glibc allocators. Android guest libraries
+now have a separate pthread key space in `pengudroid-shim`; see
+[guest TLS isolation](../../docs/AURORA.md#guest-pthread-key-isolation).
 
 ## Components and coverage
 
@@ -155,4 +156,5 @@ confirmed on `.50`.
 Evidence: `target/aurora/tls50-psb406.log`,
 `target/aurora/tls108-psb406.log` and `target/aurora/tls50-psb410.log`. These
 are positive results for two specific vendor stacks, not proof of universal
-Hybris coverage. The scoped launcher defaults leave legacy rekey enabled.
+Hybris coverage. These tests predate guest key isolation. Legacy rekey is now used only
+without isolation, for example with `PENGUDROID_GUEST_TLS=0`.
