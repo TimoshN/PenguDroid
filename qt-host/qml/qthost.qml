@@ -5,6 +5,7 @@
  */
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Nemo.Configuration 1.0
 import Nemo.KeepAlive 1.2 as Power
 import "pages"
 
@@ -36,12 +37,20 @@ ApplicationWindow {
     }
     allowedOrientations: Orientation.All
 
-    // Full-screen content with the system status bar kept on top: the clock
-    // and indicators stay visible while the Android surface still occupies
-    // the display underneath it. Android handles the top inset itself;
-    // HostPage excludes the bottom system panel from the viewport.
+    // FullPortrait does not follow the Display settings switch automatically.
+    // Keep the surface full-size; Android handles the corresponding top inset.
+    ConfigurationValue {
+        id: statusbarAsInset
+        key: "/desktop/sailfish/silica/statusbar/statusbarAsInset"
+        defaultValue: true
+    }
+    ConfigurationValue {
+        id: statusbarVisible
+        key: "/desktop/sailfish/silica/statusbar/visible"
+        defaultValue: true
+    }
     displayMode: ApplicationDisplayMode.FullPortrait
-    statusbarForceVisible: true
+    statusbarForceVisible: statusbarAsInset.value && statusbarVisible.value
 
     // The Android surface must keep the full display size when the keyboard
     // opens: the guest lays its own content out from its IME insets, so a

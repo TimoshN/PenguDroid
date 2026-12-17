@@ -1113,53 +1113,10 @@ fn theme_scaled_density_dpi(ratio: f64) -> Option<i32> {
     (ratio.is_finite() && ratio > 0.0 && (80.0..=960.0).contains(&dpi)).then_some(dpi as i32)
 }
 
-fn aurora_theme_pixel_ratio_from_libdconf() -> Option<f64> {
-    use std::ffi::{c_char, c_double, c_void, CString};
-
-    type DconfClientNew = unsafe extern "C" fn() -> *mut c_void;
-    type DconfClientRead = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-    type VariantGetDouble = unsafe extern "C" fn(*mut c_void) -> c_double;
-    type Unref = unsafe extern "C" fn(*mut c_void);
-
-    // Sailjail's --private-bin intentionally hides /usr/bin/dconf. The shared
-    // library remains available and reads the same whitelisted user database
-    // without spawning an executable outside the application's private bin.
-    unsafe {
-        let library = CString::new("libdconf.so.1").ok()?;
-        let handle = libc::dlopen(library.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        if handle.is_null() {
-            return None;
-        }
-        let result = (|| {
-            let symbol = |name: &str| {
-                let name = CString::new(name).ok()?;
-                let symbol = libc::dlsym(handle, name.as_ptr());
-                (!symbol.is_null()).then_some(symbol)
-            };
-            let new: DconfClientNew = std::mem::transmute(symbol("dconf_client_new")?);
-            let read: DconfClientRead = std::mem::transmute(symbol("dconf_client_read")?);
-            let get_double: VariantGetDouble = std::mem::transmute(symbol("g_variant_get_double")?);
-            let variant_unref: Unref = std::mem::transmute(symbol("g_variant_unref")?);
-            let object_unref: Unref = std::mem::transmute(symbol("g_object_unref")?);
-            let key = CString::new("/desktop/sailfish/silica/theme_pixel_ratio").ok()?;
-            let client = new();
-            if client.is_null() {
-                return None;
-            }
-            let value = read(client, key.as_ptr());
-            object_unref(client);
-            if value.is_null() {
-                return None;
-            }
-            let ratio = get_double(value);
-            variant_unref(value);
-            Some(ratio)
-        })();
-        // DConfClient is registered in GLib's global type table. Unloading
-        // libdconf after the first read makes a later read fail during type
-        // registration, so retain the library for this launcher's lifetime.
-        result
-    }
+// Aurora's Display settings default the switch to on when the key is
+// absent. Only the Qt host mirrors that default in FullPortrait mode.
+fn statusbar_enabled(as_inset: Option<bool>, visible: Option<bool>, qt_host: bool) -> bool {
+    as_inset.unwrap_or(qt_host) && visible.unwrap_or(true)
 }
 
 fn visible_statusbar_inset(visible: bool, statusbar: i32, cutout: i32) -> i32 {
@@ -1185,6 +1142,7 @@ fn embedder_statusbar_height(height: Option<i32>, icon_size_small: Option<i32>, 
 
 #[derive(Clone, Copy, Default)]
 struct DconfValues {
+    pixel_ratio: Option<f64>,
     top_inset: Option<i32>,
     night: Option<NightMode>,
 }
@@ -1242,15 +1200,16 @@ fn read_aurora_settings(
             variant_unref(value);
             Some(result)
         };
-        // aurora_embedder's dconf::IntConverter accepts int16, int32, int64 and
-        // double values; any other type reads as a missing key.
-        let read_int = |key: &str| {
+        // Silica stores theme_pixel_ratio as either an integer (1 on
+        // MVK-T2101) or a double (1.25 on R570E). GLib getters require an
+        // exact type match; keep fractions until converting pixel lengths.
+        let read_number = |key: &str| {
             let value = read_variant(key)?;
             let result = match *get_type_string(value) as u8 {
-                b'n' => i32::from(get_int16(value)),
-                b'i' => get_int(value),
-                b'x' => get_int64(value) as i32,
-                b'd' => get_double(value) as i32,
+                b'n' => f64::from(get_int16(value)),
+                b'i' => f64::from(get_int(value)),
+                b'x' => get_int64(value) as f64,
+                b'd' => get_double(value),
                 _ => {
                     variant_unref(value);
                     return None;
@@ -1259,31 +1218,32 @@ fn read_aurora_settings(
             variant_unref(value);
             Some(result)
         };
-        // Match aurora_embedder's Silica fallback instead of a device-specific
-        // inset. The extended app surface requests a visible status bar unless
-        // dconf explicitly says otherwise.
+        let read_int = |key: &str| read_number(key).map(|value| value as i32);
+        // Density is fixed for the lifetime of the guest, unlike insets.
+        let pixel_ratio = if owned {
+            read_number("/desktop/sailfish/silica/theme_pixel_ratio")
+        } else {
+            None
+        };
         let top_inset = read_inset.then(|| {
             let configured_height = read_int("/desktop/sailfish/silica/statusbar/height");
-            let statusbar_height = embedder_statusbar_height(
-                configured_height,
+            let theme_height = std::env::var("PENGUDROID_QT_STATUSBAR_HEIGHT")
+                .ok()
+                .and_then(|value| value.parse::<i32>().ok());
+            let statusbar = embedder_statusbar_height(
+                configured_height.filter(|h| *h > 0).or(theme_height),
                 read_int("/desktop/sailfish/silica/icon_size_small"),
                 read_int("/desktop/sailfish/silica/padding_small"),
             );
-            let as_inset =
-                read_bool("/desktop/sailfish/silica/statusbar/statusbarAsInset").unwrap_or(false);
-            // FullPortrait overlays the indicators even on tablet themes
-            // that do not publish the optional dconf height or asInset key.
-            let tablet_bar = std::env::var("PENGUDROID_QT_TABLET_INSET")
-                .ok()
-                .and_then(|value| value.parse::<i32>().ok())
-                .unwrap_or(0);
-            let statusbar = tablet_bar.max(if as_inset { statusbar_height } else { 0 });
+            let as_inset = read_bool("/desktop/sailfish/silica/statusbar/statusbarAsInset");
+            let visible = read_bool("/desktop/sailfish/silica/statusbar/visible");
+            let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+            let enabled = statusbar_enabled(as_inset, visible, qt_host);
             let cutout = read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0);
-            let visible = read_bool("/desktop/sailfish/silica/statusbar/visible").unwrap_or(true);
-            let inset = visible_statusbar_inset(visible, statusbar, cutout);
+            let inset = visible_statusbar_inset(enabled, statusbar, cutout);
             if owned {
                 println!(
-                    "pengudroid launch: dconf statusbarAsInset={as_inset} statusbar={statusbar}px (height key: {}) cutout={cutout}px visible={visible} -> top inset={inset}px",
+                    "pengudroid launch: dconf statusbarAsInset={as_inset:?} statusbar={statusbar}px (height key: {}) cutout={cutout}px visible={enabled} -> top inset={inset}px",
                     configured_height.map_or("unset".to_string(), |value| value.to_string())
                 );
             }
@@ -1297,7 +1257,11 @@ fn read_aurora_settings(
         if owned {
             object_unref(client);
         }
-        Some(DconfValues { top_inset, night })
+        Some(DconfValues {
+            pixel_ratio,
+            top_inset,
+            night,
+        })
     }
 }
 
@@ -1426,8 +1390,8 @@ fn spawn_aurora_dconf_settings_listener(mut state: DconfWatch) {
     });
 }
 
-fn aurora_theme_density_dpi() -> Option<(f64, i32)> {
-    let ratio = aurora_theme_pixel_ratio_from_libdconf().or_else(|| {
+fn aurora_theme_density_dpi(pixel_ratio: Option<f64>) -> Option<(f64, i32)> {
+    let ratio = pixel_ratio.or_else(|| {
         // Keep a generic-host fallback; on Aurora the in-process path above is
         // required because application launchers run inside Sailjail.
         let output = std::process::Command::new("dconf")
@@ -1724,19 +1688,6 @@ fn apply_aurora_package_env(
             }
         }
     }
-    // Native Mali tablets use Silica too, even without the Hybris loader.
-    if hybris || std::env::var_os("PENGUDROID_QT_TABLET_SIZE").is_some() {
-        if !overridden("PENGUDROID_DENSITY_DPI") {
-            if let Some((ratio, dpi)) = aurora_theme_density_dpi() {
-                // Match the physical panel size across apps, but derive the
-                // logical Android dp scale from Silica's current theme.
-                cmd.env("PENGUDROID_DENSITY_DPI", dpi.to_string());
-                println!(
-                    "pengudroid launch: theme_pixel_ratio={ratio} -> Android densityDpi={dpi} (x1.5)"
-                );
-            }
-        }
-    }
     let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
     let mtk_armv7 = mt6765_qt_host();
     if use_default_ring(package, mtk_armv7, overridden) {
@@ -1836,9 +1787,20 @@ fn apply_aurora_package_env(
     }
     let read_inset = !overridden("PENGUDROID_STATUSBAR_HEIGHT");
     let read_theme = qt_host && !overridden(NIGHT_MODE_ENV);
-    if read_inset || read_theme {
+    // Native Mali tablets use Silica too, even without the Hybris loader.
+    let read_density = (hybris || std::env::var_os("PENGUDROID_QT_TABLET_SIZE").is_some())
+        && !overridden("PENGUDROID_DENSITY_DPI");
+    if read_inset || read_theme || read_density {
         let values = read_aurora_settings(std::ptr::null_mut(), read_inset, read_theme);
         let initial = values.unwrap_or_default();
+        if read_density {
+            if let Some((ratio, dpi)) = aurora_theme_density_dpi(initial.pixel_ratio) {
+                cmd.env("PENGUDROID_DENSITY_DPI", dpi.to_string());
+                println!(
+                    "pengudroid launch: theme_pixel_ratio={ratio} -> Android densityDpi={dpi} (x1.5)"
+                );
+            }
+        }
         if read_inset {
             cmd.env("PENGUDROID_STATUSBAR_HEIGHT", initial.top_inset.unwrap_or(0).to_string());
         }
@@ -2738,11 +2700,24 @@ mod tests {
 
     #[test]
     fn silica_theme_ratio_drives_android_density() {
+        assert_eq!(theme_scaled_density_dpi(1.25), Some(300));
         assert_eq!(theme_scaled_density_dpi(1.75), Some(420));
         assert_eq!(theme_scaled_density_dpi(2.0), Some(480));
         assert_eq!(theme_scaled_density_dpi(1.0), Some(240));
         assert_eq!(theme_scaled_density_dpi(0.0), None);
         assert_eq!(theme_scaled_density_dpi(f64::NAN), None);
+    }
+
+    #[test]
+    fn qt_statusbar_follows_display_settings_even_with_a_tablet_height() {
+        let inset = |setting, visible| {
+            visible_statusbar_inset(statusbar_enabled(setting, visible, true), 75, 0)
+        };
+        assert_eq!(inset(None, None), 75);
+        assert_eq!(inset(Some(false), None), 0);
+        assert_eq!(inset(Some(true), None), 75);
+        assert_eq!(inset(Some(true), Some(false)), 0);
+        assert!(!statusbar_enabled(None, None, false));
     }
 
     #[test]

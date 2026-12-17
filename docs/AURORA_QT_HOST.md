@@ -2160,6 +2160,16 @@ guest; the app background now extends under the cutout as on Android. The
 1:1 mapping was verified by a flag tap at the new on-screen position
 (`fullscreen18.png`, `fullportrait19.png`, `fullportrait19-country.png`).
 
+The current Qt host still uses `FullPortrait`, but binds
+`statusbarForceVisible` to the Display setting
+`/desktop/sailfish/silica/statusbar/statusbarAsInset` (default on) and
+the optional `statusbar/visible` flag. Silica only follows that setting
+automatically in `SafeZone`. On R570E (.50), switching it off previously
+sent a 0 px inset to Android while Qt kept the indicators over the app.
+Both sides now follow changes without restarting. The launcher uses the
+configured height or Qt's `Theme.statusbarHeight` on phones and tablets;
+hiding the indicators leaves only the cutout inset.
+
 ### Tablet geometry and rotation
 
 On Silica tablets (`Screen.sizeCategory >= Screen.Large`) the host page
@@ -2172,6 +2182,11 @@ page policy. The guest launcher takes the **oriented item size** from
 precedence. On KVADRA_T the Silica theme ratio is 1.0, so 2000×1200 at
 240 dpi gives Android 1333×800 dp. `Theme.statusbarHeight` supplies the
 indicator inset even when the corresponding dconf key is absent.
+
+On MVK-T2101 (.51), dconf stores `theme_pixel_ratio=1` as an integer.
+Reading it with the double-only GLib getter failed, leaving the 2000×1200
+guest at 320 dpi (1000×600 dp). The launcher now reads the variant by type:
+integer 1 gives 240 dpi (1333×800 dp), and double 1.25 on .50 gives 300 dpi.
 
 The desktop taskbar can overlay a full-size Silica page even when
 `SafeZoneRect.appInsets.bottom` is zero. HostPage excludes

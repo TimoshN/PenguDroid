@@ -720,16 +720,18 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             }
             if (!options.launchGuest)
                 return;
+            // Pass the theme height even when the bar starts hidden: the
+            // launcher also needs it when the user turns the bar back on.
+            const int top = surface ? view->rootObject()->property("guestStatusHeight").toInt() : 0;
+            if (top > 0)
+                qputenv("PENGUDROID_QT_STATUSBAR_HEIGHT", QByteArray::number(top));
             // Silica rotates the page, not the physical wl_output. The actual
             // Android item also excludes any space reserved by the window.
             if (surface && view->rootObject()->property("tabletDisplay").toBool()) {
                 const int width = qRound(surface->width());
                 const int height = qRound(surface->height());
                 if (width > 0 && height > 0) {
-                    const int top = view->rootObject()->property("guestStatusHeight").toInt();
                     qInfo("tablet guest viewport %dx%d, status bar %d", width, height, top);
-                    if (top > 0)
-                        qputenv("PENGUDROID_QT_TABLET_INSET", QByteArray::number(top));
                     qputenv("PENGUDROID_QT_TABLET_SIZE",
                             QByteArray::number(width) + 'x' + QByteArray::number(height));
                     if (view->rootObject()->property("rotatingGuest").toBool())
