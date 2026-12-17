@@ -3052,6 +3052,37 @@ current texture-cache lookup. These are separate runs and clocks from the
 guest MOVE samples above; adding the reported percentiles would not produce
 an end-to-end input latency estimate.
 
+### Device memory and MAX chat backgrounds
+
+MAX 26.41.0 uses the Android performance class to decide whether to load
+a chat theme's SVG pattern at all. In the LOW branch the loader skips the
+asset before native rasterization. On ARMv7 release 159 a standalone ART
+test on `.50` loaded the eight patterns through AssetManager, rasterized
+each with the packaged native library, and painted them with a repeating
+BitmapShader on a software Canvas. All produced nonempty pixels. The
+same runtime reported a 16 MiB memory class (framework fallback) despite
+a 512 MiB VM limit, and zero total memory (missing Binder result). Both
+independently trigger LOW. The plain theme deliberately lacks a pattern.
+
+The runtime now publishes the live `Runtime.maxMemory()` in MiB as
+`dalvik.vm.heapsize` after framework JNI registration. Explicit property
+overrides still take priority. It does not raise the heap limit. API 37
+`IActivityManager.getMemoryInfo` reports Linux memory figures in bytes,
+using MemAvailable when available. The public low-water mark is a host
+estimate (1/16 of RAM, at most 256 MiB), not an Android LMK configuration.
+
+Compile `tools/diagnostics/ActivityMemoryProbe.java` with the Android SDK
+and D8. Run its read-only jar in isolated ART, without binding a user app,
+with `PENGUDROID_PROBE_MAIN_THREAD=1`, `--register-natives
+libandroid_runtime.so,libhwui.so` and `--main ActivityMemoryProbe`.
+Repeat with `--xmx 128m` to check that the memory class follows the VM.
+On `.50` release 160 both 512 and 128 MiB limits matched the reported
+memory class. The framework reported 4,054,958,080 bytes of total memory.
+In a separate isolated check of MAX's own classifier with the installed
+APK, the result changed from LOW (patterns disabled) to AVERAGE (patterns
+enabled). The user confirmed that the background pattern appeared in
+an actual chat on release 160.
+
 ### Deferred VSync requests on ARM
 
 The API-37 display connection now coalesces delayed requests per connection

@@ -30,6 +30,7 @@ use crate::mediasession::Operation;
 mod keystore2;
 mod activity_resolve;
 mod location_permission;
+mod memory_info;
 mod pending_broadcast;
 pub(crate) mod surface_control;
 
@@ -4206,6 +4207,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         return reply;
     }
     if let Some(reply) = all_files_access_reply(tr).or_else(|| location_permission::reply(tr)) {
+        return reply;
+    }
+    if let Some(reply) = memory_info::transaction(tr) {
         return reply;
     }
     if let Some(reply) = activity_resolve::transaction(tr) {

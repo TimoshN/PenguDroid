@@ -2006,6 +2006,10 @@ pub fn art_main(args: &[String]) -> i32 {
                 .iter()
                 .any(|lib| lib.contains("libandroid_runtime"))
             {
+                if publish_art_heap_size(&env).is_none() {
+                    env.exception_clear();
+                    eprintln!("art: could not publish the runtime heap size to ActivityManager");
+                }
                 crate::launcher::report_launch_stage("11/25 INSTALLING AUDIO JNI ADAPTER...");
                 let symbol = unsafe {
                     libc::dlsym(
@@ -2830,6 +2834,31 @@ fn register_framework_natives(env: &crate::jni::JniEnv, path: &str, libs: Option
         diag(&format!("art:   {name} returned {rc}"));
     }
     0
+}
+
+/// ActivityManager falls back to 16 MiB when dalvik.vm.heapsize is
+/// missing. Report the actual VM limit, including --xmx and any VM options,
+/// without changing ART's heap or overriding a configured device profile.
+fn publish_art_heap_size(env: &crate::jni::JniEnv) -> Option<()> {
+    use crate::jni::JValue;
+    if std::env::var_os("PENGUDROID_PROP_dalvik.vm.heapsize").is_some() {
+        return Some(());
+    }
+    let _frame = env.local_frame(8)?;
+    let class = env.find_class("java/lang/Runtime")?;
+    let get = env.static_method_id(class, "getRuntime", "()Ljava/lang/Runtime;")?;
+    let runtime = env.call_static_object(class, get, &[])?;
+    let max_memory = env.method_id(class, "maxMemory", "()J")?;
+    let mib = env.call_long(runtime, max_memory, &[])? / (1024 * 1024);
+    if mib < 1 {
+        return None;
+    }
+    let properties = env.find_class("android/os/SystemProperties")?;
+    let set = env.static_method_id(properties, "set", "(Ljava/lang/String;Ljava/lang/String;)V")?;
+    let name = env.new_string_utf16("dalvik.vm.heapsize")?;
+    let size = env.new_string_utf16(&format!("{mib}m"))?;
+    env.call_static_void(properties, set, &[JValue { l: name }, JValue { l: size }])
+        .then_some(())
 }
 
 /// dlopen a JNI library and call its `JNI_OnLoad`.

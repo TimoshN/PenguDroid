@@ -72,6 +72,7 @@ mod slot {
     pub const GET_METHOD_ID: usize = 33;
     pub const CALL_OBJECT_METHOD_A: usize = 36;
     pub const CALL_INT_METHOD_A: usize = 51;
+    pub const CALL_LONG_METHOD_A: usize = 54;
     pub const CALL_BOOLEAN_METHOD_A: usize = 39;
     pub const NEW_OBJECT_A: usize = 30;
     pub const GET_FIELD_ID: usize = 94;
@@ -676,6 +677,14 @@ impl JniEnv {
     pub fn call_int(&self, obj: JObject, method: JMethodId, args: &[JValue]) -> Option<i32> {
         let f: unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> i32 =
             unsafe { self.func(slot::CALL_INT_METHOD_A) };
+        let v = unsafe { f(self.0, obj, method, args.as_ptr()) };
+        self.exception_check().then_some(v)
+    }
+
+    /// `CallLongMethodA(obj, method, args)`.
+    pub fn call_long(&self, obj: JObject, method: JMethodId, args: &[JValue]) -> Option<i64> {
+        let f: unsafe extern "C" fn(*mut c_void, JObject, JMethodId, *const JValue) -> i64 =
+            unsafe { self.func(slot::CALL_LONG_METHOD_A) };
         let v = unsafe { f(self.0, obj, method, args.as_ptr()) };
         self.exception_check().then_some(v)
     }
