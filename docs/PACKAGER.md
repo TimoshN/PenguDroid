@@ -225,6 +225,27 @@ Every command prints one compact JSON object per line (`progress`, `log`,
 and `--tool dump --apk FILE --id 0x7f…` are debugging aids that print a binary
 XML resource or the configurations of a resource id.
 
+## Precompile an existing Qt-host RPM on the build host
+
+Use this for a locally built, single-APK Qt package whose launch log shows
+`dex-cache: unpacked` or `dex-cache: using cached DEX/resources`. ART loads
+these ODEX files beside extracted DEX, not directly from an aligned APK.
+Choose a higher release number and point `PENGUDROID_AOT_TOOLCHAIN` at the matching Android 17 multilib GSI's
+`system` directory. Select the SDK that signs packages for the target device:
+
+```sh
+PENGUDROID_AURORA_SDK="$HOME/AuroraPlatformSDK-5.1.3.85" \
+PENGUDROID_AOT_TOOLCHAIN="$HOME/.cache/pengudroid/runtime/android17-arm64/system" \
+    tools/build-aurora-apk-qt-host.sh --aot-only app-1.0-1.armv7hl.rpm 2
+```
+
+This runs [dex2oat](../tools/aot-compile-apk.sh) under QEMU against the RPM's
+own boot class path. It replaces only `apps/oat/<isa>/<APK stem>/` in the
+payload, preserving the original signed APK, Qt launcher and flags. No boot
+image is built. The launcher can run the packaged ODEX and use JIT for other
+code unless explicitly overridden. The extra code increases package size;
+compare repeated launches after the update, not just the first cache fill.
+
 ## Notes and limitations
 
 - On Aurora 5.1.x devices APM refuses `ru.omp.APM.Install` calls made from an
