@@ -27,6 +27,8 @@ wayland-egl = { version = "0.32", optional = true }
 miniz_oxide.workspace = true
 roxmltree = "0.21.2"
 sha2 = "0.10.9"
+getrandom = { version = "0.3", features = ["std"] }
+tempfile = { version = "3", default-features = false }
 async-io = "2"
 async-trait = "0.1"
 zbus = "5.19"

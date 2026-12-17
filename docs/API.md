@@ -167,6 +167,13 @@ Tests call the daemon dispatch table through a real `Daemon` instance without op
 
 ## Hosted settings provider
 
+`Settings.Secure.ANDROID_ID` is a random 64-bit value stored as 16 lowercase
+hex digits in `<app data directory>/.pengudroid-android-id`. It survives cache
+clears and RPM updates, but deleting the app data resets it. It is not derived
+from hardware or the host machine ID. On the first launch after upgrading from
+the shared placeholder, apps may require device registration again. An unreadable
+or malformed ID file stops binding rather than silently changing the identity.
+
 Known scalar GET replies contain the string under Bundle key `value`. Unknown
 scalar values return an empty Bundle. Unsupported `LIST_config` returns a null
 Bundle, which Android 13 treats as an empty result. Settings writes and complete

@@ -17,6 +17,8 @@
 
 use std::ffi::c_void;
 
+#[path = "android_id.rs"]
+mod android_id;
 #[path = "webview.rs"]
 mod webview;
 #[path = "attachment_provider.rs"]
@@ -1350,7 +1352,14 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     // `Settings.NameValueCache`), which resolves the `settings` provider via
     // `IActivityManager.getContentProvider` *during* the bind. The reply has to
     // be in place before `handleBindApplication` runs, not after it.
-    install_provider_replies(env, app_info, spec.package);
+    let android_id = match android_id::load_or_create(spec.data_dir) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("apphost: cannot load or persist Android ID for {}: {error}", spec.package);
+            return false;
+        }
+    };
+    install_provider_replies(env, app_info, spec.package, &android_id);
     // `RobloxApplication.onCreate` also asks `DisplayManager` for the default
     // display's size, which goes through `IDisplayManager.getDisplayInfo`.
     install_display_replies(env, camera.discovery);
@@ -14133,7 +14142,9 @@ pub fn probe_settings(env: &JniEnv) -> bool {
     let run = || -> Option<()> {
         install_service_manager_abi(env)?;
         let _frame = env.local_frame(64)?;
-        install_settings_replies(env);
+        // The standalone probe has no app data directory.
+        let android_id = android_id::generate().ok()?;
+        install_settings_replies(env, &android_id);
         let (_, empty) = new_instance(env, "android/os/Bundle")?;
         install_reply(
             &marshal_object(env, empty, "android/os/Bundle")?,
@@ -14171,7 +14182,7 @@ pub fn probe_settings(env: &JniEnv) -> bool {
             "(Ljava/lang/String;)Ljava/lang/String;",
         )?;
         for (method, key, expected) in [
-            ("GET_secure", "android_id", Some("a1b2c3d4e5f60718")),
+            ("GET_secure", "android_id", Some(android_id.as_str())),
             ("GET_system", "pengudroid_missing_setting", None),
             ("GET_secure", "prefix_android_id_suffix", None),
             ("LIST_config", "android_id", None),
@@ -17851,9 +17862,9 @@ fn install_provider_entry(name: &str, bytes: &[u8]) {
 /// `Activity.attach` reads `Settings.Global`, which resolves the `settings`
 /// content provider through `IActivityManager.getContentProvider` and then
 /// calls `IContentProvider.call`. There is no provider here, so the broker
-/// answers with a `ProviderInfo` and a handle, and every `call` returns an
-/// empty `Bundle` (so settings reads fall back to their defaults).
-fn install_provider_replies(env: &JniEnv, app_info: JObject, package: &str) {
+/// answers with a `ProviderInfo` and a handle. Unknown scalar keys return
+/// an empty `Bundle` so settings reads fall back to their defaults.
+fn install_provider_replies(env: &JniEnv, app_info: JObject, package: &str, android_id: &str) {
     let Some(pi_class) = env.find_class("android/content/pm/ProviderInfo") else {
         eprintln!("apphost: ProviderInfo not found");
         return;
@@ -17888,18 +17899,11 @@ fn install_provider_replies(env: &JniEnv, app_info: JObject, package: &str) {
             install_reply(&data, "__pengudroid_binder_set_empty_bundle");
         }
     }
-    install_settings_replies(env);
+    install_settings_replies(env, android_id);
 }
 
-/// The `Settings.Secure`/`Global` keys a device has to answer.
-///
-/// These are the ones apps actually read during startup. `android_id` is the
-/// load-bearing one: Roblox reads it in `ActivitySplash.onCreate`
-/// (`Settings.Secure.getString(cr, "android_id")`) and keeps it in a static for
-/// the rest of the process, so a null there is a device without an identity.
-/// The rest are cheap to answer and stop apps falling back to "unknown".
+/// Static settings shared across apps. Android ID belongs to one app's data directory.
 const SETTINGS_VALUES: &[(&str, &str)] = &[
-    ("android_id", "a1b2c3d4e5f60718"),
     ("device_name", "PenguDroid"),
     ("bluetooth_name", "PenguDroid"),
     ("adb_enabled", "0"),
@@ -17916,8 +17920,9 @@ const SETTINGS_VALUES: &[(&str, &str)] = &[
 /// `Settings.NameValueCache.getStringForUser` asks the provider with
 /// `call("GET_secure", key, null)` and reads `reply.getString("value")`; the requested setting name selects
 /// the installed reply, not the Bundle entry name.
-fn install_settings_replies(env: &JniEnv) {
-    for (key, value) in SETTINGS_VALUES {
+fn install_settings_replies(env: &JniEnv, android_id: &str) {
+    let identity = std::iter::once(("android_id", android_id));
+    for (key, value) in identity.chain(SETTINGS_VALUES.iter().copied()) {
         let Some((bundle_class, bundle)) = new_instance(env, "android/os/Bundle") else {
             return;
         };

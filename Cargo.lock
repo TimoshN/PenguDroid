@@ -3044,6 +3044,7 @@ version = "0.2.1"
 dependencies = [
  "async-io",
  "async-trait",
+ "getrandom 0.3.4",
  "libc",
  "miniz_oxide 0.8.9",
  "pengudroid-audio",
@@ -3056,6 +3057,7 @@ dependencies = [
  "pengudroid-socket",
  "roxmltree",
  "sha2",
+ "tempfile",
  "wayland-backend",
  "wayland-client",
  "wayland-egl",
