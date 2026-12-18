@@ -12,7 +12,10 @@ TEMPLATE = app
 PENGUDROID_VERSION = $$system(awk -f $$shell_quote($$PWD/workspace-version.awk) $$shell_quote($$PWD/../Cargo.toml), lines)
 isEmpty(PENGUDROID_VERSION): error(Cannot read the PenguDroid workspace version)
 VERSION = $$PENGUDROID_VERSION
-DEFINES += PENGUDROID_VERSION=\\\"$$PENGUDROID_VERSION\\\"
+# make tracks the included header, but not a changed -D flag.
+VERSION_DEFINE = "$${LITERAL_HASH}define PENGUDROID_VERSION \"$$PENGUDROID_VERSION\""
+!write_file($$OUT_PWD/runtime-version.h, VERSION_DEFINE): error(Cannot write PenguDroid version header)
+INCLUDEPATH += $$OUT_PWD
 
 CONFIG += auroraapp auroraapp_no_deploy_qml c++17
 CONFIG -= app_bundle

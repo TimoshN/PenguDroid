@@ -7,8 +7,11 @@
 
 TARGET = io.github.denizomer10.PenguDroidPackager
 TEMPLATE = app
-VERSION = 0.3.1
-DEFINES += PENGUDROID_PACKAGER_VERSION=\\\"$$VERSION\\\"
+VERSION = 0.3.6
+# make tracks the included header, but not a changed -D flag.
+VERSION_DEFINE = "$${LITERAL_HASH}define PENGUDROID_PACKAGER_VERSION \"$$VERSION\""
+!write_file($$OUT_PWD/packager-version.h, VERSION_DEFINE): error(Cannot write Packager version header)
+INCLUDEPATH += $$OUT_PWD
 
 CONFIG += auroraapp auroraapp_no_deploy_qml c++14
 CONFIG -= app_bundle
@@ -33,6 +36,7 @@ SOURCES += \
     src/iconrenderer.cpp \
     src/packager.cpp \
     src/packagerbackend.cpp \
+    src/releasehistory.cpp \
     src/resources.cpp \
     src/rpmwriter.cpp \
     src/templatearchive.cpp \
@@ -46,6 +50,7 @@ HEADERS += \
     src/iconrenderer.h \
     src/packager.h \
     src/packagerbackend.h \
+    src/releasehistory.h \
     src/resources.h \
     src/rpmwriter.h \
     src/templatearchive.h \

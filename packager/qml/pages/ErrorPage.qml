@@ -9,6 +9,7 @@ import Aurora.Controls 1.0
 
 Page {
     id: page
+    allowedOrientations: Orientation.All
 
     property string message
 
@@ -20,6 +21,9 @@ Page {
     SilicaFlickable {
         anchors.fill: parent
         anchors.topMargin: appBar.height + SafeZoneRect.insets.top
+        anchors.leftMargin: SafeZoneRect.insets.left
+        anchors.rightMargin: SafeZoneRect.insets.right
+        anchors.bottomMargin: SafeZoneRect.insets.bottom
         contentHeight: column.height + Theme.paddingLarge
 
         Column {

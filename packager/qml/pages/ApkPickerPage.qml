@@ -5,8 +5,10 @@
  */
 import QtQuick 2.0
 import Sailfish.Pickers 1.0
+import Sailfish.Silica 1.0
 
 FilePickerPage {
+    allowedOrientations: Orientation.All
     title: qsTr("Выбор APK")
     nameFilters: ["*.apk"]
 

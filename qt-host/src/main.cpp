@@ -11,6 +11,7 @@
 #include "hostdiagnostics.h"
 #include "guestnotifications.h"
 #include "auroracalls.h"
+#include "runtime-version.h"
 #ifndef Q_MOC_RUN // Qt 5.6 moc cannot parse C++17 nested namespaces.
 #include "../../native/camera-provider/streamcamera/bridge.h"
 #endif

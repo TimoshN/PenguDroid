@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.1
+Version:        0.3.6
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,18 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.6-1
+- Allow Packager pages and file pickers to rotate with the system.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.5-1
+- Bundle PenguDroid 0.3.3 with lazy WebView enabled by default for packaged Qt guests.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.4-1
+- Derive the application name, package ID and version from the APK in the GUI; keep RPM release editable.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.3-1
+- Track RPM releases per Android package and name Documents subdirectories after the APK package ID.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.2-2
+- Ship the compact Android runtime and split, separately signed WebView provider.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.2-1
+- Bundle PenguDroid 0.3.2, which prepares the WebView provider on first use.
 * Fri Dec 18 2026 PenguDroid contributors - 0.3.1-2
 - Show startup information and a refreshable session log preview on the guest information page.
 * Fri Dec 18 2026 PenguDroid contributors - 0.3.1-1

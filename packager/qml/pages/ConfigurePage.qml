@@ -10,6 +10,7 @@ import Aurora.Controls 1.0
 
 Page {
     id: page
+    allowedOrientations: Orientation.All
 
     // The analysis object produced by `--tool analyze`.
     property var analysis: ({})
@@ -56,10 +57,7 @@ Page {
                 permissions.push(permissionSwitches.children[i].value)
         return {
             "apkPath": analysis.path,
-            "package": packageField.text.trim(),
-            "displayName": nameField.text.trim(),
-            "version": versionField.text.trim(),
-            "release": releaseField.text.trim(),
+            "release": releaseField.text === page.analysis.suggestedRelease ? "" : releaseField.text,
             "summary": summaryField.text.trim(),
             "license": licenseField.text.trim(),
             "url": urlField.text.trim(),
@@ -73,9 +71,8 @@ Page {
         }
     }
 
-    readonly property bool packageIdValid: packager.validPackageId(packageField.text.trim())
-    readonly property bool ready: !packager.busy && packageIdValid
-                                    && nameField.text.trim().length > 0 && versionField.text.trim().length > 0
+    readonly property bool ready: !packager.busy && page.analysis.ok === true
+                                    && (releaseField.acceptableInput || releaseField.text === "")
 
     AppBar {
         id: appBar
@@ -94,6 +91,9 @@ Page {
         id: flick
         anchors.fill: parent
         anchors.topMargin: appBar.height + SafeZoneRect.insets.top
+        anchors.leftMargin: SafeZoneRect.insets.left
+        anchors.rightMargin: SafeZoneRect.insets.right
+        anchors.bottomMargin: SafeZoneRect.insets.bottom
         contentHeight: column.height + Theme.paddingLarge
 
         VerticalScrollDecorator {}
@@ -169,53 +169,35 @@ Page {
                 text: qsTr("Идентификация")
             }
 
-            TextField {
-                id: nameField
+            DetailItem {
                 width: parent.width
-                label: qsTr("Название")
-                text: page.analysis.label || ""
-                EnterKey.enabled: text.trim().length > 0
-                EnterKey.iconSource: "image://theme/icon-m-enter-next"
-                EnterKey.onClicked: packageField.focus = true
+                label: qsTr("Название из APK")
+                value: page.analysis.label || ""
+                alignment: Qt.AlignLeft
+                forceValueBelow: true
+            }
+            DetailItem {
+                width: parent.width
+                label: qsTr("Идентификатор пакета Aurora")
+                value: page.analysis.suggestedPackage || ""
+                alignment: Qt.AlignLeft
+                forceValueBelow: true
+            }
+            DetailItem {
+                width: parent.width
+                label: qsTr("Версия RPM из APK")
+                value: page.analysis.suggestedVersion || ""
+                alignment: Qt.AlignLeft
+                forceValueBelow: true
             }
             TextField {
-                id: packageField
+                id: releaseField
                 width: parent.width
-                label: qsTr("Идентификатор пакета (ru.example.MyApp)")
-                text: page.analysis.suggestedPackage || ""
-                inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
-                EnterKey.enabled: page.packageIdValid
-                EnterKey.iconSource: "image://theme/icon-m-enter-next"
-                EnterKey.onClicked: versionField.focus = true
-            }
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * x
-                visible: !page.packageIdValid
-                wrapMode: Text.Wrap
-                font.pixelSize: Theme.fontSizeSmall
-                color: Theme.errorColor
-                text: qsTr("Укажите идентификатор вида ru.example.MyApp. Имя AndroidApp зарезервировано.")
-            }
-            Row {
-                width: parent.width
-                spacing: Theme.paddingMedium
-                TextField {
-                    id: versionField
-                    width: parent.width / 2 - Theme.paddingMedium
-                    label: qsTr("Версия (X.Y.Z)")
-                    text: page.analysis.suggestedVersion || "1.0"
-                    inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText
-                    EnterKey.iconSource: "image://theme/icon-m-enter-next"
-                    EnterKey.onClicked: releaseField.focus = true
-                }
-                TextField {
-                    id: releaseField
-                    width: parent.width / 2 - Theme.paddingMedium
-                    label: qsTr("Релиз")
-                    text: "1"
-                    inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText
-                }
+                label: qsTr("Релиз")
+                text: page.analysis.suggestedRelease || ""
+                placeholderText: qsTr("Следующий номер автоматически")
+                validator: RegExpValidator { regExp: /[1-9][0-9]*/ }
+                inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText
             }
             TextField {
                 id: summaryField
@@ -326,8 +308,8 @@ Page {
                 x: Theme.horizontalPageMargin
                 width: parent.width - 2 * x
                 text: packager.signingAvailable
-                      ? qsTr("Пакет будет подписан ключом regular, сохранён в «Документы/PenguDroid/%1/» и открыт для установки.").arg(nameField.text.trim())
-                      : qsTr("Ключ подписи не найден: пакет будет сохранён в «Документы/PenguDroid/%1/» без подписи и не сможет быть установлен.").arg(nameField.text.trim())
+                      ? qsTr("Пакет будет подписан ключом regular, сохранён в «Документы/PenguDroid/%1/» и открыт для установки.").arg(page.analysis.outputSubdirectory || "")
+                      : qsTr("Ключ подписи не найден: пакет будет сохранён в «Документы/PenguDroid/%1/» без подписи и не сможет быть установлен.").arg(page.analysis.outputSubdirectory || "")
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
                 font.pixelSize: Theme.fontSizeSmall
@@ -339,6 +321,7 @@ Page {
     Component {
         id: iconPicker
         ImagePickerPage {
+            allowedOrientations: Orientation.All
             title: qsTr("Иконка приложения")
             onSelectedContentChanged: {
                 if (selectedContentProperties && selectedContentProperties.filePath)

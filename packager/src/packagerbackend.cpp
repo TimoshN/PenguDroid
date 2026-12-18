@@ -156,7 +156,7 @@ void PackagerBackend::build(const QVariantMap &config)
     emit resultChanged();
     emit lastErrorChanged();
     // Without an explicit outputDir the tool writes below
-    // ~/Documents/PenguDroid/<application name>/.
+    // ~/Documents/PenguDroid/<Android manifest package ID>/.
     QVariantMap merged = config;
     if (!merged.contains(QStringLiteral("workDir")) || merged.value(QStringLiteral("workDir")).toString().isEmpty())
         merged.insert(QStringLiteral("workDir"), Packager::defaultWorkDir());
@@ -252,12 +252,6 @@ void PackagerBackend::processFinished(int exitCode, QProcess::ExitStatus status)
     }
     if (!m_result.isEmpty() && m_stage != QLatin1String("analyze"))
         emit buildFinished();
-}
-
-bool PackagerBackend::validPackageId(const QString &id) const
-{
-    QString error;
-    return Packager::validatePackageId(id, &error);
 }
 
 QString PackagerBackend::joinPath(const QString &dir, const QString &name) const

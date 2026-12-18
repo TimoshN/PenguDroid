@@ -112,8 +112,7 @@ int build(const QCommandLineParser &parser)
         config.package = parser.value(QStringLiteral("package"));
         config.displayName = parser.value(QStringLiteral("name"));
         config.version = parser.value(QStringLiteral("version"));
-        if (!option("release").isEmpty())
-            config.release = option("release");
+        config.release = option("release");
         config.summary = option("summary");
         if (!option("license").isEmpty())
             config.license = option("license");
@@ -288,26 +287,24 @@ int dump(const QCommandLineParser &parser)
 
 bool packageIdsSelftest()
 {
-    using Packager::suggestPackageId;
+    using Packager::packageIdFromApk;
     using Packager::validatePackageId;
-    const QString label = QStringLiteral("СберБанк");
     const QString manifestId = QStringLiteral("ru.sberbankmobile");
     const QString expected = QStringLiteral("io.github.denizomer10.ru.sberbankmobile");
     const QString oddId = QStringLiteral("ru.bank_app");
-    const QString hashed = suggestPackageId(label, oddId);
+    const QString hashed = packageIdFromApk(oddId);
     QString error;
-    return suggestPackageId(QStringLiteral("Simple Activity"), manifestId)
-                == QLatin1String("io.github.denizomer10.SimpleActivity")
-        && suggestPackageId(label, manifestId) == expected
-        && suggestPackageId(label, QStringLiteral("ru.otherbank")) != expected
-        && suggestPackageId(QStringLiteral("Android App"), manifestId) == expected
-        && suggestPackageId(label, {}) == QString()
+    return packageIdFromApk(QStringLiteral("org.pengudroid.simpleactivity"))
+                == QLatin1String("io.github.denizomer10.org.pengudroid.simpleactivity")
+        && packageIdFromApk(manifestId) == expected
+        && packageIdFromApk(QStringLiteral("ru.otherbank")) != expected
+        && packageIdFromApk({}).isEmpty()
         && !validatePackageId(QStringLiteral("io.github.denizomer10.AndroidApp"), &error)
         && !validatePackageId(QStringLiteral("ru.example.androidapp"), &error)
         && validatePackageId(expected, &error)
         && validatePackageId(hashed, &error)
-        && hashed == suggestPackageId(label, oddId)
-        && hashed != suggestPackageId(label, QStringLiteral("ru.bankapp"));
+        && hashed != packageIdFromApk(QStringLiteral("ru.bankapp"))
+        && hashed != packageIdFromApk(hashed.section(QLatin1Char('.'), 3));
 }
 
 /** Debug aid: header round trip, launch profiles and Aurora package IDs. */
@@ -397,7 +394,7 @@ int run(int argc, char *argv[])
     const QCommandLineOption packageOption(QStringLiteral("package"), QStringLiteral("Aurora package id"), QStringLiteral("id"));
     const QCommandLineOption nameOption(QStringLiteral("name"), QStringLiteral("display name"), QStringLiteral("name"));
     const QCommandLineOption versionOption(QStringLiteral("version"), QStringLiteral("version"), QStringLiteral("x.y.z"));
-    const QCommandLineOption releaseOption(QStringLiteral("release"), QStringLiteral("release"), QStringLiteral("n"));
+    const QCommandLineOption releaseOption(QStringLiteral("release"), QStringLiteral("RPM release (default: next for the APK package)"), QStringLiteral("n"));
     const QCommandLineOption summaryOption(QStringLiteral("summary"), QStringLiteral("summary"), QStringLiteral("text"));
     const QCommandLineOption licenseOption(QStringLiteral("license"), QStringLiteral("license"), QStringLiteral("spdx"));
     const QCommandLineOption urlOption(QStringLiteral("url"), QStringLiteral("URL"), QStringLiteral("url"));
@@ -405,7 +402,7 @@ int run(int argc, char *argv[])
     const QCommandLineOption iconModeOption(QStringLiteral("icon-mode"), QStringLiteral("Scale or Crop"), QStringLiteral("m"));
     const QCommandLineOption iconOption(QStringLiteral("icon"), QStringLiteral("custom icon image"), QStringLiteral("file"));
     const QCommandLineOption outputOption(QStringLiteral("output-dir"),
-                                           QStringLiteral("output directory (default: ~/Documents/PenguDroid/<app name>)"),
+                                           QStringLiteral("output directory (default: ~/Documents/PenguDroid/<Android package>)"),
                                            QStringLiteral("dir"));
     const QCommandLineOption templateOption(QStringLiteral("template"), QStringLiteral("packager data root"), QStringLiteral("dir"));
     const QCommandLineOption keyOption(QStringLiteral("key"), QStringLiteral("signing key"), QStringLiteral("pem"));

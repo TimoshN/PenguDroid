@@ -2553,14 +2553,15 @@ looper and, on Hybris, sets `LAYER_TYPE_SOFTWARE` on attached WebViews only.
 The ordinary Android windows are still hardware accelerated. Set
 `PENGUDROID_WEBVIEW_SOFTWARE=0` to diagnose the hardware WebView path.
 
-For startup A/B tests, set `PENGUDROID_WEBVIEW_LAZY=1` in the app's
-`pengudroid.env` profile. The provider APK is verified and its loader installed
-at the first WebView provider request, including requests from
-`Application.onCreate`. A feature check alone does not read the archive; it
-reports the presence of the configured provider payload, and the feature is
-withdrawn if preparation fails. No provider metadata or executable loader is
-published before signature verification. `PENGUDROID_WEBVIEW_LAZY=0` keeps
-the eager path (the default), and `PENGUDROID_WEBVIEW_PREWARM` takes precedence.
+Since PenguDroid 0.3.3, Aurora Qt packages with a bundled WebView provider use
+lazy preparation by default. The provider APK is verified and its loader
+installed at the first provider request; that can still be during startup if
+the app uses WebView or CookieManager from `Application.onCreate`. A feature
+check alone does not read the archive. No provider metadata or executable
+loader is published before signature verification. The log reports if lazy
+bootstrap fails and the runtime falls back to eager preparation.
+Set `PENGUDROID_WEBVIEW_LAZY=0` in the app's `pengudroid.env` to use the eager
+path; `PENGUDROID_WEBVIEW_PREWARM` still takes precedence.
 See the [headless regression probe](../fixtures/webview/lazy/).
 
 `PENGUDROID_PROBE_WEBVIEW=1` is test-only: it replaces the Activity content

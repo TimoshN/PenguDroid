@@ -8,6 +8,8 @@ import Sailfish.Silica 1.0
 import Aurora.Controls 1.0
 
 Page {
+    allowedOrientations: Orientation.All
+
     AppBar {
         id: appBar
         headerText: qsTr("О приложении")
@@ -16,6 +18,9 @@ Page {
     SilicaFlickable {
         anchors.fill: parent
         anchors.topMargin: appBar.height + SafeZoneRect.insets.top
+        anchors.leftMargin: SafeZoneRect.insets.left
+        anchors.rightMargin: SafeZoneRect.insets.right
+        anchors.bottomMargin: SafeZoneRect.insets.bottom
         contentHeight: column.height + Theme.paddingLarge
 
         VerticalScrollDecorator {}

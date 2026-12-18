@@ -1576,6 +1576,29 @@ fn use_default_ring(package: &str, mtk_armv7: bool, overridden: impl Fn(&str) ->
         ].into_iter().any(overridden)
 }
 
+fn apply_packaged_webview_env(
+    cmd: &mut std::process::Command,
+    hybris: bool,
+    overridden: impl Fn(&str) -> bool,
+) {
+    // Let the first provider request prepare and verify the APK. The hosted
+    // renderer still needs ART's looper; it cannot start an isolated service.
+    for key in [
+        "PENGUDROID_WEBVIEW",
+        "PENGUDROID_WEBVIEW_LAZY",
+        "PENGUDROID_WEBVIEW_SINGLE_PROCESS",
+        "PENGUDROID_FRAMEWORK_LOOPER",
+    ] {
+        if !overridden(key) {
+            cmd.env(key, "1");
+        }
+    }
+    // Hybris loses Chromium's EGLImage tiles. Use software just for WebView.
+    if hybris && !overridden("PENGUDROID_WEBVIEW_SOFTWARE") {
+        cmd.env("PENGUDROID_WEBVIEW_SOFTWARE", "1");
+    }
+}
+
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
     package: &str,
@@ -1863,24 +1886,7 @@ fn apply_aurora_package_env(
                 .is_file()
         })
     {
-        // The hosted framework does not provide Chromium's isolated renderer
-        // service. The in-process renderer needs to post to ART's real looper,
-        // not to the standalone NativeActivity queue that ART never drains.
-        for key in [
-            "PENGUDROID_WEBVIEW",
-            "PENGUDROID_WEBVIEW_SINGLE_PROCESS",
-            "PENGUDROID_FRAMEWORK_LOOPER",
-        ] {
-            if !overridden(key) {
-                cmd.env(key, "1");
-            }
-        }
-        // Hybris can present HWUI, but Chromium's EGLImage tile path loses
-        // WebView textures on this backend. Use a software layer on just the
-        // WebView; the rest of the Android window stays hardware accelerated.
-        if hybris && !overridden("PENGUDROID_WEBVIEW_SOFTWARE") {
-            cmd.env("PENGUDROID_WEBVIEW_SOFTWARE", "1");
-        }
+        apply_packaged_webview_env(cmd, hybris, overridden);
     }
 }
 
@@ -2665,6 +2671,23 @@ mod tests {
         std::fs::remove_file(lib.join(bridge)).unwrap();
         assert!(aurora_hybris_pthread_search_path("aarch64", &lib).is_none());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn packaged_webview_defers_unless_the_profile_overrides_it() {
+        const LAZY: &str = "PENGUDROID_WEBVIEW_LAZY";
+        let mut defaults = std::process::Command::new("guest");
+        apply_packaged_webview_env(&mut defaults, false, |_| false);
+        assert!(defaults.get_envs().any(|(key, value)| {
+            key == LAZY && value == Some(std::ffi::OsStr::new("1"))
+        }));
+
+        let mut eager = std::process::Command::new("guest");
+        eager.env(LAZY, "0");
+        apply_packaged_webview_env(&mut eager, true, |key| key == LAZY);
+        assert!(eager.get_envs().any(|(key, value)| {
+            key == LAZY && value == Some(std::ffi::OsStr::new("0"))
+        }));
     }
 
     #[test]

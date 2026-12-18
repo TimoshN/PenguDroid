@@ -62,7 +62,10 @@ or first-launch extraction. Older loose templates remain usable via `--template`
 
 `--tool build --standalone` explicitly selects the legacy launcher;
 `--no-webview` leaves the Qt launcher in place but skips WebView preparation and
-omits the provider files.
+omits the provider files. With WebView included, PenguDroid 0.3.3 defaults to
+preparing the provider on the first request, not unconditionally at launch.
+An APK that uses WebView in its own startup code can still request it before
+the first frame.
 
 ### Opt-in compact templates and split WebView
 
@@ -235,17 +238,23 @@ icon, category and permissions pre-filled from the APK is shown. "Собрать
    the key id. The signer runs from the output directory and receives only
    the RPM filename, so Cyrillic display names do not affect signing.
 
-Use a distinct Aurora package ID for each Android package and keep that ID
-across updates. The Aurora ID owns the launcher entry, icon and private data;
-changing only the APK passed to an installed host (such as MaxNext) does not
-create a separate Aurora application. If a label cannot produce a valid Latin
-name, Packager derives the suggested ID from the Android manifest package name.
-The shared `AndroidApp` name is reserved and cannot be used for new builds.
+In the GUI the APK supplies the display name and RPM version, and its manifest
+package ID supplies the stable Aurora ID under the Packager namespace. Names
+Aurora cannot represent (such as package segments containing underscores)
+get a deterministic ID. The display name, package ID and version are
+read-only; the RPM release stays editable. An older RPM with a different
+Aurora ID is a separate application. To upgrade it under that earlier ID,
+use the explicit command-line override.
 
 The result is written to
-`~/Documents/PenguDroid/<application name>/<id>-<version>-<release>.<arch>.rpm`
-(one directory per application, named after the display name entered in the
-form). When the result page appears, the package is handed to the system
+`~/Documents/PenguDroid/<Android package>/<id>-<version>-<release>.<arch>.rpm`.
+The folder name comes from `AndroidManifest.xml`, not the translated display
+name or the chosen Aurora ID. The next RPM release is suggested automatically
+and saved per Android package across Packager restarts and APK version changes.
+Older RPMs with the same Aurora ID in Documents also count, including those
+in the former display-name folders; existing files are not moved. Set a
+release manually if the earlier RPM is elsewhere. When the result page
+appears, the package is handed to the system
 installer with `Qt.openUrlExternally()`: Aurora registers
 `sailfish-installationhandler` for `application/x-rpm`, which shows the usual
 installation dialog. The "Установить" button repeats this; the page also lists
@@ -254,7 +263,9 @@ APK, 2395 packaged files, 661 MB of content) takes about 80 seconds on a
 Dialog-S.
 
 All actions are buttons and `AppBar` controls from `Aurora.Controls`; there are
-no pulley menus. The generated package is a regular PenguDroid application: its
+no pulley menus. The Packager pages and file pickers follow Aurora's screen
+rotation setting. This does not change the orientation chosen for the generated
+Android app. The generated package is a regular PenguDroid application: its
 desktop entry runs `<id> --cli launch <name>.apk --backend art --log
 <Name>.launch.log`, its private directories are
 `~/.local/share/<Organization>/<Application>` and the shims are found in
@@ -268,13 +279,17 @@ The same binary is the worker used by the GUI; it can be run over ssh:
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool info
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool analyze --apk ~/Downloads/app.apk
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool build \
-    --apk ~/Downloads/app.apk --package ru.example.MyApp --name "My App" \
-    --version 1.2.3 --release 1 [--orientation Portrait] [--permission Internet …] \
+    --apk ~/Downloads/app.apk [--release N] [--orientation Portrait] [--permission Internet …] \
     [--icon ~/Pictures/icon.png] [--output-dir DIR] [--level 6] [--no-sign] [--no-verify]
-    # without --output-dir: ~/Documents/PenguDroid/<display name>/
+    # default release: next for the Android package
+    # default output: ~/Documents/PenguDroid/<Android package>/
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool sign --rpm FILE [--key PEM --cert PEM]
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool inspect --rpm FILE [--no-verify]
 ```
+
+The CLI defaults to the same APK-derived identity as the GUI. Explicit
+`--package`, `--name` and `--version` options are still available for legacy
+packages and automation.
 
 Every command prints one compact JSON object per line (`progress`, `log`,
 `warning`, `analysis`, `result` or `error`). `--tool dump --apk FILE --entry NAME`

@@ -10,6 +10,7 @@ import Aurora.Controls 1.0
 
 Page {
     id: page
+    allowedOrientations: Orientation.All
 
     // The file picker may still be popping back when the analysis finishes.
     StackPusher {
@@ -44,6 +45,9 @@ Page {
     SilicaFlickable {
         anchors.fill: parent
         anchors.topMargin: appBar.height + SafeZoneRect.insets.top
+        anchors.leftMargin: SafeZoneRect.insets.left
+        anchors.rightMargin: SafeZoneRect.insets.right
+        anchors.bottomMargin: SafeZoneRect.insets.bottom
         contentHeight: column.height + Theme.paddingLarge
 
         VerticalScrollDecorator {}
@@ -60,7 +64,7 @@ Page {
 
             Image {
                 anchors.horizontalCenter: parent.horizontalCenter
-                width: Theme.itemSizeExtraLarge * 2
+                width: Theme.itemSizeExtraLarge * (page.isLandscape ? 1 : 2)
                 height: width
                 sourceSize.width: width
                 sourceSize.height: height
@@ -100,7 +104,7 @@ Page {
                 x: Theme.horizontalPageMargin
                 width: parent.width - 2 * x
                 visible: packager.templateReady
-                text: qsTr("Готовые пакеты сохраняются в «Документы/PenguDroid/<название приложения>/».")
+                text: qsTr("Готовые пакеты сохраняются в «Документы/PenguDroid/<Android-пакет>/».")
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
                 color: Theme.secondaryColor

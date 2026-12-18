@@ -92,6 +92,7 @@ struct AnalyzeResult {
     QString iconPreview;     //!< PNG preview written into the work directory
     QString suggestedPackage;
     QString suggestedVersion;
+    QString suggestedRelease;
     int entryCount = 0;
 
     QJsonObject toJson() const;
@@ -102,7 +103,7 @@ struct BuildConfig {
     QString package;
     QString displayName;
     QString version;
-    QString release = QStringLiteral("1");
+    QString release; //!< Empty selects the next release for the APK package.
     QString summary;
     QString license = QStringLiteral("Proprietary");
     QString url;
@@ -172,18 +173,13 @@ QString deviceArch();
 QString hostAbi();
 /** Root directory for finished packages: `~/Documents/PenguDroid`. */
 QString defaultOutputDir();
-/** Directory for the packages of one application:
- *  `~/Documents/PenguDroid/<application display name>` (or the package id
- *  when the name has no usable characters). */
-QString outputDirFor(const BuildConfig &config);
-/** Turns a display name into a directory name: path separators and other
- *  characters that are problematic in file names are replaced. */
-QString safeDirName(const QString &name);
+/** `~/Documents/PenguDroid/<Android manifest package ID>`. */
+QString outputDirFor(const QString &androidPackage);
 QString defaultTemplateRoot();
 QString defaultWorkDir();
 
 bool validatePackageId(const QString &id, QString *error);
-QString suggestPackageId(const QString &label, const QString &androidPackage);
+QString packageIdFromApk(const QString &androidPackage);
 QString sanitizeVersion(const QString &versionName, quint64 versionCode);
 QString sanitizeRelease(const QString &release);
 /** Maps `android:screenOrientation` of the launcher to an Aurora orientation. */

@@ -5,6 +5,8 @@
  */
 #include "packager.h"
 #include "apkinfo.h"
+#include "packager-version.h"
+#include "releasehistory.h"
 #include "rpmwriter.h"
 #include "zipreader.h"
 
@@ -20,6 +22,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
@@ -28,6 +31,7 @@
 #include <QVector>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 namespace Packager {
@@ -242,48 +246,9 @@ QString defaultOutputDir()
     return QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + QStringLiteral("/PenguDroid");
 }
 
-QString safeDirName(const QString &name)
+QString outputDirFor(const QString &androidPackage)
 {
-    QString out;
-    bool lastSpace = false;
-    for (const QChar c : name.trimmed()) {
-        const ushort u = c.unicode();
-        const bool keep = (u >= 0x30 && u <= 0x39) || (u >= 0x41 && u <= 0x5a) || (u >= 0x61 && u <= 0x7a)
-                          || u >= 0x80 // letters of any script
-                          || c == QLatin1Char(' ') || c == QLatin1Char('-') || c == QLatin1Char('_')
-                          || c == QLatin1Char('.') || c == QLatin1Char('+') || c == QLatin1Char('(')
-                          || c == QLatin1Char(')') || c == QLatin1Char('\'');
-        const bool space = c.isSpace();
-        if (space) {
-            if (!out.isEmpty() && !lastSpace)
-                out += QLatin1Char(' ');
-            lastSpace = true;
-            continue;
-        }
-        lastSpace = false;
-        if (!keep) {
-            out += QLatin1Char('_');
-            continue;
-        }
-        out += c;
-    }
-    while (out.startsWith(QLatin1Char('.')))
-        out.remove(0, 1);
-    while (out.endsWith(QLatin1Char('.')))
-        out.chop(1);
-    if (out.size() > 80)
-        out = out.left(80).trimmed();
-    return out;
-}
-
-QString outputDirFor(const BuildConfig &config)
-{
-    QString name = safeDirName(config.displayName);
-    if (name.isEmpty())
-        name = safeDirName(config.applicationName());
-    if (name.isEmpty())
-        name = config.package;
-    return defaultOutputDir() + QLatin1Char('/') + name;
+    return QDir(defaultOutputDir()).filePath(apkStorageName(androidPackage));
 }
 
 QString defaultTemplateRoot()
@@ -328,35 +293,22 @@ bool validatePackageId(const QString &id, QString *error)
     return true;
 }
 
-QString suggestPackageId(const QString &label, const QString &androidPackage)
+QString packageIdFromApk(const QString &androidPackage)
 {
-    const QString prefix = QStringLiteral("io.github.denizomer10.");
-    const QString source = label.isEmpty() ? androidPackage.section(QLatin1Char('.'), -1) : label;
-    QString camel;
-    bool upper = true;
-    for (const QChar c : source) {
-        if (c.isLetterOrNumber() && c.unicode() < 128) {
-            camel.append(upper ? c.toUpper() : c);
-            upper = false;
-        } else {
-            upper = true;
-        }
-    }
-    QString error;
-    const QString fromLabel = prefix + camel;
-    if (validatePackageId(fromLabel, &error))
-        return fromLabel;
     if (androidPackage.isEmpty())
         return {};
-
-    // Preserve the Android namespace when the label cannot make an ID. For
-    // names Aurora cannot represent (e.g. underscores or oversized IDs),
-    // use a stable digest instead of a lossy rewrite or a shared placeholder.
+    // Put APK-backed RPMs in our namespace so an Android manifest cannot
+    // accidentally select an unrelated system package as an update target.
+    const QString prefix = QStringLiteral("io.github.denizomer10.");
     const QString digestNamespace = QStringLiteral("apkid.");
     const QString fromManifest = prefix + androidPackage;
+    QString error;
     if (androidPackage.contains(QLatin1Char('.')) && !androidPackage.startsWith(digestNamespace)
             && validatePackageId(fromManifest, &error))
         return fromManifest;
+
+    // Aurora cannot express some Android IDs (e.g. underscores). Keep them
+    // distinct and stable instead of translating the label or sharing a name.
     const QByteArray hash = QCryptographicHash::hash(androidPackage.toUtf8(), QCryptographicHash::Sha256);
     return prefix + digestNamespace + QLatin1Char('h') + QString::fromLatin1(hash.toHex());
 }
@@ -599,6 +551,8 @@ QJsonObject AnalyzeResult::toJson() const
     out.insert(QStringLiteral("iconPreview"), iconPreview);
     out.insert(QStringLiteral("suggestedPackage"), suggestedPackage);
     out.insert(QStringLiteral("suggestedVersion"), suggestedVersion);
+    out.insert(QStringLiteral("suggestedRelease"), suggestedRelease);
+    out.insert(QStringLiteral("outputSubdirectory"), apkStorageName(androidPackage));
     out.insert(QStringLiteral("entryCount"), entryCount);
     return out;
 }
@@ -633,6 +587,8 @@ bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *re
     table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
     r.androidPackage = manifest.package;
     r.label = manifest.resolvedLabel(&table);
+    if (r.label.isEmpty())
+        r.label = manifest.package;
     r.versionName = manifest.versionName;
     r.versionCode = manifest.versionCode;
     r.minSdk = manifest.minSdk;
@@ -657,8 +613,14 @@ bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *re
     r.hostAbiPresent = abis.isEmpty() || abis.contains(r.hostAbi);
     r.permissions = manifest.permissions;
     r.suggestedPermissions = suggestedPermissions(manifest.permissions);
-    r.suggestedPackage = suggestPackageId(r.label, r.androidPackage);
+    r.suggestedPackage = packageIdFromApk(r.androidPackage);
     r.suggestedVersion = sanitizeVersion(r.versionName, r.versionCode);
+    quint64 last = 0;
+    if (!readLastRelease(releaseHistoryPath(r.androidPackage), &last, error))
+        return false;
+    last = qMax(last, highestExistingRelease(r.suggestedPackage, defaultOutputDir(), outputDirFor(r.androidPackage)));
+    if (last < std::numeric_limits<quint64>::max())
+        r.suggestedRelease = QString::number(last + 1);
 
     IconRenderer renderer(zip, &table);
     IconSource source;
@@ -673,7 +635,7 @@ bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *re
         *error = QStringLiteral("cannot render the launcher icon: %1").arg(renderError);
         return false;
     }
-    const QString previewPath = workDir + QStringLiteral("/analyze/") + manifest.package
+    const QString previewPath = workDir + QStringLiteral("/analyze/") + apkStorageName(manifest.package)
                                 + QStringLiteral("/icon-preview.png");
     if (!writeFile(previewPath, preview, error))
         return false;
@@ -1125,12 +1087,7 @@ bool hashFile(const QString &path, QByteArray *sha256, QString *error)
 bool build(const BuildConfig &config, BuildResult *result, const ProgressCallback &progress,
            const LogCallback &log, QString *error)
 {
-    Q_UNUSED(log);
     QString innerError;
-    if (!config.validate(&innerError)) {
-        *error = innerError;
-        return false;
-    }
     const Template tpl = Template::discover(config.templateRoot.isEmpty() ? defaultTemplateRoot()
                                                                           : config.templateRoot);
     if (!tpl.validate(&innerError)) {
@@ -1151,10 +1108,57 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     for (QString &permission : cfg.permissions)
         permission = permission.trimmed();
     cfg.permissions.removeDuplicates();
-    cfg.release = sanitizeRelease(cfg.release);
     cfg.orientation = cfg.orientation.isEmpty() ? QStringLiteral("All") : cfg.orientation;
+    ZipReader zip;
+    if (!zip.open(cfg.apkPath, error))
+        return false;
+    const QByteArray axml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, &innerError);
+    Manifest manifest;
+    if (axml.isEmpty() || !manifest.parse(axml, &innerError)) {
+        *error = innerError;
+        return false;
+    }
+    ResourceTable table;
+    table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
+    if (cfg.package.isEmpty())
+        cfg.package = packageIdFromApk(manifest.package);
+    if (cfg.version.isEmpty())
+        cfg.version = sanitizeVersion(manifest.versionName, manifest.versionCode);
+    if (cfg.displayName.trimmed().isEmpty()) {
+        cfg.displayName = manifest.resolvedLabel(&table);
+        if (cfg.displayName.isEmpty())
+            cfg.displayName = manifest.package;
+    }
+    if (!cfg.validate(error))
+        return false;
+
     if (cfg.outputDir.isEmpty())
-        cfg.outputDir = outputDirFor(cfg);
+        cfg.outputDir = outputDirFor(manifest.package);
+    const QString history = releaseHistoryPath(manifest.package);
+    if (history.isEmpty() || !QDir().mkpath(QFileInfo(history).absolutePath())) {
+        *error = QStringLiteral("cannot create the release history directory");
+        return false;
+    }
+    // Serialize builds of this APK identity while the release number is in use.
+    QLockFile lock(history + QStringLiteral(".lock"));
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock(0)) {
+        *error = QStringLiteral("cannot lock release history for %1 (another build may be running)").arg(manifest.package);
+        return false;
+    }
+    quint64 lastSaved = 0;
+    if (!readLastRelease(history, &lastSaved, error))
+        return false;
+    const quint64 last = qMax(lastSaved, highestExistingRelease(cfg.package, defaultOutputDir(), cfg.outputDir));
+    if (cfg.release.trimmed().isEmpty()) {
+        if (last == std::numeric_limits<quint64>::max()) {
+            *error = QStringLiteral("release counter is exhausted; specify a release number");
+            return false;
+        }
+        cfg.release = QString::number(last + 1);
+    } else {
+        cfg.release = sanitizeRelease(cfg.release);
+    }
     if (cfg.workDir.isEmpty())
         cfg.workDir = defaultWorkDir();
     const QString arch = deviceArch();
@@ -1168,18 +1172,8 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     }
 
     BuildResult r;
-    ZipReader zip;
-    if (!zip.open(cfg.apkPath, error))
-        return false;
-    const QByteArray axml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, &innerError);
-    Manifest manifest;
-    if (axml.isEmpty() || !manifest.parse(axml, &innerError)) {
-        *error = innerError;
-        return false;
-    }
-    ResourceTable table;
-    table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
-    log(QStringLiteral("APK %1 %2 (%3)").arg(manifest.package, manifest.versionName, cfg.apkPath));
+    log(QStringLiteral("APK %1 %2 (%3); RPM release %4").arg(manifest.package, manifest.versionName,
+                                                          cfg.apkPath, cfg.release));
     const QStringList qtArgs = qtHost ? qtLaunchArguments(manifest.permissions, cfg.permissions, tpl.codec2Profile())
                                       : QStringList();
     if (qtHost)
@@ -1563,6 +1557,11 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     } else {
         r.warnings.append(QStringLiteral("the package is unsigned (signing was disabled)"));
     }
+
+    const quint64 latest = qMax(last, releaseNumber(cfg.release));
+    QString historyError;
+    if (latest > lastSaved && !saveLastRelease(history, latest, &historyError))
+        r.warnings.append(historyError);
 
     // 8. Clean the work directory; the analysis preview lives elsewhere.
     removeDir(workDir, nullptr);
