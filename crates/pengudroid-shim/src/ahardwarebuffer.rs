@@ -644,6 +644,15 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper12importBufferEPK13nati
     )
 }
 
+/// Resolve Android's logical window formats to formats that own real pixels.
+pub(crate) fn concrete_window_format(format: i32) -> i32 {
+    match format {
+        -3 | -2 => FORMAT_RGBA_8888 as i32, // TRANSLUCENT / TRANSPARENT
+        -1 => FORMAT_RGBX_8888 as i32,      // OPAQUE
+        format => format,
+    }
+}
+
 /// Shared body of allocation entry points.
 unsafe fn allocate_buffer(
     width: u32,
@@ -657,6 +666,11 @@ unsafe fn allocate_buffer(
     if out_handle.is_null() {
         return -22;
     }
+    // Android WindowManager can request a logical PixelFormat rather than a
+    // storage format (e.g. TRANSLUCENT for a software dialog). Resolve it
+    // before describing the memfd to BLAST. A raw negative format also sets
+    // the protocol's native-handle transport bits when cast to u32.
+    let format = concrete_window_format(format);
     // Decoder output: a host gralloc buffer the GPU can import directly.
     if format as u32 == FORMAT_YV12 {
         if let Some((handle, stride)) = crate::gralloc_buffer::allocate(width, height, format, usage) {
@@ -2308,6 +2322,34 @@ mod tests {
                 ),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn logical_window_formats_allocate_concrete_packed_pixels() {
+        for (requested, expected) in [
+            (-3, FORMAT_RGBA_8888),
+            (-2, FORMAT_RGBA_8888),
+            (-1, FORMAT_RGBX_8888),
+        ] {
+            let mut handle = std::ptr::null();
+            let mut stride = 0;
+            unsafe {
+                assert_eq!(
+                    allocate_buffer(13, 7, requested, 1, 0x30, &mut handle, &mut stride),
+                    0
+                );
+                assert_eq!((*handle).data[2] as u32, expected);
+                assert_eq!(stride, 13);
+                assert_eq!(libc::lseek((*handle).data[0], 0, libc::SEEK_END), 13 * 7 * 4);
+                assert_eq!(
+                    _ZN7android19GraphicBufferMapper10freeBufferEPK13native_handle(
+                        std::ptr::null_mut(),
+                        handle
+                    ),
+                    0
+                );
+            }
         }
     }
 

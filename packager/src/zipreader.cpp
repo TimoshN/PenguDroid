@@ -245,6 +245,9 @@ QList<ZipEntry> ZipReader::entriesWithPrefix(const QString &prefix) const
 
 QByteArray ZipReader::readEntry(const ZipEntry &entry, quint64 limit, QString *error) const
 {
+    QString ignored;
+    if (!error)
+        error = &ignored;
     EntryReader reader(m_path, entry, limit);
     if (!reader.open(error))
         return QByteArray();
@@ -268,7 +271,8 @@ QByteArray ZipReader::readNamed(const QString &name, quint64 limit, QString *err
 {
     const ZipEntry *found = entry(name);
     if (!found) {
-        *error = QStringLiteral("no entry `%1`").arg(name);
+        if (error)
+            *error = QStringLiteral("no entry `%1`").arg(name);
         return QByteArray();
     }
     return readEntry(*found, limit, error);

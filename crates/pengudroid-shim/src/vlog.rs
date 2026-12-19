@@ -76,6 +76,22 @@ int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
     return n;
 }
 
+/* `__android_log_vprint(prio, tag, fmt, ap)` takes va_list *by its C ABI*.
+ * On AArch64 it is not the same as an opaque Rust pointer. Copy it so
+ * formatting neither advances the caller's list nor expands it twice. */
+int __android_log_vprint(int prio, const char *tag, const char *fmt, __pd_va_list ap) {
+    char rendered[1024];
+    if (fmt == 0) {
+        return -1;
+    }
+    __pd_va_list copy;
+    __builtin_va_copy(copy, ap);
+    int n = vsnprintf(rendered, sizeof(rendered), fmt, copy);
+    __builtin_va_end(copy);
+    __pengudroid_log_rendered(prio, tag, n < 0 ? fmt : rendered);
+    return n;
+}
+
 /* `__android_log_assert(cond, tag, fmt, ...)` — noreturn. */
 void __android_log_assert(const char *cond, const char *tag, const char *fmt, ...) {
     char rendered[1024];
@@ -246,6 +262,7 @@ int __vfprintf_chk(__pd_FILE *stream, int flags, const char *fmt, __pd_va_list a
 pub const C_SYMBOLS: &[&str] = &[
     "fprintf",
     "__android_log_print",
+    "__android_log_vprint",
     "__android_log_assert",
     "__android_log_buf_print",
     "__android_log_bswrite",

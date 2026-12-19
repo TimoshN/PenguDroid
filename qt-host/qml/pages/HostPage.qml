@@ -147,9 +147,10 @@ Page {
     }
 
     HostStartupPanel {
+        id: startupPanel
         anchors.fill: androidSurface
         z: 20
-        opacity: !androidSurface.hasFrame || failed ? 1.0 : 0.0
+        opacity: !androidSurface.hasFrame || startupPanel.failed ? 1.0 : 0.0
         visible: opacity > 0.0
 
         Behavior on opacity {

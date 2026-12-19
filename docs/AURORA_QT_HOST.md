@@ -75,6 +75,16 @@ top of `qthost.rs`.
 - `NOTIFICATION`: a verified guest's local notification operation (post, cancel, or cancel all).
 - `TELECOM_UPDATE`, `TELECOM_READY`, `TELECOM_ACTION`: VoIP lifecycle and controls between the guest bridge and the Aurora Call API.
 - Touch/key/text/geometry/vsync/close/visibility travel back the same way.
+- `TOUCH` (0x82, unchanged Qt protocol v2) carries phase, slot and position.
+  Main IPC v30 preserves them in one `InputKind::Touch` record (tag 17),
+  rather than emulating a left mouse button for every finger. The v2 input
+  poll record stores guest x/y at offsets 8/12 and slot/phase as little-endian
+  u32 at 16/20. Adjacent moves can coalesce only within the same contact.
+  The input pump assigns stable Android pointer IDs to arbitrary slots, keeps
+  one gesture root and down time, and sends indexed POINTER_DOWN/POINTER_UP.
+  Lifting the first finger must not renumber the remaining finger. Cancellation
+  and loss of visibility cancel the gesture, not a series of taps. Rebuild
+  the daemon, CLI, EGL and runtime shims together when upgrading from v29.
 - `WHEEL` (0x90) carries the surface ID, local pointer x/y and fractional
   horizontal/vertical steps. The daemon maps only x/y to the current guest
   buffer, forwarding all four values as one `PointerScroll` (tag 16, IPC v29).
@@ -216,7 +226,7 @@ association to avoid guessing that a BLAST-backed child is a
 When Android copies a BLAST queue into a Surface, the Qt guest matches
 `SurfaceView.mBlastBufferQueue.mNativeObject` on the calling thread. It
 captures the view's `mSubLayer`, `mScreenRect` and owning popup's ViewRoot
-identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v29).
+identity. Both EGL and BLAST video use `CreateSurfaceView` (main IPC v30).
 The host receives layout and order before any buffers. Each window is
 composited as a group: negative sub-layers, window, then sub-layers at Z >= 0.
 Equal sub-layers use control creation order, not the first completed swap.
@@ -482,6 +492,19 @@ at their new defaults on .119, same 2GIS test package, ten alternating
 No map cadence regression was observed in this pair. The exact region
 varied, and seven vs eight gestures had complete swap batches, so this
 is not evidence that the allocator generally increases FPS.
+
+## CPU detection in packaged Android apps
+
+Some sandboxed Aurora applications have a readable `/proc/cpuinfo` but
+cannot open `/sys/devices/system/cpu/{present,possible}`. Older Android
+NDK cpu-features then reports one CPU. For ordinary read-only opens of
+these two paths, the Qt-host shim can supply a read-only list derived
+from the processor IDs visible in `/proc/cpuinfo`. It keeps real nonempty
+lists, preserves holes in the IDs, changes no CPU affinity and requires
+no new permissions. This is a snapshot of visible processors, not a way
+to enumerate offline or hidden hardware. Set `PENGUDROID_CPU_TOPOLOGY=0`
+to disable the fallback for a comparison; `1` also enables it outside Qt.
+See [Genshin](GENSHIN.md) for the observed effect on Unity lighting.
 
 ## Texture lifetime (Mali safety)
 
@@ -3149,8 +3172,8 @@ idle time included. Qt reports only whole 60-frame batches; gestures with
 incomplete Qt coverage are excluded from the Qt rate. Older logs can still
 report guest rates using the guest input-poll edges. An async ACK is not a Qt
 swap, and a Qt swap is not physical scanout or proof of changed pixels. The
-Qt path translates touch through the existing single-pointer bridge; the
-swipe test does not validate multi-touch or the touchscreen hardware latency.
+Qt path at the time used the single-pointer bridge; the swipe test does
+not validate multi-touch or the touchscreen hardware latency.
 
 The `.50` replay used `audb -d phone50 swipe --duration 750 --steps 45`
 with `(365,1020) → (365,540)` alternating with the reverse. In release 95's

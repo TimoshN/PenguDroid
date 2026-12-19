@@ -162,6 +162,20 @@ fn xapk_base_file(manifest: &[u8]) -> Option<String> {
     None
 }
 
+fn xapk_base_from_apks(data: &[u8], members: &[String]) -> Result<String, String> {
+    let mut base = None;
+    for name in members {
+        let bytes = apk::extract_named_bytes(data, name).map_err(|e| format!("{name}: {e}"))?;
+        let info = apk::read_apk_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?;
+        if info.split_name.is_none() {
+            if base.replace(name.clone()).is_some() {
+                return Err("XAPK has multiple base APKs".into());
+            }
+        }
+    }
+    base.ok_or_else(|| "XAPK has no base APK".into())
+}
+
 impl Bundle {
     /// Open a container and classify its members.
     pub fn open(path: &Path) -> Result<Bundle, String> {
@@ -199,9 +213,9 @@ impl Bundle {
         // The base APK is the one Play calls `base.apk`; bundletool writes
         // `splits/base-master.apk`. An XAPK names its members after the app and
         // declares the base in `manifest.json`'s `split_apks[]`, so read that
-        // first. Otherwise take the first member, which is the base in every
-        // wrapper seen in practice.
-        let base = apk_members
+        // first. Some XAPK exporters omit manifest.json and do not put the
+        // base first; in that case use the inner Android manifests.
+        let conventional_base = apk_members
             .iter()
             .find(|n| {
                 let n = n.to_ascii_lowercase();
@@ -220,8 +234,15 @@ impl Bundle {
                 } else {
                     None
                 }
-            })
-            .unwrap_or_else(|| apk_members.remove(0));
+            });
+        let base = match conventional_base {
+            Some(name) => name,
+            None if kind == Kind::Xapk && apk_members.len() > 1 => {
+                xapk_base_from_apks(&data, &apk_members)
+                    .map_err(|error| format!("{}: {error}", path.display()))?
+            }
+            None => apk_members.remove(0),
+        };
 
         let mut splits = Vec::new();
         let mut abis = Vec::new();
@@ -350,8 +371,17 @@ impl Bundle {
         // OBB data keeps its `Android/obb/<pkg>/` layout, which is what the
         // Android APIs (and our asset lookup) expect.
         for (name, _) in &self.obb {
-            let rel = name.trim_start_matches('/');
-            let path = dest.join(rel);
+            // Construct the output only from the canonical package/filename
+            // layout. Path::components alone normalizes some unsafe spellings.
+            let parts: Vec<_> = name.split('/').collect();
+            if parts.len() != 4
+                || parts[3].is_empty()
+                || !parts[3].ends_with(".obb")
+                || parts[2..].iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\'))
+            {
+                return Err(format!("invalid OBB path `{name}`"));
+            }
+            let path = dest.join(name);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -540,15 +570,14 @@ mod tests {
         assert_eq!(b.abis, vec!["arm64-v8a"]);
         assert_eq!(b.splits.len(), 1);
         assert_eq!(b.splits[0].name, "split_config.arm64_v8a.apk");
-        // Without a manifest the first member is still the fallback.
+        // Without an outer manifest, arbitrary non-APK bytes cannot supply a base.
         let path2 = dir.join("game2.xapk");
         std::fs::write(
             &path2,
             make_zip(&[("aaa.apk", b"FIRST"), ("bbb.apk", b"SECOND")]),
         )
         .unwrap();
-        let b2 = Bundle::open(&path2).unwrap();
-        assert_eq!(b2.base, "aaa.apk");
+        assert!(Bundle::open(&path2).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

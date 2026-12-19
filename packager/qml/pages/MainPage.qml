@@ -33,7 +33,7 @@ Page {
     AppBar {
         id: appBar
         headerText: qsTr("PenguDroid Packager")
-        subHeaderText: qsTr("APK → RPM для Aurora OS")
+        subHeaderText: qsTr("APK / XAPK → RPM для Aurora OS")
         AppBarSpacer {}
         AppBarButton {
             icon.source: "image://theme/icon-m-about"
@@ -74,7 +74,7 @@ Page {
             Label {
                 x: Theme.horizontalPageMargin
                 width: parent.width - 2 * x
-                text: qsTr("Выберите APK-файл Android-приложения. PenguDroid Packager соберёт из него установочный пакет (RPM) для ОС Аврора со средой запуска Android-приложений и откроет его для установки.")
+                text: qsTr("Выберите APK или XAPK Android-приложения. PenguDroid Packager соберёт из него установочный пакет (RPM) для ОС Аврора со средой запуска Android-приложений и откроет его для установки.")
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
                 color: Theme.secondaryColor
@@ -82,7 +82,7 @@ Page {
 
             Button {
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: qsTr("Выбрать APK")
+                text: qsTr("Выбрать APK или XAPK")
                 icon.source: "image://theme/icon-m-file-apk"
                 preferredWidth: Theme.buttonWidthLarge
                 enabled: !packager.busy && packager.templateReady

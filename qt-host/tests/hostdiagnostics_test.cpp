@@ -66,6 +66,50 @@ static void readsMetadataAndAppliesStages()
     COMPARE(failed.elapsedMs(), failedAt);
 }
 
+static void reportsAnAbortBeforeTheProcessExits()
+{
+    QTemporaryDir root;
+    VERIFY(root.isValid());
+    const QString log = QDir(root.path()).filePath(QStringLiteral("launch.log"));
+    const QByteArray stale("[pengudroid:log] FATAL abort: abort message: previous session\n");
+    VERIFY(put(log, stale));
+    HostDiagnostics host({}, {}, root.path(), {});
+    host.addLog(QStringLiteral("Guest"), log, stale.size(), true);
+    VERIFY(put(log, "pengudroid launch stage: 24/25 CREATING ACTIVITY (at 4 ms)\n"
+                    "[pengudroid:log] WARN Example: abort not requested\n"
+                    "[pengudroid:log] FATAL abort: abort message: Poco::", QIODevice::Append));
+    QEventLoop wait;
+    QTimer::singleShot(350, &wait, &QEventLoop::quit);
+    wait.exec();
+    COMPARE(host.stage(), 24);
+    VERIFY(host.error().isEmpty());
+    VERIFY(put(log, "SystemException\n", QIODevice::Append));
+    QTimer::singleShot(350, &wait, &QEventLoop::quit);
+    wait.exec();
+    VERIFY(host.error().contains(QStringLiteral("Poco::SystemException")));
+    VERIFY(host.errorDetails().contains(QStringLiteral("FATAL abort")));
+    VERIFY(!host.errorDetails().contains(QStringLiteral("previous session")));
+    host.firstFrame();
+    VERIFY(!host.firstFrameSeen());
+}
+
+static void reportsArtExitFromTheLogAfterFirstFrame()
+{
+    QTemporaryDir root;
+    VERIFY(root.isValid());
+    const QString log = QDir(root.path()).filePath(QStringLiteral("launch.log"));
+    HostDiagnostics host({}, {}, root.path(), {});
+    host.addLog(QStringLiteral("Guest"), log, 0, true);
+    host.firstFrame();
+    VERIFY(host.firstFrameSeen());
+    VERIFY(put(log, "pengudroid launch: ART exited; closing the application (status 0)\n"
+                    "pengudroid launch: ART exited; closing the application (status 139)\n"));
+    QEventLoop wait;
+    QTimer::singleShot(1200, &wait, &QEventLoop::quit);
+    wait.exec();
+    VERIFY(host.error().contains(QStringLiteral("139")));
+}
+
 static void exportsOnlyCurrentSession()
 {
     QTemporaryDir root;
@@ -111,6 +155,8 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     readsMetadataAndAppliesStages();
+    reportsAnAbortBeforeTheProcessExits();
+    reportsArtExitFromTheLogAfterFirstFrame();
     exportsOnlyCurrentSession();
     qInfo("Metadata, startup stages, fatal error, log preview and export verified.");
     return 0;

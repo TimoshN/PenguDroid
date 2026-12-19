@@ -64,6 +64,8 @@ pub struct Component {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApkInfo {
     pub package: String,
+    /// Manifest split name; absent for the base APK.
+    pub split_name: Option<String>,
     pub version_name: Option<String>,
     pub version_code: Option<u32>,
     pub min_sdk: Option<u32>,
@@ -1346,6 +1348,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                 match name.as_str() {
                     "manifest" => {
                         info.package = attr_str(&pool, &attrs, "package").unwrap_or_default();
+                        info.split_name = attr_str(&pool, &attrs, "split").filter(|s| !s.is_empty());
                         info.version_name = attr_str(&pool, &attrs, "versionName");
                         info.version_code = attr_int(&pool, &attrs, "versionCode");
                     }

@@ -51,6 +51,12 @@ pub fn plan(apk_path: &str) -> Result<(ApkInfo, Plan), String> {
         return plan_bundle(path);
     }
     let info = apk::read_apk(apk_path)?;
+    if !packaged_split_paths(path)?.is_empty() {
+        return Ok((info, Plan {
+            backend: Backend::Art,
+            reason: "installed split APKs require the Android runtime".into(),
+        }));
+    }
     let entries = apk::apk_entries(apk_path).unwrap_or_default();
     let host_abi = crate::nativelib::host_abi();
     let native_prefix = format!("lib/{host_abi}/");
@@ -111,7 +117,7 @@ fn plan_bundle(path: &std::path::Path) -> Result<(ApkInfo, Plan), String> {
         .and_then(|d| apk::extract_named_bytes(&d, "classes.dex").ok())
         .is_some();
 
-    if host_native_activity {
+    if host_native_activity && b.splits.is_empty() {
         Ok((
             info,
             Plan {
@@ -428,15 +434,16 @@ pub fn launch(args: &[String]) -> i32 {
         }
     };
 
-    // A bundle is materialised into the prefix once: `base.apk`, the split for
-    // the architecture we intend to use, and the OBB payload. Everything after
-    // this point works on an ordinary APK path.
+    // RPMs install the APKs in place. Only direct bundle launches need to
+    // materialise the base and additional APKs in the app's private prefix.
     let mut app_path = apk_path.clone();
-    // Every other member of a split bundle has to reach the app's class path as
-    // well: a `config.<abi>` split carries native libraries, but Roblox's bundle
-    // layout also names components that live beside the base. `art-test` puts
-    // each extra `--classpath` into `ApplicationInfo.splitSourceDirs`.
-    let mut split_paths: Vec<String> = Vec::new();
+    let mut split_paths = match packaged_split_paths(Path::new(&apk_path)) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("pengudroid launch: {error}");
+            return 1;
+        }
+    };
     let mut bundle_selected_abi: Option<String> = None;
     if crate::bundle::is_bundle(std::path::Path::new(&apk_path)) {
         match crate::bundle::Bundle::open(std::path::Path::new(&apk_path)) {
@@ -476,6 +483,11 @@ pub fn launch(args: &[String]) -> i32 {
                 return 1;
             }
         }
+    }
+
+    if backend == Backend::Native && !split_paths.is_empty() {
+        eprintln!("pengudroid launch: split APKs require --backend art");
+        return 2;
     }
 
     // The guest runs in the asset directory, so every path handed to it has to be
@@ -2007,6 +2019,35 @@ fn resolve_package_apk_path(path: String) -> String {
     path
 }
 
+/// Read the RPM's numbered split APKs beside its main `apps/<name>.apk`.
+/// The same layout can also be used from an unpacked directory for testing.
+fn packaged_split_paths(base: &Path) -> Result<Vec<String>, String> {
+    if base.extension().and_then(|s| s.to_str()) != Some("apk") {
+        return Ok(Vec::new());
+    }
+    let dir = base.with_extension("splits");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() == 7 && bytes.ends_with(b".apk") && bytes[..3].iter().all(u8::is_ascii_digit) {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                return Err(format!("not a regular split APK: {}", path.display()));
+            }
+            paths.push(path.into_os_string().into_string().map_err(|_| "non-UTF-8 split APK path")?);
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
 /// Highest SIMD ISA tier supported by the host CPU at runtime.
 fn host_simd_tier() -> &'static str {
     #[cfg(target_arch = "x86_64")]
@@ -2671,6 +2712,23 @@ mod tests {
         std::fs::remove_file(lib.join(bridge)).unwrap();
         assert!(aurora_hybris_pthread_search_path("aarch64", &lib).is_none());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn packaged_splits_are_discovered_in_install_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("game.apk");
+        assert!(packaged_split_paths(&base).unwrap().is_empty());
+        let dir = base.with_extension("splits");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["002.apk", "README", "001.apk", "extra.apk"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(packaged_split_paths(&base).unwrap(), [
+            dir.join("001.apk").display().to_string(),
+            dir.join("002.apk").display().to_string(),
+        ]);
+        assert!(packaged_split_paths(&temp.path().join("other.apk")).unwrap().is_empty());
     }
 
     #[test]

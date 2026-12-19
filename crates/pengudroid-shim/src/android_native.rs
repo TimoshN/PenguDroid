@@ -453,7 +453,16 @@ pub unsafe extern "C" fn ANativeWindow_setBuffersGeometry(
     else {
         return -libc::ENOSYS;
     };
-    real(w, width, height, format)
+    let result = real(w, width, height, format);
+    if result == 0 {
+        // EGL renders to a hosted FBO and never dequeues the framework
+        // buffer on which this producer request would otherwise take effect.
+        crate::binder::surface_control::set_buffer_geometry(w as usize, width, height);
+    }
+    if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
+        eprintln!("[window] setBuffersGeometry {width}x{height} format={format} result={result}");
+    }
+    result
 }
 
 /// `ANativeWindow_setBuffersTransform(w, transform)`.

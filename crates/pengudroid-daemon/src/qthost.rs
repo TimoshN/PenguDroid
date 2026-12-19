@@ -136,10 +136,10 @@ pub(crate) enum ClipboardOp<'a> {
 }
 
 /// Touch phases, mirrored on the C++ side.
-pub const TOUCH_DOWN: u8 = 0;
-pub const TOUCH_MOTION: u8 = 1;
-pub const TOUCH_UP: u8 = 2;
-pub const TOUCH_CANCEL: u8 = 3;
+pub const TOUCH_DOWN: u8 = pengudroid_proto::TouchPhase::Down as u8;
+pub const TOUCH_MOTION: u8 = pengudroid_proto::TouchPhase::Motion as u8;
+pub const TOUCH_UP: u8 = pengudroid_proto::TouchPhase::Up as u8;
+pub const TOUCH_CANCEL: u8 = pengudroid_proto::TouchPhase::Cancel as u8;
 
 /// Text kinds: 0 = commit, 1 = preedit, 2 = finish composing.
 pub const TEXT_COMMIT: u8 = 0;

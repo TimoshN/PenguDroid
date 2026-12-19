@@ -94,6 +94,7 @@ struct AnalyzeResult {
     QString suggestedVersion;
     QString suggestedRelease;
     int entryCount = 0;
+    int splitCount = 0;
 
     QJsonObject toJson() const;
 };

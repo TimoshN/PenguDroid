@@ -131,6 +131,7 @@ pub struct AppSpec<'a> {
     /// "ClassNotFoundException: com.roblox.client.gmasdk...GmaWebViewInitializerProvider"
     /// for a provider its own manifest declares.
     pub splits: &'a [std::path::PathBuf],
+    pub split_names: Option<&'a [String]>,
     pub data_dir: &'a Path,
     pub native_lib_dir: &'a Path,
     /// ABI whose native libraries were selected for this launch. An ARM64
@@ -237,6 +238,13 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
             .map(|p| p.display().to_string())
             .collect();
         let text = joined.join(":");
+        if let Some(names) = spec.split_names {
+            if let Some(id) = env.field_id(class, "splitNames", "[Ljava/lang/String;") {
+                if let Some(arr) = env.string_array(names) {
+                    env.set_object_field(info, id, arr);
+                }
+            }
+        }
         match env.field_id(class, "splitSourceDirs", "[Ljava/lang/String;") {
             Some(id) => match env.string_array(&joined) {
                 Some(arr) => {
@@ -2112,7 +2120,8 @@ fn report_surface_views(env: &JniEnv, verbose: bool) {
                     String::new()
                 },
             );
-            if id_name.contains("oneme_bottom_sheet_popup")
+            if std::env::var_os("PENGUDROID_TRACE_VIEW_RENDER_STATE").is_some()
+                || id_name.contains("oneme_bottom_sheet_popup")
                 || id_name.contains("oneme_country_container")
             {
                 let read_float = |method: &str| -> f32 {
@@ -4542,6 +4551,7 @@ pub fn loop_forever(env: &JniEnv) {
     };
     println!("apphost: entering the main Looper (API-37 loopOnce driver)");
     install_crash_handler();
+    spawn_native_stack_probe();
     let Some(_waker) = ActivityHostWaker::start(env) else {
         eprintln!("apphost: cannot start the activity-host main-queue waker");
         return;
@@ -6137,6 +6147,39 @@ fn refresh_surface_views_after_resize(env: &JniEnv, previous: &mut Option<Vec<(i
     }
 }
 
+type SurfaceInputHook = unsafe extern "C" fn(u32);
+
+struct HostedInputSubscription {
+    surface_id: u32,
+    release: SurfaceInputHook,
+}
+
+impl HostedInputSubscription {
+    fn acquire() -> Option<Self> {
+        // Qt sends input to the daemon's early root surface. Its lifetime is
+        // that of this input pump, not of any particular Android EGLSurface.
+        std::env::var_os("PENGUDROID_QT_HOST")?;
+        let surface_id = std::env::var("PENGUDROID_SURFACE_ID").ok()?.parse().ok()?;
+        if surface_id == 0 {
+            return None;
+        }
+        let acquire = shim_symbol("pengudroid_input_acquire_surface")?;
+        let release = shim_symbol("pengudroid_input_release_surface")?;
+        unsafe {
+            let acquire: SurfaceInputHook = std::mem::transmute(acquire);
+            let release: SurfaceInputHook = std::mem::transmute(release);
+            acquire(surface_id);
+            Some(Self { surface_id, release })
+        }
+    }
+}
+
+impl Drop for HostedInputSubscription {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.surface_id) };
+    }
+}
+
 fn spawn_input_pump(env: &JniEnv) {
     let Some(vm) = env.get_java_vm() else {
         return;
@@ -6152,6 +6195,7 @@ fn spawn_input_pump(env: &JniEnv) {
         };
         type Poll = unsafe extern "C" fn(*mut u8) -> i32;
         let poll: Poll = unsafe { std::mem::transmute(sym) };
+        let _hosted_input = HostedInputSubscription::acquire();
         let wait_sym = unsafe {
             libc::dlsym(
                 libc::RTLD_DEFAULT,
@@ -6434,6 +6478,7 @@ fn spawn_input_pump(env: &JniEnv) {
         const ACTION_DOWN: i32 = 0;
         const ACTION_UP: i32 = 1;
         const ACTION_MOVE: i32 = 2;
+        const ACTION_CANCEL: i32 = 3;
         const ACTION_HOVER_MOVE: i32 = 7;
         const ACTION_SCROLL: i32 = 8;
         const SOURCE_KEYBOARD: i32 = 0x101;
@@ -6472,7 +6517,7 @@ fn spawn_input_pump(env: &JniEnv) {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|ms| (1..=50).contains(ms) && std::env::var_os("PENGUDROID_QT_HOST").is_some());
         let add_batch = batch_ms.and_then(|_| env.method_id(motion_class, "addBatch", "(JFFFFI)V"));
-        let inject_samples = |action: i32, x: f32, y: f32, down_time: i64, samples: &[Sample]| {
+        let inject_samples = |action: i32, id: i32, x: f32, y: f32, down_time: i64, samples: &[Sample]| {
             let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) else {
                 return;
             };
@@ -6485,7 +6530,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 println!("input: synthetic action={action} at {x:.0},{y:.0} -> {count} root(s)");
             }
             let pending_popup = gesture_starts_on_popup.replace(std::ptr::null_mut());
-            let root = if matches!(action, ACTION_MOVE | ACTION_UP) && gesture_root.get() != 0 {
+            let root = if matches!(action, ACTION_MOVE | ACTION_UP | ACTION_CANCEL) && gesture_root.get() != 0 {
                 gesture_root.get() as JObject
             } else if action == ACTION_DOWN && !pending_popup.is_null() {
                 pending_popup
@@ -6515,12 +6560,12 @@ fn spawn_input_pump(env: &JniEnv) {
                 );
             }
             let obtain_event = |x: f32, y: f32, now: i64| {
-                if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE) {
+                if matches!(action, ACTION_DOWN | ACTION_UP | ACTION_MOVE | ACTION_CANCEL) {
                     multi_touch.as_ref().and_then(|multi| {
                         let frame = crate::keymap_gesture::Frame {
                             action,
                             starts_gesture: action == ACTION_DOWN,
-                            pointers: vec![crate::keymap_gesture::Pointer { id: 0, x, y }],
+                            pointers: vec![crate::keymap_gesture::Pointer { id, x, y }],
                         };
                         multi.obtain(&env, motion_class, &frame, down_time, now)
                     })
@@ -6569,13 +6614,13 @@ fn spawn_input_pump(env: &JniEnv) {
                     );
                 }
             }
-            if action == ACTION_UP && gesture_root.get() != 0 {
+            if matches!(action, ACTION_UP | ACTION_CANCEL) && gesture_root.get() != 0 {
                 env.delete_global_ref(gesture_root.get() as JObject);
                 gesture_root.set(0);
             }
         };
 
-        let inject = |action, x, y, down_time| inject_samples(action, x, y, down_time, &[]);
+        let inject = |action, x, y, down_time| inject_samples(action, 0, x, y, down_time, &[]);
 
         // Wheel events are generic mouse motion, not finger gestures. Use the
         // same foreground root / accessory ordering as DOWN, but never capture
@@ -6791,6 +6836,7 @@ fn spawn_input_pump(env: &JniEnv) {
             None
         });
 
+        let trace_input = std::env::var_os("PENGUDROID_TRACE_INPUT").is_some();
         let touch_state = std::cell::RefCell::new(crate::keymap_gesture::TouchState::default());
         let gesture_down = std::cell::Cell::new(0i64);
         let outside_focus_armed = std::cell::Cell::new(false);
@@ -6798,14 +6844,14 @@ fn spawn_input_pump(env: &JniEnv) {
         let deliver_samples = |event: crate::keymap_gesture::TouchEvent, samples: &[Sample]| {
             use crate::keymap_gesture::TouchEvent;
             if webview_stub_touch_active.get() {
-                if matches!(event, TouchEvent::Up { .. }) {
+                if matches!(event, TouchEvent::Up { .. } | TouchEvent::Cancel) {
                     webview_stub_touch_active.set(false);
                 }
                 return;
             }
             if let TouchEvent::Down { x, y, .. } = event {
                 let (width, height) = (surface_w() as f32, surface_h() as f32);
-                let digital_id_hit = webview_stub_enabled()
+                let digital_id_hit = touch_state.borrow().is_idle() && webview_stub_enabled()
                     && !ime_visible.get()
                     && ime_inset_height() == 0
                     && x < width / 4.0
@@ -6860,6 +6906,7 @@ fn spawn_input_pump(env: &JniEnv) {
                         }
                     }
                 }
+                TouchEvent::Cancel | TouchEvent::Down { .. } => outside_focus_armed.set(false),
                 TouchEvent::Up { .. } if outside_focus_armed.replace(false) => {
                     OUTSIDE_FOCUS_PENDING.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -6878,8 +6925,9 @@ fn spawn_input_pump(env: &JniEnv) {
                             .set(env.call_static_long(clock_class, uptime, &[]).unwrap_or(0));
                         inject(ACTION_DOWN, x, y, gesture_down.get());
                     }
-                    TouchEvent::Move { x, y, .. } => inject_samples(ACTION_MOVE, x, y, gesture_down.get(), samples),
+                    TouchEvent::Move { x, y, .. } => inject_samples(ACTION_MOVE, 0, x, y, gesture_down.get(), samples),
                     TouchEvent::Up { x, y, .. } => inject(ACTION_UP, x, y, gesture_down.get()),
+                    TouchEvent::Cancel => inject(ACTION_CANCEL, 0., 0., gesture_down.get()),
                 }
                 return;
             };
@@ -6890,18 +6938,11 @@ fn spawn_input_pump(env: &JniEnv) {
             if frame.starts_gesture {
                 gesture_down.set(now);
             }
-            // Android dialogs are particularly sensitive to the full
-            // multi-pointer MotionEvent metadata. A single contact uses the
-            // same short MotionEvent.obtain overload as the working app path;
-            // reserve the 14-argument form for actual multi-touch.
+            // Keep the remaining finger's ID even when it becomes the only
+            // pointer. A single contact still uses the normal popup/IME route.
             if frame.pointers.len() == 1 {
-                let pointer = frame.pointers[0];
-                match frame.action {
-                    0 => inject(ACTION_DOWN, pointer.x, pointer.y, gesture_down.get()),
-                    1 => inject(ACTION_UP, pointer.x, pointer.y, gesture_down.get()),
-                    2 => inject_samples(ACTION_MOVE, pointer.x, pointer.y, gesture_down.get(), samples),
-                    _ => {}
-                }
+                let p = frame.pointers[0];
+                inject_samples(frame.action, p.id, p.x, p.y, gesture_down.get(), samples);
                 return;
             }
             let Some(_frame_refs) = env.local_frame(64 + 2 * frame.pointers.len() as i32) else {
@@ -6921,10 +6962,16 @@ fn spawn_input_pump(env: &JniEnv) {
             if let Some(event) = multi.obtain(&env, motion_class, &frame, gesture_down.get(), now) {
                 localize_motion(event, origin_x, origin_y);
                 let dispatched = env.call_void(root, dispatch, &[JValue { l: event }]);
-                println!(
-                    "input: kernel dispatch action={} root={root:p} pointers={:?} ok={dispatched}",
-                    frame.action, frame.pointers
-                );
+                if frame.action != ACTION_MOVE || !dispatched || trace_input {
+                    println!(
+                        "input: multi dispatch action={:#x} count={} ok={dispatched}",
+                        frame.action, frame.pointers.len()
+                    );
+                }
+            }
+            if frame.action == ACTION_CANCEL {
+                env.delete_global_ref(root);
+                gesture_root.set(0);
             }
             if std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some() {
                 println!(
@@ -6995,6 +7042,7 @@ fn spawn_input_pump(env: &JniEnv) {
             .filter(|_| add_batch.is_some() && !kernel_touch_primary && virtual_touch.is_none())
             .map(MotionBatch::new);
         let trace_moves = std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some();
+        let mut contacts = crate::keymap_gesture::CompositorContacts::default();
         let mut kernel_pointer_ids = crate::keymap_gesture::KernelPointerIds::default();
         let mut drain_kernel_touches = || {
             let (sw, sh) = (surface_w().max(1) as f32, surface_h().max(1) as f32);
@@ -7250,7 +7298,6 @@ fn spawn_input_pump(env: &JniEnv) {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v > 0);
         let mut last_roots = std::time::Instant::now();
-        let trace_input = std::env::var_os("PENGUDROID_TRACE_INPUT").is_some();
         let mut input_heartbeat = std::time::Instant::now();
         let mut last_geometry = std::time::Instant::now();
         let battery_enabled = std::env::var_os("PENGUDROID_QT_HOST").is_some();
@@ -7318,10 +7365,15 @@ fn spawn_input_pump(env: &JniEnv) {
             }
             let received = unsafe { poll(buf.as_mut_ptr()) } != 0;
             if let Some(batch) = &mut moves {
-                let event = received.then(|| (
-                    u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-                    u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-                ));
+                let event = received.then(|| {
+                    let surface = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                    let tag = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    // Batch only a lone primary finger. Flush before any change
+                    // in the contact set, including the second DOWN.
+                    let single_move = tag == 17 && contacts.single_primary()
+                        && buf[20] == pengudroid_proto::TouchPhase::Motion as u8;
+                    (surface, if single_move { 3 } else { tag })
+                });
                 let samples = batch.poll(monotonic_ms() as u64, event);
                 if let Some(&Sample { time, x, y }) = samples.last() {
                     let Some(_refs) = env.local_frame(64) else { return };
@@ -7419,6 +7471,27 @@ fn spawn_input_pump(env: &JniEnv) {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back((text, mode));
+                continue;
+            }
+            if tag == 17 {
+                // Slots are already touch contacts, not mouse button edges.
+                // Don't feed them through the single virtual mouse slot.
+                if kernel_touch_primary { continue; }
+                let surface = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                let slot = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+                let Ok(phase) = pengudroid_proto::TouchPhase::try_from(buf[20]) else { continue };
+                let Some(event) = contacts.translate(surface, slot, phase, a, b) else { continue };
+                if contacts.single_primary() {
+                    last = (a, b);
+                    if phase == pengudroid_proto::TouchPhase::Motion {
+                        if let Some(batch) = &mut moves {
+                            let time = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
+                            batch.push(surface, Sample { time, x: a, y: b });
+                            continue;
+                        }
+                    }
+                }
+                deliver_touch_event(event);
                 continue;
             }
             if tag == 16 {
@@ -10632,16 +10705,18 @@ struct NativeSampler {
 
 impl NativeSampler {
     fn new() -> Self {
-        let sample: unsafe extern "C" fn(libc::pid_t, *mut ThreadSample, u32) -> libc::c_int =
-            match std::env::var_os("PENGUDROID_LATE_FRAME_RENDER") {
-                Some(_) => match shim_symbol("__pengudroid_sample_thread") {
-                    Some(symbol) => unsafe { std::mem::transmute(symbol) },
-                    None => return Self::disabled(),
-                },
-                None => return Self::disabled(),
-            };
+        if std::env::var_os("PENGUDROID_LATE_FRAME_RENDER").is_none() {
+            return Self::disabled();
+        }
+        Self::from_shim()
+    }
+
+    fn from_shim() -> Self {
+        let Some(symbol) = shim_symbol("__pengudroid_sample_thread") else {
+            return Self::disabled();
+        };
         Self {
-            sample: Some(sample),
+            sample: Some(unsafe { std::mem::transmute(symbol) }),
             maps: load_maps(),
             listed: false,
         }
@@ -10814,6 +10889,99 @@ impl NativeSampler {
             }
         }
         out.trim().to_string()
+    }
+}
+
+/// Bounded, opt-in native stack sampling of selected Linux thread names.
+/// An optional trigger lets us sample an observed stall without touching the UI.
+fn spawn_native_stack_probe() {
+    let Ok(names) = std::env::var("PENGUDROID_NATIVE_STACK_THREADS") else {
+        return;
+    };
+    let trigger = std::env::var_os("PENGUDROID_NATIVE_STACK_TRIGGER")
+        .map(std::path::PathBuf::from);
+    let names: Vec<_> = names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 15)
+        .take(8)
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() || trigger.as_ref().is_some_and(|path| !path.is_absolute()) {
+        eprintln!("[native-stack] invalid thread names or non-absolute trigger path");
+        return;
+    }
+    let monitor = std::thread::Builder::new().name("pd-stack-probe".into()).spawn(move || {
+        let (rounds, interval) = if let Some(trigger) = trigger {
+            eprintln!("[native-stack] armed; waiting for trigger");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+            while std::fs::File::open(&trigger).is_err() {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("[native-stack] trigger timeout");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            (3, std::time::Duration::from_millis(250))
+        } else {
+            eprintln!("[native-stack] armed; sampling every 10 seconds");
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            (24, std::time::Duration::from_secs(10))
+        };
+        let mut sampler = NativeSampler::from_shim();
+        let Some(sample_thread) = sampler.sample else {
+            eprintln!("[native-stack] sampler unavailable");
+            return;
+        };
+        for round in 1..=rounds {
+            let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+                eprintln!("[native-stack] cannot enumerate threads");
+                return;
+            };
+            sampler.maps = load_maps();
+            let mut matched = 0;
+            for task in tasks.flatten() {
+                let Ok(tid) = task.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                    continue;
+                };
+                let Ok(name) = std::fs::read_to_string(task.path().join("comm")) else {
+                    continue;
+                };
+                let name = name.trim_end();
+                if !names.iter().any(|wanted| wanted == name) {
+                    continue;
+                }
+                matched += 1;
+                let (state, wchan) = NativeSampler::thread_state(tid);
+                // Signals interrupt some syscalls even with SA_RESTART. Only
+                // sample runnable threads and threads waiting on a futex.
+                if state != 'R' && !wchan.starts_with("futex") {
+                    eprintln!("[native-stack] round={round} {name} tid={tid} {state} {wchan}: skipped syscall wait");
+                    continue;
+                }
+                let mut sample = ThreadSample { tid: 0, pc: 0, sp: 0, frames: [0; 24] };
+                let rc = unsafe { sample_thread(tid, &mut sample, 20_000) };
+                if rc != 0 || sample.tid != tid {
+                    eprintln!("[native-stack] round={round} {name} tid={tid} {state} {wchan}: no sample ({rc})");
+                    continue;
+                }
+                let chain: Vec<_> = std::iter::once(sample.pc)
+                    .chain(sample.frames.into_iter().take_while(|pc| *pc != 0))
+                    .map(|pc| sampler.symbol(pc))
+                    .collect();
+                eprintln!("[native-stack] round={round} {name} tid={tid} {state} {wchan}: {}", chain.join(" | "));
+            }
+            if matched == 0 {
+                eprintln!("[native-stack] round={round}: no matching threads");
+            }
+            if round < rounds {
+                std::thread::sleep(interval);
+            }
+        }
+        eprintln!("[native-stack] complete");
+    });
+    if let Err(error) = monitor {
+        eprintln!("[native-stack] cannot start probe: {error}");
     }
 }
 
@@ -11684,12 +11852,19 @@ fn launch_hosted_activity(
     }
     // `Activity.attach` passes `(info.flags & ActivityInfo.FLAG_HARDWARE_ACCELERATED)
     // != 0` to `Window.setWindowManager`, and that is what puts
-    // `FLAG_HARDWARE_ACCELERATED` on the window attributes. Software-activity
-    // diagnostics deliberately clear it to use the software Canvas path.
+    // `FLAG_HARDWARE_ACCELERATED` on the window attributes. An opt-in probe
+    // can keep a secondary Activity entirely off this HWUI path without
+    // changing the launch Activity or its native SurfaceViews.
+    let software_window = !initial_launch
+        && std::env::var_os("PENGUDROID_SECONDARY_VIEW_SOFTWARE").as_deref()
+            == Some(std::ffi::OsStr::new("window"));
     if let Some(id) = env.field_id(ai_class, "flags", "I") {
         // `ActivityInfo.FLAG_HARDWARE_ACCELERATED` is 0x200 in this build
         // (read out with `--dump-class`).
-        env.set_int_field(activity_info, id, 0x200);
+        env.set_int_field(activity_info, id, if software_window { 0 } else { 0x200 });
+    }
+    if software_window {
+        println!("apphost: secondary software window for {activity_name}");
     }
     if let Some(theme) = theme {
         if let Some(id) = env.field_id(ai_class, "theme", "I") {
@@ -11947,6 +12122,43 @@ fn launch_hosted_activity(
         Some(activity) => {
             println!("apphost: Activity launch returned for {activity_name}");
             let _ = webview::software_views(env, activity);
+            if !initial_launch
+                && std::env::var_os("PENGUDROID_SECONDARY_VIEW_SOFTWARE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                // Keep the Activity's EGL window/SurfaceViews. Only the
+                // ordinary Android view tree is rasterized into a CPU layer.
+                let software = (|| -> Option<bool> {
+                    let activity_class = env.find_class("android/app/Activity")?;
+                    let window_class = env.find_class("android/view/Window")?;
+                    let view_class = env.find_class("android/view/View")?;
+                    let get_window =
+                        env.method_id(activity_class, "getWindow", "()Landroid/view/Window;")?;
+                    let peek_decor =
+                        env.method_id(window_class, "peekDecorView", "()Landroid/view/View;")?;
+                    let set_layer = env.method_id(
+                        view_class,
+                        "setLayerType",
+                        "(ILandroid/graphics/Paint;)V",
+                    )?;
+                    let window = env
+                        .call_object(activity, get_window, &[])
+                        .filter(|w| !w.is_null())?;
+                    let decor = env
+                        .call_object(window, peek_decor, &[])
+                        .filter(|v| !v.is_null())?;
+                    Some(env.call_void(
+                        decor,
+                        set_layer,
+                        &[
+                            JValue { i: 1 }, // View.LAYER_TYPE_SOFTWARE
+                            JValue { l: std::ptr::null_mut() },
+                        ],
+                    ))
+                })();
+                env.exception_clear();
+                println!("apphost: secondary software view layer for {activity_name}: {software:?}");
+            }
             if initial_launch {
                 crate::launcher::report_launch_stage("25/25 STARTING AND RESUMING ACTIVITY...");
                 ACTIVITY_STARTED_MS.store(monotonic_ms() as u64, std::sync::atomic::Ordering::Release);
@@ -12657,7 +12869,24 @@ fn force_visible(env: &JniEnv, record: JObject) {
         if decor.is_null() || !env.is_same_object(env.object_field(root, view_field), decor) {
             continue;
         }
+        // handleResumeActivity can leave the window stopped when returning
+        // to an already-attached decor. makeVisible only changes visibility;
+        // a stopped ViewRoot neither redraws nor participates in hit testing.
+        // Clear it via the framework API on this activity's root only.
+        if let Some(stopped) = env.field_id(root_class, "mStopped", "Z") {
+            if env.boolean_field(root, stopped) {
+                let resumed = env
+                    .method_id(root_class, "setWindowStopped", "(Z)V")
+                    .is_some_and(|set| env.call_void(root, set, &[JValue { z: 0 }]));
+                if !resumed || env.boolean_field(root, stopped) {
+                    eprintln!("apphost: could not restart stopped window root {index}");
+                    break;
+                }
+                println!("apphost: restarted stopped window root {index}");
+            }
+        }
         surface_window(env, root_class, root, index as usize);
+        break;
     }
 }
 
@@ -16481,6 +16710,13 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     }
     if let Some(id) = env.field_id(pi_class, "versionCode", "I") {
         env.set_int_field(pi, id, spec.version_code as i32);
+    }
+    if let Some(names) = spec.split_names {
+        if let Some(id) = env.field_id(pi_class, "splitNames", "[Ljava/lang/String;") {
+            if let Some(arr) = env.string_array(names) {
+                env.set_object_field(pi, id, arr);
+            }
+        }
     }
     // A diagnostic APK may have its DEX changed after the vendor signed it.
     // In that case an explicitly supplied original APK is the only acceptable

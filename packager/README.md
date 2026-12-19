@@ -1,8 +1,8 @@
 # PenguDroid Packager (`io.github.denizomer10.PenguDroidPackager`)
 
 A standalone Silica application (Qt 5.6 / C++14 / QML, no Rust, no Python) for
-Aurora OS that does one thing: it turns an Android APK into a signed Aurora OS
-RPM that carries the PenguDroid Qt host and Android runtime, so the APK can be
+Aurora OS that turns an Android APK or a split XAPK into a signed Aurora OS RPM
+that carries the PenguDroid Qt host and Android runtime, so the app can be
 installed and launched as an ordinary Aurora application. System WebView is
 included by default; permission-dependent bridges are enabled per APK. No AOT
 compiler is bundled.
@@ -10,7 +10,8 @@ compiler is bundled.
 Everything happens on the device:
 
 1. The APK is read (`src/zipreader.cpp`, binary manifest in `src/axml.cpp`,
-   resources in `src/resources.cpp`).
+   resources in `src/resources.cpp`). For XAPK the base is identified by its
+   Android manifest and the relevant splits are kept as unchanged APKs.
 2. The launcher icon is selected and rendered, including adaptive and vector
    icons (`src/iconrenderer.cpp`, `src/drawable.cpp`).
 3. The APK's native libraries for the device ABI are extracted and de-bionic'd

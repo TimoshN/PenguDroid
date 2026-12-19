@@ -117,8 +117,7 @@ int build(const QCommandLineParser &parser)
         if (!option("license").isEmpty())
             config.license = option("license");
         config.url = option("url");
-        if (!option("orientation").isEmpty())
-            config.orientation = option("orientation");
+        config.orientation = option("orientation");
         if (!option("icon-mode").isEmpty())
             config.iconMode = option("icon-mode");
         config.customIconPath = option("icon");

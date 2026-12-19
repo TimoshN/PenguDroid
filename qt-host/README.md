@@ -45,8 +45,10 @@ preview of recent messages from the current session.
 
 Startup shows the numbered ART stages, timings and recent substeps. Early
 launcher failures, ART crashes and lost daemon connections leave a detailed
-error screen instead of closing the window. Both that screen and the info
-page can close the app or save the current session's Qt, daemon and ART logs
+error screen instead of closing the window. A native `FATAL abort` in the
+current launch log also opens that screen even if the guest's crash handler
+never exits. Both that screen and the info page can close the app or save the
+current session's Qt, daemon and ART logs
 as `<package>-<timestamp>.log` in `Documents/PenguDroid/`. The package needs
 Sailjail's `Documents` permission for the export; no logs are sent over the
 network.

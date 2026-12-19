@@ -10,18 +10,25 @@ uses the real headers, the shim's hand-written `#[repr(C)]` vtables
 (`SLObjectItf_`, `SLEngineItf_`, `SLPlayItf_`, `SLAndroidSimpleBufferQueueItf_`)
 are checked against the actual ABI rather than against a mirrored guess.
 
-It creates an engine and an output mix, creates an audio player backed by an
-Android simple buffer queue, registers a callback that re-enqueues, sets the
-player to `PLAYING`, and enqueues **silence** (so nothing audible is produced).
-Success requires the player to report `PLAYING` and at least one buffer-queue
-callback to have fired.
+The test runs both standard and Android simple buffer queues. It checks
+the volume interface, primes the stopped player with silence, then starts
+playback. No callback may run synchronously during priming. At least four
+successive completions must refill the queue and advance the playback clock.
 
 ```sh
 ./run-test.sh
 ```
 
-The shim spawns `pw-cat` (or `aplay`) per player to actually play the PCM; with
-silence buffers this is inaudible.
+The shim tries PulseAudio, then `pw-cat` or `aplay`. Completion is paced
+even when the sink is unavailable, so this is not a test of audible output.
+
+## Timing regression
+
+Run `./run-cadence.sh` (optionally with `SHIM_DIR` pointing to the release
+build). This uses a private fake libpulse-simple that blocks for 80 ms
+every eighth write. The AAudio test checks for gaps and bursts in a 10 ms
+callback stream. The OpenSL test adds 2 ms of work per refill and compares
+100 completions with wall time. Neither test sends audio to the speakers.
 
 ## Header provenance
 

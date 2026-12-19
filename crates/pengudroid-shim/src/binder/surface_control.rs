@@ -52,6 +52,8 @@ struct Producer {
     control: u32,
     // A ViewRoot producer has no SurfaceView layout.
     layout: Option<SurfaceViewLayout>,
+    // Explicit NDK producer request, independent of the Java view's bounds.
+    buffer_size: Option<(u32, u32)>,
     // Final HWUI position, including ancestor transforms, independent
     // of the provisional destination captured during Java layout.
     render_rect: Option<[i32; 4]>,
@@ -67,14 +69,16 @@ struct Scene {
 static SCENE: LazyLock<Mutex<Scene>> = LazyLock::new(Default::default);
 
 impl Scene {
+    fn producer_key(&self, window: usize) -> Option<usize> {
+        if self.surfaces.contains_key(&window) {
+            Some(window)
+        } else {
+            window.checked_sub(2 * std::mem::size_of::<usize>())
+        }
+    }
+
     fn producer(&self, window: usize) -> Option<Producer> {
-        self.surfaces
-            .get(&window)
-            .or_else(|| {
-                let surface = window.checked_sub(2 * std::mem::size_of::<usize>())?;
-                self.surfaces.get(&surface)
-            })
-            .copied()
+        self.surfaces.get(&self.producer_key(window)?).copied()
     }
 
     fn allocate(&mut self, parent: Option<u32>, flags: u32) -> Layer {
@@ -166,6 +170,7 @@ pub(crate) fn attach_surface(surface: usize, id: u32) {
                 Producer {
                     control: id,
                     layout: None,
+                    buffer_size: None,
                     render_rect: None,
                 },
             );
@@ -196,6 +201,26 @@ pub(crate) fn set_view_layout(surface: usize, layout: SurfaceViewLayout) {
     if let Some(producer) = scene.surfaces.get_mut(&surface) {
         producer.layout = Some(layout);
     }
+}
+
+/// Called only after a successful ANativeWindow_setBuffersGeometry. The
+/// dimensions apply to this producer only; (0,0) restores the default size.
+pub(crate) fn set_buffer_geometry(window: usize, width: i32, height: i32) {
+    let mut scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(key) = scene.producer_key(window) else { return };
+    let Some(producer) = scene.surfaces.get_mut(&key) else { return };
+    producer.buffer_size = (width > 0 && height > 0).then_some((width as u32, height as u32));
+}
+
+/// The EGL shim allocates its own FBO instead of dequeueing a GraphicBuffer.
+/// Return the requested size as width:height (high:low), or zero for default.
+#[no_mangle]
+pub extern "C" fn __pengudroid_surface_view_buffer_size(window: usize, control: u32) -> u64 {
+    let scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    scene.producer(window)
+        .filter(|p| p.control == control && p.layout.is_some())
+        .and_then(|p| p.buffer_size)
+        .map_or(0, |(w,h)| (u64::from(w) << 32) | u64::from(h))
 }
 
 /// RenderThread callback. Coalesce to the latest rect; never wait for IPC
@@ -286,6 +311,30 @@ mod tests {
         );
         detach_surface(surface, 65);
         assert_eq!(__pengudroid_blast_surface_layer(window), 0);
+    }
+
+    #[test]
+    fn surface_view_buffer_size_is_not_the_destination_or_the_next_producer() {
+        let surface = 0x7123_4500;
+        let window = surface + 2 * std::mem::size_of::<usize>();
+        let layout = SurfaceViewLayout { rect: [0, 0, 2000, 1200], ..Default::default() };
+        let size = __pengudroid_surface_view_buffer_size;
+        attach_surface(surface, 501);
+        set_buffer_geometry(window, 1800, 1080);
+        assert_eq!(size(window, 501), 0); // not yet a SurfaceView
+        set_view_layout(surface, layout);
+        assert_eq!(size(window, 501), (1800u64 << 32) | 1080);
+        assert_eq!(size(surface, 501), size(window, 501));
+        assert_eq!(size(window, 502), 0);
+        assert_eq!(view_layout(window), Some((501, layout)));
+        set_buffer_geometry(window, 0, 0);
+        assert_eq!(size(window, 501), 0);
+        set_buffer_geometry(window, 900, 540);
+        attach_surface(surface, 502);
+        set_view_layout(surface, layout);
+        assert_eq!(size(window, 501), 0);
+        assert_eq!(size(window, 502), 0);
+        detach_surface(surface, 502);
     }
 
     #[test]

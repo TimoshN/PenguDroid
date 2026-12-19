@@ -3,6 +3,17 @@
 //! Independent test oracle: do not derive it from the implementation table.
 use super::contract::Declaration;
 
+// The five hosted AudioSystem methods, not a closed list of all natives.
+pub(super) fn system_declarations() -> Vec<Declaration> {
+    declarations("
+0109 getPrimaryOutputFrameCount()I
+0109 getPrimaryOutputSamplingRate()I
+0109 newAudioPlayerId()I
+0109 newAudioRecorderId()I
+0109 newAudioSessionId()I
+")
+}
+
 pub(super) fn track_declarations() -> Vec<Declaration> {
     const DEX: &str = "
 0102 native_applyVolumeShaper(Landroid/media/VolumeShaper$Configuration;Landroid/media/VolumeShaper$Operation;)I

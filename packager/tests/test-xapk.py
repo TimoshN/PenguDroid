@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Usage: python3 packager/tests/test-xapk.py PACKAGER_COMMAND [ARGS...]."""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+REPO = Path(__file__).resolve().parents[2]
+PACKAGE = 'org.pengudroid.simpleactivity'
+BASE = REPO / 'fixtures/simple-activity/SimpleActivity.apk'
+
+
+def split_apk(name, package=PACKAGE, abi=None):
+    """Minimal binary Android manifest plus a sentinel asset in a split APK."""
+    strings = ['manifest', 'package', package, 'split', name]
+    no_index = 0xffffffff
+    data = b''
+    offsets = []
+    for value in strings:
+        offsets.append(len(data))
+        data += bytes((len(value), len(value))) + value.encode() + b'\0'
+    data += b'\0' * (-len(data) % 4)
+    start = 28 + 4 * len(offsets)
+    pool = struct.pack('<HH6I', 1, 28, start + len(data), len(offsets), 0,
+                       0x100, start, 0) + struct.pack('<5I', *offsets) + data
+    attrs = b''.join(struct.pack('<IIIHBBI', no_index, key, value, 8, 0, 3, value)
+                     for key, value in ((1, 2), (3, 4)))
+    tag = struct.pack('<HH5I6H', 0x102, 16, 36 + len(attrs), 1, no_index,
+                      no_index, 0, 20, 20, 2, 0, 0, 0) + attrs
+    end = struct.pack('<HH5I', 0x103, 16, 24, 1, no_index, no_index, 0)
+    manifest = struct.pack('<HHI', 3, 8, 8 + len(pool + tag + end)) + pool + tag + end
+    apk = io.BytesIO()
+    with zipfile.ZipFile(apk, 'w') as archive:
+        archive.writestr('AndroidManifest.xml', manifest)
+        archive.writestr('assets/sentinel.txt', name)
+        if abi:
+            archive.writestr(f'lib/{abi}/libwrong.so', 'not an ELF')
+    return apk.getvalue()
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        env = dict(os.environ, HOME=work, XDG_CONFIG_HOME=work,
+                   XDG_DATA_HOME=str(root / 'data'), XDG_CACHE_HOME=str(root / 'cache'))
+
+        def tool(*args, event, fail=False):
+            p = subprocess.run([*sys.argv[1:], '--tool', *map(str, args)],
+                               env=env, text=True, capture_output=True)
+            assert (p.returncode != 0) == fail, p.stdout + p.stderr
+            return next(json.loads(line) for line in p.stdout.splitlines()
+                        if json.loads(line).get('event') == event)
+
+        template = root / 'template-data'
+        arch = tool('info', '--template', template, event='info')['template']['arch']
+        runtime = 'android17-arm' if arch == 'armv7hl' else 'android17-arm64'
+        for path in ('pengudroid', 'qt-host', 'LICENSE', 'lib/libEGL.so',
+                     f'runtime/{runtime}/system/framework/framework.jar'):
+            file = template / 'template' / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b'Packager test fixture\n')
+
+        assets = split_apk('AssetBundles')
+        base = BASE.read_bytes()
+
+        def xapk(filename, *members):
+            path = root / filename
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                for name, payload in members:
+                    archive.writestr(name, payload)
+            return path
+
+        # No outer manifest, misleading filenames, and the asset pack comes first.
+        valid = xapk('Genshin-style.XAPK', ('some/assets-1278.apk', assets), ('vendor-1278.apk', base))
+        analysis = tool('analyze', '--apk', valid, event='analysis')
+        assert analysis['androidPackage'] == PACKAGE and analysis['splitCount'] == 1, analysis
+        assert analysis['hostAbiPresent'] and analysis['label'] == 'PenguDroid Simple Activity', analysis
+
+        def build(path, fail=False):
+            return tool('build', '--apk', path, '--work', root / 'work', '--output-dir', root,
+                        '--template', template, '--no-webview', '--no-sign', fail=fail,
+                        event='error' if fail else 'result')
+
+        mixed_case = PACKAGE.replace('pengudroid', 'PenguDroid')
+        def with_mixed_case(payload):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(payload)) as original, zipfile.ZipFile(buf, 'w') as archive:
+                for name in original.namelist():
+                    content = original.read(name)
+                    if name == 'AndroidManifest.xml':
+                        for encoding in ('utf-8', 'utf-16le'):
+                            content = content.replace(PACKAGE.encode(encoding), mixed_case.encode(encoding))
+                    archive.writestr(name, content)
+            return buf.getvalue()
+
+        mixed = xapk('mixed-case.xapk', ('assets.apk', split_apk('AssetBundles', mixed_case)),
+                     ('base.apk', with_mixed_case(base)))
+        mixed_analysis = tool('analyze', '--apk', mixed, event='analysis')
+        expected = 'io.github.denizomer10.apkid.h' + hashlib.sha256(mixed_case.encode()).hexdigest()[:48]
+        assert len(expected) <= 80
+        assert mixed_analysis['androidPackage'] == mixed_case, mixed_analysis
+        assert mixed_analysis['suggestedPackage'] == expected, mixed_analysis
+
+        result = build(valid)
+        rpm = subprocess.check_output(['rpm', '-qp', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]',
+                                       result['rpmPath']], text=True)
+        files = {path: digest for path, digest in (line.split('\t', 1) for line in rpm.splitlines())}
+        installed = f'/usr/share/io.github.denizomer10.{PACKAGE}/apps/simpleactivity'
+        assert files[installed + '.apk'] == hashlib.sha256(base).hexdigest()
+        assert files[installed + '.splits/001.apk'] == hashlib.sha256(assets).hexdigest()
+        assert not any(name.lower().endswith('.xapk') for name in files)
+
+        foreign = xapk('wrong-package.xapk', ('base.apk', base),
+                       ('foreign.apk', split_apk('AssetBundles', 'com.example.foreign')))
+        assert 'does not match' in str(tool('analyze', '--apk', foreign, event='error', fail=True))
+        wrong_abi = xapk('wrong-abi.xapk', ('base.apk', base),
+                         ('abi.apk', split_apk('config.x86', abi='x86')))
+        analysis = tool('analyze', '--apk', wrong_abi, event='analysis')
+        assert analysis['abis'] == ['x86'] and not analysis['hostAbiPresent'], analysis
+        assert 'requires x86' in str(build(wrong_abi, fail=True))
+        ambig = xapk('multiple-bases.xapk', ('wrong.apk', base), ('also.apk', base))
+        assert 'more than one base' in str(tool('analyze', '--apk', ambig, event='error', fail=True))
+        obb = xapk('with-obb.xapk', ('base.apk', base), (f'Android/obb/{PACKAGE}/main.obb', b'data'))
+        assert 'separate OBB' in str(tool('analyze', '--apk', obb, event='error', fail=True))
+        assert not list((root / 'work').glob('xapk-*')), 'XAPK scratch leaked'
+        print('XAPK base selection, ABI validation, intact RPM payload, and cleanup verified.')
+
+
+if __name__ == '__main__':
+    main()

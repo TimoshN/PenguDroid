@@ -19,8 +19,9 @@ else
     exit 1
 fi
 
-echo "== build the fixture against $TARGET/libpengudroid_shim.so =="
-gcc -O0 -Wall -Wextra -I. app.c -o opensl-app \
+run_fixture() {
+echo "== build the fixture against $TARGET/libpengudroid_shim.so ($*) =="
+gcc -O0 -Wall -Wextra -I. "$@" app.c -o opensl-app \
     -L"$TARGET" -Wl,--no-as-needed -Wl,-rpath,"$TARGET" \
     -l:libpengudroid_shim.so
 
@@ -49,4 +50,8 @@ if ! printf '%s\n' "$out" | grep -Eq "[1-9][0-9]* callbacks"; then
     exit 1
 fi
 
-echo "RESULT: OK (openSL player realized, PLAYING, buffer-queue callbacks fired)"
+echo "RESULT: OK (OpenSL volume, buffer-queue callbacks and playback position)"
+}
+
+run_fixture
+run_fixture -DSTANDARD_QUEUE

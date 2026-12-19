@@ -9,8 +9,8 @@ import Sailfish.Silica 1.0
 
 FilePickerPage {
     allowedOrientations: Orientation.All
-    title: qsTr("Выбор APK")
-    nameFilters: ["*.apk"]
+    title: qsTr("Выбор APK или XAPK")
+    nameFilters: ["*.apk", "*.xapk"]
 
     // The picker pops back to the application page right after the selection;
     // the analysis runs in the worker process and the configure page is pushed

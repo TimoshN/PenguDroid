@@ -18,20 +18,45 @@
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
 
-/* 4096 bytes of S16LE stereo @ 48 kHz is ~21 ms; zeroed = silence. */
+#ifdef SLOW_REFILL
+#include <time.h>
+static uint8_t g_silence[1920]; /* 10 ms of stereo S16LE at 48 kHz */
+#define MIN_CALLBACKS 100
+#else
 static uint8_t g_silence[4096];
-static int g_callbacks;
+#define MIN_CALLBACKS 4
+#endif
+static atomic_int g_callbacks;
 
-static SLAndroidSimpleBufferQueueItf g_bq;
+#ifdef STANDARD_QUEUE
+#define QUEUE_ITF SLBufferQueueItf
+#define QUEUE_STATE SLBufferQueueState
+#define QUEUE_LOCATOR SLDataLocator_BufferQueue
+#define QUEUE_TYPE SL_DATALOCATOR_BUFFERQUEUE
+#define QUEUE_ID SL_IID_BUFFERQUEUE
+#define QUEUE_INDEX(s) (s).playIndex
+#else
+#define QUEUE_ITF SLAndroidSimpleBufferQueueItf
+#define QUEUE_STATE SLAndroidSimpleBufferQueueState
+#define QUEUE_LOCATOR SLDataLocator_AndroidSimpleBufferQueue
+#define QUEUE_TYPE SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE
+#define QUEUE_ID SL_IID_ANDROIDSIMPLEBUFFERQUEUE
+#define QUEUE_INDEX(s) (s).index
+#endif
+static QUEUE_ITF g_bq;
 
-static void bq_callback(SLAndroidSimpleBufferQueueItf bq, void *context)
+static void bq_callback(QUEUE_ITF bq, void *context)
 {
     (void)context;
     g_callbacks++;
+#ifdef SLOW_REFILL
+    usleep(2000); /* simulate the game's PCM mixing work */
+#endif
     /* Re-enqueue the same silent buffer so playback keeps advancing. */
     (void)(*bq)->Enqueue(bq, g_silence, (SLuint32)sizeof(g_silence));
 }
@@ -61,8 +86,8 @@ int main(void)
     CHECK((*engine_itf)->CreateOutputMix(engine_itf, &mix, 0, NULL, NULL));
     CHECK((*mix)->Realize(mix, SL_BOOLEAN_FALSE));
 
-    SLDataLocator_AndroidSimpleBufferQueue loc_bq = {
-        SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE,
+    QUEUE_LOCATOR loc_bq = {
+        QUEUE_TYPE,
         2
     };
     SLDataFormat_PCM format_pcm = {
@@ -83,34 +108,55 @@ int main(void)
                                            0, NULL, NULL));
     CHECK((*player)->Realize(player, SL_BOOLEAN_FALSE));
     CHECK((*player)->GetInterface(player, SL_IID_PLAY, &play));
-    CHECK((*player)->GetInterface(player, SL_IID_ANDROIDSIMPLEBUFFERQUEUE,
-                                  &g_bq));
+    SLVolumeItf volume = NULL;
+    CHECK((*player)->GetInterface(player, SL_IID_VOLUME, &volume));
+    SLmillibel level = 0;
+    CHECK((*volume)->SetVolumeLevel(volume, -600));
+    CHECK((*volume)->GetVolumeLevel(volume, &level));
+    if (level != -600) return 2;
+    CHECK((*player)->GetInterface(player, QUEUE_ID, &g_bq));
 
     CHECK((*g_bq)->RegisterCallback(g_bq, bq_callback, NULL));
     CHECK((*g_bq)->Enqueue(g_bq, g_silence, (SLuint32)sizeof(g_silence)));
 
+    /* No synchronous callback while stopped; CRI refills on completion. */
+    if (atomic_load(&g_callbacks) != 0) return 3;
+#ifdef SLOW_REFILL
+    struct timespec begin, end;
+    clock_gettime(CLOCK_MONOTONIC, &begin);
+#endif
     CHECK((*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING));
 
     SLuint32 state = SL_PLAYSTATE_STOPPED;
     CHECK((*play)->GetPlayState(play, &state));
     int playing = (state == SL_PLAYSTATE_PLAYING);
 
-    /* Let the sink consume a little audio. */
-    usleep(200000);
-
-    SLAndroidSimpleBufferQueueState bq_state;
+    for (int i = 0; i < 200 && atomic_load(&g_callbacks) < MIN_CALLBACKS; ++i)
+        usleep(10000);
+#ifdef SLOW_REFILL
+    clock_gettime(CLOCK_MONOTONIC, &end);
+#endif
+    SLmillisecond position = 0;
+    CHECK((*play)->GetPosition(play, &position));
+    QUEUE_STATE bq_state;
     CHECK((*g_bq)->GetState(g_bq, &bq_state));
 
     CHECK((*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED));
 
     printf("opensl: engine realized, player %s, %d callbacks\n",
            playing ? "PLAYING" : "NOT PLAYING", g_callbacks);
-    printf("opensl: queue count=%u index=%u\n",
-           (unsigned)bq_state.count, (unsigned)bq_state.index);
+    printf("opensl: queue count=%u index=%u position=%u\n",
+           (unsigned)bq_state.count, (unsigned)QUEUE_INDEX(bq_state), (unsigned)position);
 
     (*player)->Destroy(player);
     (*mix)->Destroy(mix);
     (*engine)->Destroy(engine);
 
-    return playing ? 0 : 1;
+#ifdef SLOW_REFILL
+    double elapsed = (end.tv_sec - begin.tv_sec)*1000. + (end.tv_nsec - begin.tv_nsec)/1e6;
+    printf("OpenSL: elapsed_ms=%.1f playback_ms=%u\n", elapsed, (unsigned)position);
+    if (elapsed > position + 80. || elapsed + 20. < position) return 4;
+#endif
+    return playing && atomic_load(&g_callbacks) >= MIN_CALLBACKS && position >= 80
+           && QUEUE_INDEX(bq_state) >= MIN_CALLBACKS && bq_state.count <= 1 ? 0 : 1;
 }

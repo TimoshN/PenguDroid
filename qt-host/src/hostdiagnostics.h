@@ -95,6 +95,7 @@ private:
     QVector<Log> m_logs;
     QElapsedTimer m_clock;
     QTimer m_poll;
+    bool m_polling = false;
     int m_stage = 0, m_stageCount = 0;
     qint64 m_stageAt = 0, m_frameAt = -1, m_failedAt = -1;
 };

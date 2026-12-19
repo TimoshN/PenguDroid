@@ -139,6 +139,20 @@ Page {
                     }
                     Label {
                         width: parent.width
+                        visible: !page.analysis.hostAbiPresent
+                        text: qsTr("Требуется архитектура: %1").arg((page.analysis.abis || []).join(", "))
+                        color: Theme.errorColor
+                        font.pixelSize: Theme.fontSizeSmall
+                    }
+                    Label {
+                        width: parent.width
+                        visible: page.analysis.splitCount > 0
+                        text: qsTr("Дополнительных APK: %1").arg(page.analysis.splitCount)
+                        color: Theme.secondaryColor
+                        font.pixelSize: Theme.fontSizeSmall
+                    }
+                    Label {
+                        width: parent.width
                         text: page.analysis.nativeLibCount > 0
                               ? qsTr("Нативных библиотек: %1").arg(page.analysis.nativeLibCount)
                               : qsTr("Без нативных библиотек")

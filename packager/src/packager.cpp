@@ -25,6 +25,7 @@
 #include <QLockFile>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTemporaryDir>
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <vector>
 
 namespace Packager {
 
@@ -276,14 +278,20 @@ bool validatePackageId(const QString &id, QString *error)
 {
     static const QRegularExpression pattern(
         QStringLiteral("^[A-Za-z][A-Za-z0-9]*(\\.[A-Za-z][A-Za-z0-9]*){2,}$"));
-    if (id.size() > 100) {
-        *error = QStringLiteral("package id is too long");
+    if (id.size() > 80) {
+        *error = QStringLiteral("Aurora package id cannot exceed 80 characters");
         return false;
     }
     if (!pattern.match(id).hasMatch()) {
         *error = QStringLiteral(
                      "package id must look like ru.example.MyApp: latin letters and digits, at least "
                      "three dot-separated parts, each starting with a letter");
+        return false;
+    }
+    // Sailjail accepts capitals in ApplicationName, but not in OrganizationName.
+    const QString organization = id.left(id.lastIndexOf(QLatin1Char('.')));
+    if (organization != organization.toLower()) {
+        *error = QStringLiteral("the organization part of an Aurora package ID must be lowercase");
         return false;
     }
     if (id.section(QLatin1Char('.'), -1).compare(QLatin1String("AndroidApp"), Qt::CaseInsensitive) == 0) {
@@ -310,7 +318,9 @@ QString packageIdFromApk(const QString &androidPackage)
     // Aurora cannot express some Android IDs (e.g. underscores). Keep them
     // distinct and stable instead of translating the label or sharing a name.
     const QByteArray hash = QCryptographicHash::hash(androidPackage.toUtf8(), QCryptographicHash::Sha256);
-    return prefix + digestNamespace + QLatin1Char('h') + QString::fromLatin1(hash.toHex());
+    // 192 bits keeps collision resistance while leaving room for the prefix
+    // within Sailjail's 80-character package name limit.
+    return prefix + digestNamespace + QLatin1Char('h') + QString::fromLatin1(hash.toHex().left(48));
 }
 
 QString sanitizeVersion(const QString &versionName, quint64 versionCode)
@@ -554,15 +564,148 @@ QJsonObject AnalyzeResult::toJson() const
     out.insert(QStringLiteral("suggestedRelease"), suggestedRelease);
     out.insert(QStringLiteral("outputSubdirectory"), apkStorageName(androidPackage));
     out.insert(QStringLiteral("entryCount"), entryCount);
+    out.insert(QStringLiteral("splitCount"), splitCount);
     return out;
 }
+
+namespace {
+
+struct AppApk {
+    ZipReader zip;
+    Manifest manifest;
+    QStringList abis;
+
+    bool open(const QString &path, QString *error)
+    {
+        if (!zip.open(path, error))
+            return false;
+        const QByteArray xml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, error);
+        if (xml.isEmpty() || !manifest.parse(xml, error))
+            return false;
+        for (const ZipEntry &entry : zip.entriesWithPrefix(QStringLiteral("lib/"))) {
+            const QStringList parts = entry.name.split(QLatin1Char('/'));
+            if (parts.size() == 3 && parts.at(2).endsWith(QLatin1String(".so")) && !abis.contains(parts.at(1)))
+                abis.append(parts.at(1));
+        }
+        return true;
+    }
+};
+
+// Keep each signed APK intact. Only the packaging worker needs writable ZIP
+// scratch; installed applications read the RPM's base and split files in place.
+struct AppInput {
+    std::unique_ptr<QTemporaryDir> scratch;
+    std::unique_ptr<AppApk> base;
+    std::vector<std::unique_ptr<AppApk>> splits;
+    QStringList abis;
+    QStringList permissions;
+    bool bundle = false;
+
+    bool open(const QString &path, const QString &workDir, QString *error)
+    {
+        auto fail = [&](const QString &message) {
+            *error = QStringLiteral("%1: %2").arg(QFileInfo(path).fileName(), message);
+            return false;
+        };
+        bundle = path.endsWith(QLatin1String(".xapk"), Qt::CaseInsensitive);
+        if (!bundle) {
+            base.reset(new AppApk);
+            if (!base->open(path, error))
+                return false;
+            if (!base->manifest.splitName.isEmpty())
+                return fail(QStringLiteral("this is a split APK; select the complete XAPK"));
+        } else {
+            ZipReader wrapper;
+            if (!wrapper.open(path, error))
+                return false;
+            QList<ZipEntry> members;
+            QSet<QString> paths;
+            for (const ZipEntry &entry : wrapper.entries()) {
+                if (entry.isDir())
+                    continue;
+                if (entry.name.endsWith(QLatin1String(".obb"), Qt::CaseInsensitive))
+                    return fail(QStringLiteral("XAPK with separate OBB data is not supported"));
+                if (!entry.name.endsWith(QLatin1String(".apk"), Qt::CaseInsensitive))
+                    continue;
+                if (paths.contains(entry.name) || entry.uncompressedSize == 0
+                        || entry.uncompressedSize > std::numeric_limits<quint32>::max())
+                    return fail(QStringLiteral("invalid APK member: %1").arg(entry.name));
+                paths.insert(entry.name);
+                members.append(entry);
+            }
+            if (members.isEmpty() || members.size() > 256)
+                return fail(QStringLiteral("expected between 1 and 256 APK members"));
+            scratch.reset(new QTemporaryDir(QDir(workDir).absoluteFilePath(QStringLiteral("xapk-XXXXXX"))));
+            if (!scratch->isValid())
+                return fail(scratch->errorString());
+            QSet<QString> splitNames;
+            for (int i = 0; i < members.size(); ++i) {
+                const ZipEntry &entry = members.at(i);
+                QFile file(scratch->path() + QStringLiteral("/%1.apk").arg(i));
+                if (!file.open(QIODevice::WriteOnly))
+                    return fail(file.errorString());
+                quint64 written = 0;
+                if (!wrapper.copyEntry(entry, &file, &written, error))
+                    return false;
+                if (!file.flush())
+                    return fail(file.errorString());
+                file.close();
+                std::unique_ptr<AppApk> apk(new AppApk);
+                if (!apk->open(file.fileName(), error))
+                    return fail(QStringLiteral("%1: %2").arg(entry.name, *error));
+                const QString split = apk->manifest.splitName;
+                if (split.isEmpty()) {
+                    if (base)
+                        return fail(QStringLiteral("more than one base APK"));
+                    base = std::move(apk);
+                } else {
+                    if (splitNames.contains(split))
+                        return fail(QStringLiteral("duplicate split: %1").arg(split));
+                    splitNames.insert(split);
+                    splits.push_back(std::move(apk));
+                }
+            }
+            if (!base)
+                return fail(QStringLiteral("no base APK (all manifests declare a split)"));
+            for (const auto &split : splits) {
+                if (split->manifest.package != base->manifest.package
+                        || split->manifest.versionCode != base->manifest.versionCode)
+                    return fail(QStringLiteral("split %1 does not match the base package and version")
+                                .arg(split->manifest.splitName));
+            }
+            std::sort(splits.begin(), splits.end(), [](const auto &left, const auto &right) {
+                return left->manifest.splitName < right->manifest.splitName;
+            });
+        }
+        abis = base->abis;
+        permissions = base->manifest.permissions;
+        for (const auto &split : splits) {
+            abis.append(split->abis);
+            if (split->abis.isEmpty() || split->abis.contains(hostAbi()))
+                permissions.append(split->manifest.permissions);
+        }
+        abis.removeDuplicates();
+        abis.sort();
+        permissions.removeDuplicates();
+        return true;
+    }
+
+    QList<AppApk *> selectedApks(const QString &abi) const
+    {
+        QList<AppApk *> selected{base.get()};
+        for (const auto &split : splits) {
+            if (split->abis.isEmpty() || split->abis.contains(abi))
+                selected.append(split.get());
+        }
+        return selected;
+    }
+};
+
+} // namespace
 
 bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *result,
              const LogCallback &log, QString *error)
 {
-    ZipReader zip;
-    if (!zip.open(apkPath, error))
-        return false;
     // The GUI passes its work directory explicitly; command line runs fall
     // back to the default one.
     const QString workDir = workDirIn.isEmpty() ? defaultWorkDir() : workDirIn;
@@ -570,19 +713,16 @@ bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *re
         *error = QStringLiteral("cannot create %1/analyze").arg(workDir);
         return false;
     }
+    AppInput input;
+    if (!input.open(apkPath, workDir + QStringLiteral("/analyze"), error))
+        return false;
+    ZipReader &zip = input.base->zip;
+    const Manifest &manifest = input.base->manifest;
     AnalyzeResult r;
     r.path = apkPath;
     r.size = QFileInfo(apkPath).size();
-    r.entryCount = zip.entries().size();
+    r.splitCount = int(input.splits.size());
     r.hostAbi = hostAbi();
-
-    QString innerError;
-    const QByteArray axml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, &innerError);
-    Manifest manifest;
-    if (axml.isEmpty() || !manifest.parse(axml, &innerError)) {
-        *error = QStringLiteral("%1: %2").arg(QFileInfo(apkPath).fileName(), innerError);
-        return false;
-    }
     ResourceTable table;
     table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
     r.androidPackage = manifest.package;
@@ -598,21 +738,20 @@ bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *re
         r.mainActivity = launcher->name;
         r.orientation = orientationFromAndroid(launcher->screenOrientation);
     }
-    QStringList abis;
-    for (const ZipEntry &entry : zip.entriesWithPrefix(QStringLiteral("lib/"))) {
-        const QStringList parts = entry.name.split(QLatin1Char('/'));
-        if (parts.size() != 3 || !parts.at(2).endsWith(QLatin1String(".so")))
-            continue;
-        if (!abis.contains(parts.at(1)))
-            abis.append(parts.at(1));
-        if (parts.at(1) == r.hostAbi)
-            r.nativeLibs.append(parts.at(2));
+    const QString nativePrefix = QStringLiteral("lib/") + r.hostAbi + QLatin1Char('/');
+    for (AppApk *apk : input.selectedApks(r.hostAbi)) {
+        r.entryCount += apk->zip.entries().size();
+        for (const ZipEntry &entry : apk->zip.entriesWithPrefix(nativePrefix)) {
+            const QString name = entry.name.mid(nativePrefix.size());
+            if (!name.contains(QLatin1Char('/')) && name.endsWith(QLatin1String(".so")))
+                r.nativeLibs.append(name);
+        }
     }
-    abis.sort();
-    r.abis = abis;
-    r.hostAbiPresent = abis.isEmpty() || abis.contains(r.hostAbi);
-    r.permissions = manifest.permissions;
-    r.suggestedPermissions = suggestedPermissions(manifest.permissions);
+    r.nativeLibs.removeDuplicates();
+    r.abis = input.abis;
+    r.hostAbiPresent = r.abis.isEmpty() || r.abis.contains(r.hostAbi);
+    r.permissions = input.permissions;
+    r.suggestedPermissions = suggestedPermissions(input.permissions);
     r.suggestedPackage = packageIdFromApk(r.androidPackage);
     r.suggestedVersion = sanitizeVersion(r.versionName, r.versionCode);
     quint64 last = 0;
@@ -958,43 +1097,45 @@ struct StagedLibrary {
     QString path;
 };
 
-/** Extracts and de-bionic's the APK's native libraries for the host ABI. */
-bool stageNativeLibs(ZipReader &zip, const Template &tpl, const QString &workDir, const QString &abi,
-                     const LogCallback &log, QList<StagedLibrary> *out, QString *error)
+/** Extracts and de-bionic's the selected APKs' native libraries for the host ABI. */
+bool stageNativeLibs(const QList<AppApk *> &apks, const Template &tpl, const QString &workDir,
+                     const QString &prefix, const LogCallback &log, QList<StagedLibrary> *out, QString *error)
 {
     const QString stageDir = workDir + QStringLiteral("/stage");
     if (!removeDir(stageDir, error))
         return false;
     QDir().mkpath(stageDir + QStringLiteral("/lib"));
-    const QList<ZipEntry> entries = zip.entriesWithPrefix(QStringLiteral("lib/") + abi + QLatin1Char('/'));
-    int index = 0;
-    for (const ZipEntry &entry : entries) {
-        const QString name = entry.name.section(QLatin1Char('/'), 2, 2);
-        if (!name.endsWith(QLatin1String(".so")))
-            continue;
-        QString innerError;
-        const QByteArray bytes = zip.readEntry(entry, 512 << 20, &innerError);
-        if (bytes.isEmpty()) {
-            *error = QStringLiteral("cannot read %1: %2").arg(entry.name, innerError);
-            return false;
+    QSet<QString> seen;
+    for (AppApk *apk : apks) {
+        for (const ZipEntry &entry : apk->zip.entriesWithPrefix(prefix)) {
+            const QString name = entry.name.mid(prefix.size());
+            if (name.contains(QLatin1Char('/')) || !name.endsWith(QLatin1String(".so")))
+                continue;
+            if (seen.contains(name)) {
+                *error = QStringLiteral("duplicate native library: %1").arg(name);
+                return false;
+            }
+            seen.insert(name);
+            QString innerError;
+            const QByteArray bytes = apk->zip.readEntry(entry, kMaxNativeLibrary, &innerError);
+            if (bytes.isEmpty()) {
+                *error = QStringLiteral("cannot read %1: %2").arg(entry.name, innerError);
+                return false;
+            }
+            const QString input = stageDir + QStringLiteral("/native-input.so");
+            const QString output = stageDir + QStringLiteral("/lib/") + name;
+            if (!writeFile(input, bytes, error))
+                return false;
+            QByteArray commandOutput;
+            if (!runProcess(tpl.pengudroidBinary, {QStringLiteral("de-bionic"), input, output}, stageDir,
+                            &commandOutput, error)) {
+                *error = QStringLiteral("cannot prepare %1: %2").arg(name, *error);
+                return false;
+            }
+            QFile::remove(input);
+            out->append({name, output});
+            log(QStringLiteral("prepared %1 (%2 bytes)").arg(name, QString::number(bytes.size())));
         }
-        const QString input = stageDir + QStringLiteral("/in-%1.so").arg(index);
-        const QString output = stageDir + QStringLiteral("/lib/") + name;
-        if (!writeFile(input, bytes, error))
-            return false;
-        QByteArray commandOutput;
-        if (!runProcess(tpl.pengudroidBinary, {QStringLiteral("de-bionic"), input, output}, stageDir,
-                        &commandOutput, error)) {
-            *error = QStringLiteral("cannot prepare %1: %2").arg(name, *error);
-            return false;
-        }
-        QFile::remove(input);
-        StagedLibrary staged;
-        staged.name = name;
-        staged.path = output;
-        out->append(staged);
-        ++index;
-        log(QStringLiteral("prepared %1 (%2 bytes)").arg(name, QString::number(bytes.size())));
     }
     return true;
 }
@@ -1109,14 +1250,28 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         permission = permission.trimmed();
     cfg.permissions.removeDuplicates();
     cfg.orientation = cfg.orientation.isEmpty() ? QStringLiteral("All") : cfg.orientation;
-    ZipReader zip;
-    if (!zip.open(cfg.apkPath, error))
+    if (cfg.workDir.isEmpty())
+        cfg.workDir = defaultWorkDir();
+    if (!QDir().mkpath(cfg.workDir)) {
+        *error = QStringLiteral("cannot create %1").arg(cfg.workDir);
         return false;
-    const QByteArray axml = zip.readNamed(QStringLiteral("AndroidManifest.xml"), 16 << 20, &innerError);
-    Manifest manifest;
-    if (axml.isEmpty() || !manifest.parse(axml, &innerError)) {
-        *error = innerError;
+    }
+    AppInput input;
+    if (!input.open(cfg.apkPath, cfg.workDir, error))
         return false;
+    ZipReader &zip = input.base->zip;
+    const Manifest &manifest = input.base->manifest;
+    const QString abi = hostAbi();
+    const QList<AppApk *> apks = input.selectedApks(abi);
+    if (input.bundle && !input.abis.isEmpty() && !input.abis.contains(abi)) {
+        *error = QStringLiteral("XAPK requires %1; this Packager targets %2").arg(input.abis.join(QLatin1Char('/')), abi);
+        return false;
+    }
+    // CLI builds should use the same manifest orientation as the GUI when
+    // packaging an XAPK without an explicit override.
+    if (input.bundle && config.orientation.isEmpty()) {
+        if (const ActivityInfo *launcher = manifest.launcherActivity())
+            cfg.orientation = orientationFromAndroid(launcher->screenOrientation);
     }
     ResourceTable table;
     table.parse(zip.readNamed(QStringLiteral("resources.arsc"), 256 << 20, nullptr), nullptr);
@@ -1159,8 +1314,6 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     } else {
         cfg.release = sanitizeRelease(cfg.release);
     }
-    if (cfg.workDir.isEmpty())
-        cfg.workDir = defaultWorkDir();
     const QString arch = deviceArch();
     const QString workDir = cfg.workDir + QStringLiteral("/") + cfg.package + QLatin1Char('-') + cfg.version;
     if (!removeDir(workDir, error))
@@ -1174,7 +1327,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     BuildResult r;
     log(QStringLiteral("APK %1 %2 (%3); RPM release %4").arg(manifest.package, manifest.versionName,
                                                           cfg.apkPath, cfg.release));
-    const QStringList qtArgs = qtHost ? qtLaunchArguments(manifest.permissions, cfg.permissions, tpl.codec2Profile())
+    const QStringList qtArgs = qtHost ? qtLaunchArguments(input.permissions, cfg.permissions, tpl.codec2Profile())
                                       : QStringList();
     if (qtHost)
         log(QStringLiteral("Qt host: %1; WebView: %2").arg(qtArgs.join(QLatin1Char(' ')),
@@ -1228,20 +1381,22 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     }
 
     // 2. Native libraries for this device.
-    const QString abi = hostAbi();
-    const int libCount = zip.entriesWithPrefix(QStringLiteral("lib/") + abi + QLatin1Char('/')).size();
+    const QString nativePrefix = QStringLiteral("lib/") + abi + QLatin1Char('/');
+    int libCount = 0;
+    for (AppApk *apk : apks)
+        libCount += apk->zip.entriesWithPrefix(nativePrefix).size();
     progress(QStringLiteral("libraries"), QStringLiteral("Preparing native libraries"), 0, libCount);
     QList<StagedLibrary> staged;
-    if (!stageNativeLibs(zip, tpl, workDir, abi,
+    if (!stageNativeLibs(apks, tpl, workDir, nativePrefix,
                          [&](const QString &message) {
                              log(message);
-                             progress(QStringLiteral("libraries"), message, staged.size() + 1, libCount);
+                             progress(QStringLiteral("libraries"), message, staged.size(), libCount);
                          },
                          &staged, error))
         return false;
     progress(QStringLiteral("libraries"), QStringLiteral("Prepared %1 native libraries").arg(staged.size()),
              libCount, libCount);
-    if (libCount == 0 && !zip.entriesWithPrefix(QStringLiteral("lib/")).isEmpty())
+    if (staged.isEmpty() && !input.abis.isEmpty())
         r.warnings.append(QStringLiteral("the APK ships no native libraries for %1; it may not run").arg(abi));
 
     QMap<QString, FileSource> webViewLibraries;
@@ -1294,8 +1449,10 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     const QString apkTarget = dataDir + QStringLiteral("/apps/") + apkName;
     const QString desktopPath = dataDir.left(dataDir.lastIndexOf(QLatin1Char('/'))) + QStringLiteral("/applications/")
                                 + cfg.package + QStringLiteral(".desktop");
-    qint64 total = QFileInfo(cfg.apkPath).size() + QFileInfo(tpl.pengudroidBinary).size()
-                   + QFileInfo(tpl.licenseFile).size() + treeSize(libTree) + treeSize(runtimeTree);
+    qint64 total = QFileInfo(tpl.pengudroidBinary).size() + QFileInfo(tpl.licenseFile).size()
+                   + treeSize(libTree) + treeSize(runtimeTree);
+    for (AppApk *apk : apks)
+        total += QFileInfo(apk->zip.path()).size();
     if (qtHost)
         total += QFileInfo(tpl.qtHostBinary).size();
     if (includeWebView) {
@@ -1359,7 +1516,16 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     }
     ok = ok && addFile(dataDir + QStringLiteral("/LICENSE"), fileMode, tpl.licenseFile);
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/apps"), dirMode, error);
-    ok = ok && addFile(apkTarget, 0000444, cfg.apkPath);
+    ok = ok && addFile(apkTarget, 0000444, zip.path());
+    if (apks.size() > 1) {
+        // Qt still discovers exactly one APK in apps/. The launcher adds the
+        // sibling .splits directory in order; archive paths never reach CPIO.
+        const QString splitDir = apkTarget.left(apkTarget.size() - 4) + QStringLiteral(".splits");
+        ok = ok && cpio.addDirectory(splitDir, dirMode, error);
+        for (int i = 1; ok && i < apks.size(); ++i)
+            ok = addFile(splitDir + QStringLiteral("/%1.apk").arg(i, 3, 10, QLatin1Char('0')),
+                         0000444, apks.at(i)->zip.path());
+    }
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/lib"), dirMode, error);
     for (const TreeEntry &entry : libTree) {
         if (!ok)

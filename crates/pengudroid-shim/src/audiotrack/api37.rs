@@ -191,7 +191,7 @@ unsafe fn install(env: Env) -> Result<(), String> {
             );
         }
     }
-    eprintln!("audio: hosted API37 AudioSystem=3 AudioTrack=57 AudioRecord=27 output_rate={} (original groups must precede this call)", engine::OUTPUT_RATE);
+    eprintln!("audio: hosted API37 AudioSystem=5 AudioTrack=57 AudioRecord=27 output_rate={} (original groups must precede this call)", engine::OUTPUT_RATE);
     Ok(())
 }
 
@@ -211,6 +211,8 @@ pub(super) fn system_specs() -> Vec<Spec> {
         entry!(c"newAudioSessionId", c"()I", true, native_new_session, () -> i32),
         entry!(c"newAudioPlayerId", c"()I", true, native_new_player, () -> i32),
         entry!(c"newAudioRecorderId", c"()I", true, new_recorder_id, () -> i32),
+        entry!(c"getPrimaryOutputSamplingRate", c"()I", true, primary_output_rate, () -> i32),
+        entry!(c"getPrimaryOutputFrameCount", c"()I", true, primary_output_frames, () -> i32),
     ]
 }
 pub(super) fn track_specs() -> Vec<Spec> {
@@ -350,6 +352,17 @@ unsafe extern "C" fn native_min_buffer(
         eprintln!("audio37: min_buffer rate={rate} channels={channel_count} encoding={encoding} bytes={size}");
     }
     size
+}
+// AudioManager.getProperty calls these static natives directly. The guest
+// has no AudioFlinger from which to query a hardware period. Match AAudio's
+// shared output quantum, not the total AudioTrack buffer capacity or bytes.
+unsafe extern "C" fn primary_output_rate(_env: Env, _class: Object) -> i32 {
+    crate::audio_clock_trace::record("primary-rate", 0, engine::OUTPUT_RATE.into(), 0);
+    engine::OUTPUT_RATE
+}
+unsafe extern "C" fn primary_output_frames(_env: Env, _class: Object) -> i32 {
+    crate::audio_clock_trace::record("primary-frames", 0, crate::aaudio::BURST_FRAMES.into(), 0);
+    crate::aaudio::BURST_FRAMES
 }
 unsafe extern "C" fn native_output_rate(_env: Env, _class: Object, _stream_type: i32) -> i32 {
     // All stream types use the same hosted output; this argument is NEVER Hz.
@@ -1189,6 +1202,10 @@ mod tests {
     #[test]
     fn extern_c_session_and_stream_preflight_semantics() {
         unsafe {
+            let rate = primary_output_rate(std::ptr::null_mut(), std::ptr::null_mut());
+            let frames = primary_output_frames(std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!((rate, frames), (48_000, 480));
+            assert_eq!(frames * 100, rate);
             let allocator: unsafe extern "C" fn(Env, Object) -> i32 = native_new_session;
             let first = allocator(std::ptr::null_mut(), std::ptr::null_mut());
             assert!(first > 0);

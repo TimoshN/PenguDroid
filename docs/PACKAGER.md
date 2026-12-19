@@ -2,9 +2,9 @@
 
 `io.github.denizomer10.PenguDroidPackager` is a standalone Aurora OS application
 (Qt 5.6 + QML + Silica, written in C++ only — no Rust and no Python) that builds
-an installable, signed RPM from an Android APK. By default the generated package
-uses the [Qt presentation host](AURORA_QT_HOST.md). The APK is included
-unchanged, its native libraries are de-bionic'd, and the package carries
+an installable, signed RPM from an Android APK or XAPK. By default the generated
+package uses the [Qt presentation host](AURORA_QT_HOST.md). The original APKs
+are included unchanged, their native libraries are de-bionic'd, and the package carries
 PenguDroid, the minimized Android 17 runtime, and its own launcher entry and
 icon. The gear on a generated app's cover opens information and log export;
 leave `Documents` enabled to write a timestamped log there. The whole flow
@@ -287,6 +287,17 @@ The same binary is the worker used by the GUI; it can be run over ssh:
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool inspect --rpm FILE [--no-verify]
 ```
 
+For a split XAPK, pass the whole archive to `--apk` (or select it in the GUI).
+The Packager uses the base APK's Android manifest for identity, even when the
+archive has no `manifest.json` or lists an asset pack first. If the manifest
+package cannot form a valid Sailjail ID (for example `com.miHoYo.GenshinImpact`
+has a mixed-case organization), the RPM uses a deterministic hashed ID. It includes the
+base, splits for the target ABI and non-native splits (including assets) as
+original APKs. They are read from `apps/<name>.apk` and `apps/<name>.splits/`
+below the installed application's data path; the archive is unpacked in
+Packager scratch space, not during startup. The RPM signature is separate from
+the APK signatures and does not attest to the publisher of the input archive.
+
 The CLI defaults to the same APK-derived identity as the GUI. Explicit
 `--package`, `--name` and `--version` options are still available for legacy
 packages and automation.
@@ -329,8 +340,10 @@ compare repeated launches after the update, not just the first cache fill.
   journal is not readable without developer mode); the worker log is shown
   in the application with "Показать журнал".
 
-- Only a single `.apk` is accepted; split packages (`.xapk`, `.apkm`, `.apks`)
-  are not merged.
+- XAPK packaging supports base + split APKs. XAPKs with separate `.obb`
+  files, APKM/APKS inputs and isolated Android split loaders are not supported
+  by this Packager flow. A successful RPM build does not guarantee app
+  compatibility. Large XAPKs need additional temporary disk space during builds.
 - The package is signed with the public regular developer test key, so it
   installs only on devices with developer mode enabled. A personal certificate
   can be passed with `--key`/`--cert` on the command line.

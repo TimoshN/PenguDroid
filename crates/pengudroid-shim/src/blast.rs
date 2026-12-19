@@ -1118,6 +1118,9 @@ unsafe extern "C" fn native_update(
         return;
     };
     eprintln!("[blast] update: enter ptr={ptr:#x} sc={surface_control:#x} {width}x{height} fmt={format:#x}");
+    // Canvas also reads GraphicBuffer::format, not just the native handle.
+    // Supply the concrete layout before either producer records the format.
+    let format = crate::ahardwarebuffer::concrete_window_format(format);
     let mut state = blast.java_state.lock().unwrap_or_else(|e| e.into_inner());
     if blast.stopped.load(std::sync::atomic::Ordering::Acquire) {
         return;

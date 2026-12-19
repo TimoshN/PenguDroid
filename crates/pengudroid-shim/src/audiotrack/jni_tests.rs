@@ -335,18 +335,7 @@ unsafe extern "C" fn call_object(
             } else if name == "android/media/AudioRecord" {
                 crate::audiotrack::runtime_contract::record_declarations()
             } else {
-                [
-                    "newAudioSessionId",
-                    "newAudioPlayerId",
-                    "newAudioRecorderId",
-                ]
-                .iter()
-                .map(|name| Declaration {
-                    name: (*name).into(),
-                    descriptor: "()I".into(),
-                    modifiers: NATIVE | STATIC,
-                })
-                .collect()
+                crate::audiotrack::runtime_contract::system_declarations()
             };
             let methods = declarations
                 .into_iter()
@@ -625,7 +614,7 @@ fn registration_and_jni_lifecycle_are_fail_closed_typed_bounded_and_repeatable()
                 .iter()
                 .map(Vec::len)
                 .collect::<Vec<_>>(),
-            [57, 57, 57, 3, 27, 57, 3, 27]
+            [57, 57, 57, 5, 27, 57, 5, 27]
         );
         let (track, rates, sessions, result) = h.setup(44_100, 51, engine::PCM_16);
         assert_eq!(result, 0);

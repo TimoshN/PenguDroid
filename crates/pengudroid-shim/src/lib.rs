@@ -92,6 +92,8 @@ use pengudroid_proto::abi::{
 };
 
 mod aaudio;
+mod audio_clock_trace;
+mod audio_pump;
 mod ahardwarebuffer;
 
 pub(crate) use pengudroid_audio::AudioSink as Sink;
@@ -136,6 +138,8 @@ mod pathshim;
 mod pthread_sync;
 #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
 mod pthread_tls;
+mod cpu_topology;
+mod opensl;
 mod rootfs;
 #[cfg(any(target_arch = "aarch64", test))]
 mod rwlock;
@@ -560,6 +564,7 @@ impl ThreadSample {
 static mut SAMPLE_SLOT: ThreadSample = ThreadSample::EMPTY;
 static SAMPLE_SEQUENCE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static SAMPLE_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Interrupt one thread, keep its registers and chain, let it continue.
 ///
@@ -571,6 +576,11 @@ extern "C" fn pengudroid_thread_sample_handler(_sig: c_int, _info: *mut c_void, 
     let sample = sample_from_context(ctx, unsafe { libc::gettid() });
     // Odd sequence: a write is in progress.
     SAMPLE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    if !ctx.is_null() {
+        let lr = unsafe { (*(ctx as *const libc::ucontext_t)).uc_mcontext.regs[30] };
+        SAMPLE_LINK.store(lr, std::sync::atomic::Ordering::Relaxed);
+    }
     unsafe {
         SAMPLE_SLOT = sample;
     }
@@ -1739,34 +1749,20 @@ pub unsafe extern "C" fn __android_log_write(
     log_to_stderr(prio, &tag, &text) as c_int
 }
 
-/// `__android_log_vprint(prio, tag, fmt, ap)`.
-///
-/// Expands `fmt` with the caller's `va_list`, exactly like
-/// [`__android_log_print`].
+/// The C shim implements the actual `va_list` ABI. If built without a C
+/// compiler, keep the old fallback: log the format string without reading ap.
+#[cfg(not(has_variadic_log))]
 #[no_mangle]
 pub unsafe extern "C" fn __android_log_vprint(
     prio: c_int,
     tag: *const c_char,
     fmt: *const c_char,
-    ap: *mut c_void,
+    _ap: *mut c_void,
 ) -> c_int {
     if fmt.is_null() {
         return -1;
     }
-    #[cfg(has_variadic_log)]
-    let text = {
-        // The `va_list` arrives as an opaque pointer; `__android_log_vprint`
-        // cannot forward it to `vsnprintf` on stable Rust, so emit the format
-        // string and note the limitation rather than dereferencing it.
-        let _ = ap;
-        cstr_lossy(fmt)
-    };
-    #[cfg(not(has_variadic_log))]
-    let text = {
-        let _ = ap;
-        cstr_lossy(fmt)
-    };
-    log_to_stderr(prio, &cstr_lossy(tag), &text) as c_int
+    log_to_stderr(prio, &cstr_lossy(tag), &cstr_lossy(fmt)) as c_int
 }
 
 /// `__android_log_assert(cond, tag, fmt, ...)` — see the C shim declared above.
@@ -2657,13 +2653,16 @@ fn prefers_private_app_symbols(path: &std::path::Path, dirs: &std::ffi::OsStr) -
     if !std::env::split_paths(dirs).any(|dir| dir == parent) {
         return false;
     }
-    // Requery's bundled SQLite must call its own sqlite3_* and JNI
-    // registration functions, not libsqlite/libandroid_runtime's. Otherwise
-    // JNI_OnLoad registers android.database rather than io.requery natives.
-    if path.file_name() == Some(std::ffi::OsStr::new("libsqlite3x.so")) {
-        return true;
+    match path.file_name().and_then(std::ffi::OsStr::to_str) {
+        // Requery must call its own sqlite3_* and JNI registration functions,
+        // not libsqlite/libandroid_runtime's.
+        Some("libsqlite3x.so") => true,
+        // This SDK statically embeds OpenSSL but makes interposable calls to
+        // its own CRYPTO_* exports. System BoringSSL uses a different allocator
+        // layout: binding CRYPTO_realloc there frees an invalid pointer.
+        Some("libMiHoYoMTRSDK.so") => true,
+        _ => prefers_private_openssl(path, parent),
     }
-    prefers_private_openssl(path, parent)
 }
 
 fn prefers_private_openssl(path: &std::path::Path, parent: &std::path::Path) -> bool {
@@ -2695,6 +2694,21 @@ fn private_sqlite_lookup_is_limited_to_the_bundled_library() {
         ("/guest/lib/ru.yandex.music/libsqlite.so", false),
         ("/guest/lib/libsqlite3x.so", false),
         ("libsqlite3x.so", false),
+    ] {
+        assert_eq!(prefers_private_app_symbols(Path::new(path), dirs), expected, "{path}");
+    }
+}
+
+#[test]
+fn private_mihoyo_openssl_lookup_is_limited_to_the_bundled_sdk() {
+    use std::{ffi::OsStr, path::Path};
+
+    let dirs = OsStr::new("/guest/lib/com.miHoYo.GenshinImpact");
+    for (path, expected) in [
+        ("/guest/lib/com.miHoYo.GenshinImpact/libMiHoYoMTRSDK.so", true),
+        ("/guest/lib/com.miHoYo.GenshinImpact/libyuanshen.so", false),
+        ("/guest/lib/libMiHoYoMTRSDK.so", false),
+        ("libMiHoYoMTRSDK.so", false),
     ] {
         assert_eq!(prefers_private_app_symbols(Path::new(path), dirs), expected, "{path}");
     }
@@ -2802,16 +2816,82 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     handle
 }
 
+thread_local! {
+    static NULL_DLCLOSE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe fn guest_dlerror() -> *mut c_char {
+    type Real = unsafe extern "C" fn() -> *mut c_char;
+    static NEXT: OnceLock<Option<Real>> = OnceLock::new();
+    let host_error = (*NEXT.get_or_init(|| dlsym_next(b"dlerror\0")))
+        .map_or(std::ptr::null_mut(), |real| real());
+    let null_close = NULL_DLCLOSE_ERROR.with(|error| error.replace(false));
+    if host_error.is_null() && null_close {
+        c"dlclose failed: invalid handle".as_ptr().cast_mut()
+    } else {
+        host_error
+    }
+}
+
+unsafe fn guest_dlclose(handle: *mut c_void) -> c_int {
+    // Bionic reports an invalid handle when a guest tries to close the NULL
+    // returned by a failed optional library probe. Aurora's glibc instead
+    // dereferences NULL as a link_map in _dl_close.
+    if handle.is_null() {
+        let _ = guest_dlerror();
+        NULL_DLCLOSE_ERROR.with(|error| error.set(true));
+        return -1;
+    }
+    type Real = unsafe extern "C" fn(*mut c_void) -> c_int;
+    static NEXT: OnceLock<Option<Real>> = OnceLock::new();
+    (*NEXT.get_or_init(|| dlsym_next(b"dlclose\0"))).map_or(-1, |real| real(handle))
+}
+
+// de-bionic also resolves the public libdl imports, not just __loader_*.
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[no_mangle]
+pub unsafe extern "C" fn dlerror() -> *mut c_char {
+    guest_dlerror()
+}
+
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[no_mangle]
+pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
+    guest_dlclose(handle)
+}
+
 /// `__loader_dlerror()` — see `dlerror(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlerror() -> *mut c_char {
-    libc::dlerror()
+    guest_dlerror()
 }
 
 /// `__loader_dlclose(handle)` — see `dlclose(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlclose(handle: *mut c_void) -> c_int {
-    libc::dlclose(handle)
+    guest_dlclose(handle)
+}
+
+#[test]
+fn android_dlclose_rejects_null_without_closing_a_valid_handle() {
+    unsafe {
+        let _ = __loader_dlerror();
+        assert_eq!(__loader_dlclose(std::ptr::null_mut()), -1);
+        assert!(std::thread::spawn(|| __loader_dlerror().is_null())
+            .join()
+            .unwrap());
+        let error = __loader_dlerror();
+        assert!(!error.is_null());
+        assert_eq!(
+            std::ffi::CStr::from_ptr(error),
+            c"dlclose failed: invalid handle"
+        );
+        assert!(__loader_dlerror().is_null());
+        let process = libc::dlopen(std::ptr::null(), libc::RTLD_NOW);
+        assert!(!process.is_null());
+        assert_eq!(__loader_dlclose(process), 0);
+        assert!(__loader_dlerror().is_null());
+    }
 }
 
 /// `__loader_dladdr(addr, info)` — see `dladdr(3)`.
@@ -5735,6 +5815,10 @@ pub unsafe extern "C" fn sigaction(
     } else {
         Some(sigaction_to_glibc(&*act))
     };
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+    if let Some(action) = &gact {
+        pthread_sync::suspend_signal::prepare_guest_handler(signum, action);
+    }
     let mut gold: libc::sigaction = std::mem::zeroed();
     let rc = install_user_handler(
         real,
@@ -6139,6 +6223,10 @@ pub unsafe extern "C" fn sigaction64(
         out.sa_restorer = std::mem::transmute::<usize, Option<extern "C" fn()>>(a.sa_restorer);
         Some(out)
     };
+    #[cfg(any(target_arch = "arm", test))]
+    if let Some(action) = &gact {
+        pthread_sync::suspend_signal::prepare_guest_handler(signum, action);
+    }
     let mut gold: libc::sigaction = std::mem::zeroed();
     let rc = real(
         signum,
@@ -6233,7 +6321,22 @@ macro_rules! host_pthread_call {
 }
 host_pthread_call!(pthread_detach, b"pthread_detach\0", () -> c_int);
 host_pthread_call!(pthread_join, b"pthread_join\0", (retval: *mut *mut c_void) -> c_int);
-host_pthread_call!(pthread_kill, b"pthread_kill\0", (signal: c_int) -> c_int);
+#[no_mangle]
+pub unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, signal: c_int) -> c_int {
+    type Next = unsafe extern "C" fn(libc::pthread_t, c_int) -> c_int;
+    static NEXT: OnceLock<Option<Next>> = OnceLock::new();
+    let Some(next) = *NEXT.get_or_init(|| dlsym_next(b"pthread_kill\0")) else {
+        return libc::ENOSYS;
+    };
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+    let trace = signal == libc::SIGPWR && pthread_sync::wait_trace::signal_begin();
+    let rc = unsafe { next(host_pthread_handle(thread), signal) };
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+    if trace {
+        pthread_sync::wait_trace::signal_end(rc);
+    }
+    rc
+}
 
 /// Bionic and glibc use the same callback signatures for pthread_atfork.
 /// Forward registrations instead of leaving Android native libraries with an
@@ -7191,6 +7294,8 @@ pub unsafe extern "C" fn fclose(stream: *mut c_void) -> c_int {
 static PENGUDROID_CTOR: extern "C" fn() = pengudroid_init;
 
 extern "C" fn pengudroid_init() {
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+    pthread_sync::preload_host_symbols();
     if std::env::var_os("PENGUDROID_TRACE_EARLY_NATIVE").is_some() {
         unsafe {
             __pengudroid_dump_native_thread(0);
@@ -7259,8 +7364,8 @@ const SL_OBJECT_STATE_UNREALIZED: u32 = 1;
 const SL_OBJECT_STATE_REALIZED: u32 = 2;
 
 const SL_PLAYSTATE_STOPPED: u32 = 1;
-#[allow(dead_code)] // Used by the unit test; kept for symmetry/documentation.
 const SL_PLAYSTATE_PLAYING: u32 = 3;
+const SL_DATALOCATOR_BUFFERQUEUE: u32 = 6;
 
 const SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE: u32 = 0x8000_07BD;
 const SL_DATAFORMAT_PCM: u32 = 2;
@@ -7492,14 +7597,7 @@ struct Obj {
     vtable: *const SLObjectItf_,
     kind: ObjKind,
     state: u32,
-    rate: u32,
-    channels: u32,
-    play_state: u32,
-    bq_count: u32,
-    bq_index: u32,
-    bq_callback: SlBqCallback,
-    bq_context: *mut c_void,
-    sink: Option<Sink>,
+    queue: opensl::Queue,
     /// Interface blocks handed out by `GetInterface`, freed by `Destroy`.
     interfaces: Vec<*mut c_void>,
 }
@@ -7510,14 +7608,7 @@ impl Obj {
             vtable: &OBJECT_VTABLE,
             kind,
             state: SL_OBJECT_STATE_UNREALIZED,
-            rate,
-            channels,
-            play_state: SL_PLAYSTATE_STOPPED,
-            bq_count: 0,
-            bq_index: 0,
-            bq_callback: None,
-            bq_context: std::ptr::null_mut(),
-            sink: None,
+            queue: opensl::Queue::new(rate, channels),
             interfaces: Vec::new(),
         }
     }
@@ -7612,11 +7703,26 @@ unsafe extern "C" fn obj_get_interface(
         ObjKind::AudioPlayer if iid_matches(iid, SL_IID_PLAY) => {
             alloc_itf(owner, &PLAY_VTABLE as *const SLPlayItf_ as *const c_void)
         }
-        ObjKind::AudioPlayer if iid_matches(iid, SL_IID_ANDROIDSIMPLEBUFFERQUEUE) => alloc_itf(
-            owner,
-            &BQ_VTABLE as *const SLAndroidSimpleBufferQueueItf_ as *const c_void,
-        ),
-        _ => return SL_RESULT_FEATURE_UNSUPPORTED,
+        ObjKind::AudioPlayer if iid_matches(iid, SL_IID_VOLUME) => {
+            audio_clock_trace::record("opensl-volume", 0, 0, 0);
+            alloc_itf(owner, opensl::volume_vtable())
+        }
+        ObjKind::AudioPlayer if iid_matches(iid, SL_IID_ANDROIDSIMPLEBUFFERQUEUE)
+            || iid_matches(iid, SL_IID_BUFFERQUEUE) => {
+            audio_clock_trace::record("opensl-queue", 0, (*owner).queue.capacity.into(), 0);
+            alloc_itf(owner, &BQ_VTABLE as *const SLAndroidSimpleBufferQueueItf_ as *const c_void)
+        }
+        _ => {
+            if audio_clock_trace::enabled() {
+                let name = if iid_matches(iid, SL_IID_ANDROIDCONFIGURATION) {
+                    "unsupported-config"
+                } else {
+                    "unsupported-interface"
+                };
+                audio_clock_trace::record(name, 0, (*owner).kind as i64, 0);
+            }
+            return SL_RESULT_FEATURE_UNSUPPORTED;
+        }
     };
 
     *p_interface = itf;
@@ -7637,13 +7743,15 @@ unsafe extern "C" fn obj_destroy(self_: *mut c_void) {
     if self_.is_null() {
         return;
     }
+    // In-flight callbacks can still query or refill the queue. Join before
+    // claiming exclusive ownership of the object or freeing its interfaces.
+    (*obj_of(self_)).queue.shutdown();
     let obj = Box::from_raw(self_ as *mut Obj);
     for itf in &obj.interfaces {
         if !itf.is_null() {
             drop(Box::from_raw(*itf as *mut Itf));
         }
     }
-    // The sink's Drop closes stdin and reaps the child.
     drop(obj);
 }
 
@@ -7713,7 +7821,8 @@ unsafe extern "C" fn engine_create_audio_player(
     }
     *p_player = std::ptr::null_mut();
 
-    // Defaults used when the source is not an Android simple buffer queue.
+    // Both standard and Android simple queue locators carry a buffer count.
+    let mut capacity = 2;
     let mut rate = DEFAULT_RATE;
     let mut channels = DEFAULT_CHANNELS;
 
@@ -7722,9 +7831,10 @@ unsafe extern "C" fn engine_create_audio_player(
         if !src.p_locator.is_null() && !src.p_format.is_null() {
             let locator = &*(src.p_locator as *const SLDataLocatorAndroidSimpleBufferQueue);
             let format = &*(src.p_format as *const SLDataFormatPcm);
-            if locator.locator_type == SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE
+            if matches!(locator.locator_type, SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE | SL_DATALOCATOR_BUFFERQUEUE)
                 && format.format_type == SL_DATAFORMAT_PCM
             {
+                capacity = locator.num_buffers.clamp(1, 255);
                 if (1..=32).contains(&format.num_channels) {
                     channels = format.num_channels;
                 }
@@ -7740,6 +7850,8 @@ unsafe extern "C" fn engine_create_audio_player(
     }
 
     *p_player = make_object(ObjKind::AudioPlayer, rate, channels);
+    (*obj_of(*p_player)).queue.capacity = capacity;
+    audio_clock_trace::record("opensl-player", 0, rate as i64, channels as i64);
     SL_RESULT_SUCCESS
 }
 
@@ -7883,13 +7995,33 @@ static ENGINE_VTABLE: SLEngineItf_ = SLEngineItf_ {
 // Play interface implementation
 // ---------------------------------------------------------------------------
 
+/// Optional per-app playback clock observer. Forward the actual OpenSL replies.
+unsafe fn observe_opensl_clock(op: u32, value: u32, self_: *mut c_void) {
+    type Observe = unsafe extern "C" fn(u32, u32, u32);
+    static PROBE: OnceLock<Option<Observe>> = OnceLock::new();
+    if let Some(probe) = *PROBE.get_or_init(|| {
+        if std::env::var_os("PENGUDROID_TRACE_CRI_CLOCK").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return None;
+        }
+        let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"__pengudroid_probe_opensl_clock".as_ptr());
+        (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, Observe>(ptr))
+    }) {
+        let owner = itf_owner(self_);
+        let state = if owner.is_null() { 0 } else { (*owner).queue.play() };
+        probe(op, value, state);
+    }
+}
+
 unsafe extern "C" fn play_set_play_state(self_: *mut c_void, state: u32) -> u32 {
     let owner = itf_owner(self_);
     if owner.is_null() {
         return SL_RESULT_PARAMETER_INVALID;
     }
-    (*owner).play_state = state;
-    SL_RESULT_SUCCESS
+    let result = (*owner).queue.set_play(state);
+    if result == SL_RESULT_SUCCESS {
+        observe_opensl_clock(1, state, self_);
+    }
+    result
 }
 
 unsafe extern "C" fn play_get_play_state(self_: *mut c_void, p_state: *mut u32) -> u32 {
@@ -7897,7 +8029,7 @@ unsafe extern "C" fn play_get_play_state(self_: *mut c_void, p_state: *mut u32) 
     if owner.is_null() || p_state.is_null() {
         return SL_RESULT_PARAMETER_INVALID;
     }
-    *p_state = (*owner).play_state;
+    *p_state = (*owner).queue.play();
     SL_RESULT_SUCCESS
 }
 
@@ -7910,11 +8042,13 @@ unsafe extern "C" fn play_get_duration(_self: *mut c_void, p_msec: *mut u32) -> 
     SL_RESULT_SUCCESS
 }
 
-unsafe extern "C" fn play_get_position(_self: *mut c_void, p_msec: *mut u32) -> u32 {
-    if p_msec.is_null() {
+unsafe extern "C" fn play_get_position(self_: *mut c_void, p_msec: *mut u32) -> u32 {
+    let owner = itf_owner(self_);
+    if owner.is_null() || p_msec.is_null() {
         return SL_RESULT_PARAMETER_INVALID;
     }
-    *p_msec = 0;
+    *p_msec = (*owner).queue.position();
+    observe_opensl_clock(0, *p_msec, self_);
     SL_RESULT_SUCCESS
 }
 
@@ -7982,12 +8116,6 @@ static PLAY_VTABLE: SLPlayItf_ = SLPlayItf_ {
 // Android simple buffer queue implementation
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    /// Set while a buffer-queue callback is running on this thread. An app that
-    /// calls `Enqueue` from its callback would otherwise recurse without bound.
-    static IN_BQ_CALLBACK: std::cell::Cell<bool> = std::cell::Cell::new(false);
-}
-
 /// PCM rounding on the host's float ABI. `f32::round()` can resolve to this
 /// DSO's Bionic softfp `roundf` export on ARMv7, even in hosted Rust code.
 #[inline]
@@ -8022,42 +8150,16 @@ pub(crate) fn spawn_sink(rate: u32, channels: u32) -> Option<Sink> {
 
 unsafe extern "C" fn bq_enqueue(self_: *mut c_void, p_buffer: *const c_void, size: u32) -> u32 {
     let owner = itf_owner(self_);
-    if owner.is_null() || p_buffer.is_null() || size == 0 {
+    if owner.is_null() || p_buffer.is_null() || size == 0 || size as usize > isize::MAX as usize {
+        audio_clock_trace::record("opensl-invalid", 0, size.into(), p_buffer.is_null() as i64);
         return SL_RESULT_PARAMETER_INVALID;
     }
-
-    let obj = &mut *owner;
-
-    if obj.sink.is_none() {
-        match spawn_sink(obj.rate, obj.channels) {
-            Some(sink) => obj.sink = Some(sink),
-            // No host audio tool: keep the OpenSL object model usable.
-            None => return SL_RESULT_FEATURE_UNSUPPORTED,
-        }
+    let bytes = std::slice::from_raw_parts(p_buffer.cast::<u8>(), size as usize);
+    let result = (*owner).queue.enqueue(bytes);
+    if result != SL_RESULT_SUCCESS {
+        audio_clock_trace::record("opensl-rejected", 0, size.into(), result.into());
     }
-
-    let bytes = std::slice::from_raw_parts(p_buffer as *const u8, size as usize);
-    if let Some(sink) = obj.sink.as_mut() {
-        // A disconnected host stream is not fatal to the app.
-        let _ = sink.write_all(bytes);
-    }
-
-    obj.bq_count = obj.bq_count.saturating_add(1);
-    obj.bq_index = obj.bq_index.wrapping_add(1);
-
-    // Copy out before the callback: it may destroy the player.
-    let callback = obj.bq_callback;
-    let context = obj.bq_context;
-    let already_in_callback = IN_BQ_CALLBACK.with(|flag| flag.get());
-    if let Some(callback) = callback {
-        if !already_in_callback {
-            IN_BQ_CALLBACK.with(|flag| flag.set(true));
-            callback(self_, context);
-            IN_BQ_CALLBACK.with(|flag| flag.set(false));
-        }
-    }
-
-    SL_RESULT_SUCCESS
+    result
 }
 
 unsafe extern "C" fn bq_clear(self_: *mut c_void) -> u32 {
@@ -8065,7 +8167,8 @@ unsafe extern "C" fn bq_clear(self_: *mut c_void) -> u32 {
     if owner.is_null() {
         return SL_RESULT_PARAMETER_INVALID;
     }
-    (*owner).bq_count = 0;
+    audio_clock_trace::record("opensl-clear", 0, 0, 0);
+    (*owner).queue.clear();
     SL_RESULT_SUCCESS
 }
 
@@ -8077,8 +8180,10 @@ unsafe extern "C" fn bq_get_state(
     if owner.is_null() || p_state.is_null() {
         return SL_RESULT_PARAMETER_INVALID;
     }
-    (*p_state).count = (*owner).bq_count;
-    (*p_state).index = (*owner).bq_index;
+    ((*p_state).count, (*p_state).index) = (*owner).queue.state();
+    if (*p_state).index < 4 {
+        audio_clock_trace::record("opensl-state", 0, (*p_state).count.into(), (*p_state).index.into());
+    }
     SL_RESULT_SUCCESS
 }
 
@@ -8091,8 +8196,8 @@ unsafe extern "C" fn bq_register_callback(
     if owner.is_null() {
         return SL_RESULT_PARAMETER_INVALID;
     }
-    (*owner).bq_callback = callback;
-    (*owner).bq_context = context;
+    audio_clock_trace::record("opensl-register", 0, callback.is_some() as i64, 0);
+    (*owner).queue.register(self_, callback, context);
     SL_RESULT_SUCCESS
 }
 

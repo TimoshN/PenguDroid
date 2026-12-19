@@ -99,6 +99,9 @@ unsafe fn init_host_gl_forwarders(
                 ptr = get_proc_address(c_name.as_ptr());
             }
         }
+        if gl_trace::trace_direct_calls() {
+            ptr = gl_trace::wrap(name.as_bytes(), ptr);
+        }
         *table.add(index) = ptr as usize;
     }
 }

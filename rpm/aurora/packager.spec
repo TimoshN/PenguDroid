@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.6
+Version:        0.3.9
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,18 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.9-1
+- Bundle PenguDroid 0.3.6 with Android-compatible errors for closing a null library handle.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.8-1
+- Bundle PenguDroid 0.3.5 with ARM mutex attribute compatibility for explicit default mutexes.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.7-4
+- Show native guest aborts from the current launch log without waiting for process exit.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.7-3
+- Stay within Sailjail's 80-character package ID limit, including for hashed IDs.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.7-2
+- Use a deterministic Aurora ID if the manifest organization contains uppercase letters.
+* Fri Dec 18 2026 PenguDroid contributors - 0.3.7-1
+- Accept XAPK split packages and install the original APKs without repacking them.
 * Fri Dec 18 2026 PenguDroid contributors - 0.3.6-1
 - Allow Packager pages and file pickers to rotate with the system.
 * Fri Dec 18 2026 PenguDroid contributors - 0.3.5-1

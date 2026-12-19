@@ -31,6 +31,7 @@ extern void __pengudroid_trace_font_mmap(const void *caller, const void *mapping
     __SIZE_TYPE__ len, int prot, int flags, int fd, long long offset);
 extern int *__errno_location(void);
 extern int __pengudroid_binder_open(const char *path);
+extern int __pengudroid_cpu_list_open(const char *path, int flags, int fd, int error);
 extern long __pengudroid_binder_ioctl(int fd, unsigned long request, void *arg);
 extern void __pengudroid_binder_mapping(int fd, void *addr, unsigned long len);
 extern int __pengudroid_binder_mmap_prot(int fd, int prot);
@@ -96,6 +97,11 @@ static int pd_openat(int dirfd, const char *path, int flags, __pd_mode_t mode) {
     char *mapped = __pengudroid_map_path(path);
     const char *p = mapped != 0 ? mapped : path;
     long r = syscall(PD_SYS_OPENAT, dirfd, p, flags, mode);
+    if (p && p[0] == '/' && p[1] == 's' && p[2] == 'y' && p[3] == 's' && p[4] == '/') {
+        int saved = *__errno_location();
+        r = __pengudroid_cpu_list_open(p, flags, (int)r, r < 0 ? saved : 0);
+        *__errno_location() = saved;
+    }
     __pengudroid_trace_font_open(path, p, (int)r);
     if (r < 0) {
         __pengudroid_note_open(p, *__errno_location());

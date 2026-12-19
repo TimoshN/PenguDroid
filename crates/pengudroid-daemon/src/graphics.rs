@@ -72,7 +72,7 @@ mod imp {
     use crate::wlegl::protocol::imp::android_wlegl::AndroidWlegl;
     use crate::wlegl::protocol::imp::android_wlegl_handle::AndroidWleglHandle;
     use pengudroid_proto::vsync_input_event;
-    use pengudroid_proto::{abi, BufferCrop};
+    use pengudroid_proto::{abi, BufferCrop, TouchPhase};
     use std::ffi::c_void;
     use std::time::Instant;
     use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -328,7 +328,8 @@ mod imp {
         clipboard_selection_serial: Option<u32>,
         pub pointer: Option<wl_pointer::WlPointer>,
         pub touch: Option<wl_touch::WlTouch>,
-        touch_points: HashMap<i32, u32>,
+        // Slot -> surface and last guest position (wl_touch.up has no x/y).
+        touch_points: HashMap<u32, (u32, f32, f32)>,
         pub keyboard: Option<wl_keyboard::WlKeyboard>,
         /// Surface under the pointer, and the last position in surface pixels.
         pointer_focus: Option<u32>,
@@ -537,6 +538,26 @@ mod imp {
             if let Some(id) = self.pointer_focus {
                 self.input.push((id, event));
             }
+        }
+
+        fn touch(&mut self, surface: u32, slot: u32, phase: TouchPhase, x: f32, y: f32) -> bool {
+            use pengudroid_proto::InputKind;
+            let owner = self.touch_points.get(&slot).map(|p| p.0);
+            match phase {
+                TouchPhase::Cancel => {
+                    let before = self.touch_points.len();
+                    self.touch_points.retain(|_, p| p.0 != surface);
+                    if self.touch_points.len() == before { return false; }
+                }
+                TouchPhase::Down if owner.is_some() => return false,
+                TouchPhase::Motion | TouchPhase::Up if owner != Some(surface) => return false,
+                TouchPhase::Up => { self.touch_points.remove(&slot); }
+                TouchPhase::Down | TouchPhase::Motion => {
+                    self.touch_points.insert(slot, (surface, x, y));
+                }
+            }
+            self.input.push((surface, InputKind::Touch { phase, slot, x, y }));
+            true
         }
 
         fn keyboard_key(&mut self, keycode: u32, pressed: bool) {
@@ -2231,78 +2252,8 @@ mod imp {
                         return false;
                     }
                     let (gx, gy) = self.state.guest_coordinates(surface_id, x as f64, y as f64);
-                    let slot = slot as i32;
-                    match phase {
-                        crate::qthost::TOUCH_DOWN => {
-                            let (buffer_width, buffer_height, display_width, display_height) =
-                                self.state.surfaces.get(&surface_id).map(|surface| {
-                                    (surface.width, surface.height,
-                                     surface.display_width, surface.display_height)
-                                }).unwrap_or((0, 0, 0, 0));
-                            crate::info!(
-                                "Qt host touch down slot={slot} surface={surface_id} host={x:.1},{y:.1} guest={gx:.1},{gy:.1} buffer={buffer_width}x{buffer_height} display={display_width}x{display_height}"
-                            );
-                            self.state.touch_points.insert(slot, surface_id);
-                            self.state.pointer_focus = Some(surface_id);
-                            self.state.pointer_pos = (x as f64, y as f64);
-                            self.state.push_input(InputKind::PointerEnter { x: gx, y: gy });
-                            self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                            self.state.push_input(InputKind::PointerButton {
-                                button: 0x110,
-                                pressed: true,
-                            });
-                        }
-                        crate::qthost::TOUCH_MOTION => {
-                            if !self
-                                .state
-                                .touch_points
-                                .get(&slot)
-                                .is_some_and(|owner| *owner == surface_id)
-                            {
-                                return false;
-                            }
-                            self.state.pointer_focus = Some(surface_id);
-                            self.state.pointer_pos = (x as f64, y as f64);
-                            self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                        }
-                        crate::qthost::TOUCH_UP => {
-                            if !self
-                                .state
-                                .touch_points
-                                .remove(&slot)
-                                .is_some_and(|owner| owner == surface_id)
-                            {
-                                return false;
-                            }
-                            crate::info!(
-                                "Qt host touch up slot={slot} surface={surface_id} host={x:.1},{y:.1} guest={gx:.1},{gy:.1}"
-                            );
-                            self.state.pointer_focus = Some(surface_id);
-                            self.state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                            self.state.push_input(InputKind::PointerButton {
-                                button: 0x110,
-                                pressed: false,
-                            });
-                            if self.state.touch_points.is_empty() {
-                                self.state.push_input(InputKind::PointerLeave);
-                                self.state.pointer_focus = None;
-                            }
-                        }
-                        crate::qthost::TOUCH_CANCEL => {
-                            let ids: Vec<i32> = self.state.touch_points.keys().copied().collect();
-                            for id in ids {
-                                self.state.touch_points.remove(&id);
-                                self.state.push_input(InputKind::PointerButton {
-                                    button: 0x110,
-                                    pressed: false,
-                                });
-                            }
-                            self.state.push_input(InputKind::PointerLeave);
-                            self.state.pointer_focus = None;
-                        }
-                        _ => return false,
-                    }
-                    true
+                    let Ok(phase) = TouchPhase::try_from(phase) else { return false };
+                    self.state.touch(surface_id, slot, phase, gx, gy)
                 }
                 HostEvent::Key {
                     surface_id,
@@ -2384,6 +2335,9 @@ mod imp {
                 } => {
                     if !self.state.surfaces.contains_key(&surface_id) {
                         return false;
+                    }
+                    if !visible {
+                        self.state.touch(surface_id, 0, TouchPhase::Cancel, 0., 0.);
                     }
                     self.state.input.push((
                         surface_id,
@@ -2617,6 +2571,7 @@ mod imp {
                     link.send_surface_closed(id);
                 }
             }
+            self.state.touch(id, 0, TouchPhase::Cancel, 0., 0.);
             self.state.vsync.remove(&id);
             if self.state.keyboard_focus == Some(id) {
                 self.state.release_keyboard();
@@ -4130,72 +4085,28 @@ mod imp {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            use pengudroid_proto::InputKind;
             match event {
-                wl_touch::Event::Down {
-                    surface,
-                    x,
-                    y,
-                    id,
-                    serial,
-                    ..
-                } => {
+                wl_touch::Event::Down { surface, x, y, id, serial, .. } => {
                     state.clipboard_selection_serial = Some(serial);
-                    let Some(surface_id) = state.surface_id_of(&surface) else {
-                        return;
-                    };
-                    crate::info!("touch down id={id} surface={surface_id} at {x:.0},{y:.0}");
-                    state.touch_points.insert(id, surface_id);
-                    state.pointer_focus = Some(surface_id);
-                    state.pointer_pos = (x, y);
-                    let (gx, gy) = state.guest_coordinates(surface_id, x, y);
-                    state.push_input(InputKind::PointerEnter { x: gx, y: gy });
-                    state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                    state.push_input(InputKind::PointerButton {
-                        button: 0x110,
-                        pressed: true,
-                    });
+                    let Some(surface) = state.surface_id_of(&surface) else { return };
+                    let (x, y) = state.guest_coordinates(surface, x, y);
+                    state.touch(surface, id as u32, TouchPhase::Down, x, y);
                 }
                 wl_touch::Event::Motion { x, y, id, .. } => {
-                    let Some(surface_id) = state.touch_points.get(&id).copied() else {
-                        return;
-                    };
-                    state.pointer_focus = Some(surface_id);
-                    state.pointer_pos = (x, y);
-                    let (gx, gy) = state.guest_coordinates(surface_id, x, y);
-                    state.push_input(InputKind::PointerMotion { x: gx, y: gy });
+                    let Some(&(surface, _, _)) = state.touch_points.get(&(id as u32)) else { return };
+                    let (x, y) = state.guest_coordinates(surface, x, y);
+                    state.touch(surface, id as u32, TouchPhase::Motion, x, y);
                 }
                 wl_touch::Event::Up { id, .. } => {
-                    let Some(surface_id) = state.touch_points.remove(&id) else {
-                        return;
-                    };
-                    crate::info!("touch up id={id} surface={surface_id}");
-                    state.pointer_focus = Some(surface_id);
-                    let (x, y) = state.pointer_pos;
-                    let (gx, gy) = state.guest_coordinates(surface_id, x, y);
-                    state.push_input(InputKind::PointerMotion { x: gx, y: gy });
-                    state.push_input(InputKind::PointerButton {
-                        button: 0x110,
-                        pressed: false,
-                    });
-                    if state.touch_points.is_empty() {
-                        state.push_input(InputKind::PointerLeave);
-                        state.pointer_focus = None;
-                    }
+                    let Some(&(surface, x, y)) = state.touch_points.get(&(id as u32)) else { return };
+                    state.touch(surface, id as u32, TouchPhase::Up, x, y);
                 }
                 wl_touch::Event::Cancel { .. } => {
-                    let ids: Vec<i32> = state.touch_points.keys().copied().collect();
-                    for id in ids {
-                        if let Some(surface_id) = state.touch_points.remove(&id) {
-                            state.pointer_focus = Some(surface_id);
-                            state.push_input(InputKind::PointerButton {
-                                button: 0x110,
-                                pressed: false,
-                            });
-                        }
+                    let surfaces: std::collections::HashSet<_> =
+                        state.touch_points.values().map(|p| p.0).collect();
+                    for surface in surfaces {
+                        state.touch(surface, 0, TouchPhase::Cancel, 0., 0.);
                     }
-                    state.push_input(InputKind::PointerLeave);
-                    state.pointer_focus = None;
                 }
                 _ => {}
             }
@@ -4589,6 +4500,40 @@ mod imp {
             assert_eq!(fit_window((720, 1280), (1000, 700)), (393, 700));
             assert_eq!(fit_window((1280, 720), (700, 1000)), (700, 393));
             assert_eq!(fit_window((320, 240), (1000, 700)), (320, 240));
+        }
+
+        #[test]
+        fn qt_touch_routes_contacts_without_synthesizing_mouse_buttons() {
+            use crate::qthost::{HostEvent, TOUCH_DOWN, TOUCH_MOTION, TOUCH_UP, TOUCH_CANCEL};
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return;
+            }
+            let mut gfx = Graphics::connect().expect("Wayland compositor");
+            let (link, _host) = crate::qthost::QtHostLink::test_pair();
+            gfx.set_qt_host(link);
+            let id = gfx.create_toplevel(2000, 1200, "Activity").unwrap().id;
+            assert!(gfx.apply_qt_host_event(HostEvent::Geometry {
+                surface_id: id, width: 1000, height: 600,
+            }));
+            gfx.state.input.clear();
+            let mut touch = |phase, slot, x| gfx.apply_qt_host_event(HostEvent::Touch {
+                surface_id: id, phase, slot, x, y: 120.,
+            });
+            assert!(touch(TOUCH_DOWN, 71, 100.));
+            assert!(touch(TOUCH_DOWN, 83, 900.));
+            assert!(touch(TOUCH_MOTION, 83, 810.));
+            assert!(touch(TOUCH_UP, 71, 105.));
+            assert!(!touch(TOUCH_MOTION, 71, 180.));
+            assert!(touch(TOUCH_MOTION, 83, 800.));
+            assert!(touch(TOUCH_CANCEL, 0, 0.));
+            assert!(!touch(TOUCH_UP, 83, 800.));
+            let expected = [
+                (TouchPhase::Down, 71, 200.), (TouchPhase::Down, 83, 1800.),
+                (TouchPhase::Motion, 83, 1620.), (TouchPhase::Up, 71, 210.),
+                (TouchPhase::Motion, 83, 1600.), (TouchPhase::Cancel, 0, 0.),
+            ].map(|(phase,slot,x)| (id,InputKind::Touch {phase,slot,x,y:240.}));
+            assert_eq!(gfx.state.input, expected);
+            assert!(gfx.state.touch_points.is_empty());
         }
 
         #[test]

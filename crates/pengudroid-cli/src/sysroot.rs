@@ -3137,6 +3137,15 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         .skip(1)
         .map(|p| std::path::PathBuf::from(p))
         .collect();
+    // Play Asset Delivery looks up installed asset packs by manifest split
+    // name, not by the filename or by an index into splitSourceDirs alone.
+    let split_names: Option<Vec<_>> = if splits.is_empty() {
+        None
+    } else {
+        classpath.iter().skip(1)
+            .map(|path| crate::apk::read_apk(path).ok()?.split_name)
+            .collect()
+    };
     crate::launcher::report_launch_stage("18/25 CHECKING CONTENT PROVIDERS...");
     let index_started = std::time::Instant::now();
     let mut provider_classes = crate::apk::DexClassIndex::default();
@@ -3200,6 +3209,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         package: &package,
         apk: &apk_path,
         splits: &splits,
+        split_names: split_names.as_deref(),
         data_dir: &data_dir,
         native_lib_dir: &lib_dir,
         native_abi,

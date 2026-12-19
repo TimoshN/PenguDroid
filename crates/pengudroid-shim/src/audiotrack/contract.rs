@@ -330,8 +330,9 @@ mod tests {
         assert_eq!(specs.iter().filter(|s| s.is_static).count(), 4);
         validate(&specs, &declared(&specs), true).unwrap();
         let sys = system_specs();
-        assert_eq!(sys.len(), 3);
-        validate(&sys, &declared(&sys), false).unwrap();
+        assert_eq!(sys.len(), 5);
+        let system = super::super::runtime_contract::system_declarations();
+        validate(&sys, &system, false).unwrap();
         let actual = super::super::runtime_contract::track_declarations();
         assert_eq!(actual.len(), 57);
         validate(&specs, &actual, true).unwrap();

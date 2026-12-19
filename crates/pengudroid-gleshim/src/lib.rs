@@ -38,7 +38,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use pengudroid_proto::abi::ANDROID_RGBA_8888;
-use pengudroid_proto::{default_socket_path, BufferCrop, Message, Role, SurfaceViewLayout, PROTO_VERSION};
+use pengudroid_proto::{default_socket_path, BufferCrop, Message, Role, SurfaceViewLayout, TouchPhase, PROTO_VERSION};
 use pengudroid_socket::Connection;
 
 include!(concat!(env!("OUT_DIR"), "/gl_forwarders.rs"));
@@ -576,6 +576,7 @@ fn elf_base_in_maps(maps: &str, path: &str) -> Option<usize> {
 mod dmabuf;
 mod gralloc;
 mod capture;
+mod gl_trace;
 mod hud;
 mod hybris_tls;
 mod video_profile;
@@ -1297,7 +1298,37 @@ struct SurfaceView {
     layout: SurfaceViewLayout,
 }
 
+/// Resolve the producer override only for a tracked SurfaceView. Its display
+/// rect still belongs to Android, not to the render buffer. Never infer a
+/// buffer size from a GL viewport (e.g. split screen, scissors or UI passes).
+fn surface_view_buffer_size(window: usize, control: u32) -> Option<(u32, u32)> {
+    type Lookup = extern "C" fn(usize, u32) -> u64;
+    static LOOKUP: OnceLock<Option<Lookup>> = OnceLock::new();
+    let lookup = LOOKUP.get_or_init(|| unsafe {
+        sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_surface_view_buffer_size").and_then(cast_fn)
+    }).as_ref()?;
+    checked_buffer_size(lookup(window, control))
+}
+
+fn checked_buffer_size(packed: u64) -> Option<(u32, u32)> {
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    // Same allocation limits as the SurfaceTexture path.
+    ((1..=8192).contains(&w) && (1..=8192).contains(&h) && w * h <= 4096 * 4096)
+        .then_some((w, h))
+}
+
 impl SurfaceRec {
+    fn buffer_size_before_allocation(&self) -> (u32, u32) {
+        if self.targets.is_empty() {
+            if let Some(view) = self.surface_view {
+                if let Some(size) = surface_view_buffer_size(self.native_window, view.control) {
+                    return size;
+                }
+            }
+        }
+        (self.w, self.h)
+    }
+
     fn presenter_window(&self) -> u64 {
         // Only ViewRoots participate in the daemon's delayed window binding.
         // SurfaceViews have their own owned destination from the first swap.
@@ -1622,6 +1653,16 @@ unsafe fn ensure_fbo(surface: EGLSurface, host: &Host) -> Result<(u32, u32), Str
         // ResolveWindowLayer alone would see a missing connection at startup.
         ensure_surface_id(&mut st, rec)?;
     }
+    // A producer can choose a smaller backbuffer after eglCreateWindowSurface
+    // but before its first draw. Latch it before pooling, color/depth allocation
+    // and export; never relabel an already allocated target with a new size.
+    if rec.targets.is_empty() {
+        if let Some(view) = rec.surface_view {
+            (rec.w, rec.h) = rec.buffer_size_before_allocation();
+            eprintln!("[gleshim] SurfaceView control={} buffer={}x{} destination={:?}",
+                view.control, rec.w, rec.h, view.layout.rect);
+        }
+    }
     if !rec.texture_window && !rec.targets.iter().any(|target| target.group == info.group) {
         if let Some(target) = take_pooled_target(info.group, rec.w, rec.h) {
             eprintln!(
@@ -1875,6 +1916,75 @@ unsafe fn bind_surface_fbo(surface: EGLSurface, host: &Host) -> Result<(), Strin
         viewport(0, 0, rec.w as c_int, rec.h as c_int);
     }
     Ok(())
+}
+
+/// `eglSwapBuffers` borrows the host bindings and viewport to present the
+/// synthetic window framebuffer. A real swap leaves the caller's GL state
+/// intact; engines that cache GL state may not rebind/redraw it next frame.
+struct SwapGlState<'a> {
+    host: &'a Host,
+    surface: EGLSurface,
+    context: usize,
+    draw: u32,
+    read: u32,
+    viewport: [i32; 4],
+    present_fbo: Option<u32>,
+}
+
+fn swap_restore_binding(old: u32, presented: u32, next: u32) -> u32 {
+    if old == 0 || old == presented { next } else { old }
+}
+
+impl<'a> SwapGlState<'a> {
+    unsafe fn capture(surface: EGLSurface, host: &'a Host) -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| env_truthy("PENGUDROID_KEEP_GL_SWAP_STATE"))
+            || CURRENT_SURFACE.with(|s| s.get()) != surface as usize
+        {
+            return None;
+        }
+        let context = host.get_current_context?() as usize;
+        let version = host.gl_get_string?(0x1f02); // GL_VERSION
+        // The separate read/draw framebuffer bindings are core in GLES 3.
+        if version.is_null()
+            || !std::ffi::CStr::from_ptr(version.cast()).to_bytes().starts_with(b"OpenGL ES 3.")
+        {
+            return None;
+        }
+        let get = host.gl_get_integerv?;
+        let (mut draw, mut read, mut viewport) = (0, 0, [0; 4]);
+        get(0x8ca6, &mut draw); // GL_DRAW_FRAMEBUFFER_BINDING
+        get(0x8caa, &mut read); // GL_READ_FRAMEBUFFER_BINDING
+        get(0x0ba2, viewport.as_mut_ptr()); // GL_VIEWPORT
+        static ACTIVE: std::sync::Once = std::sync::Once::new();
+        ACTIVE.call_once(|| eprintln!("[gleshim] preserving GLES 3 framebuffer bindings and viewport across swap"));
+        Some(Self { host, surface, context, draw: draw as u32, read: read as u32, viewport, present_fbo: None })
+    }
+}
+
+impl Drop for SwapGlState<'_> {
+    fn drop(&mut self) {
+        let Some(get_current) = self.host.get_current_context else { return };
+        let Some(bind) = self.host.gl_bind_framebuffer else { return };
+        let Some(viewport) = self.host.gl_viewport else { return };
+        unsafe {
+            if get_current() as usize != self.context { return; }
+            let (mut draw, mut read) = (self.draw, self.read);
+            if let Some(presented) = self.present_fbo {
+                // A gralloc ring may advance on swap. Rebind the next default
+                // slot only for a binding that originally represented zero.
+                if [draw, read].iter().any(|&old| old == 0 || old == presented) {
+                    let next = ensure_fbo(self.surface, self.host).map_or(presented, |(_, fbo)| fbo);
+                    draw = swap_restore_binding(draw, presented, next);
+                    read = swap_restore_binding(read, presented, next);
+                }
+            }
+            bind(0x8ca9, draw); // GL_DRAW_FRAMEBUFFER
+            bind(0x8ca8, read); // GL_READ_FRAMEBUFFER
+            let [x, y, w, h] = self.viewport;
+            viewport(x, y, w, h);
+        }
+    }
 }
 
 /// `glGetIntegerv(pname)` on the current host context (0 if unavailable).
@@ -2453,6 +2563,7 @@ fn record_frame_touch(event: &pengudroid_proto::InputKind) {
     if matches!(
         event,
         pengudroid_proto::InputKind::PointerButton { pressed: true, .. }
+        | pengudroid_proto::InputKind::Touch { phase: TouchPhase::Down, .. }
     ) {
         notify_input_wakeup_vsync();
     }
@@ -2460,6 +2571,12 @@ fn record_frame_touch(event: &pengudroid_proto::InputKind) {
         return;
     }
     let kind = match event {
+        pengudroid_proto::InputKind::Touch { phase, .. } => match phase {
+            TouchPhase::Down => "down",
+            TouchPhase::Motion => "move",
+            TouchPhase::Up => "up",
+            TouchPhase::Cancel => "cancel",
+        },
         pengudroid_proto::InputKind::PointerMotion { .. } => "move",
         pengudroid_proto::InputKind::PointerButton { pressed: true, .. } => "down",
         pengudroid_proto::InputKind::PointerButton { pressed: false, .. } => "up",
@@ -2566,6 +2683,12 @@ fn record_touch_debug(event: &pengudroid_proto::InputKind) {
     }
     let mut state = TOUCH_DEBUG_STATE.lock().unwrap_or_else(|e| e.into_inner());
     match event {
+        pengudroid_proto::InputKind::Touch { phase, x, y, .. } => {
+            state.x = *x;
+            state.y = *y;
+            state.pressed = matches!(phase, TouchPhase::Down | TouchPhase::Motion);
+            state.last_ms = input_trace_now_ms();
+        }
         pengudroid_proto::InputKind::PointerEnter { x, y }
         | pengudroid_proto::InputKind::PointerMotion { x, y } => {
             state.x = *x;
@@ -2797,29 +2920,7 @@ fn subscribe_input(surface_id: u32) {
                             }
                         }
                         let mut q = INPUT_QUEUE.lock().unwrap();
-                        if q.len() < 256 {
-                            // Wayland pointer motion is coalesced only when it is
-                            // the newest queued event; enter/button/up boundaries
-                            // remain ordered. Hardware evdev is coalesced in its
-                            // own SYN_REPORT drain before Android dispatch.
-                            if let Some((last_surface, last_event)) = q.back_mut() {
-                                if *last_surface == surface_id
-                                    && matches!(
-                                        last_event,
-                                        pengudroid_proto::InputKind::PointerMotion { .. }
-                                    )
-                                    && matches!(
-                                        &event,
-                                        pengudroid_proto::InputKind::PointerMotion { .. }
-                                    )
-                                {
-                                    *last_event = event;
-                                } else {
-                                    q.push_back((surface_id, event));
-                                }
-                            } else {
-                                q.push_back((surface_id, event));
-                            }
+                        if enqueue_input(&mut q, surface_id, event) {
                             drop(q);
                             INPUT_AVAILABLE.notify_one();
                         }
@@ -2847,6 +2948,22 @@ fn subscribe_input(surface_id: u32) {
         unsubscribe_input(surface_id);
         eprintln!("[pengudroid-gleshim] input: cannot spawn reader for surface {surface_id}");
     }
+}
+
+/// Hold an input subscription independently of any EGL window. The hosted
+/// Android input pump uses this for the root surface, including when a
+/// software Activity replaces the last hardware-rendered Activity.
+#[no_mangle]
+pub extern "C" fn pengudroid_input_acquire_surface(surface_id: u32) {
+    if surface_id != 0 {
+        subscribe_input(surface_id);
+    }
+}
+
+/// Release a reference acquired by [`pengudroid_input_acquire_surface`].
+#[no_mangle]
+pub extern "C" fn pengudroid_input_release_surface(surface_id: u32) {
+    unsubscribe_input(surface_id);
 }
 
 /// Tell the daemon that Android's focused View accepts text. Called only on
@@ -2966,6 +3083,35 @@ pub extern "C" fn pengudroid_input_wait(timeout_ms: u32) {
     }
 }
 
+// Only adjacent samples for the same contact are interchangeable. Under
+// pressure discard motion before dropping a finger or button boundary.
+fn enqueue_input(
+    q: &mut std::collections::VecDeque<(u32, pengudroid_proto::InputKind)>,
+    surface: u32,
+    event: pengudroid_proto::InputKind,
+) -> bool {
+    use pengudroid_proto::InputKind::{PointerMotion, Touch};
+    let motion = |kind: &pengudroid_proto::InputKind| match kind {
+        PointerMotion { .. } => Some(None),
+        Touch { phase: TouchPhase::Motion, slot, .. } => Some(Some(*slot)),
+        _ => None,
+    };
+    if let Some(key) = motion(&event) {
+        if let Some((id, previous)) = q.back_mut() {
+            if *id == surface && motion(previous) == Some(key) {
+                *previous = event;
+                return true;
+            }
+        }
+        if q.len() >= 256 { return false; }
+    } else if q.len() >= 256 {
+        let Some(index) = q.iter().position(|(_, e)| motion(e).is_some()) else { return false };
+        q.remove(index);
+    }
+    q.push_back((surface, event));
+    true
+}
+
 /// Pop one queued input event into `out`.
 ///
 /// Layout (all little-endian, 16 bytes): `[u32 surface_id][u32 kind]
@@ -2979,7 +3125,8 @@ pub unsafe extern "C" fn pengudroid_input_poll(out: *mut u8) -> i32 {
 }
 
 /// The caller provides 24 bytes. Tag 16 carries x/y in the original record
-/// and both wheel axes at offsets 16 and 20. Never extend the v1 buffer.
+/// and both wheel axes at offsets 16 and 20. Touch (tag 17) carries x/y
+/// followed by the raw u32 slot and u32 phase. Never extend the v1 buffer.
 #[no_mangle]
 pub unsafe extern "C" fn pengudroid_input_poll_v2(out: *mut u8) -> i32 {
     poll_input(out, true)
@@ -3017,6 +3164,25 @@ unsafe fn poll_input(out: *mut u8, extended: bool) -> i32 {
         }
     }
     let (tag, a, b) = match kind {
+        pengudroid_proto::InputKind::Touch { phase, slot, x, y } => {
+            if extended {
+                let extra = std::slice::from_raw_parts_mut(out.add(16), 8);
+                extra[..4].copy_from_slice(&slot.to_le_bytes());
+                extra[4..].copy_from_slice(&(phase as u32).to_le_bytes());
+                (17, x, y)
+            } else if phase == TouchPhase::Cancel {
+                (4, 272., 0.)
+            } else {
+                // Older pollers only understand a position and left button.
+                if phase != TouchPhase::Motion {
+                    INPUT_QUEUE.lock().unwrap().push_front((surface_id,
+                        pengudroid_proto::InputKind::PointerButton {
+                            button: 0x110, pressed: phase == TouchPhase::Down,
+                        }));
+                }
+                (3, x, y)
+            }
+        }
         pengudroid_proto::InputKind::PointerEnter { x, y } => (1u32, x, y),
         pengudroid_proto::InputKind::PointerLeave => (2, 0.0, 0.0),
         pengudroid_proto::InputKind::PointerMotion { x, y } => (3, x, y),
@@ -4002,6 +4168,7 @@ pub unsafe extern "C" fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> 
         Err(_) => EGL_FALSE,
     };
     if ok == EGL_TRUE {
+        gl_trace::invalidate_bloom_programs();
         forget_context(ctx as usize);
         let mut st = lock_state();
         if st.context == ctx as usize {
@@ -4690,6 +4857,14 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
     // `eglSetDamageRegionKHR`/`eglSwapBuffersWithDamageKHR` through here, and
     // the host's copies reject our offscreen surfaces with `EGL_BAD_DISPLAY`.
     let requested = std::ffi::CStr::from_ptr(name).to_bytes();
+    if gl_trace::enabled() && !HOST_LOADING.with(|loading| loading.get()) {
+        match requested {
+            b"glClear" => return glClear as *mut c_void,
+            b"glClearColor" => return glClearColor as *mut c_void,
+            b"glGetError" => return glGetError as *mut c_void,
+            _ => {}
+        }
+    }
     let ours: &[(&[u8], *mut c_void)] = &[
         (b"eglGetDisplay", eglGetDisplay as *mut c_void),
         (
@@ -4775,14 +4950,14 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
         // SAFETY: `name` is the caller's NUL-terminated symbol name.
         let ptr = get_proc_address(name);
         if !ptr.is_null() {
-            return ptr;
+            return gl_trace::wrap(requested, ptr);
         }
     }
     if host.gles_handle != 0 {
         // SAFETY: the handle came from dlopen and `name` is a valid C string.
         let ptr = libc::dlsym(host.gles_handle as *mut c_void, name);
         if !ptr.is_null() {
-            return ptr;
+            return gl_trace::wrap(requested, ptr);
         }
     }
     std::ptr::null_mut()
@@ -5237,7 +5412,9 @@ pub unsafe extern "C" fn eglQuerySurface(
             // size. CameraX caches these EGL dimensions *before* that bind,
             // then uses them for every viewport. Query the actual Android
             // window here without prematurely classifying it as a texture.
-            let (w, h) = if rec.texture_window_retained && !rec.layer_resolved {
+            let (w, h) = if rec.surface_view.is_some() {
+                rec.buffer_size_before_allocation()
+            } else if rec.texture_window_retained && !rec.layer_resolved {
                 video_texture::window_dimensions(rec.native_window as *mut c_void)
                     .filter(|&(w, h)| w > 1 && h > 1)
                     .unwrap_or((rec.w, rec.h))
@@ -5733,10 +5910,17 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
     // `eglMakeCurrent` bound, and two windows share one render thread.
     let bind_started = std::time::Instant::now();
     let pre_elapsed = bind_started - profile_started;
+    gl_trace::title_finish_swap(surface, host);
+    let gl_sample = gl_trace::before_swap(surface, host);
+    let mut swap_state = SwapGlState::capture(surface, host);
     if let Err(e) = bind_surface_fbo(surface, host) {
         log_once(format_args!("eglSwapBuffers: {e}"));
         return EGL_FALSE;
     }
+    if let Some(state) = swap_state.as_mut() {
+        state.present_fbo = Some(host_get_integer(host, 0x8ca6) as u32);
+    }
+    gl_trace::pass_swap(surface, host);
     // The render thread often keeps one context bound across surface swaps;
     // this is the other moment deferred GL deletes can be flushed.
     flush_gl_deletes(host);
@@ -5762,6 +5946,9 @@ pub unsafe extern "C" fn eglSwapBuffers(_dpy: EGLDisplay, surface: EGLSurface) -
         gralloc::probe_gralloc_once();
     }
     trace_touch_swap();
+    if let Some(sample) = gl_sample {
+        sample.log(surface, host);
+    }
     let bind_elapsed = bind_started.elapsed();
     let hud_started = std::time::Instant::now();
     hud::draw_mangohud_overlay(surface, host);
@@ -6341,15 +6528,23 @@ pub unsafe extern "C" fn eglReleaseThread() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn glClear(mask: u32) {
-    if let Some(f) = host().ok().and_then(|h| h.gl_clear) {
-        // SAFETY: forwarded verbatim.
-        f(mask);
+    gl_trace::clear(mask);
+    gl_trace::trace_title_clear(mask);
+    if let Ok(host) = host() {
+        if let Some(f) = host.gl_clear {
+            let previous = gl_trace::mark_clear(host,mask);
+            f(mask);
+            if let Some([r,g,b,a]) = previous {
+                host.gl_clear_color.unwrap()(r,g,b,a);
+            }
+        }
     }
 }
 
 #[cfg_attr(not(target_arch = "arm"), no_mangle)]
 #[cfg_attr(target_arch = "arm", export_name = "__pengudroid_rust_glClearColor")]
 pub unsafe extern "C" fn glClearColor(red: f32, green: f32, blue: f32, alpha: f32) {
+    gl_trace::clear_color([red, green, blue, alpha]);
     if let Some(f) = host().ok().and_then(|h| h.gl_clear_color) {
         // SAFETY: forwarded verbatim.
         f(red, green, blue, alpha);
@@ -6382,11 +6577,13 @@ pub unsafe extern "C" fn glFlush() {
 
 #[no_mangle]
 pub unsafe extern "C" fn glGetError() -> u32 {
-    match host().ok().and_then(|h| h.gl_get_error) {
+    let error = match host().ok().and_then(|h| h.gl_get_error) {
         // SAFETY: forwarded verbatim.
         Some(f) => f(),
         None => 0,
-    }
+    };
+    gl_trace::error(error);
+    error
 }
 
 #[no_mangle]
@@ -6406,12 +6603,14 @@ pub unsafe extern "C" fn glGetString(name: u32) -> *const u8 {
 /// is what makes the app's pixels land somewhere we can export.
 #[no_mangle]
 pub unsafe extern "C" fn glBindFramebuffer(target: u32, framebuffer: u32) {
+    gl_trace::bind(target, framebuffer);
     let Ok(host) = host() else {
         return;
     };
     let Some(bind) = host.gl_bind_framebuffer else {
         return;
     };
+    gl_trace::title_before_bind(host, target);
     if framebuffer == 0 {
         let surface = current_surface() as EGLSurface;
         if !surface.is_null() {
@@ -6431,6 +6630,69 @@ pub unsafe extern "C" fn glBindFramebuffer(target: u32, framebuffer: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_view_buffer_size_accepts_scaled_buffers_and_rejects_bad_extents() {
+        let pack = |w: u32, h: u32| (u64::from(w) << 32) | u64::from(h);
+        for (w, h) in [(1800, 1080), (1080, 1800), (2000, 1200), (4096, 4096)] {
+            assert_eq!(checked_buffer_size(pack(w, h)), Some((w, h)));
+        }
+        for (w, h) in [(0, 0), (1, 0), (8192, 4096), (u32::MAX, 1)] {
+            assert_eq!(checked_buffer_size(pack(w, h)), None);
+        }
+    }
+
+    #[test]
+    fn swap_restores_guest_fbos_and_only_advances_emulated_default() {
+        assert_eq!(swap_restore_binding(0, 12, 14), 14);
+        assert_eq!(swap_restore_binding(12, 12, 14), 14);
+        assert_eq!(swap_restore_binding(8, 12, 14), 8);
+    }
+
+    #[test]
+    fn opt_in_swap_state_restores_live_gles_bindings() {
+        if !env_truthy("PENGUDROID_KEEP_GL_SWAP_STATE") {
+            eprintln!("skip: set PENGUDROID_KEEP_GL_SWAP_STATE=1 for the host GLES test");
+            return;
+        }
+        let host = host().expect("host EGL required for the opt-in test");
+        unsafe {
+            let dpy = eglGetDisplay(std::ptr::null_mut());
+            let (mut major, mut minor) = (0, 0);
+            assert_eq!(eglInitialize(dpy, &mut major, &mut minor), EGL_TRUE);
+            eglBindAPI(0x30a0);
+            let attrs = [0x3033, 0x0001, 0x3040, 0x0040, 0x3038];
+            let (mut config, mut count) = (std::ptr::null_mut(), 0);
+            assert_eq!(eglChooseConfig(dpy, attrs.as_ptr(), &mut config, 1, &mut count), EGL_TRUE);
+            assert!(count > 0);
+            let ctx_attrs = [0x3098, 3, 0x3038];
+            let context = eglCreateContext(dpy, config, std::ptr::null_mut(), ctx_attrs.as_ptr());
+            let pbuffer_attrs = [0x3057, 16, 0x3056, 16, 0x3038];
+            let surface = eglCreatePbufferSurface(dpy, config, pbuffer_attrs.as_ptr());
+            assert!(!context.is_null() && !surface.is_null());
+            assert_eq!(eglMakeCurrent(dpy, surface, surface, context), EGL_TRUE);
+            let window = host_get_integer(host, 0x8ca6) as u32;
+            assert_ne!(window, 0);
+            let mut custom = 0u32;
+            host.gl_gen_framebuffers.unwrap()(1, &mut custom);
+            glBindFramebuffer(0x8ca9, custom);
+            glViewport(2, 3, 11, 9);
+            let mut guard = SwapGlState::capture(surface, host).expect("ES3 swap state");
+            bind_surface_fbo(surface, host).unwrap();
+            guard.present_fbo = Some(window);
+            assert_eq!(host_get_integer(host, 0x8ca6) as u32, window);
+            drop(guard);
+            assert_eq!(host_get_integer(host, 0x8ca6) as u32, custom);
+            assert_eq!(host_get_integer(host, 0x8caa) as u32, window);
+            let mut viewport = [0; 4];
+            host.gl_get_integerv.unwrap()(0x0ba2, viewport.as_mut_ptr());
+            assert_eq!(viewport, [2, 3, 11, 9]);
+            let null = std::ptr::null_mut();
+            eglMakeCurrent(dpy, null, null, null);
+            eglDestroySurface(dpy, surface);
+            eglDestroyContext(dpy, context);
+        }
+    }
 
     #[test]
     fn config_color_request_distinguishes_zero_alpha_from_unspecified() {
@@ -6833,6 +7095,25 @@ mod thread_tests {
     }
 
     #[test]
+    fn touch_moves_coalesce_only_on_the_same_slot_and_surface() {
+        use pengudroid_proto::{InputKind::Touch, TouchPhase::*};
+        let mut q = std::collections::VecDeque::new();
+        let touch = |phase, slot, x| Touch { phase, slot, x, y: 8. };
+        for x in [9., 10.] {
+            assert!(enqueue_input(&mut q, 7, touch(Motion, 2, x)));
+        }
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0], (7, touch(Motion, 2, 10.)));
+        assert!(enqueue_input(&mut q, 7, touch(Motion, 3, 5.)));
+        assert!(enqueue_input(&mut q, 8, touch(Motion, 3, 4.)));
+        assert_eq!(q.len(), 3);
+        for i in 3..256 { assert!(enqueue_input(&mut q, 7, touch(Motion, i % 2, 6.))); }
+        assert!(enqueue_input(&mut q, 7, touch(Up, 2, 99.)));
+        assert_eq!(q.len(), 256);
+        assert_eq!(q.back(), Some(&(7, touch(Up, 2, 99.))));
+    }
+
+    #[test]
     fn wheel_poll_extends_only_v2_and_preserves_both_axes() {
         let queue_scroll = || {
             INPUT_QUEUE.lock().unwrap().push_back((7, pengudroid_proto::InputKind::PointerScroll {
@@ -6849,6 +7130,24 @@ mod thread_tests {
         assert_eq!(&buf[4..8], &16u32.to_le_bytes());
         for (bytes, expected) in buf[8..].chunks_exact(4).zip([100.5f32, 200., -0.5, 1.25]) {
             assert_eq!(bytes, expected.to_le_bytes());
+        }
+        // Use the same test to serialize access to the shared poll queue.
+        let touch = pengudroid_proto::InputKind::Touch {
+            phase: TouchPhase::Up, slot: 0xffff_fffe, x: 100.5, y: 200.,
+        };
+        INPUT_QUEUE.lock().unwrap().push_back((7, touch.clone()));
+        assert_eq!(unsafe { pengudroid_input_poll_v2(buf.as_mut_ptr()) }, 1);
+        assert_eq!(&buf[4..8], &17u32.to_le_bytes());
+        assert_eq!(&buf[8..12], &100.5f32.to_le_bytes());
+        assert_eq!(&buf[12..16], &200f32.to_le_bytes());
+        assert_eq!(&buf[16..20], &0xffff_fffeu32.to_le_bytes());
+        assert_eq!(&buf[20..24], &2u32.to_le_bytes());
+        INPUT_QUEUE.lock().unwrap().push_back((7, touch));
+        buf.fill(0xaa);
+        for tag in [3u32, 4] {
+            assert_eq!(unsafe { pengudroid_input_poll(buf.as_mut_ptr()) }, 1);
+            assert_eq!(&buf[4..8], &tag.to_le_bytes());
+            assert_eq!(&buf[16..], &[0xaa; 8]);
         }
     }
 
@@ -6873,6 +7172,25 @@ mod thread_tests {
             .contains_key(&surface_id));
         assert!(stop.load(Ordering::Acquire));
         unsubscribe_input(surface_id); // A duplicate EGL destroy is harmless.
+    }
+
+    #[test]
+    fn hosted_input_reference_outlives_the_last_egl_window() {
+        let surface_id = 0x7fff_f002;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        input_subscriptions().lock().unwrap().insert(
+            surface_id,
+            InputSubscription {
+                users: 1,
+                stop: std::sync::Arc::clone(&stop),
+            },
+        );
+        pengudroid_input_acquire_surface(surface_id);
+        unsubscribe_input(surface_id); // eglDestroySurface on the old activity
+        assert!(!stop.load(Ordering::Acquire));
+        assert_eq!(input_subscriptions().lock().unwrap()[&surface_id].users, 1);
+        pengudroid_input_release_surface(surface_id);
+        assert!(stop.load(Ordering::Acquire));
     }
 
     /// The current surface is per thread: another thread making its own

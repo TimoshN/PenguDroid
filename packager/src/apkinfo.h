@@ -29,6 +29,7 @@ struct ActivityInfo {
 
 struct Manifest {
     QString package;
+    QString splitName;          //!< empty for the base APK
     QString versionName;
     quint64 versionCode = 0;
     quint32 minSdk = 0;

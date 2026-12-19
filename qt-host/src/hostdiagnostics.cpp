@@ -14,6 +14,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QStandardPaths>
 
 namespace {
@@ -123,7 +124,16 @@ void HostDiagnostics::handleLine(const QString &line)
     static const QLatin1String stage("pengudroid launch stage: ");
     static const QLatin1String step("pengudroid startup step: ");
     static const QLatin1String detail("pengudroid startup detail: ");
-    if (line.startsWith(stage)) {
+    static const QLatin1String abortMessage("[pengudroid:log] FATAL abort: abort message:");
+    static const QRegularExpression artExit(QStringLiteral(
+        "^pengudroid launch: ART exited; closing the application \\(status ([0-9]+)\\)$"));
+    if (line.startsWith(abortMessage)) {
+        // Bionic writes this before running any abort handler. That handler
+        // can hang, so neither the launcher exit nor a broker update is assured.
+        const QString message = cleanLine(line.mid(abortMessage.size()));
+        fail(message.isEmpty() ? tr("Аварийное завершение Android (abort).")
+                              : tr("Аварийное завершение Android: %1").arg(message));
+    } else if (line.startsWith(stage)) {
         const QString text = line.mid(stage.size());
         const int time = text.lastIndexOf(QStringLiteral(" (at "));
         updateStatus(time >= 0 ? text.left(time) : text);
@@ -139,11 +149,19 @@ void HostDiagnostics::handleLine(const QString &line)
         m_apkVersion = cleanLine(line.mid(12));
     } else if (line.startsWith(QLatin1String("  version code : "))) {
         m_apkVersionCode = cleanLine(line.mid(17));
+    } else if (line.startsWith(QLatin1String("pengudroid launch: ART exited;"))) {
+        const auto match = artExit.match(line);
+        const int status = match.captured(1).toInt();
+        if (status != 0 && status != 137 && status != 143)
+            fail(tr("Среда Android аварийно завершилась (код %1).").arg(status));
     }
 }
 
 void HostDiagnostics::pollLogs()
 {
+    if (m_polling)
+        return;
+    QScopedValueRollback<bool> polling(m_polling, true);
     for (auto &log : m_logs) {
         if (!log.progressSource)
             continue;
@@ -212,9 +230,13 @@ void HostDiagnostics::firstFrame()
     if (firstFrameSeen() || !m_error.isEmpty())
         return;
     pollLogs();
+    if (!m_error.isEmpty())
+        return;
     addDetail(tr("Первый кадр приложения получен"));
     m_frameAt = m_clock.elapsed();
-    m_poll.stop();
+    // Native aborts can also report to the log before the process exits
+    // during normal use. Poll less frequently once the startup UI is gone.
+    m_poll.setInterval(1000);
     emit changed();
 }
 
@@ -225,6 +247,7 @@ void HostDiagnostics::fail(const QString &reason)
     if (m_error.isEmpty()) {
         m_error = reason;
         m_failedAt = m_clock.elapsed();
+        qWarning("Guest failed: %s", qPrintable(reason));
     } else if (reason != m_error) {
         addDetail(reason);
     }

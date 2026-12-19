@@ -11,8 +11,8 @@
 //!   dedicated thread, or blocking `AAudioStream_write`;
 //! * PCM I16 and FLOAT (converted to S16), any rate/channel count the selected
 //!   host backend accepts; unspecified values become 48 kHz, stereo, FLOAT;
-//! * writing is paced to real time with at most ~60 ms queued ahead, so the
-//!   callback cadence and `getTimestamp` track what is actually audible;
+//! * callbacks use a frame clock independent of PulseAudio write grouping;
+//!   synchronous writes are paced separately with ~60 ms of lookahead;
 //! * input (capture) streams are refused with `AAUDIO_ERROR_UNAVAILABLE`, which
 //!   is what a device without a microphone reports.
 //!
@@ -54,7 +54,7 @@ const STATE_DISCONNECTED: i32 = 13;
 const DEFAULT_RATE: i32 = 48_000;
 const DEFAULT_CHANNELS: i32 = 2;
 /// 10 ms at 48 kHz: the burst size a shared legacy stream typically reports.
-const BURST_FRAMES: i32 = 480;
+pub(crate) const BURST_FRAMES: i32 = 480;
 /// How far ahead of real time the sink may be fed.
 const AHEAD: Duration = Duration::from_millis(60);
 
@@ -112,6 +112,8 @@ struct Stream {
     burst: i32,
     state: AtomicI32,
     written: AtomicI64,
+    xruns: AtomicI32,
+    trace_id: u32,
     /// Wall-clock origin of the frames written since the last start.
     clock: Mutex<Option<(Instant, i64)>>,
     sink: Mutex<Option<crate::Sink>>,
@@ -123,12 +125,7 @@ impl Stream {
     fn frame_bytes(&self) -> usize {
         self.channels as usize * if self.format == FORMAT_I16 { 2 } else { 4 }
     }
-    /// Convert `frames` of the stream's format at `data` to S16 and queue them
-    /// on the sink, first sleeping until no more than `AHEAD` is queued.
-    unsafe fn push(&self, data: *const c_void, frames: i32, deadline: Option<Instant>) -> i32 {
-        if frames <= 0 {
-            return 0;
-        }
+    unsafe fn pcm16(&self, data: *const c_void, frames: i32) -> Vec<u8> {
         let samples = frames as usize * self.channels as usize;
         let mut pcm = Vec::with_capacity(samples * 2);
         if self.format == FORMAT_I16 {
@@ -139,7 +136,19 @@ impl Stream {
                 pcm.extend_from_slice(&value.to_le_bytes());
             }
         }
-        // Pace to real time.
+        pcm
+    }
+
+    fn account(&self, frames: i32) {
+        let prior = self.written.fetch_add(frames as i64, Ordering::AcqRel);
+        crate::audio_clock_trace::progress(self.trace_id, prior, frames, self.rate);
+    }
+
+    /// Synchronous, non-callback streams keep their write deadline semantics.
+    unsafe fn push(&self, data: *const c_void, frames: i32, deadline: Instant) -> i32 {
+        if frames <= 0 {
+            return 0;
+        }
         let written = self.written.load(Ordering::Acquire);
         let origin = *self
             .clock
@@ -153,10 +162,8 @@ impl Stream {
         let wake = due.checked_sub(AHEAD).unwrap_or(due);
         let now = Instant::now();
         if wake > now {
-            if let Some(deadline) = deadline {
-                if wake > deadline {
-                    return 0;
-                }
+            if wake > deadline {
+                return 0;
             }
             std::thread::sleep(wake - now);
         } else if now > due + Duration::from_millis(200) {
@@ -164,6 +171,7 @@ impl Stream {
             // bursting everything that was missed.
             *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, written));
         }
+        let pcm = self.pcm16(data, frames);
         let mut sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         if sink.is_none() {
             *sink = crate::spawn_sink(self.rate as u32, self.channels as u32);
@@ -172,7 +180,7 @@ impl Stream {
             // A disconnected host stream is not fatal; the frames are lost.
             let _ = sink.write_all(&pcm);
         }
-        self.written.fetch_add(frames as i64, Ordering::AcqRel);
+        self.account(frames);
         frames
     }
     fn stop_thread(&self) {
@@ -181,14 +189,12 @@ impl Stream {
         if let Some(handle) = handle {
             // A callback may call requestStop on its own stream: never join self.
             if handle.thread().id() != std::thread::current().id() {
+                handle.thread().unpark();
                 let _ = handle.join();
             }
         }
     }
 }
-
-struct StreamPtr(*const Stream);
-unsafe impl Send for StreamPtr {}
 
 unsafe fn stream<'a>(pointer: *mut c_void) -> Option<&'a Stream> {
     (pointer as *const Stream).as_ref()
@@ -354,6 +360,14 @@ pub unsafe extern "C" fn AAudioStreamBuilder_openStream(
         burst,
         state: AtomicI32::new(STATE_OPEN),
         written: AtomicI64::new(0),
+        xruns: AtomicI32::new(0),
+        trace_id: crate::audio_clock_trace::opened(
+            settings
+                .data
+                .map_or(std::ptr::null(), |f| f as *const c_void),
+            rate,
+            burst,
+        ),
         clock: Mutex::new(None),
         sink: Mutex::new(None),
         running: AtomicBool::new(false),
@@ -375,34 +389,67 @@ pub unsafe extern "C" fn AAudioStream_requestStart(s: *mut c_void) -> i32 {
     }
     *stream.clock.lock().unwrap_or_else(|e| e.into_inner()) = None;
     stream.state.store(STATE_STARTED, Ordering::Release);
+    crate::audio_clock_trace::record(
+        "start",
+        stream.trace_id,
+        stream.rate as i64,
+        stream.burst as i64,
+    );
     if let Some(callback) = stream.settings.data {
         stream.running.store(true, Ordering::Release);
-        let pointer = StreamPtr(stream as *const Stream);
+        // A callback can stop/close its own stream. Retain the allocation
+        // until the loop exits, without passing a guest pointer to the sink.
+        let ptr = stream as *const Stream;
+        Arc::increment_strong_count(ptr);
+        let active = Arc::from_raw(ptr);
         let user = stream.settings.data_user;
         let handle = std::thread::Builder::new()
             .name("AAudio".into())
             .spawn(move || {
-                let pointer = pointer;
-                let stream = &*pointer.0;
-                let mut buffer = vec![0u8; stream.burst as usize * stream.frame_bytes()];
-                while stream.running.load(Ordering::Acquire) {
+                let mut sink = crate::audio_pump::Output::open(
+                    active.rate as u32,
+                    active.channels as u32,
+                    active.trace_id,
+                    "AAudio-output",
+                );
+                let mut cadence = crate::audio_pump::Cadence::default();
+                let mut buffer = vec![0u8; active.burst as usize * active.frame_bytes()];
+                while active.running.load(Ordering::Acquire) {
+                    let due =
+                        cadence.advance(Instant::now(), active.burst as u64, active.rate as u32);
                     buffer.fill(0);
                     let result = callback(
-                        pointer.0 as *mut c_void,
+                        Arc::as_ptr(&active) as *mut c_void,
                         user as *mut c_void,
                         buffer.as_mut_ptr().cast(),
-                        stream.burst,
+                        active.burst,
                     );
-                    stream.push(buffer.as_ptr().cast(), stream.burst, None);
-                    if result != CALLBACK_CONTINUE {
-                        stream.state.store(STATE_STOPPED, Ordering::Release);
+                    if !active.running.load(Ordering::Acquire) {
                         break;
+                    }
+                    let pcm = active.pcm16(buffer.as_ptr().cast(), active.burst);
+                    if !sink.as_mut().is_some_and(|s| s.submit(pcm)) {
+                        active.xruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    active.account(active.burst);
+                    if result != CALLBACK_CONTINUE {
+                        active.running.store(false, Ordering::Release);
+                        active.state.store(STATE_STOPPED, Ordering::Release);
+                        break;
+                    }
+                    while active.running.load(Ordering::Acquire) {
+                        let remaining = due.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        std::thread::park_timeout(remaining);
                     }
                 }
             });
         match handle {
             Ok(handle) => *stream.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
             Err(_) => {
+                stream.running.store(false, Ordering::Release);
                 stream.state.store(STATE_OPEN, Ordering::Release);
                 return AAUDIO_ERROR_UNAVAILABLE;
             }
@@ -423,6 +470,12 @@ unsafe fn transition(s: *mut c_void, state: i32) -> i32 {
     }
     stream.stop_thread();
     stream.state.store(state, Ordering::Release);
+    crate::audio_clock_trace::record(
+        "transition",
+        stream.trace_id,
+        state as i64,
+        stream.written.load(Ordering::Acquire),
+    );
     AAUDIO_OK
 }
 #[no_mangle]
@@ -485,7 +538,7 @@ pub unsafe extern "C" fn AAudioStream_write(
         _ => {}
     }
     let deadline = Instant::now() + Duration::from_nanos(timeout_ns.max(0) as u64);
-    stream.push(data, frames, Some(deadline))
+    stream.push(data, frames, deadline)
 }
 #[no_mangle]
 pub unsafe extern "C" fn AAudioStream_read(
@@ -582,7 +635,7 @@ stream_getter!(AAudioStream_getFramesPerBurst -> i32, s => s.burst, AAUDIO_ERROR
 stream_getter!(AAudioStream_getFramesPerDataCallback -> i32, s => s.settings.frames_per_callback, AAUDIO_ERROR_NULL);
 stream_getter!(AAudioStream_getFramesWritten -> i64, s => s.written.load(Ordering::Acquire), AAUDIO_ERROR_NULL as i64);
 stream_getter!(AAudioStream_getFramesRead -> i64, s => s.written.load(Ordering::Acquire), AAUDIO_ERROR_NULL as i64);
-stream_getter!(AAudioStream_getXRunCount -> i32, s => { let _ = s; 0 }, AAUDIO_ERROR_NULL);
+stream_getter!(AAudioStream_getXRunCount -> i32, s => s.xruns.load(Ordering::Relaxed), AAUDIO_ERROR_NULL);
 stream_getter!(AAudioStream_getPerformanceMode -> i32, s => s.settings.performance, AAUDIO_ERROR_NULL);
 stream_getter!(AAudioStream_getSharingMode -> i32, s => { let _ = s; SHARING_SHARED }, AAUDIO_ERROR_NULL);
 stream_getter!(AAudioStream_getDirection -> i32, s => s.settings.direction, AAUDIO_ERROR_NULL);

@@ -68,6 +68,10 @@ if (( ${#APKS[@]} != 1 )) || [[ ! -s $DATA/lib/libart.so || ! -s $DESKTOP ]]; th
     echo 'error: expected one APK, a desktop entry and prepared ART libraries' >&2
     exit 2
 fi
+if [[ -d ${APKS[0]%.apk}.splits ]]; then
+    echo 'error: this conversion/AOT helper requires a single APK without splits' >&2
+    exit 2
+fi
 if (( AOT_ONLY )); then
     # Keep Qt's existing launch flags and compile against this RPM's boot class
     # path. The launcher discovers apps/oat/<isa>/<APK stem> and enables JIT.

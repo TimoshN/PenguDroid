@@ -58,7 +58,8 @@ use std::fmt;
 /// v27 transports leased, reusable YV12 gralloc frames to the Qt renderer.
 /// v28 reports actual on-screen keyboard occlusion, separately from editor focus.
 /// v29 carries mouse wheel position and both scroll axes in one input event.
-pub const PROTO_VERSION: u16 = 29;
+/// v30 preserves independent touch contacts through the input subscription.
+pub const PROTO_VERSION: u16 = 30;
 
 pub const MAX_SCENE_WINDOWS: usize = 128;
 
@@ -376,12 +377,37 @@ pub struct ProcInfo {
     pub surface_id: u32,
 }
 
-/// A pointer or keyboard event forwarded from the compositor.
+/// A contact's lifetime. Cancel terminates the entire gesture for the surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down = 0,
+    Motion = 1,
+    Up = 2,
+    Cancel = 3,
+}
+
+impl TryFrom<u8> for TouchPhase {
+    type Error = ProtoError;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Down),
+            1 => Ok(Self::Motion),
+            2 => Ok(Self::Up),
+            3 => Ok(Self::Cancel),
+            _ => Err(ProtoError::BadKind(value)),
+        }
+    }
+}
+
+/// A pointer, touch or keyboard event forwarded from the compositor.
 ///
 /// Coordinates are in surface pixels, with the origin at the top-left, which is
 /// what `MotionEvent` expects.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputKind {
+    /// A compositor slot is an opaque identifier, not an Android pointer index.
+    Touch { phase: TouchPhase, slot: u32, x: f32, y: f32 },
     PointerEnter {
         x: f32,
         y: f32,
@@ -468,6 +494,7 @@ impl InputKind {
             InputKind::TextMenu { .. } => 14,
             InputKind::ImeGeometry { .. } => 15,
             InputKind::PointerScroll { .. } => 16,
+            InputKind::Touch { .. } => 17,
         }
     }
 }
@@ -1685,6 +1712,12 @@ impl Message {
                 e.u32(*surface_id);
                 e.u8(event.tag());
                 match event {
+                    InputKind::Touch { phase, slot, x, y } => {
+                        e.u8(*phase as u8);
+                        e.u32(*slot);
+                        e.f32(*x);
+                        e.f32(*y);
+                    }
                     InputKind::PointerEnter { x, y } | InputKind::PointerMotion { x, y } => {
                         e.f32(*x);
                         e.f32(*y);
@@ -2198,6 +2231,12 @@ impl Message {
                     11 => InputKind::ClipboardAction { action: d.u8()? },
                     14 => InputKind::TextMenu { request: d.u32()?, action: d.u8()? },
                     15 => InputKind::ImeGeometry { covered: d.u32()?, viewport: d.u32()? },
+                    17 => InputKind::Touch {
+                        phase: TouchPhase::try_from(d.u8()?)?,
+                        slot: d.u32()?,
+                        x: d.f32()?,
+                        y: d.f32()?,
+                    },
                     16 => InputKind::PointerScroll {
                         x: d.f32()?, y: d.f32()?, horizontal: d.f32()?, vertical: d.f32()?,
                     },
@@ -2686,6 +2725,17 @@ mod tests {
         assert_eq!(len, frame.len() - 4, "length prefix must match body");
         let decoded = Message::from_body(&frame[4..]).unwrap();
         assert_eq!(m, decoded);
+    }
+
+    #[test]
+    fn touch_preserves_slot_phase_and_coordinates() {
+        for phase in [TouchPhase::Down, TouchPhase::Motion, TouchPhase::Up, TouchPhase::Cancel] {
+            roundtrip(Message::InputEvent {
+                surface_id: 7,
+                event: InputKind::Touch { phase, slot: 0xf000_0001, x: 0.125, y: 911.75 },
+            });
+        }
+        assert!(TouchPhase::try_from(4).is_err());
     }
 
     #[test]

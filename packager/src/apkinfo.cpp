@@ -77,6 +77,11 @@ bool Manifest::parse(const QByteArray &axml, QString *error)
         return false;
     }
     package = root.attrString(QStringLiteral("package"));
+    splitName = root.attrString(QStringLiteral("split"));
+    if (package.isEmpty()) {
+        *error = QStringLiteral("AndroidManifest.xml declares no package name");
+        return false;
+    }
     versionName = root.attrString(QStringLiteral("versionName"));
     quint64 code = 0;
     if (const AttrValue *v = root.attr(QStringLiteral("versionCode")))
@@ -99,6 +104,8 @@ bool Manifest::parse(const QByteArray &axml, QString *error)
 
     const XmlNode *application = root.child(QStringLiteral("application"));
     if (!application) {
+        if (!splitName.isEmpty())
+            return true;
         *error = QStringLiteral("AndroidManifest.xml has no <application>");
         return false;
     }
@@ -127,10 +134,6 @@ bool Manifest::parse(const QByteArray &axml, QString *error)
         readActivity(*node, package, true, &info);
         info.name = resolveName(package, node->attrString(QStringLiteral("targetActivity")));
         activities.append(info);
-    }
-    if (package.isEmpty()) {
-        *error = QStringLiteral("AndroidManifest.xml declares no package name");
-        return false;
     }
     return true;
 }

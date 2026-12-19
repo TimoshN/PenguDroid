@@ -32,8 +32,9 @@ const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
 const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
 const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
-const GL_PIXEL_PACK_BUFFER_BINDING: u32 = 0x8ED1;
+const GL_PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
 const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+const PACK_LAYOUT: [u32; 3] = [0x0D02, 0x0D03, 0x0D04]; // row length, skip rows, skip pixels
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_SCISSOR_BOX: u32 = 0x0C10;
 const GL_COLOR_WRITEMASK: u32 = 0x0C23;
@@ -360,6 +361,7 @@ impl Capture {
         let read = host_get_integer(host, GL_READ_FRAMEBUFFER_BINDING) as u32;
         let pack_buffer = host_get_integer(host, GL_PIXEL_PACK_BUFFER_BINDING) as u32;
         let alignment = host_get_integer(host, GL_PACK_ALIGNMENT);
+        let pack_layout = PACK_LAYOUT.map(|pname| host_get_integer(host, pname));
         let mut scissor = [0i32; 4];
         let mut color_mask = [0u8; 4];
         if let Some(get_integer) = host.gl_get_integerv {
@@ -404,6 +406,9 @@ impl Capture {
         );
         bind_framebuffer(GL_READ_FRAMEBUFFER, self.framebuffer);
         pixel_store(GL_PACK_ALIGNMENT, 1);
+        for pname in PACK_LAYOUT {
+            pixel_store(pname, 0);
+        }
         bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
         read_pixels(
             0,
@@ -417,6 +422,9 @@ impl Capture {
         // Back to the frame's state.
         bind_buffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
         pixel_store(GL_PACK_ALIGNMENT, alignment);
+        for (pname, value) in PACK_LAYOUT.into_iter().zip(pack_layout) {
+            pixel_store(pname, value);
+        }
         bind_framebuffer(GL_READ_FRAMEBUFFER, read);
         bind_framebuffer(GL_DRAW_FRAMEBUFFER, draw);
         if scissor_enabled {

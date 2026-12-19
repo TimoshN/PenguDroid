@@ -12,6 +12,19 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 use super::dlsym_next;
 
+mod host_symbols;
+pub(super) mod suspend_signal;
+pub(super) mod wait_trace;
+
+use host_symbols::HOST;
+
+pub(super) fn preload_host_symbols() {
+    // A guest GC can park a thread that is holding glibc's loader lock.
+    // None of the pthread synchronization wrappers may look up symbols
+    // while the collector is trying to finish a stop-the-world pause.
+    LazyLock::force(&HOST);
+}
+
 #[repr(C, align(8))]
 struct HostMutex(
     libc::pthread_mutex_t,
@@ -55,20 +68,13 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
             sched_policy: c_int,
             sched_priority: c_int,
         }
-        type AttrInit = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
-        type SetState = unsafe extern "C" fn(*mut libc::pthread_attr_t, c_int) -> c_int;
-        type SetSize = unsafe extern "C" fn(*mut libc::pthread_attr_t, usize) -> c_int;
-        type SetParam =
-            unsafe extern "C" fn(*mut libc::pthread_attr_t, *const libc::sched_param) -> c_int;
-        type SetStack =
-            unsafe extern "C" fn(*mut libc::pthread_attr_t, *mut c_void, usize) -> c_int;
-        let init = dlsym_next::<AttrInit>(b"pthread_attr_init\0")?;
-        let set_detach = dlsym_next::<SetState>(b"pthread_attr_setdetachstate\0")?;
-        let set_guard = dlsym_next::<SetSize>(b"pthread_attr_setguardsize\0")?;
-        let set_policy = dlsym_next::<SetState>(b"pthread_attr_setschedpolicy\0")?;
-        let set_param = dlsym_next::<SetParam>(b"pthread_attr_setschedparam\0")?;
-        let set_stack = dlsym_next::<SetStack>(b"pthread_attr_setstack\0")?;
-        let set_stack_size = dlsym_next::<SetSize>(b"pthread_attr_setstacksize\0")?;
+        let init = HOST.pthread_attr_init?;
+        let set_detach = HOST.pthread_attr_setdetachstate?;
+        let set_guard = HOST.pthread_attr_setguardsize?;
+        let set_policy = HOST.pthread_attr_setschedpolicy?;
+        let set_param = HOST.pthread_attr_setschedparam?;
+        let set_stack = HOST.pthread_attr_setstack?;
+        let set_stack_size = HOST.pthread_attr_setstacksize?;
         if init(&mut host) != 0 {
             return None;
         }
@@ -109,20 +115,13 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
             sched_policy: c_int,
             sched_priority: c_int,
         }
-        type AttrInit = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
-        type SetState = unsafe extern "C" fn(*mut libc::pthread_attr_t, c_int) -> c_int;
-        type SetSize = unsafe extern "C" fn(*mut libc::pthread_attr_t, usize) -> c_int;
-        type SetParam =
-            unsafe extern "C" fn(*mut libc::pthread_attr_t, *const libc::sched_param) -> c_int;
-        type SetStack =
-            unsafe extern "C" fn(*mut libc::pthread_attr_t, *mut c_void, usize) -> c_int;
-        let init = dlsym_next::<AttrInit>(b"pthread_attr_init\0")?;
-        let set_detach = dlsym_next::<SetState>(b"pthread_attr_setdetachstate\0")?;
-        let set_guard = dlsym_next::<SetSize>(b"pthread_attr_setguardsize\0")?;
-        let set_policy = dlsym_next::<SetState>(b"pthread_attr_setschedpolicy\0")?;
-        let set_param = dlsym_next::<SetParam>(b"pthread_attr_setschedparam\0")?;
-        let set_stack = dlsym_next::<SetStack>(b"pthread_attr_setstack\0")?;
-        let set_stack_size = dlsym_next::<SetSize>(b"pthread_attr_setstacksize\0")?;
+        let init = HOST.pthread_attr_init?;
+        let set_detach = HOST.pthread_attr_setdetachstate?;
+        let set_guard = HOST.pthread_attr_setguardsize?;
+        let set_policy = HOST.pthread_attr_setschedpolicy?;
+        let set_param = HOST.pthread_attr_setschedparam?;
+        let set_stack = HOST.pthread_attr_setstack?;
+        let set_stack_size = HOST.pthread_attr_setstacksize?;
         if init(&mut host) != 0 {
             return None;
         }
@@ -157,8 +156,7 @@ unsafe fn host_attr(guest: *const c_void) -> Option<libc::pthread_attr_t> {
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_attr_init(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_attr_init\0") else {
+    let Some(real) = HOST.pthread_attr_init else {
         return libc::ENOSYS;
     };
     if guest.is_null() {
@@ -219,13 +217,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_create(
     start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     arg: *mut c_void,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(
-        *mut libc::pthread_t,
-        *const libc::pthread_attr_t,
-        Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
-        *mut c_void,
-    ) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_create\0") else {
+    let Some(real) = HOST.pthread_create else {
         return libc::ENOSYS;
     };
     let host = host_attr(attr);
@@ -584,7 +576,6 @@ unsafe fn prepare_cond_mutex_parts(
     mode: &std::sync::atomic::AtomicU32,
 ) -> c_int {
     use std::sync::atomic::Ordering;
-    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
     if mode
         .compare_exchange(
             MUTEX_CUSTOM,
@@ -594,7 +585,7 @@ unsafe fn prepare_cond_mutex_parts(
         )
         .is_ok()
     {
-        let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_lock\0") }) else {
+        let Some(real) = HOST.pthread_mutex_lock else {
             mode.store(MUTEX_CUSTOM, Ordering::Release);
             return libc::ENOSYS;
         };
@@ -735,10 +726,90 @@ fn traced_mutex_unlock_result(
     }
 }
 
-fn lock() -> std::sync::MutexGuard<'static, BTreeMap<usize, Box<HostMutex>>> {
-    HOST_MUTEXES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+type MutexTable = BTreeMap<usize, Box<HostMutex>>;
+
+fn mutex_table_range() -> std::ops::Range<usize> {
+    let start = (&*HOST_MUTEXES as *const Mutex<MutexTable>) as usize;
+    start..start + std::mem::size_of::<Mutex<MutexTable>>()
+}
+
+struct SideTableGuard<T: 'static> {
+    // Field drop order matters: release the table before unblocking SIGPWR.
+    inner: std::sync::MutexGuard<'static, T>,
+    _suspend: suspend_signal::DeferSuspendSignal,
+}
+
+impl<T> SideTableGuard<T> {
+    fn acquire(table: &'static Mutex<T>) -> Self {
+        let suspend = suspend_signal::DeferSuspendSignal::acquire();
+        Self {
+            inner: table.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            _suspend: suspend,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for SideTableGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> std::ops::DerefMut for SideTableGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+struct MutexTableGuard {
+    inner: SideTableGuard<MutexTable>,
+    owner: u32,
+}
+
+impl MutexTableGuard {
+    fn set_step(&self, step: wait_trace::TableStep) {
+        if self.owner != 0 {
+            wait_trace::table_enter(self.owner, step);
+        }
+    }
+}
+
+impl std::ops::Deref for MutexTableGuard {
+    type Target = MutexTable;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for MutexTableGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl Drop for MutexTableGuard {
+    fn drop(&mut self) {
+        // Clear ownership before the inner guard unlocks (and another caller
+        // can publish its own TID). Never take a second lock in this probe.
+        if self.owner != 0 {
+            wait_trace::table_leave();
+        }
+    }
+}
+
+fn lock(step: wait_trace::TableStep) -> MutexTableGuard {
+    let owner = if wait_trace::track_table_owner() {
+        unsafe { libc::gettid() as u32 }
+    } else {
+        0
+    };
+    let guard = MutexTableGuard {
+        inner: SideTableGuard::acquire(&HOST_MUTEXES),
+        owner,
+    };
+    guard.set_step(step);
+    guard
 }
 
 fn invalid() -> c_int {
@@ -812,49 +883,48 @@ fn trace_cond_host(operation: &str, object: *const c_void, host: *const libc::pt
     );
 }
 
-fn make_host(guest_attr: *const c_void) -> Option<Box<HostMutex>> {
-    type AttrInit = unsafe extern "C" fn(*mut libc::pthread_mutexattr_t) -> c_int;
-    type AttrType = unsafe extern "C" fn(*mut libc::pthread_mutexattr_t, c_int) -> c_int;
-    type AttrDestroy = unsafe extern "C" fn(*mut libc::pthread_mutexattr_t) -> c_int;
-    type Init =
-        unsafe extern "C" fn(*mut libc::pthread_mutex_t, *const libc::pthread_mutexattr_t) -> c_int;
+fn make_host(guest_attr: *const c_void) -> Result<Box<HostMutex>, c_int> {
 
     unsafe {
-        let attr_init = dlsym_next::<AttrInit>(b"pthread_mutexattr_init\0")?;
-        let attr_destroy = dlsym_next::<AttrDestroy>(b"pthread_mutexattr_destroy\0")?;
-        let init = dlsym_next::<Init>(b"pthread_mutex_init\0")?;
-        let mut host_attr: libc::pthread_mutexattr_t = std::mem::zeroed();
-        if attr_init(&mut host_attr) != 0 {
-            return None;
-        }
-        if !guest_attr.is_null() {
-            // Bionic mutexattr_t is a long whose payload is the PTHREAD_MUTEX_*
-            // kind. The numeric NORMAL/RECURSIVE/ERRORCHECK values match glibc.
-            let kind = *(guest_attr as *const c_int);
-            let set_type = dlsym_next::<AttrType>(b"pthread_mutexattr_settype\0")?;
-            if set_type(&mut host_attr, kind) != 0 {
-                attr_destroy(&mut host_attr);
-                return None;
-            }
-        }
+        let init = HOST.pthread_mutex_init.ok_or(libc::ENOSYS)?;
         let mut host = Box::<HostMutex>::new(std::mem::zeroed());
-        let result = init(&mut host.0, &host_attr);
-        attr_destroy(&mut host_attr);
-        if result != 0 {
-            *libc::__errno_location() = result;
-            return None;
-        }
-        let kind = if guest_attr.is_null() {
-            0
+        let (kind, result) = if guest_attr.is_null() {
+            (libc::PTHREAD_MUTEX_NORMAL, init(&mut host.0, std::ptr::null()))
         } else {
-            *(guest_attr as *const c_int)
+            // The guest's mutexattr routines resolve to glibc. Use its getter
+            // to remove implementation flags: on ARM, an explicit NORMAL can
+            // be stored as NORMAL | NO_ELISION, which settype rejects as a kind.
+            // A plain Bionic static kind is also a valid host attribute value.
+            let get_type = HOST.pthread_mutexattr_gettype.ok_or(libc::ENOSYS)?;
+            let set_type = HOST.pthread_mutexattr_settype.ok_or(libc::ENOSYS)?;
+            let attr_init = HOST.pthread_mutexattr_init.ok_or(libc::ENOSYS)?;
+            let attr_destroy = HOST.pthread_mutexattr_destroy.ok_or(libc::ENOSYS)?;
+            let mut kind = libc::PTHREAD_MUTEX_NORMAL;
+            let result = get_type(guest_attr.cast(), &mut kind);
+            if result != 0 {
+                return Err(result);
+            }
+            let mut host_attr: libc::pthread_mutexattr_t = std::mem::zeroed();
+            let result = attr_init(&mut host_attr);
+            if result != 0 {
+                return Err(result);
+            }
+            let result = set_type(&mut host_attr, kind);
+            let result = if result == 0 { init(&mut host.0, &host_attr) } else { result };
+            attr_destroy(&mut host_attr);
+            (kind, result)
         };
-        host.2 = std::sync::atomic::AtomicU32::new(if kind == 0 && bionic_normal_mutex_enabled() {
-            MUTEX_CUSTOM
-        } else {
-            MUTEX_HOST
-        });
-        Some(host)
+        if result != 0 {
+            return Err(result);
+        }
+        host.2 = std::sync::atomic::AtomicU32::new(
+            if kind == libc::PTHREAD_MUTEX_NORMAL && bionic_normal_mutex_enabled() {
+                MUTEX_CUSTOM
+            } else {
+                MUTEX_HOST
+            },
+        );
+        Ok(host)
     }
 }
 
@@ -875,21 +945,23 @@ fn host_mutex_parts(guest: *mut c_void, create: bool) -> HostMutexParts {
     if guest.is_null() {
         return null;
     }
-    let mut map = lock();
+    let mut map = lock(wait_trace::TableStep::Lookup);
     if let Some(host) = map.get_mut(&(guest as usize)) {
         return (&mut host.0, &mut host.1, &mut host.2);
     }
     if !create {
         return null;
     }
+    map.set_step(wait_trace::TableStep::Materialize);
     let kind = unsafe { (*(guest as *const i32) >> 14) & 3 };
-    let Some(mut host) = make_host(&kind as *const c_int as *const c_void) else {
+    let Ok(mut host) = make_host(&kind as *const c_int as *const c_void) else {
         return null;
     };
     let pointer = &mut host.0 as *mut libc::pthread_mutex_t;
     let state = &mut host.1 as *mut std::sync::atomic::AtomicU32;
     let mode = &mut host.2 as *mut std::sync::atomic::AtomicU32;
     map.insert(guest as usize, host);
+    drop(map);
     #[cfg(target_arch = "aarch64")]
     trace_boringssl_mapping(guest, pointer);
     (pointer, state, mode)
@@ -907,20 +979,20 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_init(
     if guest.is_null() {
         return invalid();
     }
-    let Some(host) = make_host(attr) else {
-        return unsafe { *libc::__errno_location() };
+    let host = match make_host(attr) {
+        Ok(host) => host,
+        Err(error) => return error,
     };
-    lock().insert(guest as usize, host);
+    lock(wait_trace::TableStep::Init).insert(guest as usize, host);
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_destroy(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_destroy\0") }) else {
+    let Some(real) = HOST.pthread_mutex_destroy else {
         return libc::ENOSYS;
     };
-    let Some(host) = lock().remove(&(guest as usize)) else {
+    let Some(host) = lock(wait_trace::TableStep::Destroy).remove(&(guest as usize)) else {
         return invalid();
     };
     let mut host = host;
@@ -1008,8 +1080,7 @@ pub(crate) fn dump_boringssl_destructors_mutex_owner() -> Option<libc::pid_t> {
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_lock(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_lock\0") }) else {
+    let Some(real) = HOST.pthread_mutex_lock else {
         return libc::ENOSYS;
     };
     let (host, state, mode) = host_mutex_parts(guest, true);
@@ -1029,8 +1100,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_lock(guest: *mut c_vo
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_trylock(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_trylock\0") }) else {
+    let Some(real) = HOST.pthread_mutex_trylock else {
         return libc::ENOSYS;
     };
     let (host, state, mode) = host_mutex_parts(guest, true);
@@ -1046,8 +1116,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_trylock(guest: *mut c
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_mutex_unlock(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_unlock\0") }) else {
+    let Some(real) = HOST.pthread_mutex_unlock else {
         return libc::ENOSYS;
     };
     let (host, state, mode) = host_mutex_parts(guest, false);
@@ -1078,8 +1147,7 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
     guest: *mut c_void,
     timeout: *const libc::timespec,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t, *const libc::timespec) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_timedlock\0") }) else {
+    let Some(real) = HOST.pthread_mutex_timedlock else {
         return libc::ENOSYS;
     };
     let (host, state, mode) = host_mutex_parts(guest, true);
@@ -1109,12 +1177,7 @@ pub unsafe extern "C" fn pthread_mutex_clocklock(
     clock: libc::clockid_t,
     timeout: *const libc::timespec,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(
-        *mut libc::pthread_mutex_t,
-        libc::clockid_t,
-        *const libc::timespec,
-    ) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_mutex_clocklock\0") }) else {
+    let Some(real) = HOST.pthread_mutex_clocklock else {
         return libc::ENOSYS;
     };
     let (host, state, mode) = host_mutex_parts(guest, true);
@@ -1147,35 +1210,13 @@ pub unsafe extern "C" fn pthread_mutex_timedlock_monotonic_np(
 }
 
 #[repr(C, align(8))]
-struct HostCond(libc::pthread_cond_t);
+struct HostCond(libc::pthread_cond_t, libc::clockid_t);
 
 static HOST_CONDS: LazyLock<Mutex<BTreeMap<usize, Box<HostCond>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn cond_lock() -> std::sync::MutexGuard<'static, BTreeMap<usize, Box<HostCond>>> {
-    HOST_CONDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-unsafe fn host_cond_symbol<T: Copy>(name: &[u8]) -> Option<T> {
-    // Older x86-64 glibc's unversioned RTLD_NEXT lookup can select the
-    // GLIBC_2.2.5 compatibility ABI, which does not support a custom clock.
-    // Resolve the whole condvar family against one ABI.
-    #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
-    {
-        let symbol = unsafe {
-            libc::dlvsym(libc::RTLD_NEXT, name.as_ptr().cast(), c"GLIBC_2.3.2".as_ptr())
-        };
-        if !symbol.is_null() {
-            return Some(unsafe { std::mem::transmute_copy(&symbol) });
-        }
-        return None;
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_env = "gnu")))]
-    unsafe {
-        dlsym_next(name)
-    }
+fn cond_lock() -> SideTableGuard<BTreeMap<usize, Box<HostCond>>> {
+    SideTableGuard::acquire(&HOST_CONDS)
 }
 
 fn host_cond(guest: *mut c_void, create: bool) -> *mut libc::pthread_cond_t {
@@ -1197,12 +1238,10 @@ fn host_cond_with_clock(
     if !create {
         return std::ptr::null_mut();
     }
-    type Init =
-        unsafe extern "C" fn(*mut libc::pthread_cond_t, *const libc::pthread_condattr_t) -> c_int;
-    let Some(init) = (unsafe { host_cond_symbol::<Init>(b"pthread_cond_init\0") }) else {
+    let Some(init) = HOST.pthread_cond_init else {
         return std::ptr::null_mut();
     };
-    let mut host = Box::<HostCond>::new(unsafe { std::mem::zeroed() });
+    let mut host = Box::new(HostCond(unsafe { std::mem::zeroed() }, clock));
     let result = if clock == libc::CLOCK_REALTIME {
         unsafe { init(&mut host.0, std::ptr::null()) }
     } else {
@@ -1253,8 +1292,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_init(
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_destroy(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_destroy\0") }) else {
+    let Some(real) = HOST.pthread_cond_destroy else {
         return libc::ENOSYS;
     };
     let Some(host) = cond_lock().remove(&(guest as usize)) else {
@@ -1266,8 +1304,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_destroy(guest: *mut c_
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_signal(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_signal\0") }) else {
+    let Some(real) = HOST.pthread_cond_signal else {
         return libc::ENOSYS;
     };
     let host = host_cond(guest, true);
@@ -1275,14 +1312,17 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_signal(guest: *mut c_v
         invalid()
     } else {
         trace_cond_host("cond signal", guest, host);
-        unsafe { real(host) }
+        let rc = unsafe { real(host) };
+        if rc == 0 {
+            wait_trace::notify(guest as usize);
+        }
+        rc
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_broadcast(guest: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_broadcast\0") }) else {
+    let Some(real) = HOST.pthread_cond_broadcast else {
         return libc::ENOSYS;
     };
     let host = host_cond(guest, true);
@@ -1290,7 +1330,11 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_broadcast(guest: *mut 
         invalid()
     } else {
         trace_cond("cond broadcast", guest);
-        unsafe { real(host) }
+        let rc = unsafe { real(host) };
+        if rc == 0 {
+            wait_trace::notify(guest as usize);
+        }
+        rc
     }
 }
 
@@ -1299,8 +1343,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_wait(
     cond: *mut c_void,
     mutex: *mut c_void,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(*mut c_void, *mut libc::pthread_mutex_t) -> c_int;
-    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_wait\0") }) else {
+    let Some(real) = HOST.pthread_cond_wait else {
         return libc::ENOSYS;
     };
     let host = unsafe { prepare_cond_mutex(mutex) };
@@ -1312,7 +1355,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_wait(
         if std::env::var_os("PENGUDROID_TRACE_SYNC_ALL").is_some() {
             eprintln!("[sync] cond={cond:p} host_cond={host_cond:p} guest_mutex={mutex:p} host_mutex={host:p}");
         }
-        let result = unsafe { real(host_cond as *mut c_void, host) };
+        let result = unsafe { real(host_cond, host) };
         trace_cond_host(&format!("cond wait return {result}"), cond, host_cond);
         result
     }
@@ -1324,12 +1367,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_timedwait(
     mutex: *mut c_void,
     timeout: *const libc::timespec,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(
-        *mut c_void,
-        *mut libc::pthread_mutex_t,
-        *const libc::timespec,
-    ) -> c_int;
-    let Some(real) = (unsafe { host_cond_symbol::<Real>(b"pthread_cond_timedwait\0") }) else {
+    let Some(real) = HOST.pthread_cond_timedwait else {
         return libc::ENOSYS;
     };
     let host = unsafe { prepare_cond_mutex(mutex) };
@@ -1338,7 +1376,25 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_timedwait(
         invalid()
     } else {
         trace_render_thread("cond timedwait enter", cond);
-        let result = unsafe { real(host_cond as *mut c_void, host, timeout) };
+        let trace = wait_trace::selected();
+        if let Some(slot) = trace {
+            let clock = cond_lock().get(&(cond as usize)).map_or(-1, |host| host.1);
+            unsafe {
+                wait_trace::enter(
+                    slot,
+                    cond as usize,
+                    mutex as usize,
+                    host_cond as usize,
+                    host as usize,
+                    clock,
+                    timeout,
+                )
+            };
+        }
+        let result = unsafe { real(host_cond, host, timeout) };
+        if let Some(slot) = trace {
+            wait_trace::leave(slot, result);
+        }
         trace_render_thread("cond timedwait return", cond);
         result
     }
@@ -1351,13 +1407,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_clockwait(
     clock: libc::clockid_t,
     timeout: *const libc::timespec,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(
-        *mut c_void,
-        *mut libc::pthread_mutex_t,
-        libc::clockid_t,
-        *const libc::timespec,
-    ) -> c_int;
-    let Some(real) = (unsafe { dlsym_next::<Real>(b"pthread_cond_clockwait\0") }) else {
+    let Some(real) = HOST.pthread_cond_clockwait else {
         return libc::ENOSYS;
     };
     let host = unsafe { prepare_cond_mutex(mutex) };
@@ -1366,7 +1416,7 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_cond_clockwait(
         invalid()
     } else {
         trace_render_thread("cond clockwait enter", cond);
-        let result = unsafe { real(host_cond as *mut c_void, host, clock, timeout) };
+        let result = unsafe { real(host_cond, host, clock, timeout) };
         trace_render_thread("cond clockwait return", cond);
         result
     }
@@ -1390,11 +1440,10 @@ pub unsafe extern "C" fn pthread_cond_timedwait_monotonic_np(
 // exact, ABI-safe boundary without guessing an ABI from a pointer's contents.
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 macro_rules! host_mutex_one_arg {
-    ($name:ident, $symbol:literal) => {
+    ($name:ident, $symbol:ident) => {
         #[no_mangle]
         unsafe extern "C" fn $name(mutex: *mut c_void) -> c_int {
-            type Real = unsafe extern "C" fn(*mut libc::pthread_mutex_t) -> c_int;
-            let Some(real) = dlsym_next::<Real>($symbol) else {
+            let Some(real) = HOST.$symbol else {
                 return libc::ENOSYS;
             };
             real(mutex as *mut libc::pthread_mutex_t)
@@ -1405,22 +1454,22 @@ macro_rules! host_mutex_one_arg {
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_mutex_one_arg!(
     __pengudroid_host_pthread_mutex_lock,
-    b"pthread_mutex_lock\0"
+    pthread_mutex_lock
 );
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_mutex_one_arg!(
     __pengudroid_host_pthread_mutex_unlock,
-    b"pthread_mutex_unlock\0"
+    pthread_mutex_unlock
 );
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_mutex_one_arg!(
     __pengudroid_host_pthread_mutex_trylock,
-    b"pthread_mutex_trylock\0"
+    pthread_mutex_trylock
 );
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_mutex_one_arg!(
     __pengudroid_host_pthread_mutex_destroy,
-    b"pthread_mutex_destroy\0"
+    pthread_mutex_destroy
 );
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -1429,9 +1478,7 @@ unsafe extern "C" fn __pengudroid_host_pthread_mutex_init(
     mutex: *mut c_void,
     attr: *const c_void,
 ) -> c_int {
-    type Real =
-        unsafe extern "C" fn(*mut libc::pthread_mutex_t, *const libc::pthread_mutexattr_t) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_mutex_init\0") else {
+    let Some(real) = HOST.pthread_mutex_init else {
         return libc::ENOSYS;
     };
     real(
@@ -1442,19 +1489,14 @@ unsafe extern "C" fn __pengudroid_host_pthread_mutex_init(
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 macro_rules! host_cond_wait {
-    ($name:ident, $symbol:literal, $(($arg:ident, $ty:ty)),*) => {
+    ($name:ident, $symbol:ident, $(($arg:ident, $ty:ty)),*) => {
         #[no_mangle]
         unsafe extern "C" fn $name(
             cond: *mut c_void,
             mutex: *mut c_void,
             $($arg: $ty),*
         ) -> c_int {
-            type Real = unsafe extern "C" fn(
-                *mut libc::pthread_cond_t,
-                *mut libc::pthread_mutex_t,
-                $($ty),*
-            ) -> c_int;
-            let Some(real) = dlsym_next::<Real>($symbol) else {
+            let Some(real) = HOST.$symbol else {
                 return libc::ENOSYS;
             };
             real(
@@ -1468,11 +1510,10 @@ macro_rules! host_cond_wait {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 macro_rules! host_cond_one_arg {
-    ($name:ident, $symbol:literal) => {
+    ($name:ident, $symbol:ident) => {
         #[no_mangle]
         unsafe extern "C" fn $name(cond: *mut c_void) -> c_int {
-            type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t) -> c_int;
-            let Some(real) = dlsym_next::<Real>($symbol) else {
+            let Some(real) = HOST.$symbol else {
                 return libc::ENOSYS;
             };
             real(cond as *mut libc::pthread_cond_t)
@@ -1483,17 +1524,17 @@ macro_rules! host_cond_one_arg {
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_cond_one_arg!(
     __pengudroid_host_pthread_cond_signal,
-    b"pthread_cond_signal\0"
+    pthread_cond_signal
 );
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_cond_one_arg!(
     __pengudroid_host_pthread_cond_broadcast,
-    b"pthread_cond_broadcast\0"
+    pthread_cond_broadcast
 );
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_cond_one_arg!(
     __pengudroid_host_pthread_cond_destroy,
-    b"pthread_cond_destroy\0"
+    pthread_cond_destroy
 );
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -1502,25 +1543,24 @@ unsafe extern "C" fn __pengudroid_host_pthread_cond_init(
     cond: *mut c_void,
     attr: *const c_void,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_cond_t, *const c_void) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_cond_init\0") else {
+    let Some(real) = HOST.pthread_cond_init else {
         return libc::ENOSYS;
     };
-    real(cond as *mut libc::pthread_cond_t, attr)
+    real(cond.cast(), attr.cast())
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-host_cond_wait!(__pengudroid_host_pthread_cond_wait, b"pthread_cond_wait\0",);
+host_cond_wait!(__pengudroid_host_pthread_cond_wait, pthread_cond_wait,);
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_cond_wait!(
     __pengudroid_host_pthread_cond_timedwait,
-    b"pthread_cond_timedwait\0",
+    pthread_cond_timedwait,
     (timeout, *const libc::timespec)
 );
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 host_cond_wait!(
     __pengudroid_host_pthread_cond_clockwait,
-    b"pthread_cond_clockwait\0",
+    pthread_cond_clockwait,
     (clock, libc::clockid_t),
     (timeout, *const libc::timespec)
 );
@@ -1528,8 +1568,7 @@ host_cond_wait!(
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 unsafe extern "C" fn __pengudroid_host_pthread_attr_init(attr: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_attr_init\0") else {
+    let Some(real) = HOST.pthread_attr_init else {
         return libc::ENOSYS;
     };
     real(attr as *mut libc::pthread_attr_t)
@@ -1538,8 +1577,7 @@ unsafe extern "C" fn __pengudroid_host_pthread_attr_init(attr: *mut c_void) -> c
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 unsafe extern "C" fn __pengudroid_host_pthread_attr_destroy(attr: *mut c_void) -> c_int {
-    type Real = unsafe extern "C" fn(*mut libc::pthread_attr_t) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_attr_destroy\0") else {
+    let Some(real) = HOST.pthread_attr_destroy else {
         return libc::ENOSYS;
     };
     real(attr as *mut libc::pthread_attr_t)
@@ -1553,13 +1591,7 @@ unsafe extern "C" fn __pengudroid_host_pthread_create(
     start: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     arg: *mut c_void,
 ) -> c_int {
-    type Real = unsafe extern "C" fn(
-        *mut libc::pthread_t,
-        *const libc::pthread_attr_t,
-        Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
-        *mut c_void,
-    ) -> c_int;
-    let Some(real) = dlsym_next::<Real>(b"pthread_create\0") else {
+    let Some(real) = HOST.pthread_create else {
         return libc::ENOSYS;
     };
     real(thread, attr as *const libc::pthread_attr_t, start, arg)
@@ -1733,7 +1765,7 @@ pub unsafe extern "C" fn pthread_create(
 mod tests {
     use super::*;
 
-    #[repr(C)]
+    #[repr(C, align(4))]
     struct BionicMutexWithCanary {
         bytes: [u8; 40],
         canary: [u8; 16],
@@ -1741,12 +1773,15 @@ mod tests {
 
     #[test]
     fn bionic_attribute_does_not_overwrite_its_canary() {
-        let mut bytes = [0xa5u8; 72];
+        #[repr(align(8))]
+        struct AttrWithCanary([u8; BIONIC_ATTR_SIZE + 16]);
+        let mut bytes = AttrWithCanary([0xa5; BIONIC_ATTR_SIZE + 16]);
+        let pointer = bytes.0.as_mut_ptr().cast();
         unsafe {
-            assert_eq!(pthread_attr_init(bytes.as_mut_ptr() as *mut c_void), 0);
-            assert_eq!(pthread_attr_destroy(bytes.as_mut_ptr() as *mut c_void), 0);
+            assert_eq!(pthread_attr_init(pointer), 0);
+            assert_eq!(pthread_attr_destroy(pointer), 0);
         }
-        assert_eq!(&bytes[BIONIC_ATTR_SIZE..], &[0xa5u8; 16]);
+        assert_eq!(&bytes.0[BIONIC_ATTR_SIZE..], &[0xa5u8; 16]);
     }
 
     #[test]
@@ -1765,6 +1800,42 @@ mod tests {
             assert_eq!(pthread_mutex_destroy(pointer), 0);
         }
         assert_eq!(guest.canary, [0x5a; 16]);
+    }
+
+    #[test]
+    fn explicit_normal_mutex_accepts_flags_added_by_glibc() {
+        let mut guest = BionicMutexWithCanary { bytes: [0; 40], canary: [0x5a; 16] };
+        let pointer = guest.bytes.as_mut_ptr().cast();
+        unsafe {
+            let mut attr: libc::pthread_mutexattr_t = std::mem::zeroed();
+            assert_eq!(libc::pthread_mutexattr_init(&mut attr), 0);
+            assert_eq!(libc::pthread_mutexattr_settype(&mut attr, libc::PTHREAD_MUTEX_NORMAL), 0);
+            assert_eq!(__pengudroid_bionic_pthread_mutex_init(pointer, (&attr as *const libc::pthread_mutexattr_t).cast()), 0);
+            assert_eq!(libc::pthread_mutexattr_destroy(&mut attr), 0);
+            assert_eq!(__pengudroid_bionic_pthread_mutex_lock(pointer), 0);
+            assert_eq!(__pengudroid_bionic_pthread_mutex_unlock(pointer), 0);
+            assert_eq!(__pengudroid_bionic_pthread_mutex_destroy(pointer), 0);
+        }
+        assert_eq!(guest.canary, [0x5a; 16]);
+    }
+
+    #[test]
+    fn invalid_mutex_kind_returns_the_pthread_error_not_errno() {
+        let mut guest = BionicMutexWithCanary { bytes: [0; 40], canary: [0x5a; 16] };
+        let bad_kind: c_int = 0xff;
+        unsafe {
+            let errno = libc::__errno_location();
+            let previous = *errno;
+            *errno = libc::EDOM;
+            let result = __pengudroid_bionic_pthread_mutex_init(
+                guest.bytes.as_mut_ptr().cast(),
+                (&bad_kind as *const c_int).cast(),
+            );
+            let after = *errno;
+            *errno = previous;
+            assert_eq!(result, libc::EINVAL);
+            assert_eq!(after, libc::EDOM);
+        }
     }
 
     #[test]
@@ -1874,8 +1945,10 @@ mod tests {
 
     #[test]
     fn bionic_cond_uses_an_aligned_host_object_without_guest_writes() {
-        let mut storage = [0xa5u8; 64];
-        let guest = unsafe { storage.as_mut_ptr().add(4) } as *mut c_void;
+        #[repr(align(8))]
+        struct Storage([u8; 64]);
+        let mut storage = Storage([0xa5; 64]);
+        let guest = unsafe { storage.0.as_mut_ptr().add(4) }.cast();
         assert_eq!((guest as usize) % 8, 4);
         unsafe {
             assert_eq!(pthread_cond_init(guest, std::ptr::null()), 0);
@@ -1886,6 +1959,6 @@ mod tests {
             assert_eq!(pthread_cond_broadcast(guest), 0);
             assert_eq!(pthread_cond_destroy(guest), 0);
         }
-        assert_eq!(storage, [0xa5u8; 64]);
+        assert_eq!(storage.0, [0xa5u8; 64]);
     }
 }

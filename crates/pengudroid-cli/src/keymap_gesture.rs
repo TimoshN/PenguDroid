@@ -50,6 +50,74 @@ pub enum TouchEvent {
     Down { id: i32, x: f32, y: f32 },
     Move { id: i32, x: f32, y: f32 },
     Up { id: i32, x: f32, y: f32 },
+    Cancel,
+}
+
+/// The host can supply arbitrary, sparse slot numbers. Android IDs must fit
+/// in a 32-bit mask and stay stable when another finger is lifted first.
+#[derive(Default)]
+pub struct CompositorContacts {
+    surface: Option<u32>,
+    // MotionEvent supports 16 simultaneous contacts (IDs may be 0..=31).
+    slots: [Option<u32>; 16],
+}
+
+impl CompositorContacts {
+    pub fn single_primary(&self) -> bool {
+        self.slots[0].is_some() && self.slots[1..].iter().all(Option::is_none)
+    }
+
+    pub fn translate(
+        &mut self,
+        surface: u32,
+        slot: u32,
+        phase: pengudroid_proto::TouchPhase,
+        x: f32,
+        y: f32,
+    ) -> Option<TouchEvent> {
+        use pengudroid_proto::TouchPhase;
+        if self.surface.is_some_and(|active| active != surface) {
+            return None;
+        }
+        let existing = self.slots.iter().position(|&s| s == Some(slot));
+        Some(match phase {
+            TouchPhase::Down => {
+                if existing.is_some() {
+                    return None;
+                }
+                let index = self.slots.iter().position(Option::is_none)?;
+                self.surface = Some(surface);
+                self.slots[index] = Some(slot);
+                TouchEvent::Down {
+                    id: index as i32,
+                    x,
+                    y,
+                }
+            }
+            TouchPhase::Motion => TouchEvent::Move {
+                id: existing? as i32,
+                x,
+                y,
+            },
+            TouchPhase::Up => {
+                let index = existing?;
+                self.slots[index] = None;
+                if self.slots.iter().all(Option::is_none) {
+                    self.surface = None;
+                }
+                TouchEvent::Up {
+                    id: index as i32,
+                    x,
+                    y,
+                }
+            }
+            TouchPhase::Cancel => {
+                self.surface?;
+                *self = Self::default();
+                TouchEvent::Cancel
+            }
+        })
+    }
 }
 
 /// Position of one active finger inside a [`Frame`].
@@ -71,6 +139,7 @@ pub struct Frame {
 const ACTION_DOWN: i32 = 0;
 const ACTION_UP: i32 = 1;
 const ACTION_MOVE: i32 = 2;
+const ACTION_CANCEL: i32 = 3;
 const ACTION_POINTER_DOWN: i32 = 5;
 const ACTION_POINTER_UP: i32 = 6;
 const ACTION_POINTER_INDEX_SHIFT: i32 = 8;
@@ -88,6 +157,16 @@ impl TouchState {
 
     pub fn apply(&mut self, event: TouchEvent) -> Option<Frame> {
         match event {
+            TouchEvent::Cancel => {
+                if self.active.is_empty() {
+                    return None;
+                }
+                Some(Frame {
+                    action: ACTION_CANCEL,
+                    starts_gesture: false,
+                    pointers: std::mem::take(&mut self.active),
+                })
+            }
             TouchEvent::Down { id, x, y } => {
                 if let Some(existing) = self.active.iter_mut().find(|p| p.id == id) {
                     existing.x = x;
@@ -438,6 +517,68 @@ mod tests {
         let decayed = pad.decay_look();
         assert_eq!(decayed.axes.rx, 0.0);
         assert_eq!(decayed.axes.ry, 0.0);
+    }
+
+    #[test]
+    fn touch_compositor_preserves_the_other_finger_in_both_release_orders() {
+        use pengudroid_proto::TouchPhase::*;
+        for first_up in [0, 1] {
+            let mut ids = CompositorContacts::default();
+            let mut state = TouchState::default();
+            let slots = [71, 0xffff_fffe];
+            let mut send = |i: usize, phase, x| {
+                state
+                    .apply(ids.translate(5, slots[i], phase, x, 20.).unwrap())
+                    .unwrap()
+            };
+            assert_eq!(send(0, Down, 100.).action, 0);
+            let second = send(1, Down, 900.);
+            assert_eq!(second.action, 0x105);
+            assert!(!second.starts_gesture);
+            assert_eq!(send(1, Motion, 850.).pointers[0].x, 100.);
+            assert_eq!(send(0, Motion, 120.).pointers[1].x, 850.);
+            let up = send(first_up, Up, 200.);
+            assert_eq!(up.action, if first_up == 0 { 6 } else { 0x106 });
+            assert_eq!(up.pointers.len(), 2);
+            let other = 1 - first_up;
+            let single = send(other, Motion, 456.);
+            assert_eq!(single.action, ACTION_MOVE);
+            assert_eq!(single.pointers[0].id, other as i32);
+            let end = send(other, Up, 457.);
+            assert_eq!(end.action, ACTION_UP);
+            assert_eq!(end.pointers[0].id, other as i32);
+            assert!(state.is_idle());
+        }
+    }
+
+    #[test]
+    fn touch_compositor_cancel_releases_all_ids_and_ignores_stale_motion() {
+        use pengudroid_proto::TouchPhase::*;
+        let mut ids = CompositorContacts::default();
+        let mut state = TouchState::default();
+        for slot in 100..116 {
+            let ev = ids.translate(1, slot, Down, 5., 8.).unwrap();
+            let frame = state.apply(ev).unwrap();
+            assert_eq!(frame.pointers.last().unwrap().id, (slot - 100) as i32);
+        }
+        assert!(ids.translate(1, 200, Down, 9., 7.).is_none());
+        assert!(ids.translate(2, 100, Up, 0., 0.).is_none());
+        assert!(ids.translate(2, 0, Cancel, 0., 0.).is_none());
+        let cancel = state
+            .apply(ids.translate(1, 0, Cancel, 0., 0.).unwrap())
+            .unwrap();
+        assert_eq!((cancel.action, cancel.pointers.len()), (ACTION_CANCEL, 16));
+        assert!(state.is_idle());
+        assert!(ids.translate(1, 100, Motion, 0., 0.).is_none());
+        assert!(ids.translate(1, 100, Up, 0., 0.).is_none());
+        assert_eq!(
+            ids.translate(2, 70, Down, 1., 2.),
+            Some(TouchEvent::Down {
+                id: 0,
+                x: 1.,
+                y: 2.
+            })
+        );
     }
 
     #[test]
