@@ -2199,6 +2199,19 @@ Both sides now follow changes without restarting. The launcher uses the
 configured height or Qt's `Theme.statusbarHeight` on phones and tablets;
 hiding the indicators leaves only the cutout inset.
 
+The active Android application window can also request that the host hide
+its status bar. The main Looper observes `FLAG_FULLSCREEN`, the legacy
+`SYSTEM_UI_FLAG_FULLSCREEN` and the requested `WindowInsets.Type.statusBars()`
+visibility. Layout-only flags and navigation bar requests do not hide the
+status bar. Attached panels inherit their application's policy; an ordinary
+focusable application dialog has its own policy. Main IPC v31 publishes the
+request for the verified root surface without blocking the Looper. The Qt
+link clears it on root close, guest disconnect or link loss. Qt applies it
+only on the active guest page, not on host pickers or the crash panel. No
+Aurora setting is written; removing the request restores the user's prior
+preference. The guest loses only the status bar inset and retains hardware
+cutout and IME insets. The viewport and touch coordinates do not change.
+
 ### Tablet geometry and rotation
 
 On Silica tablets (`Screen.sizeCategory >= Screen.Large`) the host page

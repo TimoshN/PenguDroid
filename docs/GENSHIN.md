@@ -480,6 +480,19 @@ user confirmed fullscreen output, two-finger controls and audio in-game.
 `1278-47` includes the callback timing and multi-touch fixes; `1278-45`
 and `1278-46` were not installed separately.
 
+**Aurora status bar (`1278-48`).** The original manifest's launcher activity
+inherits `Theme.Material.Light.NoActionBar.Fullscreen` (`windowFullscreen=true`).
+The Unity player also sets `Window.setFlags(0x400, 0x400)` at construction.
+The host now handles that request without writing to Aurora's Display
+settings or changing the game buffer size. Host and SDK tests cover the
+request and reset. The signed `1278-48` launched on `.119`: Android reported
+`hidden=true` and a 0 px top inset while 1800×1080 buffers still targeted the
+full 2000×1200 viewport. Aurora Display settings and all 1,181 downloaded
+blocks were preserved. Physical visibility still needs visual confirmation.
+After that launch, the original per-app profile was restored at the user's
+request so bloom is enabled again on the next launch. The secondary-window
+software rendering option remains set.
+
 Separately, on the stalled `1278-15` session, two screenshots six seconds apart
 showed zero changed pixels in the animated-background region. The game was
 still foregrounded, its Unity main threads were in futex waits, and the two

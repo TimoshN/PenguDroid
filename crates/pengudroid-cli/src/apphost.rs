@@ -42,6 +42,8 @@ mod service_connections;
 mod surface_view;
 #[path = "window_scene.rs"]
 mod window_scene;
+#[path = "window_status_bar.rs"]
+mod window_status_bar;
 #[path = "telecom.rs"]
 mod telecom;
 #[path = "text_menu.rs"]
@@ -4568,6 +4570,7 @@ pub fn loop_forever(env: &JniEnv) {
     let mut next_webview_scan = std::time::Instant::now();
     let mut popup_screen_origins = Vec::new();
     let mut membership = window_scene::Membership::observe(env);
+    let status_bar = window_status_bar::Observer::new(env);
     let mut rotation = rotation::Rotation::default();
     loop {
         theme::sync(env);
@@ -4588,6 +4591,14 @@ pub fn loop_forever(env: &JniEnv) {
         }
         let stack_changed = membership.as_mut().is_some_and(|m| m.changed(env));
         register_window_layers(env, &mut popup_screen_origins, stack_changed);
+        if let Some(hidden) = status_bar.as_ref().and_then(|observer| observer.hidden(env)) {
+            let old = GUEST_STATUSBAR_HIDDEN.swap(hidden, std::sync::atomic::Ordering::AcqRel);
+            if old != hidden {
+                power::set_status_bar_hidden(hidden);
+                STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                println!("apphost: active window requests host status bar hidden={hidden}");
+            }
+        }
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);
         text_menu::drain(env);
@@ -6376,7 +6387,7 @@ fn spawn_input_pump(env: &JniEnv) {
                         env.call_static_int(class, method, &[JValue { l: root }])
                     })
                     .unwrap_or(0) as u32;
-                let height = current_statusbar_height();
+                let height = hosted_top_insets().height();
                 if applied_inset_roots
                     .iter()
                     .find(|(id, _)| *id == root_id)
@@ -8237,15 +8248,43 @@ fn note_ime_request(show: bool) {
     }
 }
 
-fn current_statusbar_height() -> i32 {
-    let dynamic = DCONF_STATUSBAR_HEIGHT.load(std::sync::atomic::Ordering::Acquire);
-    if dynamic >= 0 {
-        return dynamic;
+struct HostedTopInsets {
+    status: i32,
+    cutout: i32,
+}
+
+impl HostedTopInsets {
+    fn height(&self) -> i32 {
+        self.status.max(self.cutout)
     }
-    std::env::var("PENGUDROID_STATUSBAR_HEIGHT")
-        .ok()
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .unwrap_or(0)
+
+    fn for_visibility(merged: i32, cutout: i32, hidden: bool) -> Self {
+        if hidden {
+            Self { status: 0, cutout }
+        } else {
+            // Preserve the existing contract for ordinary windows: Aurora's
+            // top reserve is already max(status bar, cutout).
+            Self { status: merged, cutout: 0 }
+        }
+    }
+}
+
+fn hosted_top_insets() -> HostedTopInsets {
+    use std::sync::atomic::Ordering;
+    let value = |setting: &std::sync::atomic::AtomicI32, name| {
+        let dynamic = setting.load(Ordering::Acquire);
+        if dynamic >= 0 {
+            dynamic
+        } else {
+            std::env::var(name).ok().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0).clamp(0, 4096)
+        }
+    };
+    let hidden = GUEST_STATUSBAR_HIDDEN.load(Ordering::Acquire);
+    HostedTopInsets::for_visibility(
+        value(&DCONF_STATUSBAR_HEIGHT, "PENGUDROID_STATUSBAR_HEIGHT"),
+        if hidden { value(&DCONF_CUTOUT_HEIGHT, "PENGUDROID_CUTOUT_HEIGHT") } else { 0 },
+        hidden,
+    )
 }
 
 /// Receive derived settings from the launcher's dconf listener. No host
@@ -8274,6 +8313,12 @@ fn spawn_dconf_settings_listener() {
                 }
                 match Setting::decode(bytes) {
                     Some(Setting::NightMode(mode)) => theme::request(mode),
+                    Some(Setting::CutoutInset(height)) => {
+                        let old = DCONF_CUTOUT_HEIGHT.swap(height, std::sync::atomic::Ordering::AcqRel);
+                        if old != height && GUEST_STATUSBAR_HIDDEN.load(std::sync::atomic::Ordering::Acquire) {
+                            STATUSBAR_INSET_PENDING.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     Some(Setting::TopInset(height)) => {
                         let old = DCONF_STATUSBAR_HEIGHT.swap(height, std::sync::atomic::Ordering::AcqRel);
                         if old != height {
@@ -8296,7 +8341,8 @@ fn spawn_dconf_settings_listener() {
 /// briefly moves edge-to-edge apps under Lipstick before the fallback restores
 /// their margin, which is the visible status-bar jump.
 fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) -> Option<()> {
-    let height = current_statusbar_height();
+    let top = hosted_top_insets();
+    let height = top.height();
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let m_view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
     let view = env.object_field(root, m_view);
@@ -8311,65 +8357,32 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) ->
     )?;
     let insets_class = env.find_class("android/graphics/Insets")?;
     let of = env.static_method_id(insets_class, "of", "(IIII)Landroid/graphics/Insets;")?;
-    let status_insets = env.call_static_object(
-        insets_class,
-        of,
-        &[
-            JValue { i: 0 },
-            JValue { i: height },
-            JValue { i: 0 },
-            JValue { i: 0 },
-        ],
-    )?;
     let ime_height = ime_inset_height();
-    let ime_insets = env.call_static_object(
-        insets_class,
-        of,
-        &[
-            JValue { i: 0 },
-            JValue { i: 0 },
-            JValue { i: 0 },
-            JValue { i: ime_height },
-        ],
-    )?;
     let types = env.find_class("android/view/WindowInsets$Type")?;
-    let status = env.static_method_id(types, "statusBars", "()I")?;
-    let status = env.call_static_int(types, status, &[])?;
-    let ime = env.static_method_id(types, "ime", "()I")?;
-    let ime = env.call_static_int(types, ime, &[])?;
-    let (_, builder) = new_instance(env, "android/view/WindowInsets$Builder")?;
-    let builder_class = env.find_class("android/view/WindowInsets$Builder")?;
+    let kind = |name| env.call_static_int(types, env.static_method_id(types, name, "()I")?, &[]);
+    let status = kind("statusBars")?;
+    let cutout = kind("displayCutout")?;
+    let ime = kind("ime")?;
+    let (builder_class, builder) = new_instance(env, "android/view/WindowInsets$Builder")?;
     let set = env.method_id(
         builder_class,
         "setInsets",
         "(ILandroid/graphics/Insets;)Landroid/view/WindowInsets$Builder;",
     )?;
-    let builder = env.call_object(
-        builder,
-        set,
-        &[JValue { i: status }, JValue { l: status_insets }],
-    )?;
-    let builder = env.call_object(builder, set, &[JValue { i: ime }, JValue { l: ime_insets }])?;
     let set_visible = env.method_id(
         builder_class,
         "setVisible",
         "(IZ)Landroid/view/WindowInsets$Builder;",
     )?;
-    let builder = env.call_object(
-        builder,
-        set_visible,
-        &[JValue { i: status }, JValue { z: 1 }],
-    )?;
-    let builder = env.call_object(
-        builder,
-        set_visible,
-        &[
-            JValue { i: ime },
-            JValue {
-                z: u8::from(ime_height > 0),
-            },
-        ],
-    )?;
+    for (kind, top, bottom) in [(status, top.status, 0), (cutout, top.cutout, 0), (ime, 0, ime_height)] {
+        let insets = env.call_static_object(insets_class, of, &[
+            JValue { i: 0 }, JValue { i: top }, JValue { i: 0 }, JValue { i: bottom },
+        ])?;
+        env.call_object(builder, set, &[JValue { i: kind }, JValue { l: insets }])?;
+        env.call_object(builder, set_visible, &[
+            JValue { i: kind }, JValue { z: u8::from(top > 0 || bottom > 0) },
+        ])?;
+    }
     let build = env.method_id(builder_class, "build", "()Landroid/view/WindowInsets;")?;
     let window_insets = env.call_object(builder, build, &[])?;
     // Update the live root as well as future relayout replies. Dispatching a
@@ -8768,7 +8781,7 @@ fn missing_top_safe_area(
 /// an app that already honored WindowInsets. The tracked bottom addition is
 /// removed when Maliit hides; unrelated app padding is left untouched.
 fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
-    let height = current_statusbar_height();
+    let height = hosted_top_insets().height();
     let ime_height = ime_inset_height();
     let root_class = env.find_class("android/view/ViewRootImpl")?;
     let m_view = env.field_id(root_class, "mView", "Landroid/view/View;")?;
@@ -9450,6 +9463,8 @@ struct SafeAreaTopAddition {
 static SAFE_AREA_TOP_ADDITIONS: std::sync::Mutex<Vec<SafeAreaTopAddition>> =
     std::sync::Mutex::new(Vec::new());
 static DCONF_STATUSBAR_HEIGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static DCONF_CUTOUT_HEIGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static GUEST_STATUSBAR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STATUSBAR_INSET_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static STATUSBAR_LAYOUT_PENDING: std::sync::atomic::AtomicBool =
@@ -17399,11 +17414,13 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
         &[],
     )?;
     let ime_type = env.call_static_int(types, env.static_method_id(types, "ime", "()I")?, &[])?;
-    let status_height = current_statusbar_height();
+    let cutout_type = env.call_static_int(types, env.static_method_id(types, "displayCutout", "()I")?, &[])?;
+    let top = hosted_top_insets();
     let ime_height = ime_inset_height();
-    for (kind, top, visible) in [
-        (status_type, 0, status_height > 0),
-        (ime_type, surface_h() - ime_height, ime_height > 0),
+    for (kind, top, bottom, visible) in [
+        (status_type, 0, top.status, top.status > 0),
+        (cutout_type, 0, top.cutout, top.cutout > 0),
+        (ime_type, surface_h() - ime_height, surface_h(), ime_height > 0),
     ] {
         let id = env.call_static_int(
             source_class,
@@ -17417,11 +17434,6 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
             ],
         )?;
         let source = env.call_object(state, get_source, &[JValue { i: id }, JValue { i: kind }])?;
-        let bottom = if kind == status_type {
-            status_height
-        } else {
-            surface_h()
-        };
         let frame = env.new_object(
             rect_class,
             rect_ctor,
@@ -17506,7 +17518,7 @@ fn update_window_relayout_result(env: &JniEnv, verbose: bool) -> Option<JObject>
         println!(
             "apphost: WindowRelayoutResult parcel ({} bytes), persistent top={}px ime={}px",
             bytes.len(),
-            current_statusbar_height(),
+            hosted_top_insets().height(),
             ime_inset_height()
         );
     }
@@ -18666,6 +18678,17 @@ mod tests {
         // Escape hatch for an app that opted into edge-to-edge but ignores
         // the keyboard.
         assert_eq!(safe_area_policy(Some(false), true), HostFits);
+    }
+
+    #[test]
+    fn hiding_status_bar_keeps_the_hardware_cutout_and_restores_the_original_inset() {
+        for (height, cutout) in [(68, 0), (68, 40), (96, 96)] {
+            let normal = HostedTopInsets::for_visibility(height, cutout, false);
+            let fullscreen = HostedTopInsets::for_visibility(height, cutout, true);
+            assert_eq!((normal.status, normal.height()), (height, height));
+            assert_eq!((fullscreen.status, fullscreen.height()), (0, cutout));
+            assert_eq!(HostedTopInsets::for_visibility(height, cutout, false).height(), height);
+        }
     }
 
     #[test]

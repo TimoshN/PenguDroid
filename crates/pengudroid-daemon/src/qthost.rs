@@ -107,6 +107,7 @@ const TAG_POWER_STATE: u8 = 0x0f;
 const TAG_DMABUF_FRAME: u8 = 0x10;
 const TAG_SURFACE_ORDER: u8 = 0x11;
 const TAG_WINDOW_SCENE: u8 = 0x12;
+const TAG_STATUS_BAR: u8 = 0x14;
 // Same header as FRAME, last descriptor is a lease, not part of the handle.
 const TAG_YV12_FRAME: u8 = 0x13;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -769,6 +770,13 @@ impl QtHostLink {
         wire.i32(pid);
         call.encode(&mut wire);
         self.send_payload(wire.body())
+    }
+
+    pub(crate) fn send_status_bar(&self, surface: u32, hidden: bool) -> Result<(), String> {
+        let mut body = vec![TAG_STATUS_BAR];
+        body.extend_from_slice(&surface.to_le_bytes());
+        body.push(u8::from(hidden));
+        self.send_payload(&body)
     }
 
     pub(crate) fn set_power_state(&self, flags: u8) {

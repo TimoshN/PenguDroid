@@ -1,11 +1,12 @@
-//! Connection-scoped Qt host power requests. The main Looper never waits on the socket.
+//! Connection-scoped Qt host power and status bar requests. The main Looper
+//! never waits on the socket.
 
 use std::ffi::c_void;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use pengudroid_proto::{
-    Message, Role, POWER_KEEP_SCREEN_ON, POWER_PARTIAL_WAKE_LOCK, PROTO_VERSION,
+    Message, Role, POWER_KEEP_SCREEN_ON, POWER_MASK, POWER_PARTIAL_WAKE_LOCK, PROTO_VERSION,
 };
 use pengudroid_socket::Connection;
 
@@ -15,12 +16,26 @@ const DEX: &[u8] = include_bytes!("../../../runtime/power/classes.dex");
 const BRIDGE: &str = "org.pengudroid.runtime.PowerBridge";
 const TIMEOUT: Duration = Duration::from_millis(300);
 const RETRY: Duration = Duration::from_secs(1);
+// Internal publisher bit only; never transmitted as an Android power flag.
+const STATUS_BAR_HIDDEN: u8 = 4;
 
 static DESIRED: Mutex<u8> = Mutex::new(0);
 static CHANGED: Condvar = Condvar::new();
 static SCREEN_QUERY: OnceLock<(usize, usize)> = OnceLock::new();
 
+pub(super) fn start_publisher() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::thread::Builder::new().name("aurora-host-state".into()).spawn(publish).is_ok()
+    })
+}
+
+pub(super) fn set_status_bar_hidden(hidden: bool) {
+    set_flag(STATUS_BAR_HIDDEN, hidden);
+}
+
 pub(super) fn install(env: &JniEnv, package: &str, declares_wake_lock: bool) -> Option<()> {
+    start_publisher().then_some(())?;
     let _frame = env.local_frame(24)?;
     let class = env.load_embedded_class(DEX, BRIDGE)?;
     if !env.register_natives(
@@ -33,10 +48,6 @@ pub(super) fn install(env: &JniEnv, package: &str, declares_wake_lock: bool) -> 
     ) {
         return None;
     }
-    std::thread::Builder::new()
-        .name("aurora-power".into())
-        .spawn(publish)
-        .ok()?;
     if let Some(install) = env.static_method_id(class, "installWakeLock", "(Ljava/lang/String;Z)V")
     {
         if env.call_static_void(
@@ -92,38 +103,42 @@ fn set_flag(bit: u8, enabled: bool) {
 
 fn publish() {
     let mut endpoint = None;
-    let mut sent = Some(0);
+    // A new connection has neither a power nor a status bar lease. Closing
+    // it releases both, including after a partially successful update.
+    let mut sent = 0;
     loop {
         let mut desired = DESIRED.lock().unwrap();
-        while sent == Some(*desired) {
+        while sent == *desired {
             desired = CHANGED.wait(desired).unwrap();
         }
         let flags = *desired;
         drop(desired);
-        if flags == 0 && endpoint.is_none() {
-            sent = Some(0);
-            continue;
-        }
         let result = (|| {
             if endpoint.is_none() {
                 endpoint = Some(open()?);
             }
             let (conn, surface_id) = endpoint.as_ref().unwrap();
-            conn.send_message(
-                &Message::GuestPower {
+            let send = |message| {
+                conn.send_message(&message, &[]).ok()?;
+                (receive(conn)? == Message::Ack).then_some(())
+            };
+            let changed = flags ^ sent;
+            if changed & POWER_MASK != 0 {
+                send(Message::GuestPower { surface_id: *surface_id, flags: flags & POWER_MASK })?;
+            }
+            if changed & STATUS_BAR_HIDDEN != 0 {
+                send(Message::GuestStatusBar {
                     surface_id: *surface_id,
-                    flags,
-                },
-                &[],
-            )
-            .ok()?;
-            (receive(conn)? == Message::Ack).then_some(())
+                    hidden: flags & STATUS_BAR_HIDDEN != 0,
+                })?;
+            }
+            Some(())
         })();
         if result.is_some() {
-            sent = Some(flags);
+            sent = flags;
         } else {
             endpoint = None;
-            sent = None;
+            sent = 0;
             // Usually only needed if Application.onCreate precedes daemon
             // surface ownership. A release must wake the worker even here.
             let desired = DESIRED.lock().unwrap();

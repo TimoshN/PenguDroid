@@ -45,15 +45,17 @@ impl NightMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Setting {
     TopInset(i32),
+    CutoutInset(i32),
     NightMode(NightMode),
 }
 
 impl Setting {
-    // Insets already use non-negative little-endian i32s. Disjoint negative
-    // values carry the two theme states on the same inherited settings pipe.
+    // The existing merged top inset uses non-negative little-endian i32s.
+    // Disjoint negative ranges carry theme and hardware cutout separately.
     pub(crate) fn encode(self) -> [u8; 4] {
         let value = match self {
             Self::TopInset(height) => height,
+            Self::CutoutInset(height) => -0x1000 - height.clamp(0, 4096),
             Self::NightMode(mode) => -(mode as i32),
         };
         value.to_le_bytes()
@@ -62,6 +64,7 @@ impl Setting {
     pub(crate) fn decode(bytes: [u8; 4]) -> Option<Self> {
         match i32::from_le_bytes(bytes) {
             height @ 0..=4096 => Some(Self::TopInset(height)),
+            value @ -8192..=-4096 => Some(Self::CutoutInset(-0x1000 - value)),
             -0x10 => Some(Self::NightMode(NightMode::Light)),
             -0x20 => Some(Self::NightMode(NightMode::Dark)),
             _ => None,
@@ -88,6 +91,9 @@ mod tests {
             Setting::TopInset(0),
             Setting::TopInset(0x20),
             Setting::TopInset(4096),
+            Setting::CutoutInset(0),
+            Setting::CutoutInset(96),
+            Setting::CutoutInset(4096),
             Setting::NightMode(NightMode::Light),
             Setting::NightMode(NightMode::Dark),
         ] {

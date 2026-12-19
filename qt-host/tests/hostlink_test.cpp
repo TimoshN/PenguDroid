@@ -176,6 +176,35 @@ int main(int argc, char **argv)
         close(fd);
     close(lease[0]);
     close(lease[1]);
+
+    int statusChanges = 0;
+    QObject::connect(&link, &HostLink::guestStatusBarHiddenChanged, [&] { ++statusChanges; });
+    const auto statusBar = [&](quint32 surface, char hidden) {
+        QByteArray state(1, char(Protocol::TagStatusBar));
+        put(state, surface);
+        state.append(hidden);
+        writeBytes(peer, wire(state));
+        QCoreApplication::processEvents();
+    };
+    require(!link.guestStatusBarHidden(), "status bar follows host preference before a request");
+    statusBar(0, 1);
+    statusBar(7, 2);
+    require(statusChanges == 0, "invalid status bar messages ignored");
+    statusBar(7, 1);
+    statusBar(7, 1);
+    statusBar(8, 0);
+    require(link.guestStatusBarHidden() && statusChanges == 1, "one hide scoped to its surface");
+    statusBar(7, 0);
+    require(!link.guestStatusBarHidden() && statusChanges == 2, "guest restores status bar");
+    statusBar(7, 1);
+    QByteArray closed(1, char(Protocol::TagSurfaceClosed));
+    put(closed, quint32(7));
+    writeBytes(peer, wire(closed));
+    QCoreApplication::processEvents();
+    require(!link.guestStatusBarHidden() && statusChanges == 4, "root close clears guest override");
+    statusBar(9, 1);
     close(peer);
+    QCoreApplication::processEvents();
+    require(!link.guestStatusBarHidden() && statusChanges == 6, "link loss clears guest override");
     return 0;
 }

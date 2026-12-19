@@ -136,7 +136,10 @@ HostLink::HostLink(QObject *parent)
     : QObject(parent)
     , m_autoPickPath(QString::fromLocal8Bit(qgetenv("PENGUDROID_QT_HOST_PICK")))
 {
-    connect(this, &HostLink::linkBroken, this, [this] { setPowerState(0); });
+    connect(this, &HostLink::linkBroken, this, [this] {
+        setPowerState(0);
+        setStatusBarSurface(0);
+    });
 }
 
 HostLink::~HostLink()
@@ -165,6 +168,14 @@ void HostLink::setPowerState(quint8 flags)
         return;
     m_powerState = flags;
     emit powerStateChanged();
+}
+
+void HostLink::setStatusBarSurface(quint32 surface)
+{
+    const bool wasHidden = guestStatusBarHidden();
+    m_statusBarSurface = surface;
+    if (wasHidden != guestStatusBarHidden())
+        emit guestStatusBarHiddenChanged();
 }
 
 bool HostLink::connectToDaemon(const QString &socketPath, int timeoutMs)
@@ -348,8 +359,21 @@ void HostLink::handleBody(const QByteArray &body, QList<int> *fds)
         break;
     }
     case Protocol::TagSurfaceClosed:
-        if (size >= 5)
-            emit surfaceClosed(take<quint32>(data + 1));
+        if (size >= 5) {
+            const quint32 surface = take<quint32>(data + 1);
+            if (surface == m_statusBarSurface)
+                setStatusBarSurface(0);
+            emit surfaceClosed(surface);
+        }
+        break;
+    case Protocol::TagStatusBar:
+        if (size == 6 && fds->isEmpty() && uchar(data[5]) <= 1) {
+            const quint32 surface = take<quint32>(data + 1);
+            if (surface && data[5])
+                setStatusBarSurface(surface);
+            else if (surface == m_statusBarSurface)
+                setStatusBarSurface(0);
+        }
         break;
     case Protocol::TagWindowScene: {
         if (size < 10 || size > 5 + 128 * 5 || (size - 5) % 5)

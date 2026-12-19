@@ -36,6 +36,7 @@ enum HostTags {
 
     TagWindowScene = 0x12, // activity, ordered (window root, effective alpha) pairs
     TagYv12Frame = 0x13, // frame + release socket after the native handle fds
+    TagStatusBar = 0x14, // root surface + hidden byte
 
     TagReady = 0x81,
     TagTouch = 0x82,

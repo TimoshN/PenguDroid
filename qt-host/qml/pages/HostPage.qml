@@ -10,6 +10,7 @@ import PenguDroid.QtHost 1.0
 
 Page {
     id: hostPage
+    objectName: "pengudroidGuestPage"
 
     // The MIME type of the guest's pending file-selection intent.
     property string pickMime: ""

@@ -1165,6 +1165,7 @@ fn embedder_statusbar_height(height: Option<i32>, icon_size_small: Option<i32>, 
 struct DconfValues {
     pixel_ratio: Option<f64>,
     top_inset: Option<i32>,
+    cutout_inset: Option<i32>,
     night: Option<NightMode>,
 }
 
@@ -1246,6 +1247,9 @@ fn read_aurora_settings(
         } else {
             None
         };
+        let cutout_inset = read_inset.then(|| {
+            read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0).clamp(0, 4096)
+        });
         let top_inset = read_inset.then(|| {
             let configured_height = read_int("/desktop/sailfish/silica/statusbar/height");
             let theme_height = std::env::var("PENGUDROID_QT_STATUSBAR_HEIGHT")
@@ -1260,7 +1264,7 @@ fn read_aurora_settings(
             let visible = read_bool("/desktop/sailfish/silica/statusbar/visible");
             let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
             let enabled = statusbar_enabled(as_inset, visible, qt_host);
-            let cutout = read_int("/desktop/sailfish/silica/cutout_area/height").unwrap_or(0);
+            let cutout = cutout_inset.unwrap_or(0);
             let inset = visible_statusbar_inset(enabled, statusbar, cutout);
             if owned {
                 println!(
@@ -1281,6 +1285,7 @@ fn read_aurora_settings(
         Some(DconfValues {
             pixel_ratio,
             top_inset,
+            cutout_inset,
             night,
         })
     }
@@ -1306,6 +1311,11 @@ impl DconfWatch {
             if send(Setting::TopInset(inset)) {
                 self.last.top_inset = Some(inset);
                 println!("pengudroid launch: forwarded changed dconf top inset={inset}px");
+            }
+        }
+        if let Some(inset) = next.cutout_inset.filter(|h| Some(*h) != self.last.cutout_inset) {
+            if send(Setting::CutoutInset(inset)) {
+                self.last.cutout_inset = Some(inset);
             }
         }
         if let Some(mode) = next.night.filter(|m| Some(*m) != self.last.night) {
@@ -1847,6 +1857,7 @@ fn apply_aurora_package_env(
         }
         if read_inset {
             cmd.env("PENGUDROID_STATUSBAR_HEIGHT", initial.top_inset.unwrap_or(0).to_string());
+            cmd.env("PENGUDROID_CUTOUT_HEIGHT", initial.cutout_inset.unwrap_or(0).to_string());
         }
         if let Some(mode) = initial.night {
             cmd.env(NIGHT_MODE_ENV, mode.as_str());

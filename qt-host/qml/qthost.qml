@@ -49,7 +49,8 @@ ApplicationWindow {
     allowedOrientations: Orientation.All
 
     // FullPortrait does not follow the Display settings switch automatically.
-    // Keep the surface full-size; Android handles the corresponding top inset.
+    // Only the active guest page honors the Android status bar request. Host
+    // pages (settings, pickers, crash UI) keep the user's Aurora preference.
     ConfigurationValue {
         id: statusbarAsInset
         key: "/desktop/sailfish/silica/statusbar/statusbarAsInset"
@@ -61,7 +62,11 @@ ApplicationWindow {
         defaultValue: true
     }
     displayMode: ApplicationDisplayMode.FullPortrait
-    statusbarForceVisible: statusbarAsInset.value && statusbarVisible.value
+    readonly property bool guestHidesStatusBar: hostLink.guestStatusBarHidden
+        && Qt.application.state === Qt.ApplicationActive
+        && !!pageStack.currentPage && pageStack.currentPage.objectName === "pengudroidGuestPage"
+        && hostDiagnostics.error.length === 0
+    statusbarForceVisible: statusbarAsInset.value && statusbarVisible.value && !guestHidesStatusBar
 
     // The Android surface must keep the full display size when the keyboard
     // opens: the guest lays its own content out from its IME insets, so a

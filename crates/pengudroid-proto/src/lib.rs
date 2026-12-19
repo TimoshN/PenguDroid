@@ -59,7 +59,7 @@ use std::fmt;
 /// v28 reports actual on-screen keyboard occlusion, separately from editor focus.
 /// v29 carries mouse wheel position and both scroll axes in one input event.
 /// v30 preserves independent touch contacts through the input subscription.
-pub const PROTO_VERSION: u16 = 30;
+pub const PROTO_VERSION: u16 = 31;
 
 pub const MAX_SCENE_WINDOWS: usize = 128;
 
@@ -241,6 +241,7 @@ pub enum MsgKind {
     SetSurfaceViewRect = 132,
     WindowScene = 133,
     PresentYv12 = 134,
+    GuestStatusBar = 135,
 }
 
 impl MsgKind {
@@ -309,6 +310,7 @@ impl MsgKind {
             132 => SetSurfaceViewRect,
             133 => WindowScene,
             134 => PresentYv12,
+            135 => GuestStatusBar,
             111 => RegisterWindowLayer,
             112 => ResolveWindowLayer,
             113 => WindowLayer,
@@ -1058,6 +1060,9 @@ pub enum Message {
     /// Replace the power requirements held by this guest connection.
     /// Non-zero requests are authorized against the guest's loading/root surface.
     GuestPower { surface_id: u32, flags: u8 },
+    /// Whether the active Android window wants the host status bar hidden.
+    /// Scoped to the root surface and the connection that owns the request.
+    GuestStatusBar { surface_id: u32, hidden: bool },
 
     /// Generic acknowledgement for fire-and-forget requests.
     Ack,
@@ -1169,6 +1174,7 @@ impl Message {
             TelecomUpdate { .. } => MsgKind::TelecomUpdate,
             TelecomAction { .. } => MsgKind::TelecomAction,
             GuestPower { .. } => MsgKind::GuestPower,
+            GuestStatusBar { .. } => MsgKind::GuestStatusBar,
             Ack => MsgKind::Ack,
             Shutdown => MsgKind::Shutdown,
             Goodbye => MsgKind::Goodbye,
@@ -1686,6 +1692,10 @@ impl Message {
                 e.u32(*surface_id);
                 e.u8(*flags);
             }
+            GuestStatusBar { surface_id, hidden } => {
+                e.u32(*surface_id);
+                e.u8(u8::from(*hidden));
+            }
             TelecomWatch { surface_id } => e.u32(*surface_id),
             TelecomUpdate { call } => call.encode(&mut e),
             TelecomAction { id, action } => {
@@ -2177,6 +2187,15 @@ impl Message {
             },
             K::ClipboardText => ClipboardText { text: d.str()? },
             K::GuestPower => GuestPower { surface_id: d.u32()?, flags: d.u8()? },
+            K::GuestStatusBar => {
+                let surface_id = d.u32()?;
+                let hidden = match d.u8()? {
+                    0 => false,
+                    1 => true,
+                    value => return Err(ProtoError::BadBool(value)),
+                };
+                GuestStatusBar { surface_id, hidden }
+            }
             K::TelecomWatch => TelecomWatch { surface_id: d.u32()? },
             K::TelecomUpdate => TelecomUpdate { call: CallUpdate::decode(&mut d)? },
             K::TelecomAction => TelecomAction {
@@ -2654,6 +2673,7 @@ pub enum ProtoError {
     Truncated,
     BadKind(u8),
     BadRole(u8),
+    BadBool(u8),
     BadUtf8,
     FrameTooLarge(u32),
 }
@@ -2664,6 +2684,7 @@ impl fmt::Display for ProtoError {
             ProtoError::Truncated => write!(f, "message truncated"),
             ProtoError::BadKind(k) => write!(f, "unknown message kind {k}"),
             ProtoError::BadRole(r) => write!(f, "unknown role {r}"),
+            ProtoError::BadBool(b) => write!(f, "invalid boolean {b}"),
             ProtoError::BadUtf8 => write!(f, "string field was not valid UTF-8"),
             ProtoError::FrameTooLarge(n) => write!(f, "frame of {n} bytes exceeds limit"),
         }
@@ -2781,6 +2802,14 @@ mod tests {
         });
         assert_eq!(text_menu_flag(TEXT_MENU_PROBE), 0);
         assert_eq!(text_menu_flag(TEXT_MENU_PASTE), 4);
+    }
+
+    #[test]
+    fn guest_status_bar_roundtrips_both_transitions() {
+        for hidden in [false, true] {
+            roundtrip(Message::GuestStatusBar { surface_id: 7, hidden });
+        }
+        assert!(Message::from_body(&[MsgKind::GuestStatusBar as u8, 7, 0, 0, 0, 2]).is_err());
     }
 
     #[test]

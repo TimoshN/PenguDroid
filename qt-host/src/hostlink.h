@@ -24,6 +24,7 @@ class HostLink : public QObject
     Q_PROPERTY(QString autoPickPath READ autoPickPath CONSTANT)
     Q_PROPERTY(bool partialWakeLock READ partialWakeLock NOTIFY powerStateChanged)
     Q_PROPERTY(bool keepScreenOn READ keepScreenOn NOTIFY powerStateChanged)
+    Q_PROPERTY(bool guestStatusBarHidden READ guestStatusBarHidden NOTIFY guestStatusBarHiddenChanged)
 public:
     explicit HostLink(QObject *parent = nullptr);
     ~HostLink();
@@ -31,6 +32,7 @@ public:
     QString autoPickPath() const { return m_autoPickPath; }
     bool partialWakeLock() const { return m_powerState & 1; }
     bool keepScreenOn() const { return m_powerState & 2; }
+    bool guestStatusBarHidden() const { return m_statusBarSurface != 0; }
 
     /** Blocking (with timeout) connect used during startup. */
     bool connectToDaemon(const QString &socketPath, int timeoutMs);
@@ -74,11 +76,13 @@ signals:
     void telecomUpdateReceived(const QByteArray &update);
     void textMenuState(quint32 surface, quint32 request, int actions, quint32 toolbar);
     void powerStateChanged();
+    void guestStatusBarHiddenChanged();
     void linkBroken();
 
 private:
     void readReady();
     void setPowerState(quint8 flags);
+    void setStatusBarSurface(quint32 surface);
     bool sendFrame(const QByteArray &body, const QList<int> &fds);
     void handleBody(const QByteArray &body, QList<int> *fds);
     void publishFrame(const GuestFrame &frame);
@@ -91,6 +95,7 @@ private:
 
     int m_fd = -1;
     quint8 m_powerState = 0;
+    quint32 m_statusBarSurface = 0;
     QByteArray m_readBuffer;
     QList<int> m_readFds;
     QSocketNotifier *m_notifier = nullptr;

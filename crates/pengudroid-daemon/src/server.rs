@@ -228,6 +228,8 @@ pub struct Daemon {
     telecom_sinks: Mutex<HashMap<i32, TelecomSink>>,
     // One power lease per guest PID, owned by a specific open connection.
     power_leases: Mutex<HashMap<i32, (u64, u8)>>,
+    // One active status bar policy for this Qt host: (connection, root surface).
+    status_bar_lease: Mutex<Option<(u64, u32)>>,
 }
 
 pub(crate) struct SpawnedRun {
@@ -307,6 +309,7 @@ impl Daemon {
             file_pick_sinks: Mutex::new(std::collections::HashMap::new()),
             telecom_sinks: Mutex::new(HashMap::new()),
             power_leases: Mutex::new(HashMap::new()),
+            status_bar_lease: Mutex::new(None),
         }
     }
 
@@ -1369,10 +1372,16 @@ fn serve(daemon: Arc<Daemon>, conn: Connection) -> io::Result<()> {
 /// Release everything bound to a connection that is closing.
 fn forget_peer(daemon: &Arc<Daemon>, peer: &Peer) {
     if let Some(link) = &daemon.qt_host {
-        let mut leases = daemon.power_leases.lock().unwrap();
-        if leases.get(&peer.pid).is_some_and(|(id, _)| *id == peer.connection_id) {
-            leases.remove(&peer.pid);
-            link.set_power_state(combined_power_state(&leases));
+        {
+            let mut leases = daemon.power_leases.lock().unwrap();
+            if leases.get(&peer.pid).is_some_and(|(id, _)| *id == peer.connection_id) {
+                leases.remove(&peer.pid);
+                link.set_power_state(combined_power_state(&leases));
+            }
+        }
+        let mut lease = daemon.status_bar_lease.lock().unwrap();
+        if let Some((_, surface)) = lease.take_if(|(id, _)| *id == peer.connection_id) {
+            let _ = link.send_status_bar(surface, false);
         }
     }
     {
@@ -1474,6 +1483,30 @@ fn set_guest_power(daemon: &Daemon, peer: &Peer, surface: u32, flags: u8) -> Res
         leases.insert(peer.pid, (peer.connection_id, flags));
     }
     link.set_power_state(combined_power_state(&leases));
+    Ok(())
+}
+
+fn set_guest_status_bar(daemon: &Daemon, peer: &Peer, surface: u32, hidden: bool) -> Result<(), &'static str> {
+    let link = daemon.qt_host.as_ref().ok_or("no Qt host for Android status bar requests")?;
+    if !peer.pid_verified || surface == 0 {
+        return Err("invalid Android status bar request");
+    }
+    let mut lease = daemon.status_bar_lease.lock().unwrap();
+    if !hidden {
+        // A release from a displaced connection can't undo the current policy.
+        if lease.take_if(|current| *current == (peer.connection_id, surface)).is_some() {
+            link.send_status_bar(surface, false).map_err(|_| "Qt host disconnected")?;
+        }
+        return Ok(());
+    }
+    let owner = daemon.surface_owner.lock().unwrap().get(&surface).copied();
+    if !owner.is_some_and(|owner| same_process_or_descendant(peer.pid, owner))
+        || !daemon.graphics.lock().unwrap().as_ref().is_some_and(|gfx| gfx.is_toplevel(surface))
+    {
+        return Err("Android status bar request requires a guest root surface");
+    }
+    link.send_status_bar(surface, true).map_err(|_| "Qt host disconnected")?;
+    *lease = Some((peer.connection_id, surface));
     Ok(())
 }
 
@@ -2274,6 +2307,14 @@ fn handle(
             (Some(reply), vec![], false)
         }
 
+        Message::GuestStatusBar { surface_id, hidden } => {
+            let reply = match set_guest_status_bar(daemon, peer, surface_id, hidden) {
+                Ok(()) => Message::Ack,
+                Err(message) => Message::Error { code: -22, message: message.into() },
+            };
+            (Some(reply), vec![], false)
+        }
+
         Message::TelecomWatch { surface_id } => {
             let owner = daemon.surface_owner.lock().unwrap().get(&surface_id).copied();
             let allowed = peer.pid_verified
@@ -2992,6 +3033,55 @@ mod tests {
         forget_peer(&daemon, &owner);
         assert_eq!(host.recv_frame().unwrap().0, [0x0f, 0]);
         assert!(daemon.power_leases.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn guest_status_bar_is_scoped_to_the_verified_root_and_connection() {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let mut d = test_daemon();
+        let (link, host) = crate::qthost::QtHostLink::test_pair();
+        let mut gfx = Graphics::connect().expect("Wayland compositor");
+        gfx.set_qt_host(link.clone());
+        let daemon = Arc::get_mut(&mut d).unwrap();
+        daemon.qt_host = Some(link);
+        *daemon.graphics.get_mut().unwrap() = Some(gfx);
+        let (mut owner, _) = peer(pengudroid_proto::Role::Guest);
+        let (replacement, _) = peer(pengudroid_proto::Role::Guest);
+        let (mut stranger, _) = peer(pengudroid_proto::Role::Guest);
+        stranger.pid = i32::MAX;
+        let (Some(Message::SurfaceCreated { surface_id, .. }), _, _) = call(&d, &owner, Message::CreateSurface {
+            width: 720, height: 1280, title: "Status bar test".into(),
+        }) else { panic!("expected a Qt root surface") };
+        assert_eq!(host.recv_frame().unwrap().0[0], 0x02);
+        let request = |surface_id, hidden| Message::GuestStatusBar { surface_id, hidden };
+        let expect = |hidden| {
+            let (body, fds) = host.recv_frame().unwrap();
+            assert!(fds.is_empty());
+            assert_eq!(body, [vec![0x14], surface_id.to_le_bytes().to_vec(), vec![u8::from(hidden)]].concat());
+        };
+
+        for (peer, id) in [(&stranger, surface_id), (&owner, 0), (&owner, surface_id + 1)] {
+            assert!(matches!(call(&d, peer, request(id, true)).0, Some(Message::Error { .. })));
+        }
+        owner.pid_verified = false;
+        assert!(matches!(call(&d, &owner, request(surface_id, true)).0, Some(Message::Error { .. })));
+        owner.pid_verified = true;
+        assert_eq!(call(&d, &owner, request(surface_id, true)).0, Some(Message::Ack));
+        expect(true);
+        assert_eq!(call(&d, &owner, request(surface_id, false)).0, Some(Message::Ack));
+        expect(false);
+        assert_eq!(call(&d, &owner, request(surface_id, true)).0, Some(Message::Ack));
+        expect(true);
+        assert_eq!(call(&d, &replacement, request(surface_id, true)).0, Some(Message::Ack));
+        expect(true);
+        forget_peer(&d, &owner);
+        assert!(host.recv_frame().is_err(), "displaced connection must not restore the bar");
+        forget_peer(&d, &replacement);
+        expect(false);
+        assert!(d.status_bar_lease.lock().unwrap().is_none());
     }
 
     #[cfg(feature = "wayland")]
