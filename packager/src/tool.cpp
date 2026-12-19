@@ -289,20 +289,38 @@ bool packageIdsSelftest()
     using Packager::packageIdFromApk;
     using Packager::validatePackageId;
     const QString manifestId = QStringLiteral("ru.sberbankmobile");
-    const QString expected = QStringLiteral("io.github.denizomer10.ru.sberbankmobile");
-    const QString oddId = QStringLiteral("ru.bank_app");
-    const QString hashed = packageIdFromApk(oddId);
+    const QString expected = QStringLiteral("io.github.denizomer10.ru_sberbankmobile");
+    const QString genshin = QStringLiteral("com.miHoYo.GenshinImpact");
+    const QString hashed = packageIdFromApk(QStringLiteral("ru.") + QString(60, QLatin1Char('a')));
+    const QString escapedOverflow = packageIdFromApk(QStringLiteral("ru.bank") + QString(26, QLatin1Char('_')));
     QString error;
     return packageIdFromApk(QStringLiteral("org.pengudroid.simpleactivity"))
-                == QLatin1String("io.github.denizomer10.org.pengudroid.simpleactivity")
+                == QLatin1String("io.github.denizomer10.org_pengudroid_simpleactivity")
         && packageIdFromApk(manifestId) == expected
         && packageIdFromApk(QStringLiteral("ru.otherbank")) != expected
+        && packageIdFromApk(QStringLiteral("com.kiloo.subwaysurf"))
+               == QLatin1String("io.github.denizomer10.com_kiloo_subwaysurf")
+        && packageIdFromApk(QStringLiteral("com.kiloo_subwaysurf"))
+               == QLatin1String("io.github.denizomer10.com_kiloo__subwaysurf")
+        && packageIdFromApk(QStringLiteral("com.kiloo_.subwaysurf"))
+               == QLatin1String("io.github.denizomer10.com_kiloo___subwaysurf")
         && packageIdFromApk({}).isEmpty()
         && !validatePackageId(QStringLiteral("io.github.denizomer10.AndroidApp"), &error)
         && !validatePackageId(QStringLiteral("ru.example.androidapp"), &error)
         && validatePackageId(expected, &error)
+        && validatePackageId(QStringLiteral("io.github.denizomer10.com_kiloo_subwaysurf"), &error)
+        && validatePackageId(QStringLiteral("io.github.denizomer10.com_kiloo.subwaysurf"), &error)
+        && !validatePackageId(QStringLiteral("io.github.denizomer10.Com_kiloo.subwaysurf"), &error)
+        && !validatePackageId(QStringLiteral("io.github.denizomer10.com_kiloo_subwaysurf\n"), &error)
+        && !validatePackageId(QStringLiteral("io.github.denizomer10._subwaysurf"), &error)
+        && !validatePackageId(QStringLiteral("io.github.denizomer10.") + QString(60, QLatin1Char('a')), &error)
         && validatePackageId(hashed, &error)
-        && hashed != packageIdFromApk(QStringLiteral("ru.bankapp"))
+        && hashed.startsWith(QLatin1String("io.github.denizomer10.apkid.h"))
+        && escapedOverflow.startsWith(QLatin1String("io.github.denizomer10.apkid.h"))
+        && escapedOverflow != hashed && validatePackageId(escapedOverflow, &error)
+        && packageIdFromApk(genshin) == QLatin1String("io.github.denizomer10.com_miHoYo_GenshinImpact")
+        && validatePackageId(QStringLiteral(
+               "io.github.denizomer10.apkid.h9a652c046e178fdc33f66e316544d1bd23e55f9cec7116fc"), &error)
         && hashed != packageIdFromApk(hashed.section(QLatin1Char('.'), 3));
 }
 

@@ -493,6 +493,17 @@ After that launch, the original per-app profile was restored at the user's
 request so bloom is enabled again on the next launch. The secondary-window
 software rendering option remains set.
 
+**Readable Aurora ID (`1278-49`).** Packager now puts the Android ID in
+`ApplicationName`, making the default for this title
+`io.github.denizomer10.com_miHoYo_GenshinImpact`. The reissued package passed
+Aurora signature and RPM validation and was installed on `.119`. All three
+original APK digests matched `1278-48`. With both apps closed, the data and
+configuration directories were moved on-device to the new sandbox, without
+duplicating files. The resource directory kept its inode and all 1,181 blocks
+(23,739,262,990 bytes). The new package launched and again presented the
+1800×1080 buffer over the 2000×1200 viewport. World entry was not tested after
+the move. The old RPM remains installed but no longer owns the migrated data.
+
 Separately, on the stalled `1278-15` session, two screenshots six seconds apart
 showed zero changed pixels in the animated-background region. The game was
 still foregrounded, its Unity main threads were in futex waits, and the two

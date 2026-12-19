@@ -239,12 +239,21 @@ icon, category and permissions pre-filled from the APK is shown. "Собрать
    the RPM filename, so Cyrillic display names do not affect signing.
 
 In the GUI the APK supplies the display name and RPM version, and its manifest
-package ID supplies the stable Aurora ID under the Packager namespace. Names
-Aurora cannot represent (such as package segments containing underscores)
-get a deterministic ID. The display name, package ID and version are
-read-only; the RPM release stays editable. An older RPM with a different
-Aurora ID is a separate application. To upgrade it under that earlier ID,
-use the explicit command-line override.
+package ID supplies the Aurora ID under the Packager namespace. For example,
+`com.kiloo.subwaysurf` becomes `io.github.denizomer10.com_kiloo_subwaysurf`.
+Dots between Android segments become underscores, existing underscores
+are doubled and case is preserved in the application name. Unusually long
+or invalid names still have a bounded, deterministic hashed fallback.
+The display name, package ID and version are read-only; the RPM release
+stays editable.
+
+A signed test RPM with the example ID passed Aurora SDK 5.2.0.180 validation
+and was installed by APM on KVADRA_T; the probe was then removed. The APK
+identity is unaffected. An RPM with a different Aurora ID is a separate
+app: to update a previously installed dotted or hashed package in place,
+pass its exact old ID with the CLI `--package` option. IDs must have at
+least three dot-separated components starting with letters, a lowercase
+organization and at most 80 characters.
 
 The result is written to
 `~/Documents/PenguDroid/<Android package>/<id>-<version>-<release>.<arch>.rpm`.
@@ -289,10 +298,10 @@ The same binary is the worker used by the GUI; it can be run over ssh:
 
 For a split XAPK, pass the whole archive to `--apk` (or select it in the GUI).
 The Packager uses the base APK's Android manifest for identity, even when the
-archive has no `manifest.json` or lists an asset pack first. If the manifest
-package cannot form a valid Sailjail ID (for example `com.miHoYo.GenshinImpact`
-has a mixed-case organization), the RPM uses a deterministic hashed ID. It includes the
-base, splits for the target ABI and non-native splits (including assets) as
+archive has no `manifest.json` or lists an asset pack first. For example,
+`com.miHoYo.GenshinImpact` becomes `io.github.denizomer10.com_miHoYo_GenshinImpact`;
+the capital letters are in `ApplicationName`, not `OrganizationName`. The
+RPM includes the base, splits for the target ABI and non-native splits (including assets) as
 original APKs. They are read from `apps/<name>.apk` and `apps/<name>.splits/`
 below the installed application's data path; the archive is unpacked in
 Packager scratch space, not during startup. The RPM signature is separate from

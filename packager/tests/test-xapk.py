@@ -85,10 +85,12 @@ def main():
         analysis = tool('analyze', '--apk', valid, event='analysis')
         assert analysis['androidPackage'] == PACKAGE and analysis['splitCount'] == 1, analysis
         assert analysis['hostAbiPresent'] and analysis['label'] == 'PenguDroid Simple Activity', analysis
+        default_id = 'io.github.denizomer10.org_pengudroid_simpleactivity'
+        assert analysis['suggestedPackage'] == default_id, analysis
 
-        def build(path, fail=False):
+        def build(path, *args, fail=False):
             return tool('build', '--apk', path, '--work', root / 'work', '--output-dir', root,
-                        '--template', template, '--no-webview', '--no-sign', fail=fail,
+                        '--template', template, '--no-webview', '--no-sign', *args, fail=fail,
                         event='error' if fail else 'result')
 
         mixed_case = PACKAGE.replace('pengudroid', 'PenguDroid')
@@ -106,19 +108,31 @@ def main():
         mixed = xapk('mixed-case.xapk', ('assets.apk', split_apk('AssetBundles', mixed_case)),
                      ('base.apk', with_mixed_case(base)))
         mixed_analysis = tool('analyze', '--apk', mixed, event='analysis')
-        expected = 'io.github.denizomer10.apkid.h' + hashlib.sha256(mixed_case.encode()).hexdigest()[:48]
-        assert len(expected) <= 80
         assert mixed_analysis['androidPackage'] == mixed_case, mixed_analysis
-        assert mixed_analysis['suggestedPackage'] == expected, mixed_analysis
+        assert mixed_analysis['suggestedPackage'] == 'io.github.denizomer10.org_PenguDroid_simpleactivity', mixed_analysis
 
         result = build(valid)
         rpm = subprocess.check_output(['rpm', '-qp', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]',
                                        result['rpmPath']], text=True)
         files = {path: digest for path, digest in (line.split('\t', 1) for line in rpm.splitlines())}
-        installed = f'/usr/share/io.github.denizomer10.{PACKAGE}/apps/simpleactivity'
+        installed = f'/usr/share/{default_id}/apps/org_pengudroid_simpleactivity'
+        assert Path(result['rpmPath']).name.startswith(default_id + '-'), result
         assert files[installed + '.apk'] == hashlib.sha256(base).hexdigest()
         assert files[installed + '.splits/001.apk'] == hashlib.sha256(assets).hexdigest()
         assert not any(name.lower().endswith('.xapk') for name in files)
+
+        # An update can explicitly retain the legacy dotted RPM ID without
+        # replacing or editing the real APK package ID.
+        override = f'io.github.denizomer10.{PACKAGE}'
+        custom = build(valid, '--package', override)
+        assert Path(custom['rpmPath']).name.startswith(override + '-'), custom
+        data = subprocess.check_output(['rpm', '-qp', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]',
+                                        custom['rpmPath']], text=True)
+        files = dict(line.split('\t', 1) for line in data.splitlines())
+        assert f'/usr/bin/{override}' in files and f'/usr/share/applications/{override}.desktop' in files
+        stem = f'/usr/share/{override}/apps/{override.rsplit(".", 1)[-1]}'
+        assert files[stem + '.apk'] == hashlib.sha256(base).hexdigest()
+        assert files[stem + '.splits/001.apk'] == hashlib.sha256(assets).hexdigest()
 
         foreign = xapk('wrong-package.xapk', ('base.apk', base),
                        ('foreign.apk', split_apk('AssetBundles', 'com.example.foreign')))

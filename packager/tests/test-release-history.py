@@ -48,7 +48,7 @@ def main():
         android = simple['androidPackage']
         assert simple['suggestedRelease'] == '1', simple
         assert simple['outputSubdirectory'] == android == 'org.pengudroid.simpleactivity', simple
-        assert aurora == f'io.github.denizomer10.{android}', simple
+        assert aurora == 'io.github.denizomer10.org_pengudroid_simpleactivity', simple
         assert inspect(OTHER)['suggestedRelease'] == '1'
         legacy = docs / 'Старый перевод'
         legacy.mkdir(parents=True)

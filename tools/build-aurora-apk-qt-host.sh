@@ -20,7 +20,7 @@ BASE=$(realpath "$1")
 RELEASE=$2
 read -r PACKAGE VERSION ARCH < <(rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}\n' "$BASE")
 LICENSE=$(rpm -qp --qf '%{LICENSE}' "$BASE")
-[[ $PACKAGE =~ ^[a-zA-Z][a-zA-Z0-9]*(\.[a-zA-Z][a-zA-Z0-9]*){2,}$ && ${#PACKAGE} -le 100 &&
+[[ $PACKAGE =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*){2,}$ && ${#PACKAGE} -le 100 &&
    $VERSION =~ ^[0-9]+(\.[0-9]+){0,2}$ && $RELEASE =~ ^[1-9][0-9]*$ &&
    $LICENSE =~ ^[-a-zA-Z0-9.+:\(\)\ ]+$ ]] || {
     echo 'error: invalid Packager RPM identity or new release' >&2; exit 2;

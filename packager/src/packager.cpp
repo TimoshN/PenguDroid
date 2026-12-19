@@ -277,15 +277,15 @@ QString defaultWorkDir()
 bool validatePackageId(const QString &id, QString *error)
 {
     static const QRegularExpression pattern(
-        QStringLiteral("^[A-Za-z][A-Za-z0-9]*(\\.[A-Za-z][A-Za-z0-9]*){2,}$"));
+        QStringLiteral("\\A[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*){2,}\\z"));
     if (id.size() > 80) {
         *error = QStringLiteral("Aurora package id cannot exceed 80 characters");
         return false;
     }
     if (!pattern.match(id).hasMatch()) {
         *error = QStringLiteral(
-                     "package id must look like ru.example.MyApp: latin letters and digits, at least "
-                     "three dot-separated parts, each starting with a letter");
+                     "package id must look like ru.example.My_App: Latin letters, digits and underscores, "
+                     "at least three dot-separated parts, each starting with a letter");
         return false;
     }
     // Sailjail accepts capitals in ApplicationName, but not in OrganizationName.
@@ -309,14 +309,24 @@ QString packageIdFromApk(const QString &androidPackage)
     // accidentally select an unrelated system package as an update target.
     const QString prefix = QStringLiteral("io.github.denizomer10.");
     const QString digestNamespace = QStringLiteral("apkid.");
-    const QString fromManifest = prefix + androidPackage;
-    QString error;
-    if (androidPackage.contains(QLatin1Char('.')) && !androidPackage.startsWith(digestNamespace)
-            && validatePackageId(fromManifest, &error))
-        return fromManifest;
+    static const QRegularExpression manifestPattern(
+        QStringLiteral("\\A[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+\\z"));
+    if (androidPackage.size() <= 80 - prefix.size() && manifestPattern.match(androidPackage).hasMatch()) {
+        QString flat = androidPackage;
+        // Put the entire Android ID in ApplicationName: case is then legal.
+        // Escape a literal underscore before turning dots into underscores.
+        // Segments start with a letter, so a run of underscores consists of
+        // pairs for literals and, if odd, one final separator.
+        flat.replace(QLatin1Char('_'), QStringLiteral("__"));
+        flat.replace(QLatin1Char('.'), QLatin1Char('_'));
+        const QString candidate = prefix + flat;
+        QString error;
+        if (validatePackageId(candidate, &error))
+            return candidate;
+    }
 
-    // Aurora cannot express some Android IDs (e.g. underscores). Keep them
-    // distinct and stable instead of translating the label or sharing a name.
+    // Long or unusual manifest IDs still get a bounded, disjoint fallback.
+    // Explicit --package can select a legacy RPM ID for an in-place update.
     const QByteArray hash = QCryptographicHash::hash(androidPackage.toUtf8(), QCryptographicHash::Sha256);
     // 192 bits keeps collision resistance while leaving room for the prefix
     // within Sailjail's 80-character package name limit.
