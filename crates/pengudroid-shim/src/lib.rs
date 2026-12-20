@@ -134,6 +134,8 @@ mod font_io_trace;
 mod gralloc_buffer;
 mod host_surface;
 mod mediasession;
+#[cfg(any(target_arch = "aarch64", test))]
+mod memdl;
 mod netdb;
 mod pathshim;
 #[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
@@ -2653,7 +2655,27 @@ unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
     let Ok(path) = CString::new(path) else {
         return std::ptr::null_mut();
     };
-    libc::dlopen(path.as_ptr(), flags)
+    let handle = during_dlopen(|| libc::dlopen(path.as_ptr(), flags));
+    #[cfg(target_arch = "aarch64")]
+    if handle.is_null() {
+        let loaded = memdl::dlopen_fallback(path.as_ptr(), flags);
+        if !loaded.is_null() {
+            return loaded;
+        }
+    }
+    handle
+}
+
+thread_local! {
+    static IN_DLOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Constructors run synchronously on the calling thread and may load other DSOs.
+pub(crate) fn during_dlopen<T>(load: impl FnOnce() -> T) -> T {
+    let previous = IN_DLOPEN.replace(true);
+    let result = load();
+    IN_DLOPEN.set(previous);
+    result
 }
 
 fn prefers_private_app_symbols(path: &std::path::Path, dirs: &std::ffi::OsStr) -> bool {
@@ -2743,6 +2765,10 @@ fn resolve_app_library_path(name: String) -> String {
 /// `__loader_dlsym(handle, symbol)` — see `dlsym(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    #[cfg(target_arch = "aarch64")]
+    if memdl::is_handle(handle) {
+        return memdl::dlsym(handle, symbol);
+    }
     libc::dlsym(handle, symbol)
 }
 
@@ -2754,6 +2780,10 @@ pub unsafe extern "C" fn __loader_dlvsym(
     symbol: *const c_char,
     _version: *const c_char,
 ) -> *mut c_void {
+    #[cfg(target_arch = "aarch64")]
+    if memdl::is_handle(handle) {
+        return memdl::dlsym(handle, symbol);
+    }
     libc::dlsym(handle, symbol)
 }
 
@@ -2806,7 +2836,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     #[cfg(all(feature = "aurora-yandex-taxi-test", target_arch = "aarch64"))]
     let filename = installed.as_ref().map_or(filename, |path| path.as_ptr());
     let host_flags = host_dlopen_mode(flags);
-    let handle = real(filename, host_flags);
+    let handle = during_dlopen(|| real(filename, host_flags));
     if handle.is_null() && std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {
         let name = if filename.is_null() {
             "<process>".into()
@@ -2821,6 +2851,13 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         };
         eprintln!("[pengudroid:dlopen] {name} flags={flags:#x}: {error}");
     }
+    #[cfg(target_arch = "aarch64")]
+    if handle.is_null() {
+        let loaded = memdl::dlopen_fallback(filename, host_flags);
+        if !loaded.is_null() {
+            return loaded;
+        }
+    }
     // ART's CheckLoadedBuild constructor probes libartbase with RTLD_NOLOAD
     // while that same DSO is still initializing. Older glibc returns NULL in
     // this state; retrying without NOLOAD returns its existing link map. Do
@@ -2831,7 +2868,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         && !filename.is_null()
         && std::ffi::CStr::from_ptr(filename).to_bytes() == b"libartbase.so"
     {
-        let existing = real(filename, host_flags & !libc::RTLD_NOLOAD);
+        let existing = during_dlopen(|| real(filename, host_flags & !libc::RTLD_NOLOAD));
         if !existing.is_null() {
             return existing;
         }
@@ -2844,6 +2881,46 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     handle
 }
 
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    if memdl::is_handle(handle) {
+        return memdl::dlsym(handle, symbol);
+    }
+    type Real = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+    static NEXT: OnceLock<Option<Real>> = OnceLock::new();
+    let real = NEXT.get_or_init(|| {
+        // libc::dlsym resolves through our public interposer. dlvsym avoids
+        // recursing while initializing the interposer's own next-function slot.
+        let pointer = libc::dlvsym(
+            RTLD_NEXT,
+            b"dlsym\0".as_ptr().cast(),
+            b"GLIBC_2.17\0".as_ptr().cast(),
+        );
+        (!pointer.is_null()).then(|| std::mem::transmute(pointer))
+    });
+    real.map_or(std::ptr::null_mut(), |real| real(handle, symbol))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut libc::Dl_info) -> c_int {
+    if memdl::dladdr(addr, info) != 0 {
+        return 1;
+    }
+    type Real = unsafe extern "C" fn(*const c_void, *mut libc::Dl_info) -> c_int;
+    static NEXT: OnceLock<Option<Real>> = OnceLock::new();
+    let real = NEXT.get_or_init(|| {
+        let pointer = libc::dlvsym(
+            RTLD_NEXT,
+            b"dladdr\0".as_ptr().cast(),
+            b"GLIBC_2.17\0".as_ptr().cast(),
+        );
+        (!pointer.is_null()).then(|| std::mem::transmute(pointer))
+    });
+    real.map_or(0, |real| real(addr, info))
+}
+
 thread_local! {
     static NULL_DLCLOSE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2853,6 +2930,12 @@ unsafe fn guest_dlerror() -> *mut c_char {
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
     let host_error = (*NEXT.get_or_init(|| dlsym_next(b"dlerror\0")))
         .map_or(std::ptr::null_mut(), |real| real());
+    #[cfg(target_arch = "aarch64")]
+    let memory_error = memdl::take_error();
+    #[cfg(target_arch = "aarch64")]
+    if !memory_error.is_null() {
+        return memory_error;
+    }
     let null_close = NULL_DLCLOSE_ERROR.with(|error| error.replace(false));
     if host_error.is_null() && null_close {
         c"dlclose failed: invalid handle".as_ptr().cast_mut()
@@ -2869,6 +2952,10 @@ unsafe fn guest_dlclose(handle: *mut c_void) -> c_int {
         let _ = guest_dlerror();
         NULL_DLCLOSE_ERROR.with(|error| error.set(true));
         return -1;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if memdl::is_handle(handle) {
+        return memdl::close(handle);
     }
     type Real = unsafe extern "C" fn(*mut c_void) -> c_int;
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
@@ -2925,6 +3012,10 @@ fn android_dlclose_rejects_null_without_closing_a_valid_handle() {
 /// `__loader_dladdr(addr, info)` — see `dladdr(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dladdr(addr: *const c_void, info: *mut libc::Dl_info) -> c_int {
+    #[cfg(target_arch = "aarch64")]
+    if memdl::dladdr(addr, info) != 0 {
+        return 1;
+    }
     libc::dladdr(addr, info)
 }
 

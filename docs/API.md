@@ -60,6 +60,18 @@ override in `pengudroid.env` and restart the app to change one setting.
 | `PENGUDROID_GRALLOC_RING` | Requested on Qt/Hybris with default gralloc transport | Requires asynchronous EGL presentation, three buffers and at most two frames in flight. Set `0` to retain the copy. |
 | `PENGUDROID_STREAMCAMERA` | Automatic for ARMv7 Qt players with the host runtime and C ABI; ARM64 opt-in | H.264 playback only. The daemon checks decoder support on open. Set `0` for software decoding. |
 | `PENGUDROID_VIDEO_ZERO_COPY` | Qt/Hybris gralloc: `1` with the ARM32 Codec2 store; `window` otherwise. Off on other transports. | `window`: direct YV12 EGLImage import for Qt CPU window producers. `1`: also import gralloc-backed Codec2 output. `0`: use memfd. This controls presentation, not hardware decode. |
+| `PENGUDROID_MEMDL` | Off | AArch64 experimental fallback after the normal `dlopen()` fails. `1` enables anonymous loading only outside `/usr/share/<package>/lib/`, in the app's private `code_cache`, per-package XDG cache and explicitly allowed directories. |
+| `PENGUDROID_MEMDL_DIRS` | Empty | Colon-separated additional directories allowed by the anonymous loader. Paths and dependencies are canonicalized; use only trusted, app-owned libraries. |
+
+The anonymous loader handles private `DT_NEEDED` dependencies, system dependencies,
+GNU/SysV symbol lookup, AArch64 RELATIVE/ABS64/GLOB_DAT/JUMP_SLOT/COPY relocations,
+IFUNC/IRELATIVE, lazy PLT resolution on first call, init/fini arrays and `dladdr`.
+Dynamic TLS is supported through both `__tls_get_addr` and TLSDESC, with independent
+initialized storage for every thread. Initial-exec/local-exec TLS still requires a
+static thread-pointer layout and is rejected. Symbol version selection, exception-frame
+registration and `dl_iterate_phdr` integration are not implemented. This remains an
+experimental native-library loader, not a general replacement for the system linker.
+Ordinary launches do not enable it.
 
 The allocator defaults are `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`
 and `MALLOC_TRIM_THRESHOLD_=131072`. Explicit values, including the corresponding
