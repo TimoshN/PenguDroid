@@ -12,6 +12,7 @@
 #ifndef QTHOST_ANDROIDSURFACE_H
 #define QTHOST_ANDROIDSURFACE_H
 
+#include "backswipe.h"
 #include "gralloc.h"
 #include "hostlink.h"
 #include "qthostprotocol.h"
@@ -34,6 +35,8 @@ class AndroidSurfaceItem : public QQuickItem
                NOTIFY keyboardVisibleChanged)
     Q_PROPERTY(int textMenuActions READ textMenuActions NOTIFY textMenuChanged)
     Q_PROPERTY(QPointF textMenuAnchor READ textMenuAnchor NOTIFY textMenuChanged)
+    Q_PROPERTY(qreal backSwipeScale MEMBER m_backSwipeScale)
+    Q_PROPERTY(QPointF backSwipe READ backSwipe NOTIFY backSwipeChanged)
 public:
     explicit AndroidSurfaceItem(QQuickItem *parent = nullptr);
     ~AndroidSurfaceItem();
@@ -42,6 +45,7 @@ public:
     bool hasFrame() const { return m_hasFrame; }
     int textMenuActions() const { return m_textMenuActions; }
     QPointF textMenuAnchor() const { return m_textMenuAnchor; }
+    QPointF backSwipe() const { return QPointF(m_backSwipe.progress(), m_backSwipe.anchorY()); }
     bool flipY() const { return m_flipY; }
     void setFlipY(bool flip);
 
@@ -94,13 +98,15 @@ signals:
     void dmabufResult(quint32 frame, int result);
     void keyboardVisibleChanged();
     void textMenuChanged();
+    void backSwipeChanged();
     void frameProfileReport(quint32 layer, int received, int replaced, const QByteArray &samples);
     /** Forwarded from the daemon link: the guest wants a file picked. */
     void filePickRequested(const QString &action, const QString &mime);
 
 protected:
     void geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry);
-    void touchEvent(QTouchEvent *event);
+    void touchEvent(QTouchEvent *event) override;
+    void touchUngrabEvent() override;
     void mousePressEvent(QMouseEvent *event);
     void mouseMoveEvent(QMouseEvent *event);
     void mouseReleaseEvent(QMouseEvent *event);
@@ -133,6 +139,11 @@ private:
     void pushKey(QKeyEvent *event, bool pressed);
     void trackTextMenuPress(int phase, int slot, const QPointF &position);
     void scheduleTextMenuProbe(const QPointF &position);
+
+    void interruptBackSwipe();
+    BackSwipe m_backSwipe;
+    QElapsedTimer m_swipeTime;
+    qreal m_backSwipeScale = 0;
 
     QElapsedTimer m_textPressTime;
     QPointF m_textPressStart;

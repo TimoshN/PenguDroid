@@ -33,6 +33,25 @@ Arguments after the options are forwarded verbatim to
 `pengudroid --cli launch …`. `--selftest` runs the internal gralloc
 pattern producer with no daemon and no guest.
 
+## Back gesture
+
+Swipe inward with one finger from either side of the guest page. Release
+when the chevron has a white outline to send Android Back, or slide back
+toward the edge to cancel. A visible software keyboard closes first.
+The recognizer uses item-local coordinates, including in landscape. Only
+swipes starting within 24 scaled pixels of an edge are candidates. Taps,
+vertical scrolling, long presses and gestures that start with multiple
+fingers are left to the guest. The host sends `TouchCancel` once when it
+takes over; it does not send an extra tap or close the guest process.
+Aurora's own system gestures take precedence if the compositor consumes them.
+
+The recognizer can be tested without Qt or the SDK:
+
+```sh
+c++ -std=c++17 -Wall -Wextra -Werror qt-host/tests/backswipe_test.cpp -o /tmp/backswipe-test
+/tmp/backswipe-test
+```
+
 ## Information and diagnostics
 
 The gear on the task-switcher cover opens the guest information page. It

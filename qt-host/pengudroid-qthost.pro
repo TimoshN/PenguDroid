@@ -45,6 +45,7 @@ SOURCES += \
 
 HEADERS += \
     src/androidsurface.h \
+    src/backswipe.h \
     src/popuphandoff.h \
     src/windowcomposition.h \
     src/gralloc.h \

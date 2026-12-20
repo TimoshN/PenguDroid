@@ -249,8 +249,10 @@ void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
         // subscriber. The activity receives display coordinates and Android
         // dispatches them to the appropriate ViewRootImpl.
         if (layer.parent == 0) {
-            if (m_surface != frame.surface)
+            if (m_surface != frame.surface) {
+                interruptBackSwipe();
                 dismissTextMenu();
+            }
             m_surface = frame.surface;
             sendGeometryNow();
             sendWindowVisibility(isVisible());
@@ -355,6 +357,7 @@ void AndroidSurfaceItem::forgetSurface(quint32 surface)
     m_pendingClose.append(surface);
     m_sceneDirty = true;
     if (m_surface == surface) {
+        interruptBackSwipe();
         dismissTextMenu();
         m_surface = 0;
         for (int i = m_layerOrder.size() - 1; i >= 0; --i) {
@@ -383,8 +386,10 @@ void AndroidSurfaceItem::requestClose()
 void AndroidSurfaceItem::sendWindowVisibility(bool visible)
 {
     visible = visible && QGuiApplication::applicationState() == Qt::ApplicationActive;
-    if (!visible)
+    if (!visible) {
+        interruptBackSwipe();
         dismissTextMenu();
+    }
     if (m_link && m_surface != 0)
         m_link->sendVisibility(m_surface, visible);
 }
@@ -527,6 +532,14 @@ void AndroidSurfaceItem::sendBackKey()
     }
     if (!m_link || m_surface == 0)
         return;
+    // As on Android, the first Back dismisses a visible input panel without
+    // also leaving the editor's page. A hardware keyboard has no panel.
+    auto *method = QGuiApplication::inputMethod();
+    if (m_keyboardVisible && method && method->isVisible()) {
+        inputPanelDismissed();
+        method->hide();
+        return;
+    }
     // Linux KEY_BACK, which the daemon maps to Android KEYCODE_BACK. Sent as a
     // full press/release so it works without a matching key-up from the host.
     m_link->sendKey(m_surface, 158, true);
@@ -550,6 +563,8 @@ void AndroidSurfaceItem::sendFilePicked(const QString &path)
 void AndroidSurfaceItem::geometryChanged(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     QQuickItem::geometryChanged(newGeometry, oldGeometry);
+    if (newGeometry.size() != oldGeometry.size())
+        interruptBackSwipe();
     if (newGeometry.width() > 0 && newGeometry.height() > 0)
         sendGeometryNow();
     update();
@@ -689,14 +704,58 @@ void AndroidSurfaceItem::invokeTextMenuAction(int action)
         scheduleTextMenuProbe(m_textMenuAnchor);
 }
 
+void AndroidSurfaceItem::interruptBackSwipe()
+{
+    const bool shown = m_backSwipe.progress() != 0;
+    m_backSwipe.interrupt();
+    if (shown)
+        emit backSwipeChanged();
+}
+
+void AndroidSurfaceItem::touchUngrabEvent()
+{
+    interruptBackSwipe();
+    QQuickItem::touchUngrabEvent();
+}
+
 void AndroidSurfaceItem::touchEvent(QTouchEvent *event)
 {
     event->accept();
     if (event->type() == QEvent::TouchCancel) {
-        pushTouch(Protocol::TouchCancel, 0, QPointF());
+        if (!m_backSwipe.consumed())
+            pushTouch(Protocol::TouchCancel, 0, QPointF());
+        interruptBackSwipe();
+        m_backSwipe.reset();
         return;
     }
     const QList<QTouchEvent::TouchPoint> points = event->touchPoints();
+    if (event->type() == QEvent::TouchBegin) {
+        interruptBackSwipe();
+        m_backSwipe.reset();
+        if (points.size() == 1 && m_hasFrame && m_link && m_surface && m_backSwipeScale > 0) {
+            const auto &point = points.first();
+            m_swipeTime.start();
+            m_backSwipe.begin(point.id(), point.pos().x(), point.pos().y(), width(), m_backSwipeScale);
+        }
+    }
+    if (points.size() != 1 || m_backSwipeScale <= 0) {
+        interruptBackSwipe();
+        if (m_backSwipe.consumed())
+            return;
+    } else if (event->type() != QEvent::TouchBegin && m_swipeTime.isValid()) {
+        const auto &point = points.first();
+        const double previous = m_backSwipe.progress();
+        const auto result = m_backSwipe.update(point.id(), point.pos().x(), point.pos().y(),
+                                               m_swipeTime.elapsed(), point.state() == Qt::TouchPointReleased);
+        if (result.cancelGuest)
+            pushTouch(Protocol::TouchCancel, point.id(), point.pos());
+        if (previous != m_backSwipe.progress())
+            emit backSwipeChanged();
+        if (result.back)
+            sendBackKey();
+        if (result.consume)
+            return;
+    }
     if (points.size() != 1)
         m_textPressTime.invalidate();
     for (const QTouchEvent::TouchPoint &point : points) {

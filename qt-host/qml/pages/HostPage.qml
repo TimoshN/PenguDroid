@@ -82,7 +82,44 @@ Page {
         // from the guest viewport, independently of the IME and status bar.
         anchors.bottomMargin: SafeZoneRect.insets.bottom
         clip: true
+        // Some Aurora tablets report pixelRatio 1 even at 1200 px across.
+        readonly property real gestureUnit: Math.max(Theme.pixelRatio,
+                                                     Math.min(width, height) / 720)
+        backSwipeScale: hostPage.status === PageStatus.Active && !hostPage.pickPending
+                        && !startupPanel.visible && !textMenuOverlay.visible ? gestureUnit : 0
         onFilePickRequested: hostPage.pickFileForGuest(action, mime)
+    }
+
+    // Visual feedback only. AndroidSurface owns the entire touch sequence.
+    Rectangle {
+        id: backIndicator
+        readonly property real progress: Math.abs(androidSurface.backSwipe.x)
+        readonly property bool leftEdge: androidSurface.backSwipe.x > 0
+        readonly property real inset: (progress - 0.75) * width
+        z: 5
+        visible: progress > 0
+        width: 2 * Math.round(29 * androidSurface.gestureUnit)
+        height: width
+        radius: width / 2
+        x: leftEdge ? inset : androidSurface.width - width - inset
+        y: Math.max(0, Math.min(androidSurface.height - height, androidSurface.backSwipe.y - radius))
+        rotation: leftEdge ? 0 : 180
+        color: progress >= 1 ? "#122135" : "#26313c"
+        opacity: progress >= 1 ? 1 : 0.72 + 0.2 * progress
+        border.width: Math.max(2, Math.round(width / 32))
+        border.color: progress >= 1 ? "#ffffff" : "#8495a8"
+        Repeater {
+            model: 2
+            delegate: Rectangle {
+                width: backIndicator.width * 0.36
+                height: backIndicator.width * 0.085
+                radius: height / 2
+                anchors.centerIn: parent
+                anchors.verticalCenterOffset: (index === 0 ? -1 : 1) * width * 0.32
+                rotation: index === 0 ? -45 : 45
+                color: "white"
+            }
+        }
     }
 
     onVisibleChanged: androidSurface.sendWindowVisibility(visible)
