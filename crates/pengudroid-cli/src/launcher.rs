@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use crate::apk::{self, ApkInfo};
 use crate::aurora_settings::{NightMode, Setting, COLOR_SCHEME_KEY, NIGHT_MODE_ENV, WATCH_FD_ENV};
 
+pub(crate) mod storage;
+
 /// Which runtime to use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
@@ -161,10 +163,7 @@ fn plan_bundle(path: &std::path::Path) -> Result<(ApkInfo, Plan), String> {
 /// `$XDG_DATA_HOME/pengudroid/data/<pkg>`. It must survive a reboot and must
 /// not live in RAM: `/tmp` is a tmpfs on most desktops, and a game that
 /// downloads 20+ GB of resources would fill memory and lose them on reboot.
-///
-/// Data an earlier version left in `/tmp/pengudroid-data/<pkg>` is moved here
-/// the first time, so an existing login survives the change.
-pub fn app_data_dir(package: &str) -> PathBuf {
+fn app_data_path(package: &str) -> PathBuf {
     let root = std::env::var_os("PENGUDROID_DATA_ROOT")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -175,7 +174,13 @@ pub fn app_data_dir(package: &str) -> PathBuf {
                 .unwrap_or_else(std::env::temp_dir)
                 .join("pengudroid/data")
         });
-    let dir = root.join(package);
+    root.join(package)
+}
+
+/// Data an earlier version left in `/tmp/pengudroid-data/<pkg>` is moved here
+/// the first time, so an existing login survives the change.
+pub fn app_data_dir(package: &str) -> PathBuf {
+    let dir = app_data_path(package);
     let legacy = std::env::temp_dir().join("pengudroid-data").join(package);
     if !dir.exists() && legacy.is_dir() && legacy != dir {
         match move_tree(&legacy, &dir) {

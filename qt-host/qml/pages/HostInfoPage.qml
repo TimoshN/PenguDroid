@@ -7,8 +7,71 @@ import QtQuick 2.0
 import Sailfish.Silica 1.0
 
 Page {
+    id: infoPage
     objectName: "pengudroidInfoPage"
     allowedOrientations: Orientation.All
+    backNavigation: !hostStorage.busy
+
+    property real memoryBytes: -1
+
+    function formatBytes(bytes) {
+        if (bytes < 0)
+            return qsTr("Нет данных")
+        if (bytes < 1024)
+            return qsTr("%1 Б").arg(bytes)
+        if (bytes < 1048576)
+            return qsTr("%1 КБ").arg((bytes / 1024).toLocaleString(Qt.locale(), 'f', 0))
+        if (bytes < 1073741824)
+            return qsTr("%1 МБ").arg((bytes / 1048576).toLocaleString(Qt.locale(), 'f', 1))
+        return qsTr("%1 ГБ").arg((bytes / 1073741824).toLocaleString(Qt.locale(), 'f', 2))
+    }
+
+    Timer {
+        interval: 2000
+        repeat: true
+        triggeredOnStart: true
+        running: infoPage.status === PageStatus.Active && Qt.application.state === Qt.ApplicationActive
+        onTriggered: infoPage.memoryBytes = hostStorage.guestMemoryBytes()
+    }
+
+    Component.onCompleted: hostStorage.refresh()
+    // On first launch the settings provider may create the ID after this page opens.
+    readonly property bool guestReady: hostDiagnostics.firstFrameSeen
+    onGuestReadyChanged: {
+        if (guestReady && !hostStorage.androidId)
+            hostStorage.refresh()
+    }
+
+    Component {
+        id: clearDataDialog
+        Dialog {
+            allowedOrientations: Orientation.All
+            canAccept: hostStorage.ready
+            onAccepted: hostStorage.clearData()
+
+            SilicaFlickable {
+                anchors.fill: parent
+                contentHeight: confirmation.height
+                VerticalScrollDecorator {}
+                Column {
+                    id: confirmation
+                    width: parent.width
+                    DialogHeader {
+                        title: qsTr("Очистить данные приложения?")
+                        acceptText: qsTr("Удалить")
+                        cancelText: qsTr("Отмена")
+                    }
+                    Label {
+                        x: Theme.horizontalPageMargin
+                        width: parent.width - 2 * x
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
+                        text: qsTr("Приложение «%1» закроется. Его локальные файлы, настройки, данные входа и кэш будут удалены без возможности восстановления. Device ID не изменится.").arg(hostDisplayName)
+                    }
+                }
+            }
+        }
+    }
 
     SilicaFlickable {
         anchors.fill: parent
@@ -33,6 +96,10 @@ Page {
                 value: hostDiagnostics.apkId || qsTr("Не определено")
             }
             DetailItem {
+                label: qsTr("Device ID")
+                value: hostStorage.androidId || (hostStorage.busy ? qsTr("Загрузка…") : qsTr("Нет данных"))
+            }
+            DetailItem {
                 label: qsTr("Версия APK")
                 value: hostDiagnostics.apkVersion || qsTr("Не определена")
             }
@@ -47,6 +114,50 @@ Page {
             DetailItem {
                 label: qsTr("Версия RPM")
                 value: hostDiagnostics.rpmVersion || qsTr("Не определена")
+            }
+            SectionHeader { text: qsTr("Память") }
+            DetailItem {
+                label: qsTr("Оперативная память (RSS)")
+                value: infoPage.formatBytes(infoPage.memoryBytes)
+            }
+            DetailItem {
+                label: qsTr("Всего на диске")
+                value: hostStorage.measuring ? qsTr("Подсчёт…")
+                       : infoPage.formatBytes(hostStorage.appBytes + hostStorage.dataBytes + hostStorage.cacheBytes)
+            }
+            DetailItem {
+                label: qsTr("Приложение и среда Android")
+                value: infoPage.formatBytes(hostStorage.appBytes)
+            }
+            DetailItem {
+                label: qsTr("Данные")
+                value: infoPage.formatBytes(hostStorage.dataBytes)
+            }
+            DetailItem {
+                label: qsTr("Кэш")
+                value: infoPage.formatBytes(hostStorage.cacheBytes)
+            }
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("Очистить кэш")
+                enabled: hostStorage.ready
+                onClicked: hostStorage.clearCache()
+            }
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("Очистить данные")
+                enabled: hostStorage.ready
+                onClicked: pageStack.push(clearDataDialog)
+            }
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * x
+                text: hostStorage.message
+                visible: text.length > 0
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.fontSizeSmall
+                color: hostStorage.failed ? Theme.errorColor : Theme.secondaryColor
             }
             SectionHeader { text: qsTr("Запуск Android") }
             DetailItem {

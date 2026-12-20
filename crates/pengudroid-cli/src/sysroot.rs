@@ -1588,6 +1588,15 @@ pub fn art_test(args: &[String]) -> i32 {
             cmd.env("PENGUDROID_VIDEO_TEXTURES", "1");
         }
     }
+    // The Qt host runs a separate daemon. Stopping its supervised launcher
+    // must stop and reap ART before releasing the package lock for a data
+    // reset. Replace art-test rather than leaving __art as a grandchild.
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        use std::os::unix::process::CommandExt;
+        let error = cmd.exec();
+        eprintln!("pengudroid: cannot start the ART helper: {error}");
+        return 1;
+    }
     let child = cmd.spawn();
     drop(preview_grant);
     let helper_status = child.and_then(|mut child| child.wait());

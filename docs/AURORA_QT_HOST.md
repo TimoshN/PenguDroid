@@ -633,7 +633,10 @@ separate guest data. Both packages install the Silica app at
 PenguDroid runtime version from the Cargo workspace, not the RPM version or
 the version of the Android APK. The gear on the task-switcher cover opens
 an information page with all three versions, the startup outcome and duration,
-and a refreshable preview of recent session logs. Startup shows the numbered
+and a refreshable preview of recent session logs. The [storage controls](../qt-host/README.md#information-and-diagnostics)
+use `--cli __app-storage` with the launched APK, not a package name taken
+from the logs. On reset the launcher reaps ART before the storage helper
+acquires the package launch lock. Startup shows the numbered
 stage, elapsed time and recent substeps; a fatal error keeps the diagnostic
 screen open. Both pages export full session logs to a timestamped file under
 `Documents/PenguDroid/` when the `Documents` permission is granted. To include

@@ -17,8 +17,7 @@
 
 use std::ffi::c_void;
 
-#[path = "android_id.rs"]
-mod android_id;
+use crate::android_id;
 #[path = "webview.rs"]
 mod webview;
 #[path = "attachment_provider.rs"]

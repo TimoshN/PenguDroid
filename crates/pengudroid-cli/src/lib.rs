@@ -10,6 +10,7 @@
 //! pengudroid daemon           start the daemon if it is not running
 //! ```
 
+mod android_id;
 mod apk;
 mod apphost;
 mod aurora_dbus;
@@ -68,6 +69,7 @@ pub fn real_main(args: &[String]) -> i32 {
     match cmd {
         "run" => cmd_run(&args[2..]),
         "launch" => launcher::launch(&args[2..]),
+        "__app-storage" => launcher::storage::run(&args[2..]),
         "extract" => cmd_extract(&args[2..]),
         "demo" => cmd_demo(&args[2..]),
         "start" => cmd_start(&args[2..]),

@@ -14,6 +14,7 @@ qt-host/
     main.cpp                startup: daemon, link, guest launch, selftest
     hostlink.{h,cpp}        the daemon link (framing + SCM_RIGHTS)
     hostdiagnostics.{h,cpp}  package metadata, startup progress and log export
+    hoststorage.{h,cpp}      guest identity, cache and data controls
     gralloc.{h,cpp}         hybris gralloc + EGL-image import (twin of
                             crates/pengudroid-daemon/src/egl.rs)
     androidsurface.{h,cpp}  QQuickItem: texture import, touch/key input,
@@ -61,6 +62,20 @@ APK metadata before launch. Older packages can fill it from the launch log.
 The info page also retains the startup outcome, last ART stage, elapsed
 startup time and recent substeps. **Посмотреть журналы** opens a refreshable
 preview of recent messages from the current session.
+
+**Device ID** shows the guest’s `Settings.Secure.ANDROID_ID`, read separately
+from the logs. **Очистить кэш** removes cached files without stopping the app.
+**Очистить данные** requires confirmation and stops Android before removing
+local files, preferences, login sessions and caches. Both actions preserve the
+same Device ID. Reopen the app after a reset.
+
+**Память** shows allocated disk space for the installed package (including
+its bundled runtime), private data and cache. The scan runs separately on
+page open and after clearing the cache. For loose APKs only the base and
+its numbered splits count as the installed package. The Android RSS reading
+is refreshed every two seconds while this page is active. It covers the
+supervised Android process, not the Qt window or daemon. Unavailable process
+accounting is shown as **Нет данных** rather than zero.
 
 Startup shows the numbered ART stages, timings and recent substeps. Early
 launcher failures, ART crashes and lost daemon connections leave a detailed

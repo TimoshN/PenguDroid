@@ -5,10 +5,14 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-const FILE_NAME: &str = ".pengudroid-android-id";
+pub(super) const FILE_NAME: &str = ".pengudroid-android-id";
 
 pub(super) fn generate() -> io::Result<String> {
     Ok(format!("{:016x}", getrandom::u64()?))
+}
+
+pub(super) fn read(data_dir: &Path) -> io::Result<String> {
+    read_id(&data_dir.join(FILE_NAME))
 }
 
 fn read_id(path: &Path) -> io::Result<String> {

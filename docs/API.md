@@ -168,8 +168,9 @@ Tests call the daemon dispatch table through a real `Daemon` instance without op
 ## Hosted settings provider
 
 `Settings.Secure.ANDROID_ID` is a random 64-bit value stored as 16 lowercase
-hex digits in `<app data directory>/.pengudroid-android-id`. It survives cache
-clears and RPM updates, but deleting the app data resets it. It is not derived
+hex digits in `<app data directory>/.pengudroid-android-id`. It survives RPM
+updates and both Qt-host storage actions. Removing the ID file itself or the
+entire data directory resets it on the next launch. It is not derived
 from hardware or the host machine ID. On the first launch after upgrading from
 the shared placeholder, apps may require device registration again. An unreadable
 or malformed ID file stops binding rather than silently changing the identity.

@@ -9,6 +9,7 @@
 #include "guestcamera.h"
 #include "hostlink.h"
 #include "hostdiagnostics.h"
+#include "hoststorage.h"
 #include "hostopenuri.h"
 #include "guestnotifications.h"
 #include "auroracalls.h"
@@ -563,29 +564,32 @@ private:
     int fd;
 };
 
-void monitorGuest(QProcess *process, HostDiagnostics &diagnostics, CameraGrant *grant = nullptr)
+void monitorGuest(QProcess *process, HostDiagnostics &diagnostics, HostStorage &storage, CameraGrant *grant = nullptr)
 {
     QObject::connect(process, &QProcess::errorOccurred, &diagnostics, [process, &diagnostics](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart)
             diagnostics.fail(QObject::tr("Не удалось запустить загрузчик APK: %1").arg(process->errorString()));
     });
     QObject::connect(process, static_cast<ProcessFinished>(&QProcess::finished), &diagnostics,
-                     [process, &diagnostics, grant](int code, QProcess::ExitStatus status) {
+                     [process, &diagnostics, &storage, grant](int code, QProcess::ExitStatus status) {
         if (grant)
             grant->revoke();
+        process->deleteLater();
+        if (storage.resetting())
+            return; // the storage helper owns shutdown after a deliberate stop
         if (status == QProcess::CrashExit || code != 0)
             diagnostics.fail(QObject::tr("Загрузчик Android завершился с кодом %1.").arg(code));
         else if (!diagnostics.firstFrameSeen())
             diagnostics.fail(QObject::tr("Android-приложение завершилось, не показав первый кадр."));
         else if (diagnostics.error().isEmpty())
             QCoreApplication::quit();
-        process->deleteLater();
     });
+    storage.watchLauncher(process);
     stopWithHost(process);
 }
 
 /** Supervise the launcher even before it opens a broker surface or launch log. */
-void launchGuest(const Options &options, HostDiagnostics &diagnostics,
+void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStorage &storage,
                  HostOpenUri &links, CameraGrant *grant = nullptr)
 {
     if (options.binary.isEmpty() || options.guestArgs.isEmpty()) {
@@ -624,7 +628,7 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics,
             const bool started = guest->waitForStarted(3000);
             close(fd);
             if (started) {
-                monitorGuest(guest, diagnostics, grant);
+                monitorGuest(guest, diagnostics, storage, grant);
                 if (guest->state() == QProcess::NotRunning) {
                     grant->revoke();
                     diagnostics.fail(QObject::tr("Android-загрузчик завершился сразу после запуска."));
@@ -641,7 +645,7 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics,
     auto *guest = new QProcess(qApp);
     guest->setProcessChannelMode(QProcess::MergedChannels);
     guest->setStandardOutputFile(bootstrapLog);
-    monitorGuest(guest, diagnostics);
+    monitorGuest(guest, diagnostics, storage);
     links.attach(guest);
     guest->start(command.first(), command.mid(1));
 }
@@ -759,6 +763,14 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                          : QStringLiteral("/usr/share/") + packageName();
     HostDiagnostics diagnostics(packageName(), application->applicationVersion(), data,
                                 HostDiagnostics::installedRpmVersion(QStringLiteral("/opt/app/") + packageName()));
+    QStringList storageCommand;
+    // Only the standard per-APK prefix is known to be private to this app.
+    if (options.launchGuest && !options.binary.isEmpty() && !options.guestArgs.isEmpty()
+            && !options.guestArgs.contains(QStringLiteral("--prefix"))) {
+        storageCommand = commandLine(options.binary, {QStringLiteral("--cli"), QStringLiteral("__app-storage"),
+                                                       options.guestArgs.first()});
+    }
+    HostStorage storage(storageCommand);
     diagnostics.addLog(QObject::tr("Интерфейс Qt-хоста"), uiLog, uiStart);
     diagnostics.note(QObject::tr("Подготовка интерфейса Qt-хоста"));
     qInfo("startup qt: application ready at %lld ms", static_cast<long long>(startup.elapsed()));
@@ -808,6 +820,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     view->rootContext()->setContextProperty(QStringLiteral("cameraProbe"), &probe);
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
     view->rootContext()->setContextProperty(QStringLiteral("hostDiagnostics"), &diagnostics);
+    view->rootContext()->setContextProperty(QStringLiteral("hostStorage"), &storage);
     QObject::connect(&diagnostics, &HostDiagnostics::infoRequested, view.data(), [&view]() {
         view->raise();
         view->requestActivate();
@@ -843,7 +856,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
         if (diagnostics.error().isEmpty())
             diagnostics.note(QObject::tr("Ожидание соединения с демоном PenguDroid"));
         connectHost(link, diagnostics, options.socketPath,
-                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &links, previewConfigured]() {
+                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &storage, &links, previewConfigured]() {
             diagnostics.note(QObject::tr("Демон подключён; подготовка окна Android"));
             qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
             if (options.calls)
@@ -880,15 +893,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 }
             }
             if (!previewConfigured || !surface) {
-                launchGuest(options, diagnostics, links);
+                launchGuest(options, diagnostics, storage, links);
                 return;
             }
 
             QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
                 if (!surface->isVisible()) grant.revoke();
             });
-            const auto launch = [&options, &grant, &diagnostics, &links, surface]() {
-                launchGuest(options, diagnostics, links, surface->isVisible() ? &grant : nullptr);
+            const auto launch = [&options, &grant, &diagnostics, &storage, &links, surface]() {
+                launchGuest(options, diagnostics, storage, links, surface->isVisible() ? &grant : nullptr);
             };
             if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
                 grant.sink = cameraStats<false>;

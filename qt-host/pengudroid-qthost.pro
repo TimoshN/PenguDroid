@@ -51,6 +51,7 @@ SOURCES += \
     src/guestcamera.cpp \
     src/hostlink.cpp \
     src/hostdiagnostics.cpp \
+    src/hoststorage.cpp \
     src/hostopenuri.cpp \
     ../native/camera-provider/streamcamera/streamcamera_backend.cpp \
     ../native/camera-provider/streamcamera/bridge.cpp
@@ -66,6 +67,7 @@ HEADERS += \
     src/guestcamera.h \
     src/hostlink.h \
     src/hostdiagnostics.h \
+    src/hoststorage.h \
     src/hostopenuri.h \
     src/guestnotifications.h \
     src/auroracalls.h \

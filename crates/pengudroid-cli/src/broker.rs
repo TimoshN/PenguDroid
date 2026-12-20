@@ -279,6 +279,14 @@ impl Broker {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn supervised_art_preserves_signal_exit_status() {
+    let mut guest = std::process::Command::new("/bin/sh");
+    guest.args(["-c", "kill -TERM $$"]);
+    assert_eq!(supervise(guest, None), 128 + libc::SIGTERM);
+}
+
 /// Spawn the ART launcher command and supervise it for the launch path.
 ///
 /// Identical exit semantics to `run_child`, plus: when a stop signal arrives,
@@ -318,6 +326,12 @@ pub fn supervise(mut cmd: std::process::Command, inherited_grant: Option<crate::
             Ok(Some(status)) => {
                 if status.success() {
                     return 0;
+                }
+                // The Qt launch path execs ART directly. Preserve the same
+                // signal status as art-test, including intentional stops.
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    return 128 + signal;
                 }
                 eprintln!("pengudroid launch: guest exited with {status}");
                 return status.code().unwrap_or(1);
