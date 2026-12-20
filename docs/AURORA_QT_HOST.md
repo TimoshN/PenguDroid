@@ -117,10 +117,36 @@ the APK manifest. It does not infer a match from filters with additional
 host, path or MIME constraints. This path does not handle selectors or
 categories and never forwards the URI to the Qt browser bridge.
 
+For a package-scoped `queryIntentActivities` probe with `ACTION_VIEW` and
+`CATEGORY_BROWSABLE`, the broker also recognizes exact literal targets from
+DEFAULT + BROWSABLE filters. A scheme, host and optional path may be split
+across `<data>` elements in one filter. Patterns, ambiguous handlers and
+resource references are not inferred. This query alone neither verifies domain
+ownership nor registers Aurora browser callbacks.
+
+### Returning from the Aurora browser
+
+Packager templates with RuntimeManager support (`template/qt-host.open-uri`)
+can publish `OpenURI;Start` for explicitly exported, enabled activities without
+permission requirements. Packager limits registration to literal package-named
+schemes and exact HTTPS paths containing the Android package as a segment in
+an `autoVerify` filter. It does not claim whole web domains or verify App Links.
+Aurora and the browser decide whether to offer or open the link.
+
+The host compares the encoded destination with `openUriTargets` in the packaged
+metadata. It forwards the full URI, including the original query and fragment,
+through the supervised guest's private stdin pipe, not argv, environment values
+or a file. The main Looper dispatches a `VIEW`/`BROWSABLE` intent to a single
+matching enabled, exported activity. The app must still validate the response,
+including any OAuth state. There is no sign-in emulation.
+
 The host sets the resolved component on the original intent, preserving
-its data and extras. If a `singleTop` or `singleTask` target is already the
-resumed top activity, the framework delivers `onNewIntent` between pause
-and resume. This does not implement a search for tasks deeper in the stack.
+its data and extras. For a top `singleTop` or `singleTask` target or a launch
+with `FLAG_ACTIVITY_SINGLE_TOP`, the framework delivers `onNewIntent` between
+pause and resume. A forwarding activity that finishes in `onCreate` is never
+shown: its caller stays paused until the queued finish, so it can receive the
+forwarded intent before resuming. This does not implement general task-stack
+search or `CLEAR_TOP` across arbitrary live activities.
 
 Hosted activities use distinct task-manager `BinderProxy` tokens. Android 17
 skips local recreation for a plain in-process `Binder` (embedded activity).

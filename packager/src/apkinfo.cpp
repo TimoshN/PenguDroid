@@ -41,6 +41,50 @@ bool isLauncher(const XmlNode &activity)
     return main && launcher;
 }
 
+// Never turn arbitrary Android VIEW filters into system browser handlers.
+// Keep only literal, package-specific destinations. No host wildcards,
+// path prefixes, resource references, ports or combined alternatives.
+QString callbackTarget(const XmlNode &filter, const QString &package)
+{
+    const auto has = [&filter](const QString &tag, const QString &name) {
+        for (const XmlNode *child : filter.childrenNamed(tag))
+            if (child->attrString(QStringLiteral("name")) == name)
+                return true;
+        return false;
+    };
+    if (!has(QStringLiteral("action"), QStringLiteral("android.intent.action.VIEW"))
+            || !has(QStringLiteral("category"), QStringLiteral("android.intent.category.DEFAULT"))
+            || !has(QStringLiteral("category"), QStringLiteral("android.intent.category.BROWSABLE"))
+            || filter.child(QStringLiteral("uri-relative-filter-group")))
+        return {};
+    QString scheme, host, path;
+    for (const XmlNode *data : filter.childrenNamed(QStringLiteral("data"))) {
+        for (const auto &attr : data->attributes) {
+            QString *part = attr.first == QLatin1String("scheme") ? &scheme
+                          : attr.first == QLatin1String("host") ? &host
+                          : attr.first == QLatin1String("path") ? &path : nullptr;
+            if (!part || !part->isEmpty() || !attr.second.isString() || attr.second.string.isEmpty())
+                return {};
+            *part = attr.second.string;
+        }
+    }
+    static const QRegularExpression name(QStringLiteral("^[a-z][a-z0-9-]*(?:[.][a-z0-9-]+)*\\z"));
+    static const QRegularExpression literalPath(QStringLiteral("^(/[a-zA-Z0-9._~-]+)+\\z"));
+    if (!name.match(scheme).hasMatch() || !name.match(host).hasMatch()
+            || (!path.isEmpty() && !literalPath.match(path).hasMatch()))
+        return {};
+    if (scheme == QLatin1String("https")) {
+        const auto *verify = filter.attr(QStringLiteral("autoVerify"));
+        const QStringList segments = path.split(QLatin1Char('/'));
+        if (!verify || !verify->boolean || !segments.contains(package)
+                || segments.contains(QStringLiteral(".")) || segments.contains(QStringLiteral("..")))
+            return {};
+    } else if (scheme != package && !scheme.startsWith(package + QLatin1Char('.'))) {
+        return {};
+    }
+    return scheme + QStringLiteral("://") + host + path;
+}
+
 void readActivity(const XmlNode &node, const QString &package, bool alias, ActivityInfo *out)
 {
     out->alias = alias;
@@ -128,6 +172,16 @@ bool Manifest::parse(const QByteArray &axml, QString *error)
         ActivityInfo info;
         readActivity(*node, package, false, &info);
         activities.append(info);
+        const auto *exported = node->attr(QStringLiteral("exported"));
+        if (!info.enabled || !exported || !exported->boolean || !package.contains(QLatin1Char('.'))
+                || node->hasAttr(QStringLiteral("permission"))
+                || application->hasAttr(QStringLiteral("permission")))
+            continue;
+        for (const XmlNode *filter : node->childrenNamed(QStringLiteral("intent-filter"))) {
+            const QString target = callbackTarget(*filter, package);
+            if (!target.isEmpty() && !openUriTargets.contains(target))
+                openUriTargets.append(target);
+        }
     }
     for (const XmlNode *node : application->childrenNamed(QStringLiteral("activity-alias"))) {
         ActivityInfo info;

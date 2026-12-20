@@ -182,6 +182,7 @@ mod tests {
             isolated_process: false,
             service_actions: vec![ACTION.into()],
             default_view_schemes: vec![],
+            browsable_view_uris: vec![],
             reuse_top: false,
             meta: vec![(ACTION.into(), MetaValue::Ref(0x7f010002))],
             screen_orientation: None,

@@ -284,6 +284,9 @@ install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/template/LICENSE"
 # In the Packager RPM both are data files. In generated RPMs the Qt host is
 # the sole executable and calls PenguDroid through the dynamic loader.
 install -m 0644 "$QT_HOST_BIN" "$PAYLOAD/template/qt-host"
+if readelf -d "$QT_HOST_BIN" | grep -Fq '[libruntime-manager-qt5.so.1]'; then
+    printf '1\n' > "$PAYLOAD/template/qt-host.open-uri"
+fi
 install -m 0644 "$ARTIFACTS/pengudroid-gui" "$PAYLOAD/template/pengudroid"
 
 # Prepared library set: the freshly built shims plus their stand-ins, then the

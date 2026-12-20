@@ -932,8 +932,16 @@ QStringList qtLaunchArguments(const QStringList &androidPermissions, const QStri
     return flags;
 }
 
-QString desktopFile(const BuildConfig &config, const QStringList &qtArguments)
+QString desktopFile(const BuildConfig &config, const QStringList &qtArguments, const QStringList &targets)
 {
+    QStringList mimeTypes;
+    for (const QString &uri : targets) {
+        const QString mime = uri.startsWith(QStringLiteral("https://"))
+            ? QStringLiteral("x-url-handler/") + uri.mid(8)
+            : QStringLiteral("x-scheme-handler/") + uri.section(QLatin1Char(':'), 0, 0);
+        if (!mimeTypes.contains(mime))
+            mimeTypes.append(mime);
+    }
     QStringList permissions;
     for (const QString &permission : config.permissions)
         if (!permission.trimmed().isEmpty())
@@ -964,8 +972,12 @@ QString desktopFile(const BuildConfig &config, const QStringList &qtArguments)
     text += QStringLiteral("Icon=%1\n").arg(config.package);
     text += QStringLiteral("Terminal=false\n");
     text += QStringLiteral("Categories=%1\n").arg(categoryLine);
+    if (!mimeTypes.isEmpty())
+        text += QStringLiteral("MimeType=%1;\n").arg(mimeTypes.join(QLatin1Char(';')));
     text += QStringLiteral("X-Nemo-Single-Instance=yes\n");
     text += QStringLiteral("\n[X-Application]\n");
+    if (!mimeTypes.isEmpty())
+        text += QStringLiteral("Intents=OpenURI;Start\n");
     text += QStringLiteral("Permissions=%1\n").arg(permissions.join(QLatin1Char(';')));
     text += QStringLiteral("OrganizationName=%1\n").arg(config.organizationName());
     text += QStringLiteral("ApplicationName=%1\n").arg(config.applicationName());
@@ -1497,7 +1509,10 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     const quint32 dirMode = 0000755;
     const quint32 fileMode = 0000644;
 
-    const QByteArray desktop = desktopFile(cfg, qtArgs).toUtf8();
+    // Older and reduced SDK templates have no RuntimeDispatcher receiver.
+    const bool openUri = qtHost && hasFile(tpl.qtHostBinary + QStringLiteral(".open-uri"));
+    const QStringList targets = openUri ? manifest.openUriTargets : QStringList();
+    const QByteArray desktop = desktopFile(cfg, qtArgs, targets).toUtf8();
     bool ok = true;
     ok = ok && addFile(QStringLiteral("usr/bin/") + cfg.package, 0000755,
                        qtHost ? tpl.qtHostBinary : tpl.pengudroidBinary);
@@ -1516,6 +1531,8 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         ok = ok && addBytes(dataDir + QStringLiteral("/qt-host.png"), fileMode, icons.value(172));
         QJsonObject metadata;
         metadata.insert(QStringLiteral("apkPackage"), manifest.package);
+        if (!targets.isEmpty())
+            metadata.insert(QStringLiteral("openUriTargets"), QJsonArray::fromStringList(targets));
         metadata.insert(QStringLiteral("apkVersion"), manifest.versionName);
         metadata.insert(QStringLiteral("apkVersionCode"), QString::number(manifest.versionCode));
         metadata.insert(QStringLiteral("rpmVersion"), cfg.version + QLatin1Char('-') + cfg.release);

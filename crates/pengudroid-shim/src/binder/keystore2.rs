@@ -300,6 +300,8 @@ fn exception(error: Error) -> Reply {
     };
     out.i32(-8); // Parcel.EX_SERVICE_SPECIFIC
     out.string(error.message);
+    // Parcel.readException consumes the remote stack trace before the service code.
+    out.i32(0); // no remote stack trace
     out.i32(error.code);
     out.finish()
 }
@@ -1680,6 +1682,19 @@ mod tests {
             },
         );
         out.parcel
+    }
+
+    #[test]
+    fn service_exception_preserves_missing_key_code_after_stack_trace_header() {
+        let reply = exception(Error {
+            code: RESPONSE_KEY_NOT_FOUND,
+            message: "key not found",
+        });
+        let mut reader = Reader::new(&reply.parcel);
+        assert_eq!(reader.i32().unwrap(), -8); // EX_SERVICE_SPECIFIC
+        assert_eq!(reader.string().unwrap().as_deref(), Some("key not found"));
+        assert_eq!(reader.i32().unwrap(), 0); // remote stack trace size
+        assert_eq!(reader.i32().unwrap(), RESPONSE_KEY_NOT_FOUND);
     }
 
     #[test]

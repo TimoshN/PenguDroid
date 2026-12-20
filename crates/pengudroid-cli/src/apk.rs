@@ -53,6 +53,8 @@ pub struct Component {
     pub service_actions: Vec<String>,
     /// URI schemes in default VIEW activity filters with no other data constraints.
     pub default_view_schemes: Vec<String>,
+    /// Literal DEFAULT + BROWSABLE VIEW targets for package-scoped queries.
+    pub browsable_view_uris: Vec<String>,
     /// Whether a launch targeting the resumed instance uses onNewIntent.
     pub reuse_top: bool,
     /// The component's `<meta-data>` children.
@@ -1284,6 +1286,54 @@ enum CompKind {
     Provider,
 }
 
+/// Combine `<data>` elements only within one filter. Decline patterns, resource
+/// references and alternatives rather than advertising a broader handler.
+#[derive(Default)]
+struct LiteralViewTarget {
+    scheme: Option<String>,
+    host: Option<String>,
+    path: Option<String>,
+    unsupported: bool,
+}
+
+impl LiteralViewTarget {
+    fn add(&mut self, pool: &[String], attrs: &[Attr]) {
+        for attr in attrs {
+            let slot = match attr.name.as_str() {
+                "scheme" => &mut self.scheme,
+                "host" => &mut self.host,
+                "path" => &mut self.path,
+                _ => {
+                    self.unsupported = true;
+                    return;
+                }
+            };
+            if slot.is_some() || attr.typed_type != TYPE_STRING {
+                self.unsupported = true;
+                return;
+            }
+            *slot = attr.raw.clone().or_else(|| pool_get(pool, attr.typed_data));
+            self.unsupported |= slot.is_none();
+        }
+    }
+
+    fn uri(&self) -> Option<String> {
+        let scheme = self.scheme.as_deref()?;
+        let host = self.host.as_deref()?;
+        let path = self.path.as_deref().unwrap_or("");
+        if self.unsupported
+            || scheme.contains(':')
+            || host.is_empty()
+            || host.contains(['*', '@', ':', '/', '?', '#'])
+            || (!path.is_empty() && !path.starts_with('/'))
+            || path.contains(['?', '#', '%'])
+        {
+            return None;
+        }
+        Some(format!("{scheme}://{host}{path}"))
+    }
+}
+
 /// An open element while walking the chunk stream.
 #[derive(Default)]
 struct Frame {
@@ -1303,6 +1353,8 @@ struct Frame {
     intent_actions: Vec<String>,
     intent_has_data: bool,
     intent_default: bool,
+    intent_browsable: bool,
+    view_target: LiteralViewTarget,
     intent_scheme_only: bool,
     intent_schemes: Vec<MetaValue>,
     /// This frame is `<application>`.
@@ -1434,6 +1486,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 }),
                             service_actions: Vec::new(),
                             default_view_schemes: Vec::new(),
+                            browsable_view_uris: Vec::new(),
                             // singleTop and singleTask both reuse a matching top instance.
                             reuse_top: matches!(attr_int(&pool, &attrs, "launchMode"), Some(1 | 2)),
                             meta: Vec::new(),
@@ -1492,6 +1545,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 isolated_process: false,
                                 service_actions: Vec::new(),
                                 default_view_schemes: Vec::new(),
+                                browsable_view_uris: Vec::new(),
                                 reuse_top: info.activities.iter()
                                     .any(|activity| activity.name == resolved && activity.reuse_top),
                                 meta: Vec::new(),
@@ -1525,6 +1579,11 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                     "data" | "uri-relative-filter-group" => {
                         if let Some(top) = stack.last_mut().filter(|top| top.is_intent) {
                             top.intent_has_data = true;
+                            if name == "data" {
+                                top.view_target.add(&pool, &attrs);
+                            } else {
+                                top.view_target.unsupported = true;
+                            }
                             // All <data> entries within one filter combine. Do not
                             // publish a scheme when a different entry constrains it.
                             if name != "data" || attrs.iter().any(|a| a.name != "scheme") {
@@ -1541,6 +1600,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                             match attr_str(&pool, &attrs, "name").as_deref() {
                                 Some("android.intent.category.LAUNCHER") => top.intent_launcher = true,
                                 Some("android.intent.category.DEFAULT") => top.intent_default = true,
+                                Some("android.intent.category.BROWSABLE") => top.intent_browsable = true,
                                 _ => {}
                             }
                         }
@@ -1569,16 +1629,22 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                             parent.has_intent_filter = true;
                             if parent.comp_kind == Some(CompKind::Activity)
                                 && frame.intent_default
-                                && frame.intent_scheme_only
                                 && frame.intent_actions.iter().any(|a| a == "android.intent.action.VIEW")
                             {
-                                for scheme in frame.intent_schemes {
-                                    match scheme {
-                                        MetaValue::Str(scheme) => {
-                                            info.activities[idx].default_view_schemes.push(scheme);
+                                if frame.intent_browsable {
+                                    if let Some(uri) = frame.view_target.uri() {
+                                        info.activities[idx].browsable_view_uris.push(uri);
+                                    }
+                                }
+                                if frame.intent_scheme_only {
+                                    for scheme in frame.intent_schemes {
+                                        match scheme {
+                                            MetaValue::Str(scheme) => {
+                                                info.activities[idx].default_view_schemes.push(scheme);
+                                            }
+                                            MetaValue::ValueRef(id) => refs.view_schemes.push((idx, id)),
+                                            _ => unreachable!(),
                                         }
-                                        MetaValue::ValueRef(id) => refs.view_schemes.push((idx, id)),
-                                        _ => unreachable!(),
                                     }
                                 }
                             }
@@ -2275,6 +2341,48 @@ mod tests {
             ("version".into(), MetaValue::FloatBits(501.0_f32.to_bits())),
             ("ratio".into(), MetaValue::FloatBits(0.125_f32.to_bits())),
         ]);
+    }
+
+    #[test]
+    fn browsable_targets_keep_host_and_path_scoped_to_their_filter() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.app"))]);
+        b.start("application", &[]);
+        b.start("activity", &[("name", A::Str(".Callback"))]);
+        for (scheme, host, path, browsable) in [
+            ("https", "example.org", Some("path"), true),
+            ("demo", "callback", None, true),
+            ("https", "ignored.org", Some("pathPrefix"), true),
+            ("private", "callback", None, false),
+        ] {
+            b.start("intent-filter", &[]);
+            b.start("action", &[("name", A::Str("android.intent.action.VIEW"))]);
+            b.end("action");
+            b.start("category", &[("name", A::Str("android.intent.category.DEFAULT"))]);
+            b.end("category");
+            if browsable {
+                b.start("category", &[("name", A::Str("android.intent.category.BROWSABLE"))]);
+                b.end("category");
+            }
+            b.start("data", &[("scheme", A::Str(scheme))]);
+            b.end("data");
+            b.start("data", &[("host", A::Str(host))]);
+            b.end("data");
+            if let Some(key) = path {
+                b.start("data", &[(key, A::Str("/login"))]);
+                b.end("data");
+            }
+            b.end("intent-filter");
+        }
+        b.end("activity");
+        b.end("application");
+        b.end("manifest");
+        let (info, _) = parse_axml(&b.finish()).unwrap();
+        assert_eq!(
+            info.activities[0].browsable_view_uris,
+            ["https://example.org/login", "demo://callback"]
+        );
+        assert!(info.activities[0].default_view_schemes.is_empty());
     }
 
     #[test]

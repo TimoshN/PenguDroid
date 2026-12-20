@@ -13,6 +13,10 @@ runs on the phone; no build host or `rpmbuild` is needed.
 - The Qt host provides the PenguDroid loading screen, Android window and input
   integration, and the Aurora file picker. Templates with the required libraries
   enable HIDL Codec2 (AVC and AAC; Opus is optional on ARMv7).
+- A Qt host built with the RuntimeManager headers can receive [browser
+  callbacks](AURORA_QT_HOST.md#returning-from-the-aurora-browser) via OpenURI.
+  Rebuild the app RPM to register its literal routes; replacing the runtime
+  binary alone does not change Aurora's desktop registration.
 - System WebView is on by default and can be turned off in the form. It uses
   the original signed provider APK, separate prepared native libraries, and an
   **in-process renderer** (not an isolated Android renderer). ARMv7 can still
@@ -73,6 +77,7 @@ rebuilding the launcher if you change the Java sources.
 /usr/share/icons/hicolor/{86x86,108x108,128x128,172x172,256x256}/apps/<packager>.png
 /usr/share/<packager>/LICENSE
 /usr/share/<packager>/template/qt-host                    Qt launcher for generated apps
+/usr/share/<packager>/template/qt-host.open-uri           optional RuntimeManager capability marker
 /usr/share/<packager>/template/pengudroid                 generic PenguDroid multi-call binary
 /usr/share/<packager>/template/LICENSE
 /usr/share/<packager>/template.tar                       libraries, minimized runtime, WebView platform helpers

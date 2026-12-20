@@ -42,6 +42,7 @@ struct Manifest {
     QString applicationClass;
     QList<ActivityInfo> activities;
     QStringList permissions;
+    QStringList openUriTargets; //!< exported, literal, package-specific browser return routes
 
     bool parse(const QByteArray &axml, QString *error);
     /** The activity (or alias) that handles MAIN/LAUNCHER, if any. */

@@ -123,6 +123,8 @@ use std::path::Path;
 
 use crate::jni::{JClass, JFieldId, JMethodId, JObject, JValue, JniEnv};
 
+#[path = "open_uri.rs"]
+mod open_uri;
 #[path = "activity_probe.rs"]
 mod activity_probe;
 pub use activity_probe::run as probe_activity_requests;
@@ -4562,6 +4564,7 @@ pub fn loop_forever(env: &JniEnv) {
         return;
     };
     spawn_dconf_settings_listener();
+    open_uri::listen();
     let mut scratch = vec![0u8; ACTIVITY_REQUEST_SCRATCH];
     let mut consecutive_looper_exceptions = 0u32;
     let webview_probe_thread = if std::env::var_os("PENGUDROID_PROBE_WEBVIEW").is_some() {
@@ -4577,6 +4580,7 @@ pub fn loop_forever(env: &JniEnv) {
     let mut rotation = rotation::Rotation::default();
     loop {
         theme::sync(env);
+        open_uri::dispatch(env);
         drain_activity_requests(env, &mut scratch);
         show_webview_stub_toast(env);
         if MEMORY_GC_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -4725,7 +4729,7 @@ impl ActivityHostWaker {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .is_none();
-                    if (activity || ime)
+                    if (activity || ime || open_uri::pending())
                         && env.call_boolean(handler, send, &[JValue { i: 0 }]) != Some(true)
                     {
                         eprintln!("apphost: main Handler rejected activity/IME wakeup");
@@ -4914,6 +4918,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
     if !set_activity_component(env, intent, &request.package, &request.class) {
         return false;
     }
+    let mut single_top = false;
     // Keep the launch parameters visible: PSB's unauthenticated restart loop
     // can originate either in its auto-logout/AppRestartRouter path or in an
     // ordinary navigation Intent, and the flags distinguish those sources.
@@ -4922,6 +4927,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
             .method_id(intent_class, "getFlags", "()I")
             .and_then(|method| env.call_int(intent, method, &[]))
             .unwrap_or(0);
+        single_top = flags & 0x2000_0000 != 0; // FLAG_ACTIVITY_SINGLE_TOP
         let action = env
             .method_id(intent_class, "getAction", "()Ljava/lang/String;")
             .and_then(|method| env.call_object(intent, method, &[]))
@@ -4960,9 +4966,9 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
     };
     let thread = state.thread as JObject;
     let thread_class = state.thread_class as JClass;
-    let previous = state.stack.last().copied();
+    let (previous, already_paused) = launch_predecessor(&state.stack);
     if let Some(previous) = previous {
-        if entry.reuse_top {
+        if entry.reuse_top || single_top {
             match deliver_top_intent(
                 env,
                 thread,
@@ -4971,6 +4977,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
                 intent,
                 &request.class,
                 &request.package,
+                already_paused,
             ) {
                 Some(true) => {
                     println!("apphost: delivered onNewIntent to {}", request.class);
@@ -4983,7 +4990,7 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
                 }
             }
         }
-        if !pause_activity(env, thread, thread_class, previous.record as JObject, false) {
+        if !already_paused && !pause_activity(env, thread, thread_class, previous.record as JObject, false) {
             eprintln!("apphost: cannot pause the previous activity");
         }
     }
@@ -5003,11 +5010,17 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
     ) else {
         // The transition failed after the previous activity was paused; put it
         // back in front rather than leaving the app with no resumed activity.
-        if let Some(previous) = previous {
+        if let Some(previous) = previous.filter(|_| !already_paused) {
             resume_existing_activity(env, thread, thread_class, previous.record as JObject);
         }
         return false;
     };
+    if record.finished_in_create {
+        // Keep its token until the matching finish transaction is drained.
+        // Its caller is paused (not stopped) and may receive a new intent first.
+        state.stack.push(record);
+        return true;
+    }
     if let Some(previous) = previous {
         stop_activity(env, thread, thread_class, previous.record as JObject);
     }
@@ -5036,7 +5049,9 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
     let record = state.stack.remove(index);
     let thread = state.thread as JObject;
     let thread_class = state.thread_class as JClass;
-    if was_top && !pause_activity(env, thread, thread_class, record.record as JObject, true) {
+    if was_top && !record.finished_in_create
+        && !pause_activity(env, thread, thread_class, record.record as JObject, true)
+    {
         eprintln!("apphost: cannot pause the finishing activity");
     }
     destroy_activity(env, thread, thread_class, record.record as JObject);
@@ -5044,6 +5059,9 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
     env.delete_global_ref(record.record as JObject);
     if was_top {
         if let Some(previous) = state.stack.last().copied() {
+            if previous.finished_in_create {
+                return true; // its queued finish will resume the caller
+            }
             resume_existing_activity(env, thread, thread_class, previous.record as JObject);
             println!("apphost: activity finished; the previous one is resumed");
         } else {
@@ -11487,6 +11505,7 @@ struct ActivityEntry {
     name: String,
     reuse_top: bool,
     exported: bool,
+    open_uri_targets: Vec<String>,
     config_changes: u32,
     /// The component's theme, already falling back to the application theme.
     theme: Option<u32>,
@@ -11513,6 +11532,27 @@ struct HostedActivityState {
 struct HostedActivityRecord {
     record: usize,
     token: u64,
+    finished_in_create: bool,
+}
+
+/// An activity may forward a VIEW intent and call finish() in onCreate.
+/// Its queued start precedes its finish, but it never became the resumed top.
+fn launch_predecessor(stack: &[HostedActivityRecord]) -> (Option<HostedActivityRecord>, bool) {
+    let top = stack.iter().rev().find(|r| !r.finished_in_create).copied();
+    (top, stack.last().is_some_and(|r| r.finished_in_create))
+}
+
+#[test]
+fn forwarding_activity_keeps_the_caller_as_paused_single_top_target() {
+    let main = HostedActivityRecord { record: 1, token: 1, finished_in_create: false };
+    let relay = HostedActivityRecord { record: 2, token: 2, finished_in_create: true };
+    let other = HostedActivityRecord { record: 3, token: 3, finished_in_create: false };
+    let (caller, paused) = launch_predecessor(&[main, relay]);
+    assert_eq!(caller.unwrap().token, main.token);
+    assert!(paused);
+    let (caller, paused) = launch_predecessor(&[main, other]);
+    assert_eq!(caller.unwrap().token, other.token);
+    assert!(!paused);
 }
 
 static HOSTED_ACTIVITY: std::sync::Mutex<Option<HostedActivityState>> = std::sync::Mutex::new(None);
@@ -11532,10 +11572,10 @@ pub(super) fn deliver_nfc_intent(env: &JniEnv, intent: JObject, target: &str) ->
             state.stack.last()?.record as JObject,
         )
     };
-    deliver_top_intent(env, thread, thread_class, record, intent, target, "android")?.then_some(())
+    deliver_top_intent(env, thread, thread_class, record, intent, target, "android", false)?.then_some(())
 }
 
-/// Reuse the resumed instance through ActivityThread. A different component
+/// Reuse the active instance through ActivityThread. A different component
 /// returns Some(false); failure during delivery must not launch a duplicate.
 fn deliver_top_intent(
     env: &JniEnv,
@@ -11545,6 +11585,7 @@ fn deliver_top_intent(
     intent: JObject,
     target: &str,
     caller: &str,
+    already_paused: bool,
 ) -> Option<bool> {
     let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord")?;
     let activity_field = env.field_id(record_class, "activity", "Landroid/app/Activity;")?;
@@ -11554,7 +11595,7 @@ fn deliver_top_intent(
     }
     let activity_class = env.find_class("android/app/Activity")?;
     let resumed = env.method_id(activity_class, "isResumed", "()Z")?;
-    if !env.call_boolean(activity, resumed, &[])? {
+    if env.call_boolean(activity, resumed, &[])? == already_paused {
         return None;
     }
     let component = env.method_id(
@@ -11595,11 +11636,12 @@ fn deliver_top_intent(
     )?;
     // Android delivers a singleTop launch between onPause and onResume. Apps
     // can save the intent in onNewIntent and process it only on resume.
-    if !pause_activity(env, thread, thread_class, record, false) {
+    if !already_paused && !pause_activity(env, thread, thread_class, record, false) {
         return None;
     }
     let delivered = env.call_void(thread, deliver, &[JValue { l: record }, JValue { l: intents }]);
-    let resumed = resume_activity(env, thread_class, thread, record);
+    // The forwarding activity's pending finish will resume the caller once.
+    let resumed = already_paused || resume_activity(env, thread_class, thread, record);
     (delivered && resumed).then_some(true)
 }
 
@@ -11815,6 +11857,11 @@ fn launch_activity(
         .map(|component| ActivityEntry {
             name: component.name.clone(),
             exported: component.exported,
+            open_uri_targets: if component.enabled && component.exported {
+                component.browsable_view_uris.clone()
+            } else {
+                Vec::new()
+            },
             reuse_top: component.reuse_top,
             theme: component.theme.or(spec.application_theme),
             config_changes: component.config_changes,
@@ -12204,6 +12251,21 @@ fn launch_hosted_activity(
         }
         Some(activity) => {
             println!("apphost: Activity launch returned for {activity_name}");
+            if !initial_launch {
+                let class = env.find_class("android/app/Activity")?;
+                let finishing = env.method_id(class, "isFinishing", "()Z")?;
+                if env.call_boolean(activity, finishing, &[])? {
+                    println!("apphost: {activity_name} finished during onCreate");
+                    let record = env.new_global_ref(record)?;
+                    let token = registration.id;
+                    std::mem::forget(registration);
+                    return Some(HostedActivityRecord {
+                        record: record as usize,
+                        token,
+                        finished_in_create: true,
+                    });
+                }
+            }
             // Initial resource lookup needs no override. A subsequent local
             // relaunch, however, copies both parts of MergedConfiguration
             // unconditionally, so supply an empty delta before the next loop.
@@ -12282,6 +12344,7 @@ fn launch_hosted_activity(
             Some(HostedActivityRecord {
                 record: record as usize,
                 token,
+                finished_in_create: false,
             })
         }
         None => {
@@ -16803,8 +16866,10 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     if install_service_query_replies(env, app_info, spec).is_none() {
         eprintln!("apphost: could not publish manifest service intent filters");
     }
-    if install_view_scheme_replies(env, app_info, spec).is_none() {
-        eprintln!("apphost: could not publish manifest activity URI schemes");
+    for kind in [ViewReply::Scheme, ViewReply::BrowsableQuery] {
+        if install_view_replies(env, app_info, spec, kind).is_none() {
+            eprintln!("apphost: could not publish manifest activity VIEW replies ({kind:?})");
+        }
     }
     let package = spec.package;
     let Some(pi_class) = env.find_class("android/content/pm/PackageInfo") else {
@@ -17125,14 +17190,29 @@ fn install_service_query_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec
     Some(())
 }
 
-/// Publish real ResolveInfos for unambiguous default VIEW scheme handlers.
+#[derive(Clone, Copy, Debug)]
+enum ViewReply {
+    Scheme,
+    BrowsableQuery,
+}
+
+/// Publish real ResolveInfos for unambiguous default VIEW handlers.
 /// Multi-handler filters need Android's resolver/priority logic; do not guess.
-fn install_view_scheme_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'_>) -> Option<()> {
-    let mut by_scheme = std::collections::BTreeMap::<&str, Option<&crate::apk::Component>>::new();
+fn install_view_replies(
+    env: &JniEnv,
+    app_info: JObject,
+    spec: &AppSpec<'_>,
+    kind: ViewReply,
+) -> Option<()> {
+    let mut handlers = std::collections::BTreeMap::<&str, Option<&crate::apk::Component>>::new();
     for activity in spec.activities.iter().filter(|activity| activity.enabled) {
-        for scheme in &activity.default_view_schemes {
-            by_scheme
-                .entry(scheme)
+        let targets = match kind {
+            ViewReply::Scheme => &activity.default_view_schemes,
+            ViewReply::BrowsableQuery => &activity.browsable_view_uris,
+        };
+        for target in targets {
+            handlers
+                .entry(target)
                 .and_modify(|handler| {
                     if handler.is_some_and(|old| !std::ptr::eq(old, activity)) {
                         *handler = None;
@@ -17141,18 +17221,28 @@ fn install_view_scheme_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'
                 .or_insert(Some(activity));
         }
     }
-    if !by_scheme.values().any(Option::is_some) {
+    if !handlers.values().any(Option::is_some) {
         return Some(());
     }
     let _frame = env.local_frame(32)?;
     let stub = env.find_class("android/content/pm/IPackageManager$Stub")?;
-    let field = env.static_field_id(stub, "TRANSACTION_resolveIntent", "I")?;
+    let (transaction, symbol) = match kind {
+        ViewReply::Scheme => (
+            "TRANSACTION_resolveIntent",
+            "__pengudroid_binder_set_view_scheme_reply",
+        ),
+        ViewReply::BrowsableQuery => (
+            "TRANSACTION_queryIntentActivities",
+            "__pengudroid_binder_set_browsable_query",
+        ),
+    };
+    let field = env.static_field_id(stub, transaction, "I")?;
     let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
-    let symbol = shim_symbol("__pengudroid_binder_set_view_scheme_reply")?;
+    let symbol = shim_symbol(symbol)?;
     let publish: unsafe extern "C" fn(u32, *const u8, usize, *const u8, usize, *const u8, usize) -> bool =
         unsafe { std::mem::transmute(symbol) };
     let mut count = 0;
-    for (scheme, handler) in by_scheme {
+    for (target, handler) in handlers {
         let Some(activity) = handler else { continue };
         let _frame = env.local_frame(24)?;
         let (class, info) = new_instance(env, "android/content/pm/ActivityInfo")?;
@@ -17180,14 +17270,34 @@ fn install_view_scheme_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'
         let id = env.field_id(class, "activityInfo", "Landroid/content/pm/ActivityInfo;")?;
         env.set_object_field(resolve, id, info);
         env.set_boolean_field(resolve, env.field_id(class, "isDefault", "Z")?, true);
-        // IntentFilter.MATCH_CATEGORY_SCHEME | MATCH_ADJUSTMENT_NORMAL.
-        env.set_int_field(resolve, env.field_id(class, "match", "I")?, 0x20_8000);
-        let bytes = marshal_object(env, resolve, "android/content/pm/ResolveInfo")?;
+        // IntentFilter.MATCH_CATEGORY_{SCHEME,HOST,PATH} | MATCH_ADJUSTMENT_NORMAL.
+        let category = match kind {
+            ViewReply::Scheme => 0x20_0000,
+            ViewReply::BrowsableQuery => {
+                let (_, authority_and_path) = target.split_once("://")?;
+                if authority_and_path.contains('/') { 0x50_0000 } else { 0x30_0000 }
+            }
+        };
+        env.set_int_field(resolve, env.field_id(class, "match", "I")?, category | 0x8000);
+        let bytes = match kind {
+            ViewReply::Scheme => marshal_object(env, resolve, "android/content/pm/ResolveInfo")?,
+            ViewReply::BrowsableQuery => {
+                let (list_class, list) = new_instance(env, "java/util/ArrayList")?;
+                let add = env.method_id(list_class, "add", "(Ljava/lang/Object;)Z")?;
+                if !env.call_boolean(list, add, &[JValue { l: resolve }])? {
+                    return None;
+                }
+                let slice = env.find_class("android/content/pm/ParceledListSlice")?;
+                let ctor = env.method_id(slice, "<init>", "(Ljava/util/List;)V")?;
+                let result = env.new_object(slice, ctor, &[JValue { l: list }])?;
+                marshal_object(env, result, "android/content/pm/ParceledListSlice")?
+            }
+        };
         if !unsafe {
             publish(
                 code,
-                scheme.as_ptr(),
-                scheme.len(),
+                target.as_ptr(),
+                target.len(),
                 activity.name.as_ptr(),
                 activity.name.len(),
                 bytes.as_ptr(),
@@ -17198,7 +17308,7 @@ fn install_view_scheme_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'
         }
         count += 1;
     }
-    println!("apphost: published {count} manifest VIEW scheme replies (transaction {code})");
+    println!("apphost: published {count} manifest VIEW {kind:?} replies (transaction {code})");
     Some(())
 }
 

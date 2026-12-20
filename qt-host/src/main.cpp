@@ -9,6 +9,7 @@
 #include "guestcamera.h"
 #include "hostlink.h"
 #include "hostdiagnostics.h"
+#include "hostopenuri.h"
 #include "guestnotifications.h"
 #include "auroracalls.h"
 #include "runtime-version.h"
@@ -584,7 +585,8 @@ void monitorGuest(QProcess *process, HostDiagnostics &diagnostics, CameraGrant *
 }
 
 /** Supervise the launcher even before it opens a broker surface or launch log. */
-void launchGuest(const Options &options, HostDiagnostics &diagnostics, CameraGrant *grant = nullptr)
+void launchGuest(const Options &options, HostDiagnostics &diagnostics,
+                 HostOpenUri &links, CameraGrant *grant = nullptr)
 {
     if (options.binary.isEmpty() || options.guestArgs.isEmpty()) {
         diagnostics.fail(QObject::tr("Не найден APK для запуска. В пакете должен быть один файл APK в каталоге apps/."));
@@ -617,6 +619,7 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, CameraGra
             guest->setProcessEnvironment(env);
             guest->setProcessChannelMode(QProcess::MergedChannels);
             guest->setStandardOutputFile(bootstrapLog);
+            links.attach(guest);
             guest->start(command.first(), command.mid(1));
             const bool started = guest->waitForStarted(3000);
             close(fd);
@@ -639,6 +642,7 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, CameraGra
     guest->setProcessChannelMode(QProcess::MergedChannels);
     guest->setStandardOutputFile(bootstrapLog);
     monitorGuest(guest, diagnostics);
+    links.attach(guest);
     guest->start(command.first(), command.mid(1));
 }
 
@@ -800,6 +804,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     CameraProbe probe;
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
+    HostOpenUri links(data, options.launchGuest && !options.selfTest ? view.data() : nullptr);
     view->rootContext()->setContextProperty(QStringLiteral("cameraProbe"), &probe);
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
     view->rootContext()->setContextProperty(QStringLiteral("hostDiagnostics"), &diagnostics);
@@ -838,7 +843,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
         if (diagnostics.error().isEmpty())
             diagnostics.note(QObject::tr("Ожидание соединения с демоном PenguDroid"));
         connectHost(link, diagnostics, options.socketPath,
-                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, previewConfigured]() {
+                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &links, previewConfigured]() {
             diagnostics.note(QObject::tr("Демон подключён; подготовка окна Android"));
             qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
             if (options.calls)
@@ -875,15 +880,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 }
             }
             if (!previewConfigured || !surface) {
-                launchGuest(options, diagnostics);
+                launchGuest(options, diagnostics, links);
                 return;
             }
 
             QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
                 if (!surface->isVisible()) grant.revoke();
             });
-            const auto launch = [&options, &grant, &diagnostics, surface]() {
-                launchGuest(options, diagnostics, surface->isVisible() ? &grant : nullptr);
+            const auto launch = [&options, &grant, &diagnostics, &links, surface]() {
+                launchGuest(options, diagnostics, links, surface->isVisible() ? &grant : nullptr);
             };
             if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
                 grant.sink = cameraStats<false>;

@@ -22,6 +22,17 @@ CONFIG -= app_bundle
 
 QT += core gui dbus
 
+# OpenURI is optional on SDK targets without the RuntimeManager headers.
+!isEmpty(RUNTIME_MANAGER_HEADERS) {
+    INCLUDEPATH += $$RUNTIME_MANAGER_HEADERS
+    LIBS += -l:libruntime-manager-qt5.so.1
+    DEFINES += PENGUDROID_RUNTIME_MANAGER
+} else:packagesExist(runtime-manager-qt5) {
+    CONFIG += link_pkgconfig
+    PKGCONFIG += runtime-manager-qt5
+    DEFINES += PENGUDROID_RUNTIME_MANAGER
+}
+
 QMAKE_LFLAGS += -Wl,--as-needed
 
 # The host uses EGL on Wayland; older SDK headers otherwise pull in Xlib.
@@ -40,6 +51,7 @@ SOURCES += \
     src/guestcamera.cpp \
     src/hostlink.cpp \
     src/hostdiagnostics.cpp \
+    src/hostopenuri.cpp \
     ../native/camera-provider/streamcamera/streamcamera_backend.cpp \
     ../native/camera-provider/streamcamera/bridge.cpp
 
@@ -54,6 +66,7 @@ HEADERS += \
     src/guestcamera.h \
     src/hostlink.h \
     src/hostdiagnostics.h \
+    src/hostopenuri.h \
     src/guestnotifications.h \
     src/auroracalls.h \
     src/qthostprotocol.h
