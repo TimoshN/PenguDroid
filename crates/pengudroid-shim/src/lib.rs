@@ -95,6 +95,8 @@ mod aaudio;
 mod audio_clock_trace;
 mod audio_pump;
 mod ahardwarebuffer;
+#[cfg(all(feature = "aurora-yandex-taxi-test", any(target_arch = "aarch64", test)))]
+mod aurora_yandex_taxi_test;
 
 pub(crate) use pengudroid_audio::AudioSink as Sink;
 mod android_native;
@@ -874,6 +876,10 @@ fn special_trampoline_active(sig: c_int) -> bool {
 /// Run ART's handlers first; a fault they leave unresolved goes to the handler
 /// that was installed before them.
 unsafe extern "C" fn special_trampoline(sig: c_int, info: *mut c_void, ctx: *mut c_void) {
+    #[cfg(all(target_arch = "aarch64", feature = "aurora-yandex-taxi-test"))]
+    if unsafe { aurora_yandex_taxi_test::psdk::recover_vfork(sig, info, ctx) } {
+        return;
+    }
     if let Some(index) = special_index(sig) {
         let table = &SPECIAL[index];
         for slot in table.handlers.iter() {
@@ -1274,6 +1280,10 @@ unsafe fn recover_nterp_null(ctx: *mut c_void, fault_address: u64) -> bool {
 }
 
 extern "C" fn pengudroid_fault_handler(sig: c_int, info: *mut c_void, ctx: *mut c_void) {
+    #[cfg(all(target_arch = "aarch64", feature = "aurora-yandex-taxi-test"))]
+    if unsafe { aurora_yandex_taxi_test::psdk::recover_vfork(sig, info, ctx) } {
+        return;
+    }
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if sig == libc::SIGSEGV && unsafe { is_nterp_virtual_null(fault_rip(ctx)) } {
         let address = if info.is_null() {
@@ -2777,6 +2787,24 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     let Some(real) = *NEXT.get_or_init(|| dlsym_next(b"dlopen\0")) else {
         return std::ptr::null_mut();
     };
+    #[cfg(all(feature = "aurora-yandex-taxi-test", target_arch = "aarch64"))]
+    let installed = if filename.is_null() {
+        None
+    } else {
+        match aurora_yandex_taxi_test::replacement(CStr::from_ptr(filename).to_bytes()) {
+            Some(Ok(path)) => {
+                eprintln!("[pengudroid:dlopen] Yandex Go test: using signed package library {}", path.display());
+                CString::new(path.into_os_string().into_encoded_bytes()).ok()
+            }
+            Some(Err(error)) => {
+                eprintln!("[pengudroid:dlopen] Yandex Go test: load rejected: {error}");
+                return std::ptr::null_mut();
+            }
+            None => None,
+        }
+    };
+    #[cfg(all(feature = "aurora-yandex-taxi-test", target_arch = "aarch64"))]
+    let filename = installed.as_ref().map_or(filename, |path| path.as_ptr());
     let host_flags = host_dlopen_mode(flags);
     let handle = real(filename, host_flags);
     if handle.is_null() && std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {

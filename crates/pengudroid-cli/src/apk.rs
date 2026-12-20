@@ -16,12 +16,14 @@ use std::path::PathBuf;
 pub enum MetaValue {
     Str(String),
     Int(i32),
+    /// TYPE_FLOAT's IEEE-754 bits, including signed zero and NaN payloads.
+    FloatBits(u32),
     Bool(bool),
     /// `android:resource` — a resource id (stays an id, e.g. FileProvider's
     /// `@xml` meta-data is loaded with `Resources.getXml(resId)`).
     Ref(u32),
     /// `android:value="@type/name"` that `resources.arsc` could not resolve to
-    /// a simple value. Resolved ones become `Str`/`Int`/`Bool`, as the
+    /// a simple value. Resolved ones retain their scalar type, as the
     /// platform's manifest parser does (it reads `value` through a TypedArray,
     /// which follows the reference).
     ValueRef(u32),
@@ -51,6 +53,8 @@ pub struct Component {
     pub service_actions: Vec<String>,
     /// URI schemes in default VIEW activity filters with no other data constraints.
     pub default_view_schemes: Vec<String>,
+    /// Whether a launch targeting the resumed instance uses onNewIntent.
+    pub reuse_top: bool,
     /// The component's `<meta-data>` children.
     pub meta: Vec<(String, MetaValue)>,
     /// `android:screenOrientation` of an `<activity>`, as the
@@ -250,6 +254,7 @@ impl<'a> ResourceTable<'a> {
         let (kind, data) = self.value(id)?;
         Some(match kind {
             TYPE_STRING => MetaValue::Str(self.strings.get(data as usize)?.clone()),
+            TYPE_FLOAT => MetaValue::FloatBits(data),
             TYPE_INT_BOOLEAN => MetaValue::Bool(data != 0),
             // Decimal, hex and the four color encodings are all plain ints.
             0x10 | 0x11 | 0x1c..=0x1f => MetaValue::Int(data as i32),
@@ -1057,6 +1062,7 @@ const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103;
 
 // Attribute value typed kinds.
 const TYPE_STRING: u8 = 0x03;
+const TYPE_FLOAT: u8 = 0x04;
 /// `Res_value::TYPE_REFERENCE` — the value is a resource id.
 const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_INT_DEC: u8 = 0x10;
@@ -1185,6 +1191,7 @@ fn attr_meta_value(pool: &[String], attrs: &[Attr]) -> Option<MetaValue> {
         return Some(match a.typed_type {
             TYPE_STRING => MetaValue::Str(pool_get(pool, a.typed_data).unwrap_or_default()),
             TYPE_INT_DEC | TYPE_INT_HEX => MetaValue::Int(a.typed_data as i32),
+            TYPE_FLOAT => MetaValue::FloatBits(a.typed_data),
             TYPE_INT_BOOLEAN => MetaValue::Bool(a.typed_data != 0),
             TYPE_REFERENCE => MetaValue::ValueRef(a.typed_data),
             _ => match &a.raw {
@@ -1424,6 +1431,8 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 }),
                             service_actions: Vec::new(),
                             default_view_schemes: Vec::new(),
+                            // singleTop and singleTask both reuse a matching top instance.
+                            reuse_top: matches!(attr_int(&pool, &attrs, "launchMode"), Some(1 | 2)),
                             meta: Vec::new(),
                             config_changes: attr_int(&pool, &attrs, "configChanges").unwrap_or(0),
                             screen_orientation: attr_int(&pool, &attrs, "screenOrientation")
@@ -1480,6 +1489,8 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 isolated_process: false,
                                 service_actions: Vec::new(),
                                 default_view_schemes: Vec::new(),
+                                reuse_top: info.activities.iter()
+                                    .any(|activity| activity.name == resolved && activity.reuse_top),
                                 meta: Vec::new(),
                                 // An alias has no orientation of its own; the
                                 // target activity's entry carries it.
@@ -1861,6 +1872,7 @@ mod tests {
     enum A {
         Str(&'static str),
         Int(u32),
+        Float(f32),
         Ref(u32),
         Bool(bool),
     }
@@ -1916,6 +1928,13 @@ mod tests {
                         c.push(0); // res0
                         c.push(TYPE_STRING);
                         c.extend(vi.to_le_bytes());
+                    }
+                    A::Float(v) => {
+                        c.extend(NO_INDEX.to_le_bytes());
+                        c.extend(8u16.to_le_bytes());
+                        c.push(0);
+                        c.push(TYPE_FLOAT);
+                        c.extend(v.to_le_bytes());
                     }
                     A::Int(v) => {
                         c.extend(NO_INDEX.to_le_bytes());
@@ -2215,11 +2234,35 @@ mod tests {
     }
 
     #[test]
+    fn application_metadata_preserves_float_values_and_references() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.app"))]);
+        b.start("application", &[]);
+        for (key, value) in [("version", A::Float(501.0)), ("ratio", A::Ref(0x7f01_0000))] {
+            b.start("meta-data", &[("name", A::Str(key)), ("value", value)]);
+            b.end("meta-data");
+        }
+        b.end("application");
+        b.end("manifest");
+        let manifest = b.finish();
+        let table = authority_resource_table(&[], &[(TYPE_FLOAT, 0.125_f32.to_bits())]);
+        let info = read_apk_metadata(|name| match name {
+            "AndroidManifest.xml" => Ok(manifest.clone()),
+            "resources.arsc" => Ok(table.clone()),
+            _ => panic!("unexpected APK entry: {name}"),
+        }).unwrap();
+        assert_eq!(info.application_meta, [
+            ("version".into(), MetaValue::FloatBits(501.0_f32.to_bits())),
+            ("ratio".into(), MetaValue::FloatBits(0.125_f32.to_bits())),
+        ]);
+    }
+
+    #[test]
     fn resolves_default_view_schemes_without_broadening_other_filters() {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.app"))]);
         b.start("application", &[]);
-        b.start("activity", &[("name", A::Str(".DeepLink"))]);
+        b.start("activity", &[("name", A::Str(".DeepLink")), ("launchMode", A::Int(2))]);
         for (scheme, default, host) in [
             (A::Str("literal"), true, false),
             (A::Ref(0x7f01_0000), true, false),
@@ -2255,6 +2298,7 @@ mod tests {
             "resources.arsc" => Ok(table.clone()),
             _ => panic!("unexpected APK entry: {name}"),
         }).expect("parse scheme filters");
+        assert!(info.activities[0].reuse_top);
         assert_eq!(info.activities[0].default_view_schemes, ["literal", "referenced"]);
     }
 

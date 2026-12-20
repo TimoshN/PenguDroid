@@ -1044,9 +1044,27 @@ pub unsafe extern "C" fn __pengudroid_binder_set_hosted_activities(
 }
 
 const ACTIVITY_HOST_DESCRIPTOR: &str = "org.pengudroid.IHostedActivity";
-// Native Binder identities are registered through a private in-process Binder
-// transaction. No Java handle addresses or guessed JavaBBinder layout is used.
-static ACTIVITY_TOKENS: Mutex<std::collections::BTreeMap<(u64, u64), u64>> =
+// Older hosts register a local Binder. New hosts request a task-manager
+// handle so ActivityThread sees a normal, non-embedded activity.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ActivityToken {
+    Local(u64, u64),
+    Remote(u32),
+}
+
+fn activity_token_at(data: &[u8], at: usize) -> Option<ActivityToken> {
+    let object = data.get(at..at.checked_add(BINDER_OBJECT_WITH_STABILITY_SIZE)?)?;
+    match u32_at(object, 0)? {
+        BINDER_TYPE_BINDER => Some(ActivityToken::Local(
+            u64::from_ne_bytes(object[8..16].try_into().ok()?),
+            u64::from_ne_bytes(object[16..24].try_into().ok()?),
+        )),
+        BINDER_TYPE_HANDLE => Some(ActivityToken::Remote(u32_at(object, 8)?)),
+        _ => None,
+    }
+}
+
+static ACTIVITY_TOKENS: Mutex<std::collections::BTreeMap<ActivityToken, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
 static ACTIVITY_WAKEUP: AtomicBool = AtomicBool::new(false);
 
@@ -3797,7 +3815,9 @@ fn intent_component_at(data: &[u8], at: usize) -> Option<(String, String, usize)
 /// component package. Only the loaded platform's wire format is accepted.
 fn activity_intent(data: &[u8]) -> Option<(usize, String, String)> {
     let at = start_activity_intent_at(data)?;
-    let (package, class, _) = intent_component_at(data, at)?;
+    let (package, class) = intent_component_at(data, at)
+        .map(|(package, class, _)| (package, class))
+        .or_else(|| activity_resolve::resolve_start(data, at))?;
     Some((at, package, class))
 }
 
@@ -3872,7 +3892,7 @@ fn web_view_intent(data: &[u8], at: usize) -> Option<&str> {
     (u32_at(data, at)? == 0).then_some(url) // no selector
 }
 
-/// Decode only finishes for a registered local token, without result Intent or
+/// Decode only finishes for a registered token, without result Intent or
 /// task-wide removal. Unsupported finishes return false instead of closing an
 /// unrelated top activity.
 fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32)> {
@@ -3880,15 +3900,15 @@ fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32)> {
         return None;
     }
     let (_, at) = read_string16(data, 12)?;
-    let (weak, cookie, offset) = find_local_binder(data)?;
-    if offset != at || u32_at(data, at + 32)? != 0 || u32_at(data, at + 36)? != 0 {
+    let identity = activity_token_at(data, at)?;
+    if u32_at(data, at + 32)? != 0 || u32_at(data, at + 36)? != 0 {
         return None;
     }
     let result = u32_at(data, at + 28)? as i32;
     let token = *ACTIVITY_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(weak, cookie))?;
+        .get(&identity)?;
     Some((token, result))
 }
 
@@ -4344,38 +4364,37 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         } else {
             &[]
         };
-        if tr.code != 1 || first_string16(data).as_deref() != Some(ACTIVITY_HOST_DESCRIPTOR) {
+        if !matches!(tr.code, 1 | 2) || first_string16(data).as_deref() != Some(ACTIVITY_HOST_DESCRIPTOR) {
             return Reply::unknown_transaction(tr, "unsupported hosted-activity registration");
         }
         let Some((_, at)) = read_string16(data, 12) else {
             return Reply::unknown_transaction(tr, "missing hosted-activity interface token");
         };
-        let Some((weak, cookie, offset)) =
-            find_local_binder(data).filter(|(_, _, offset)| *offset == at)
-        else {
-            return Reply::unknown_transaction(
-                tr,
-                "activity token must be a non-null local Binder",
-            );
-        };
-        let Some(bytes) = data.get(offset + 28..offset + 36) else {
+        let id_at = if tr.code == 1 { at + BINDER_OBJECT_WITH_STABILITY_SIZE } else { at };
+        let Some(bytes) = data.get(id_at..id_at + 8) else {
             return Reply::unknown_transaction(tr, "missing activity token id");
         };
         let id = u64::from_ne_bytes(bytes.try_into().unwrap());
         let mut tokens = ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
-        if id == 0
-            || tokens.len() >= 64
-            || tokens.contains_key(&(weak, cookie))
-            || tokens.values().any(|value| *value == id)
-        {
+        if id == 0 || tokens.len() >= 64 || tokens.values().any(|value| *value == id) {
             return Reply::unknown_transaction(tr, "activity token registration refused");
         }
-        tokens.insert((weak, cookie), id);
-        return Reply {
-            parcel: vec![0; 4],
-            objects: Vec::new(),
-            flags: 0,
+        let mut reply = Reply { parcel: vec![0; 4], objects: Vec::new(), flags: 0 };
+        let identity = if tr.code == 2 {
+            let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            push_flat_handle(&mut reply.parcel, &mut reply.objects, handle);
+            ActivityToken::Remote(handle)
+        } else {
+            let Some((weak, cookie, _)) = find_local_binder(data).filter(|(_, _, p)| *p == at) else {
+                return Reply::unknown_transaction(tr, "activity token must be a non-null local Binder");
+            };
+            ActivityToken::Local(weak, cookie)
         };
+        if tokens.contains_key(&identity) {
+            return Reply::unknown_transaction(tr, "activity token already registered");
+        }
+        tokens.insert(identity, id);
+        return reply;
     }
     if trace_enabled() {
         let name = name_for_handle(tr.target_handle).unwrap_or_else(|| "?".to_string());
@@ -4884,7 +4903,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                     Some((_, ref pkg, ref cls)) => format!(
                         "startActivity for {pkg}/{cls} was not admitted (manifest, package, queue or size limit)"
                     ),
-                    None => "startActivity Intent could not be parsed with the API-37 layout".to_string(),
+                    None => "startActivity Intent malformed or no supported handler".to_string(),
                 };
                 if trace_enabled() {
                     let mut hex = String::new();
@@ -7002,13 +7021,13 @@ fn file_pick_caller(data: &[u8], at: usize, offsets: &[u64]) -> Option<(u64, i32
     let tokens = ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
     for &offset in offsets.iter().rev() {
         let offset = usize::try_from(offset).ok()?;
-        if offset <= at || u32_at(data, offset) != Some(BINDER_TYPE_BINDER) {
+        if offset <= at {
             continue;
         }
-        let object = data.get(offset..offset.checked_add(28)?)?;
-        let weak = u64::from_ne_bytes(object[8..16].try_into().ok()?);
-        let cookie = u64::from_ne_bytes(object[16..24].try_into().ok()?);
-        let Some(&token) = tokens.get(&(weak, cookie)) else {
+        let Some(identity) = activity_token_at(data, offset) else {
+            continue;
+        };
+        let Some(&token) = tokens.get(&identity) else {
             continue;
         };
         let (who, next) = read_string16(data, offset + 28)?;
@@ -8469,7 +8488,7 @@ mod tests {
     #[test]
     fn file_picker_keeps_the_callers_request_code_and_fragment() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _tokens = reset_table(&ACTIVITY_TOKENS, [((7, 9), 23)].into_iter().collect());
+        let _tokens = reset_table(&ACTIVITY_TOKENS, [(ActivityToken::Local(7, 9), 23)].into_iter().collect());
         let mut data = api37_start_activity("org.schabi.newpipe", "org.schabi.newpipe.PlayerActivity");
         let at = start_activity_intent_at(&data).unwrap();
         data.truncate(at);
@@ -8493,11 +8512,42 @@ mod tests {
     }
 
     #[test]
+    fn task_manager_proxy_identifies_finish_and_file_picker_until_release() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _tokens = reset_table(&ACTIVITY_TOKENS, Default::default());
+        let host = handle_for("pengudroid.activity_host");
+        let allocate = |id: u64| {
+            let mut request = aidl_interface_token(ACTIVITY_HOST_DESCRIPTOR);
+            request.extend(id.to_ne_bytes());
+            unsafe { make_reply(&transaction(host, 2, &request), 1) }
+        };
+        let a = allocate(11);
+        let b = allocate(12);
+        assert_eq!(a.objects, [4]);
+        assert_eq!(u32_at(&a.parcel, 4), Some(BINDER_TYPE_HANDLE));
+        assert_ne!(u32_at(&a.parcel, 12), u32_at(&b.parcel, 12));
+        assert!(allocate(11).objects.is_empty());
+
+        let descriptor = "android.app.IActivityClientController";
+        let mut finish = aidl_interface_token(descriptor);
+        finish.extend_from_slice(&a.parcel[4..]);
+        finish.extend([0; 12]); // result code, no result Intent, ordinary finish
+        assert_eq!(activity_finish_token(&finish, descriptor), Some((11, 0)));
+        let mut picker = b.parcel;
+        write_string16(&mut picker, None);
+        picker.extend(42i32.to_ne_bytes());
+        assert_eq!(file_pick_caller(&picker, 0, &[4]), Some((12, 42, None)));
+        __pengudroid_binder_forget_activity_token(11);
+        assert_eq!(activity_finish_token(&finish, descriptor), None);
+        assert_eq!(file_pick_caller(&picker, 0, &[4]), Some((12, 42, None)));
+    }
+
+    #[test]
     fn activity_finish_resolves_the_requested_token_not_the_top_activity() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _tokens = reset_table(
             &ACTIVITY_TOKENS,
-            [((0x1234, 0x5678), 1), ((0x2345, 0x6789), 2)]
+            [(ActivityToken::Local(0x1234, 0x5678), 1), (ActivityToken::Local(0x2345, 0x6789), 2)]
                 .into_iter()
                 .collect(),
         );

@@ -2066,6 +2066,9 @@ pub fn art_main(args: &[String]) -> i32 {
                     let publish: unsafe extern "C" fn() -> bool = unsafe { std::mem::transmute(f) };
                     if unsafe { publish() } {
                         diag("art: published JavaVM into AndroidRuntime::mJavaVM");
+                        if bind_app {
+                            install_java_thread_factory();
+                        }
                     } else {
                         diag("art: could not publish JavaVM into AndroidRuntime::mJavaVM");
                     }
@@ -2680,6 +2683,42 @@ fn diag(msg: &str) {
             let _ = writeln!(f, "{msg}");
         }
     }
+}
+
+/// We register the framework JNI groups ourselves, so AndroidRuntime::startReg
+/// never installs its libutils thread factory. Without it, even canCallJava
+/// threads (notably Binder pool workers) run with no JNIEnv. Use Android's
+/// own javaThreadShell to attach on entry and detach on exit. This must run
+/// after mJavaVM is published, before the app can start a Binder pool.
+fn install_java_thread_factory() {
+    type ThreadEntry = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type CreateThread = unsafe extern "C" fn(
+        ThreadEntry,
+        *mut c_void,
+        *const c_char,
+        i32,
+        usize,
+        *mut *mut c_void,
+    ) -> c_int;
+    type SetFactory = unsafe extern "C" fn(CreateThread);
+    // Android's size_t is unsigned long on LP64, unsigned int on ILP32.
+    #[cfg(target_pointer_width = "64")]
+    let symbol = c"_ZN7android14AndroidRuntime19javaCreateThreadEtcEPFiPvES1_PKcimPS1_";
+    #[cfg(target_pointer_width = "32")]
+    let symbol = c"_ZN7android14AndroidRuntime19javaCreateThreadEtcEPFiPvES1_PKcijPS1_";
+    // SAFETY: libandroid_runtime and its libutils dependency are loaded
+    // RTLD_GLOBAL and retained for the entire lifetime of this ART helper.
+    unsafe {
+        let create = libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr());
+        let set = libc::dlsym(libc::RTLD_DEFAULT, c"androidSetCreateThreadFunc".as_ptr());
+        if create.is_null() || set.is_null() {
+            eprintln!("art: AndroidRuntime Java thread factory unavailable");
+            return;
+        }
+        let install: SetFactory = std::mem::transmute(set);
+        install(std::mem::transmute::<*mut c_void, CreateThread>(create));
+    }
+    diag("art: installed AndroidRuntime Java thread factory for libutils");
 }
 
 /// Call every `register_*` entry point a framework library exports.

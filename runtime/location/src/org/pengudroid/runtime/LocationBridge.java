@@ -37,6 +37,8 @@ public final class LocationBridge implements InvocationHandler {
     private final Binder binder = new Binder();
     private final String appPackage;
     private final boolean authorized;
+    private final boolean trace = "1".equals(System.getenv("PENGUDROID_TRACE_LOCATION"));
+    private boolean reportedSample, reportedDelivery;
     private final Method locationChanged, currentLocation, flushComplete, createTransport, fromTransport;
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1, task -> {
         Thread thread = new Thread(task, "Aurora location");
@@ -105,10 +107,14 @@ public final class LocationBridge implements InvocationHandler {
 
     private static long now() { return SystemClock.elapsedRealtime(); }
 
-    private void enforce(String name, Object caller) {
+    private void enforceCaller(Object caller) {
         if (!appPackage.equals(caller) || !authorized) {
             throw new SecurityException("Aurora Location permission is required");
         }
+    }
+
+    private void enforce(String name, Object caller) {
+        enforceCaller(caller);
         if (!provider(name)) throw new IllegalArgumentException("unknown location provider");
     }
 
@@ -146,6 +152,13 @@ public final class LocationBridge implements InvocationHandler {
                                 : ProviderProperties.POWER_USAGE_HIGH).build();
             case "getLastLocation": {
                 String name = (String) args[0];
+                // Clients may probe both GPS and network without enumerating
+                // providers. GeoClue supplies no separate network fix. Do not
+                // relabel a GPS fix or advertise network update support.
+                if (LocationManager.NETWORK_PROVIDER.equals(name)) {
+                    enforceCaller(args[2]);
+                    return null;
+                }
                 enforce(name, args[2]);
                 return last(name, LAST_FIX_MS);
             }
@@ -258,8 +271,17 @@ public final class LocationBridge implements InvocationHandler {
         // The socket has a single owning worker. Disconnect when the last
         // active request disappears; a passive listener never starts GNSS.
         Location fix = null;
-        if (sample) fix = readFix();
-        else stopSource();
+        if (sample) {
+            fix = readFix();
+            if (trace && !reportedSample) {
+                android.util.Log.i("PenguDroid", fix == null ? "Location: waiting for GPS fix"
+                        : "Location: first GPS sample valid");
+                reportedSample = true;
+            }
+        } else {
+            stopSource();
+            reportedSample = reportedDelivery = false;
+        }
         if (idle) return;
 
         ArrayList<Runnable> callbacks = new ArrayList<>();
@@ -298,9 +320,15 @@ public final class LocationBridge implements InvocationHandler {
         if (!request.cancel.isCanceled()) deliver(currentLocation, request.callback, hostActive() ? fix : null);
     }
 
-    private static void deliver(Method callback, Object listener, Object... args) {
+    private void deliver(Method callback, Object listener, Object... args) {
         try {
             callback.invoke(listener, args);
+            // Only report a successful non-null position callback, never its contents.
+            if (trace && !reportedDelivery && (callback == locationChanged
+                    || (callback == currentLocation && args[0] != null))) {
+                android.util.Log.i("PenguDroid", "Location: GPS fix delivered to Android listener");
+                reportedDelivery = true;
+            }
         } catch (IllegalAccessException | InvocationTargetException e) {
             // The caller can unregister, die or throw in a direct Executor.
             // Do not let one callback stop other listeners' updates.

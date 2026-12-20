@@ -108,6 +108,59 @@ intents addressed to a specific Android component/package, custom URI
 schemes, or Custom Tabs. The direct Wayland path is unchanged. This
 requires matching guest/shim and daemon binaries.
 
+## In-app links
+
+An `ACTION_VIEW` with `Intent.setPackage()` targeting the hosted app can
+open a local activity without naming the component. The Binder broker uses
+one enabled, unambiguous `DEFAULT` handler declared for the URI scheme in
+the APK manifest. It does not infer a match from filters with additional
+host, path or MIME constraints. This path does not handle selectors or
+categories and never forwards the URI to the Qt browser bridge.
+
+The host sets the resolved component on the original intent, preserving
+its data and extras. If a `singleTop` or `singleTask` target is already the
+resumed top activity, the framework delivers `onNewIntent` between pause
+and resume. This does not implement a search for tasks deeper in the stack.
+
+Hosted activities use distinct task-manager `BinderProxy` tokens. Android 17
+skips local recreation for a plain in-process `Binder` (embedded activity).
+The matching CLI and shim must be installed together. After initial resource
+lookup the host supplies an empty configuration delta for `Activity.recreate()`.
+
+## Authenticator metadata and hosted startup
+
+After application binding, `IAccountManager.getAuthenticatorTypes` can
+report the hosted app's own enabled `android.accounts.AccountAuthenticator`
+services. The host resolves each service's XML through the app's Resources
+and marshals the framework `AuthenticatorDescription`. This is a startup
+snapshot of declarations only. It does not import system accounts, provide
+account storage or implement sign-in. Float manifest values retain their
+Android `Bundle` type.
+
+The opt-in AArch64 `aurora-yandex-taxi-test` shim confirms the exact Go
+5.98.6 APK and packaged library digests before enabling its CLI adapter.
+Go normally runs its `:passport` startup delegate in another process. The
+test host calls that delegate once after application binding, after the
+app's own provider starts and before Chromium creates the WebView profile.
+This is a single-process compatibility experiment: it does not provide a
+separate Android process or separate simultaneous WebView profiles.
+
+The same test shim also recognizes the worker pool of the packaged
+`libmaps-mobile.so` by its path, SHA-256 and exact AArch64 thread entry.
+On an already attached pool creator it warms the library's own cached
+`Build.DEVICE` query before the workers start. Otherwise a background
+worker can synchronously queue that query while holding locks needed by
+`MapBinding.setMapStyle` on the main thread. The adapter does not replace
+the device value or modify any of MapKit's locks.
+
+## Scripted input diagnostics
+
+`PENGUDROID_SYNTH_CLICK` and `PENGUDROID_CLICK_TEXT` schedule taps on the
+input pump. Their delays, the 80 ms press, and the subsequent SurfaceView
+checks are polled alongside real input, not sleeps before input processing.
+A physical Qt touch or button event cancels outstanding scripted taps to
+avoid replaying them on another screen. SurfaceView checks still run.
+
 ## Local Android notifications
 
 The Qt-host runtime bridges standard `NotificationManager.notify()`,
@@ -377,7 +430,12 @@ For an APK declaring `ACCESS_FINE_LOCATION`, select `Location` when building
 its RPM and allow it in Aurora. The desktop entry passes `--location` to the
 Qt host. The guest uses its **own Sailjail-filtered system D-Bus connection**
 to GeoClue, and starts the GPS source only for an active foreground request.
-It closes the connection when hidden or when there are no active requests.
+Like QtPositioning, the bridge calls `org.freedesktop.Geoclue.AddReference`
+on the new master client before `SetRequirements` and `PositionStart`. When
+hidden or when there are no active requests it calls `RemoveReference` on
+that same connection before closing it. The permission probe also balances
+its reference without starting GPS. Closing the bus alone can leave a client
+in GeoClue on Aurora 5.2.
 Aurora system geolocation must also be enabled; the bridge does not change it.
 
 The local Android service supports listener updates/removal, last location,
@@ -388,6 +446,11 @@ the timestamp and reported accuracy, and includes altitude and matching
 speed/bearing when available. It does not invent a fix when GeoClue has none.
 Background location, coarse-only access, the separate network provider,
 PendingIntent updates, geofences, geocoding, and raw GNSS data are not supported.
+
+For a single diagnostic launch, `PENGUDROID_TRACE_LOCATION=1` reports the
+first sample state and the first successful non-null Android listener callback
+without logging coordinates. A GPS request or an acquiring indicator alone
+does not mean a fix was delivered.
 
 The embedded DEX is built by [runtime/location/build.sh](../runtime/location/build.sh).
 

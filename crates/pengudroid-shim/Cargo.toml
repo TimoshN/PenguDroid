@@ -10,6 +10,9 @@ description = "LD_PRELOAD Bionic->glibc translation shim for Android guest proce
 name = "pengudroid_shim"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+aurora-yandex-taxi-test = ["dep:sha2"]
+
 [dependencies]
 pengudroid-audio.workspace = true
 pengudroid-proto.workspace = true
@@ -19,3 +22,4 @@ pengudroid-socket.workspace = true
 libc.workspace = true
 memmap2 = "0.9"
 miniz_oxide.workspace = true
+sha2 = { version = "0.10.9", optional = true }

@@ -17,6 +17,7 @@ const DEX: &[u8] = include_bytes!("../../../runtime/location/classes.dex");
 const BRIDGE: &str = "org.pengudroid.runtime.LocationBridge";
 const MASTER: &str = "org.freedesktop.Geoclue.Master";
 const MASTER_PATH: &str = "/org/freedesktop/Geoclue/Master";
+const GEOCLUE: &str = "org.freedesktop.Geoclue";
 const CLIENT: &str = "org.freedesktop.Geoclue.MasterClient";
 const POSITION: &str = "org.freedesktop.Geoclue.Position";
 const VELOCITY: &str = "org.freedesktop.Geoclue.Velocity";
@@ -103,10 +104,13 @@ impl GeoClue {
     }
 
     fn on_bus(bus: Connection) -> zbus::Result<Self> {
-        let client = bus
+        let client: OwnedObjectPath = bus
             .call_method(Some(MASTER), MASTER_PATH, Some(MASTER), "Create", &())?
             .body()
             .deserialize()?;
+        // Match QtPositioning's GeoClue 1 client lifetime. Create alone
+        // allocates an object but does not register its owner with the master.
+        bus.call_method(Some(MASTER), &*client, Some(GEOCLUE), "AddReference", &())?;
         Ok(Self {
             bus,
             client,
@@ -188,8 +192,15 @@ impl GeoClue {
     }
 
     fn close(self) {
-        // The master releases the client on D-Bus name loss which also stops
-        // its provider when no other applications still need it.
+        // Release the exact object on the owning connection, including for
+        // the permission probe and a partially started request.
+        let _ = self.bus.call_method(
+            Some(MASTER),
+            &*self.client,
+            Some(GEOCLUE),
+            "RemoveReference",
+            &(),
+        );
         let _ = self.bus.close();
     }
 }
@@ -323,7 +334,7 @@ fn next_fix() -> Option<Fix> {
             state.0.take()?.close();
             return None;
         }
-        println!("location: Aurora GPS updates requested");
+        println!("location: Aurora GPS updates requested ({})", source.client);
     }
     match source.position() {
         Ok(fix) => fix,

@@ -54,13 +54,26 @@ fn reads_geoclue_client_positions_over_a_private_dbus() {
     }
     #[derive(Default)]
     struct State {
+        referenced: AtomicBool,
         requirements: Mutex<Option<(i32, i32, bool, i32)>>,
         started: AtomicBool,
+    }
+    struct Reference(Arc<State>);
+    #[zbus::interface(name = "org.freedesktop.Geoclue")]
+    impl Reference {
+        fn add_reference(&self) {
+            assert!(!self.0.referenced.swap(true, Ordering::AcqRel));
+        }
+        fn remove_reference(&self) {
+            assert!(self.0.referenced.swap(false, Ordering::AcqRel));
+            self.0.started.store(false, Ordering::Release);
+        }
     }
     struct Client(Arc<State>);
     #[zbus::interface(name = "org.freedesktop.Geoclue.MasterClient")]
     impl Client {
         fn set_requirements(&self, accuracy: i32, period: i32, updates: bool, resources: i32) {
+            assert!(self.0.referenced.load(Ordering::Acquire));
             *self.0.requirements.lock().unwrap() = Some((accuracy, period, updates, resources));
         }
         fn position_start(&self) {
@@ -131,6 +144,8 @@ fn reads_geoclue_client_positions_over_a_private_dbus() {
         .unwrap()
         .serve_at(MASTER_PATH, Master)
         .unwrap()
+        .serve_at(TEST_CLIENT, Reference(state.clone()))
+        .unwrap()
         .serve_at(TEST_CLIENT, Client(state.clone()))
         .unwrap()
         .serve_at(TEST_CLIENT, TestPosition(state.clone()))
@@ -139,10 +154,16 @@ fn reads_geoclue_client_positions_over_a_private_dbus() {
         .unwrap()
         .build()
         .unwrap();
-    let socket =
+    let connect = || {
         crate::aurora_dbus::connect(address.trim().parse().unwrap(), Duration::from_secs(3))
-            .unwrap();
-    let mut source = GeoClue::on_bus(socket).unwrap();
+            .unwrap()
+    };
+    let probe = GeoClue::on_bus(connect()).unwrap();
+    assert!(state.referenced.load(Ordering::Acquire));
+    probe.close();
+    assert!(!state.referenced.load(Ordering::Acquire));
+    assert!(state.requirements.lock().unwrap().is_none());
+    let mut source = GeoClue::on_bus(connect()).unwrap();
     assert!(!state.started.load(Ordering::Acquire));
     assert!(source.position().unwrap().is_none());
     source.start().unwrap();
@@ -155,4 +176,6 @@ fn reads_geoclue_client_positions_over_a_private_dbus() {
     assert!((fix.speed - 9.26).abs() < 0.0001);
     assert_eq!(fix.bearing, 90.);
     source.close();
+    assert!(!state.referenced.load(Ordering::Acquire));
+    assert!(!state.started.load(Ordering::Acquire));
 }

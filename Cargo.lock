@@ -3159,6 +3159,7 @@ dependencies = [
  "pengudroid-elf",
  "pengudroid-proto",
  "pengudroid-socket",
+ "sha2",
 ]
 
 [[package]]

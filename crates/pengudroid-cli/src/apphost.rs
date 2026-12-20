@@ -23,11 +23,18 @@ mod android_id;
 mod webview;
 #[path = "attachment_provider.rs"]
 mod attachment_provider;
+#[path = "authenticator_types.rs"]
+mod authenticator_types;
 use crate::camera_discovery;
 #[path = "location.rs"]
 mod location;
 #[path = "max_camera.rs"]
 mod max_camera;
+#[cfg(any(target_arch = "aarch64", test))]
+#[path = "yandex_taxi_test.rs"]
+mod yandex_taxi_test;
+#[path = "input_probe.rs"]
+mod input_probe;
 #[path = "motion_batch.rs"]
 mod motion_batch;
 #[path = "notifications.rs"]
@@ -1237,6 +1244,10 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot resolve application service transactions");
         return false;
     }
+    if install_running_app_process(env, spec).is_none() {
+        env.describe_exception();
+        eprintln!("apphost: cannot publish the hosted app in ActivityManager.getRunningAppProcesses");
+    }
     if install_user_thermal_transactions(env).is_none() {
         eprintln!("apphost: cannot resolve Android 17 user/thermal service transactions");
         return false;
@@ -1574,6 +1585,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             "apphost: handleBindApplication returned normally in {} ms",
             bind_started.elapsed().as_millis()
         );
+        let _ = authenticator_types::install(env, spec);
+        #[cfg(any(target_arch = "aarch64", test))]
+        yandex_taxi_test::after_bind(env, spec.package, spec.app_class);
         if qt_host && !attachments_installed {
             attachment_provider::install(env, thread, None, app_info, spec.package, spec.data_dir);
         }
@@ -2435,7 +2449,7 @@ fn dump_root_state(env: &JniEnv, root: JObject, index: i32) {
 /// and a dialog can eat the first tap. Finding the view by its text and using its
 /// *global* rectangle makes a navigation step deterministic — the "click item N"
 /// problem stops depending on how many rows the server returned.
-fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -> bool {
+fn click_text(env: &JniEnv, needle: &str, press: impl FnOnce(f32, f32)) -> bool {
     let Some(wmg_class) = env.find_class("android/view/WindowManagerGlobal") else {
         return false;
     };
@@ -2502,13 +2516,6 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
     let Some(rect_ctor) = env.method_id(rect_class, "<init>", "()V") else {
         return false;
     };
-    let Some(clock_class) = env.find_class("android/os/SystemClock") else {
-        return false;
-    };
-    let Some(uptime) = env.static_method_id(clock_class, "uptimeMillis", "()J") else {
-        return false;
-    };
-
     // Returns the global rect of the first matching `TextView`, or `None`.
     fn find(
         env: &JniEnv,
@@ -2620,10 +2627,7 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
         ) {
             let x = (left + right) as f32 / 2.0;
             let y = (top + bottom) as f32 / 2.0;
-            let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
-            inject(0, x, y, now); // ACTION_DOWN
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            inject(1, x, y, now); // ACTION_UP
+            press(x, y);
             println!(
                 "apphost: click-text {:?} at {x},{y} (rect {left},{top}-{right},{bottom})",
                 needle
@@ -2637,16 +2641,10 @@ fn click_text(env: &JniEnv, needle: &str, inject: &dyn Fn(i32, f32, f32, i64)) -
 /// `PENGUDROID_PUMP_RESIZED=1`: run the window-manager `resized` pump on its own
 /// thread.
 ///
-/// It cannot live in the input-pump loop: that loop is entered only after the
-/// probe's sleeps, so a window that collapses while the player opens would stay
-/// collapsed through the whole probe window. A separate thread also keeps the
-/// pump running while the main thread is inside a traversal it is waiting on.
+/// A separate thread keeps the pump running while the main thread is
+/// inside a traversal it is waiting on.
 /// How many times the `resized` pump nudges one window before giving up.
 const MAX_NUDGES: u32 = 3;
-
-/// How many times the forced-surface probe repeats, so a slow first traversal
-/// still ends with a measured `SurfaceView`.
-const MAX_FORCE_PASSES: u32 = 4;
 
 fn spawn_resized_pump(env: &JniEnv) {
     let pump = std::env::var_os("PENGUDROID_PUMP_RESIZED").is_some();
@@ -4867,10 +4865,35 @@ fn unmarshall_activity_intent(env: &JniEnv, bytes_in: &[u8], offset: usize) -> O
     intent.filter(|intent| !intent.is_null())
 }
 
+fn set_activity_component(env: &JniEnv, intent: JObject, package: &str, target: &str) -> bool {
+    let Some(intent_class) = env.find_class("android/content/Intent") else {
+        return false;
+    };
+    let Some(set_class_name) = env.method_id(
+        intent_class,
+        "setClassName",
+        "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+    ) else {
+        return false;
+    };
+    let package = env.new_string(package);
+    let target = env.new_string(target);
+    env.call_object(
+        intent,
+        set_class_name,
+        &[JValue { l: package }, JValue { l: target }],
+    )
+    .is_some()
+}
+
 fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool {
     let Some(_frame) = env.local_frame(64) else {
         return false;
     };
+    #[cfg(any(target_arch = "aarch64", test))]
+    if yandex_taxi_test::unavailable(&request.package, &request.class) {
+        return false;
+    }
     let intent = match unmarshall_activity_intent(env, &request.parcel, request.intent_offset) {
         Some(intent) => intent,
         None => {
@@ -4881,6 +4904,11 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
             return false;
         }
     };
+    // As on Android, the delivered Intent carries the resolved component,
+    // including for an implicit VIEW. Keep the original data and extras.
+    if !set_activity_component(env, intent, &request.package, &request.class) {
+        return false;
+    }
     // Keep the launch parameters visible: PSB's unauthenticated restart loop
     // can originate either in its auto-logout/AppRestartRouter path or in an
     // ordinary navigation Intent, and the flags distinguish those sources.
@@ -4929,6 +4957,27 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
     let thread_class = state.thread_class as JClass;
     let previous = state.stack.last().copied();
     if let Some(previous) = previous {
+        if entry.reuse_top {
+            match deliver_top_intent(
+                env,
+                thread,
+                thread_class,
+                previous.record as JObject,
+                intent,
+                &request.class,
+                &request.package,
+            ) {
+                Some(true) => {
+                    println!("apphost: delivered onNewIntent to {}", request.class);
+                    return true;
+                }
+                Some(false) => {}
+                None => {
+                    eprintln!("apphost: cannot deliver onNewIntent to {}", request.class);
+                    return false;
+                }
+            }
+        }
         if !pause_activity(env, thread, thread_class, previous.record as JObject, false) {
             eprintln!("apphost: cannot pause the previous activity");
         }
@@ -4986,11 +5035,7 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
         eprintln!("apphost: cannot pause the finishing activity");
     }
     destroy_activity(env, thread, thread_class, record.record as JObject);
-    drop(ActivityTokenRegistration {
-        id: record.token,
-        env: *env,
-        parcel: record.token_parcel as JObject,
-    });
+    forget_activity_token(record.token);
     env.delete_global_ref(record.record as JObject);
     if was_top {
         if let Some(previous) = state.stack.last().copied() {
@@ -6712,89 +6757,7 @@ fn spawn_input_pump(env: &JniEnv) {
                 });
             }
         }
-        let spec = std::env::var("PENGUDROID_SYNTH_CLICK").unwrap_or_default();
-        if !spec.is_empty()
-            || std::env::var_os("PENGUDROID_PROBE_VIEWS").is_some()
-            || std::env::var_os("PENGUDROID_FORCE_SURFACE").is_some()
-            || std::env::var_os("PENGUDROID_CLICK_TEXT").is_some()
-        {
-            let mut taps: Vec<(f32, f32, u64)> = Vec::new();
-            for item in spec.split(';') {
-                let (coords, delay) = match item.split_once('@') {
-                    Some((c, d)) => (c, d.trim().parse::<u64>().unwrap_or(8000)),
-                    None => (item, 8000),
-                };
-                let mut parts = coords
-                    .split(',')
-                    .filter_map(|p| p.trim().parse::<f32>().ok());
-                if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
-                    taps.push((x, y, delay));
-                }
-            }
-            for (step, (x, y, delay)) in taps.iter().enumerate() {
-                std::thread::sleep(std::time::Duration::from_millis(*delay));
-                let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
-                inject(ACTION_DOWN, *x, *y, now);
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                inject(ACTION_UP, *x, *y, now);
-                println!(
-                    "apphost: synthetic click {step} at {x},{y} injected at +{} ms",
-                    monotonic_ms()
-                );
-            }
-            // `PENGUDROID_CLICK_TEXT=<substring>[@delayMs]`: click a widget by its
-            // text instead of by guessed coordinates. This is what makes "open the
-            // third feed item" reproducible when the feed's contents change.
-            if let Ok(spec) = std::env::var("PENGUDROID_CLICK_TEXT") {
-                let (needle, delay) = match spec.split_once('@') {
-                    Some((n, d)) => (n, d.trim().parse::<u64>().unwrap_or(3000)),
-                    None => (spec.as_str(), 3000),
-                };
-                if !needle.trim().is_empty() {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    let clicked = click_text(&env, needle.trim(), &inject);
-                    println!(
-                        "apphost: click-text {:?} injected at +{} ms",
-                        needle.trim(),
-                        monotonic_ms()
-                    );
-                    if !clicked {
-                        println!("apphost: click-text {:?} found no match", needle.trim());
-                    }
-                }
-            }
-            // The probe runs even without a tap, so a baseline ("how many
-            // windows exist with no interaction at all") is obtainable.
-            // The forced-surface pass runs unconditionally: without it a
-            // `SurfaceView` created after the activity window collapsed stays at
-            // 0 wide, never gets `mHaveFrame`, and the video layer is never
-            // created. Only the dump is gated, by `PENGUDROID_PROBE_VIEWS`.
-            let verbose_views = std::env::var_os("PENGUDROID_PROBE_VIEWS").is_some();
-            if true || std::env::var_os("PENGUDROID_FORCE_SURFACE").is_some() {
-                // A playing stream can die within a few seconds, so the wait is
-                // adjustable: 12 s is right for a static screen, 2–3 s is what a
-                // live player leaves you.
-                let delay = std::env::var("PENGUDROID_PROBE_DELAY")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(12_000);
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                report_surface_views(&env, verbose_views);
-                // The forced size only takes effect on a *later* traversal, which
-                // runs on the main thread; measured, the view goes from 0x405 to
-                // 720x405 between the first and the second pass. Repeat so a slow
-                // first traversal cannot leave the video layer uncreated.
-                // `updateSurface()` only builds the controls while
-                // `mSurfaceControl == null`, so repeated passes are safe.
-                for pass in 2..=MAX_FORCE_PASSES {
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    if verbose_views {
-                        println!("views: --- pass {pass} ---");
-                    }
-                    report_surface_views(&env, verbose_views);
-                }
-            }
-        }
+        let mut probe = input_probe::Probe::from_env();
 
         // Per-app keymap: Keyboard/Mouse <-> Xbox 360 Controller controls only.
         // Touch is never synthesized from keys anymore; touch is routed natively
@@ -7375,6 +7338,43 @@ fn spawn_input_pump(env: &JniEnv) {
                 }
             }
             let received = unsafe { poll(buf.as_mut_ptr()) } != 0;
+            if let Some(probe) = &mut probe {
+                use input_probe::Step;
+                let tag = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                if received && matches!(tag, 4 | 17) {
+                    if let Some(down) = probe.interrupt() {
+                        let Some(_refs) = env.local_frame(64) else { return };
+                        inject(ACTION_CANCEL, 0., 0., down);
+                    }
+                } else if let Some(step) = probe.poll(std::time::Instant::now()) {
+                    let Some(_refs) = env.local_frame(128) else { return };
+                    let mut press = |x, y| {
+                        let down = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
+                        inject(ACTION_DOWN, x, y, down);
+                        probe.pressed(x, y, down);
+                    };
+                    match step {
+                        Step::Tap(index, x, y) => {
+                            press(x, y);
+                            println!("apphost: synthetic click {index} at {x},{y} injected at +{} ms", monotonic_ms());
+                        }
+                        Step::Text(needle) => {
+                            if click_text(&env, &needle, press) {
+                                println!("apphost: click-text {needle:?} injected at +{} ms", monotonic_ms());
+                            } else {
+                                println!("apphost: click-text {needle:?} found no match");
+                            }
+                        }
+                        Step::Release(x, y, down) => inject(ACTION_UP, x, y, down),
+                        Step::Surface(pass) => {
+                            if probe.verbose && pass > 1 {
+                                println!("views: --- pass {pass} ---");
+                            }
+                            report_surface_views(&env, probe.verbose);
+                        }
+                    }
+                }
+            }
             if let Some(batch) = &mut moves {
                 let event = received.then(|| {
                     let surface = u32::from_le_bytes(buf[0..4].try_into().unwrap());
@@ -11415,6 +11415,7 @@ fn ensure_looper(env: &JniEnv) {
 #[derive(Clone)]
 struct ActivityEntry {
     name: String,
+    reuse_top: bool,
     exported: bool,
     config_changes: u32,
     /// The component's theme, already falling back to the application theme.
@@ -11442,7 +11443,6 @@ struct HostedActivityState {
 struct HostedActivityRecord {
     record: usize,
     token: u64,
-    token_parcel: usize,
 }
 
 static HOSTED_ACTIVITY: std::sync::Mutex<Option<HostedActivityState>> = std::sync::Mutex::new(None);
@@ -11462,6 +11462,20 @@ pub(super) fn deliver_nfc_intent(env: &JniEnv, intent: JObject, target: &str) ->
             state.stack.last()?.record as JObject,
         )
     };
+    deliver_top_intent(env, thread, thread_class, record, intent, target, "android")?.then_some(())
+}
+
+/// Reuse the resumed instance through ActivityThread. A different component
+/// returns Some(false); failure during delivery must not launch a duplicate.
+fn deliver_top_intent(
+    env: &JniEnv,
+    thread: JObject,
+    thread_class: JClass,
+    record: JObject,
+    intent: JObject,
+    target: &str,
+    caller: &str,
+) -> Option<bool> {
     let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord")?;
     let activity_field = env.field_id(record_class, "activity", "Landroid/app/Activity;")?;
     let activity = env.object_field(record, activity_field);
@@ -11483,7 +11497,7 @@ pub(super) fn deliver_nfc_intent(env: &JniEnv, intent: JObject, target: &str) ->
     let class_name = env.method_id(component_class, "getClassName", "()Ljava/lang/String;")?;
     let class_name = env.call_object(component, class_name, &[])?;
     if env.get_string(class_name)? != target {
-        return None;
+        return Some(false);
     }
 
     let referrer = env.find_class("com/android/internal/content/ReferrerIntent")?;
@@ -11495,7 +11509,7 @@ pub(super) fn deliver_nfc_intent(env: &JniEnv, intent: JObject, target: &str) ->
     let wrapped = env.new_object(
         referrer,
         new_referrer,
-        &[JValue { l: intent }, JValue { l: env.new_string("android") }],
+        &[JValue { l: intent }, JValue { l: env.new_string(caller) }],
     )?;
     let collections = env.find_class("java/util/Collections")?;
     let list = env.static_method_id(
@@ -11510,13 +11524,13 @@ pub(super) fn deliver_nfc_intent(env: &JniEnv, intent: JObject, target: &str) ->
         "(Landroid/app/ActivityThread$ActivityClientRecord;Ljava/util/List;)V",
     )?;
     // Android delivers a singleTop launch between onPause and onResume. Apps
-    // can save the NFC intent in onNewIntent and process it only on resume.
+    // can save the intent in onNewIntent and process it only on resume.
     if !pause_activity(env, thread, thread_class, record, false) {
         return None;
     }
     let delivered = env.call_void(thread, deliver, &[JValue { l: record }, JValue { l: intents }]);
     let resumed = resume_activity(env, thread_class, thread, record);
-    (delivered && resumed).then_some(())
+    (delivered && resumed).then_some(true)
 }
 
 fn loaded_apk_application_info(env: &JniEnv, loaded_apk: JObject) -> JObject {
@@ -11731,6 +11745,7 @@ fn launch_activity(
         .map(|component| ActivityEntry {
             name: component.name.clone(),
             exported: component.exported,
+            reuse_top: component.reuse_top,
             theme: component.theme.or(spec.application_theme),
             config_changes: component.config_changes,
             meta: component.meta.clone(),
@@ -11782,23 +11797,7 @@ fn probe_start_activity(env: &JniEnv, record: JObject, package: &str, target: &s
     let Some(intent) = env.new_object(intent_class, ctor, &[]) else {
         return;
     };
-    let Some(set_class_name) = env.method_id(
-        intent_class,
-        "setClassName",
-        "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
-    ) else {
-        return;
-    };
-    let package = env.new_string(package);
-    let target = env.new_string(target);
-    if env
-        .call_object(
-            intent,
-            set_class_name,
-            &[JValue { l: package }, JValue { l: target }],
-        )
-        .is_none()
-    {
+    if !set_activity_component(env, intent, package, target) {
         eprintln!("apphost: Intent.setClassName threw in the startActivity probe");
         return;
     }
@@ -11823,8 +11822,8 @@ fn probe_start_activity(env: &JniEnv, record: JObject, package: &str, target: &s
 /// Create one Activity, attach it, resume it and make its window visible.
 ///
 /// Returns a global reference to the `ActivityClientRecord`, or `None` when the
-/// framework rejected the launch. The record's token is a distinct local
-/// `Binder`, so `ActivityThread.mActivities` keeps every hosted activity rather
+/// framework rejected the launch. The record's token is a distinct
+/// `BinderProxy`, so `ActivityThread.mActivities` keeps every hosted activity rather
 /// than collapsing them onto a null key.
 #[allow(clippy::too_many_arguments)]
 fn launch_hosted_activity(
@@ -11943,9 +11942,8 @@ fn launch_hosted_activity(
     // A real launch carries the activity token assigned by the task manager.
     // The framework uses it as the key of `mActivities`; null would make every
     // hosted activity overwrite the previous one.
-    let (_, token) = new_instance(env, "android/os/Binder")?;
+    let (registration, token) = register_activity_token(env)?;
     set("token", "Landroid/os/IBinder;", token);
-    let registration = register_activity_token(env, token)?;
     if std::env::var_os("PENGUDROID_PROBE_ACTIVITY_CONTEXT").is_some() {
         let Some(context_class) = env.find_class("android/app/ContextImpl") else {
             return None;
@@ -12136,6 +12134,11 @@ fn launch_hosted_activity(
         }
         Some(activity) => {
             println!("apphost: Activity launch returned for {activity_name}");
+            // Initial resource lookup needs no override. A subsequent local
+            // relaunch, however, copies both parts of MergedConfiguration
+            // unconditionally, so supply an empty delta before the next loop.
+            let (_, empty) = new_instance(env, "android/content/res/Configuration")?;
+            set("overrideConfig", "Landroid/content/res/Configuration;", empty);
             let _ = webview::software_views(env, activity);
             if !initial_launch
                 && std::env::var_os("PENGUDROID_SECONDARY_VIEW_SOFTWARE").as_deref()
@@ -12205,12 +12208,10 @@ fn launch_hosted_activity(
             }
             let record = env.new_global_ref(record)?;
             let token = registration.id;
-            let token_parcel = registration.parcel as usize;
             std::mem::forget(registration); // released when this record is destroyed
             Some(HostedActivityRecord {
                 record: record as usize,
                 token,
-                token_parcel,
             })
         }
         None => {
@@ -12222,18 +12223,11 @@ fn launch_hosted_activity(
 
 struct ActivityTokenRegistration {
     id: u64,
-    env: JniEnv,
-    parcel: JObject,
 }
+
 impl Drop for ActivityTokenRegistration {
     fn drop(&mut self) {
         forget_activity_token(self.id);
-        if let Some(class) = self.env.find_class("android/os/Parcel") {
-            if let Some(recycle) = self.env.method_id(class, "recycle", "()V") {
-                self.env.call_void(self.parcel, recycle, &[]);
-            }
-        }
-        self.env.delete_global_ref(self.parcel);
     }
 }
 
@@ -12244,10 +12238,10 @@ fn forget_activity_token(id: u64) {
     }
 }
 
-/// Register using Parcel.writeStrongBinder, so the broker sees the token's
-/// native Binder identity without interpreting JNI reference values or private
-/// JavaBBinder memory. IDs are process-local and never reused.
-fn register_activity_token(env: &JniEnv, token: JObject) -> Option<ActivityTokenRegistration> {
+/// ActivityThread skips Activity.recreate() for local Binder tokens (embedded
+/// activities). Ask our task manager for a distinct BinderProxy, as in a real
+/// app process. The ActivityClientRecord holds its strong Java reference.
+fn register_activity_token(env: &JniEnv) -> Option<(ActivityTokenRegistration, JObject)> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let parcel_class = env.find_class("android/os/Parcel")?;
@@ -12255,8 +12249,7 @@ fn register_activity_token(env: &JniEnv, token: JObject) -> Option<ActivityToken
     let recycle = env.method_id(parcel_class, "recycle", "()V")?;
     let write_interface =
         env.method_id(parcel_class, "writeInterfaceToken", "(Ljava/lang/String;)V")?;
-    let write_binder =
-        env.method_id(parcel_class, "writeStrongBinder", "(Landroid/os/IBinder;)V")?;
+    let read_binder = env.method_id(parcel_class, "readStrongBinder", "()Landroid/os/IBinder;")?;
     let write_long = env.method_id(parcel_class, "writeLong", "(J)V")?;
     let exception = env.method_id(parcel_class, "readException", "()V")?;
     let manager = env.find_class("android/os/ServiceManager")?;
@@ -12289,35 +12282,32 @@ fn register_activity_token(env: &JniEnv, token: JObject) -> Option<ActivityToken
         &[JValue {
             l: env.new_string("org.pengudroid.IHostedActivity"),
         }],
-    ) && env.call_void(request, write_binder, &[JValue { l: token }])
-        && env.call_void(request, write_long, &[JValue { j: id as i64 }])
+    ) && env.call_void(request, write_long, &[JValue { j: id as i64 }])
         && env.call_boolean(
             broker,
             transact,
             &[
-                JValue { i: 1 },
+                JValue { i: 2 },
                 JValue { l: request },
                 JValue { l: reply },
                 JValue { i: 0 },
             ],
         ) == Some(true)
         && env.call_void(reply, exception, &[]);
+    let token = if admitted {
+        env.call_object(reply, read_binder, &[]).filter(|token| !token.is_null())
+    } else {
+        None
+    };
     env.call_void(reply, recycle, &[]);
-    // A Java Binder alone retains its native holder weakly. Keep the original
-    // Parcel's strong Binder reference until activity destruction; otherwise a
-    // later writeStrongBinder can create a different JavaBBinder/weakref pair.
-    if admitted {
-        if let Some(parcel) = env.new_global_ref(request) {
-            return Some(ActivityTokenRegistration {
-                id,
-                env: *env,
-                parcel,
-            });
-        }
-        forget_activity_token(id);
-    }
     env.call_void(request, recycle, &[]);
-    None
+    let Some(token) = token else {
+        if admitted {
+            forget_activity_token(id);
+        }
+        return None;
+    };
+    Some((ActivityTokenRegistration { id }, token))
 }
 
 /// Pause a record with the API-37 `handlePauseActivity` signal.
@@ -14714,6 +14704,56 @@ fn install_netstats_stubs(env: &JniEnv) -> Option<()> {
     }
     publish("getMobileIfaces", &0u32.to_ne_bytes())?; // empty string array
     println!("apphost: Android traffic statistics reported as unsupported");
+    Some(())
+}
+
+/// The broker has one hosted Android process, not a system-wide process table.
+/// Publish that process under the same name as AppBindData, with the real PID
+/// seen by Process.myPid() and the guest UID seen by Process.myUid(). SDKs
+/// use this list to identify the application's main process.
+fn install_running_app_process(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
+    let _frame = env.local_frame(32)?;
+    let stub = env.find_class("android/app/IActivityManager$Stub")?;
+    let field = env.static_field_id(stub, "TRANSACTION_getRunningAppProcesses", "I")?;
+    let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
+    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
+        unsafe { std::mem::transmute(shim_symbol("__pengudroid_binder_set_reply")?) };
+
+    let process = env.find_class("android/os/Process")?;
+    let my_pid = env.static_method_id(process, "myPid", "()I")?;
+    let pid = env.call_static_int(process, my_pid, &[])?;
+    let name = env.new_string(spec.package);
+    if name.is_null() || pid <= 0 {
+        return None;
+    }
+    let string = env.find_class("java/lang/String")?;
+    let packages = env.new_object_array(1, string, name)?;
+    let class_name = "android/app/ActivityManager$RunningAppProcessInfo";
+    let class = env.find_class(class_name)?;
+    let ctor = env.method_id(class, "<init>", "(Ljava/lang/String;I[Ljava/lang/String;)V")?;
+    let record = env.new_object(
+        class,
+        ctor,
+        &[JValue { l: name }, JValue { i: pid }, JValue { l: packages }],
+    )?;
+    env.set_int_field(record, env.field_id(class, "uid", "I")?, spec.uid);
+    // This is the initial activity-launch snapshot, not remote process state.
+    let foreground = env.static_field_id(class, "IMPORTANCE_FOREGROUND", "I")?;
+    env.set_int_field(
+        record,
+        env.field_id(class, "importance", "I")?,
+        env.static_int_field(class, foreground),
+    );
+
+    // AIDL typed list: one element, a non-null marker, then the Parcelable.
+    let mut body = 1i32.to_ne_bytes().to_vec();
+    body.extend_from_slice(&1i32.to_ne_bytes());
+    body.extend_from_slice(&marshal_object(env, record, class_name)?);
+    let service = b"activity";
+    if !unsafe { setter(service.as_ptr(), service.len(), code, body.as_ptr(), body.len()) } {
+        return None;
+    }
+    println!("apphost: installed hosted process list (transaction {code}, pid {pid})");
     Some(())
 }
 
@@ -17922,6 +17962,7 @@ fn build_meta_bundle(env: &JniEnv, meta: &[(String, crate::apk::MetaValue)]) -> 
         "(Ljava/lang/String;Ljava/lang/String;)V",
     );
     let put_int = env.method_id(bundle_class, "putInt", "(Ljava/lang/String;I)V");
+    let put_float = env.method_id(bundle_class, "putFloat", "(Ljava/lang/String;F)V");
     let put_bool = env.method_id(bundle_class, "putBoolean", "(Ljava/lang/String;Z)V");
     for (key, value) in meta {
         let k = env.new_string(key);
@@ -17943,6 +17984,11 @@ fn build_meta_bundle(env: &JniEnv, meta: &[(String, crate::apk::MetaValue)]) -> 
             crate::apk::MetaValue::Int(i) => {
                 if let Some(m) = put_int {
                     env.call_void(bundle, m, &[JValue { l: k }, JValue { i: *i }]);
+                }
+            }
+            crate::apk::MetaValue::FloatBits(bits) => {
+                if let Some(m) = put_float {
+                    env.call_void(bundle, m, &[JValue { l: k }, JValue { f: f32::from_bits(*bits) }]);
                 }
             }
             crate::apk::MetaValue::Bool(b) => {

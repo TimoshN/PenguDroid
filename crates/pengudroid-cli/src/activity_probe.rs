@@ -262,10 +262,8 @@ fn probe(env: &JniEnv) -> Option<()> {
     }
     println!("activity: rejected starts return fatal framework results and enqueue nothing");
 
-    let (_, token_a) = new_instance(env, "android/os/Binder")?;
-    let (_, token_b) = new_instance(env, "android/os/Binder")?;
-    let a = register_activity_token(env, token_a)?;
-    let b = register_activity_token(env, token_b)?;
+    let (a, token_a) = register_activity_token(env)?;
+    let (b, token_b) = register_activity_token(env)?;
     let get_controller = env.method_id(
         task_class,
         "getActivityClientController",

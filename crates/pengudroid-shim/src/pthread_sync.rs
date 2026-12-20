@@ -221,6 +221,10 @@ pub unsafe extern "C" fn __pengudroid_bionic_pthread_create(
         return libc::ENOSYS;
     };
     let host = host_attr(attr);
+    #[cfg(all(feature = "aurora-yandex-taxi-test", target_arch = "aarch64"))]
+    if let Some(entry) = start {
+        unsafe { crate::aurora_yandex_taxi_test::mapkit::before_create(entry) };
+    }
     real(
         thread,
         host.as_ref()
