@@ -269,9 +269,9 @@ t=140 s: the game spends roughly its first 100 s loading and compiling shaders,
 then holds a vsync-locked **60 fps**. Frame production is therefore not the
 blocker it was long assumed to be — the earlier "well under 1 fps" reading came
 from a 60 s sample that landed entirely inside the warm-up. What remains slow is
-the path *to* the first frame, which is CPU-bound interpretation (`-Xint`).
-`-Xint` is kept because ART's image cannot be used yet, not because the JIT is
-broken: the boot image now validates and loads once
+the path *to* the first frame, measured here with CPU-bound interpretation
+(`-Xint`). The launcher now enables JIT by default without a boot image.
+Boot image support is a separate issue: the image validates and loads once
 `ro.dalvik.vm.enable_uffd_gc` is set and the boot classpath matches the image's
 OAT header, but ART's userfaultfd GC then faults on its first *compacting*
 collection. That GC relies on `UFFD_FEATURE_SIGBUS`, i.e. on the kernel
@@ -643,7 +643,7 @@ hanging forever, so a wedged guest cannot freeze its peers.
    ART closure `dlopen`s, `JNI_CreateJavaVM` returns `JNI_OK`, framework natives
    register, an APK's DEX loads, and the host drives `handleBindApplication` +
    `handleLaunchActivity` so a real Activity draws and presents (§2).
-   **Still open**: swapping `-Xint` for the JIT/AOT image (the image loads, but
+   **Still open**: enabling the ART boot image (the image loads, but
    ART's uffd GC needs `SIGBUS` resumed inside translated guest code — see
    [STATUS.md](STATUS.md)). On Aurora, where ART runs natively, MAX ships with
    ahead-of-time compiled DEX made on the build host and runs it without

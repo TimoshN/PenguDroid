@@ -88,8 +88,8 @@ find "$OUT" -type f \( -name '*.apk' -o -name '*.jar' -o -name '*.art' \
     -o -name '*.oat' -o -name '*.odex' -o -name '*.vdex' \) -exec chmod a-w '{}' '+'
 # Boot images (framework/<arch>, framework/oat, framework/boot*.vdex) are
 # deliberately excluded: the translation bridge cannot resume after the uffd
-# GC's SIGBUS, so imageless -Xint is the only supported mode and the AOT
-# payload is dead weight. The hashes remain in pengudroid-runtime.json for
+# GC's SIGBUS. ART can JIT without a boot image, so omit the boot AOT
+# payload. The hashes remain in pengudroid-runtime.json for
 # restoring image mode later.
 for required in \
     system/build.prop \

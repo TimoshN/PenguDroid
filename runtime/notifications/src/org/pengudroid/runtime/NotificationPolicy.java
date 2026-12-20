@@ -48,6 +48,9 @@ final class NotificationPolicy {
         // Foreground calls are not background housekeeping.
         if (Notification.CATEGORY_CALL.equals(category) || Notification.CATEGORY_MISSED_CALL.equals(category))
             return Kind.OTHER;
+        // RuStore posts download/install progress on this channel even when
+        // CATEGORY_PROGRESS is absent. The APK export receipt is separate.
+        if ("ru.vk.store".equals(pkg) && "APP_DOWNLOADING".equals(channel)) return Kind.SERVICE;
         // MAX 26.41 uses promo on its miscellaneous channel for the
         // downloaded-update notice. Other apps' promos are unrelated.
         if ("ru.oneme.app".equals(pkg) && "ru.oneme.app.misc".equals(channel)

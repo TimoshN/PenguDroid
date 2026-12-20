@@ -3266,6 +3266,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         // the initial one.
         activities: &info.activities,
         application_theme: info.application_theme,
+        label_res: info.label_res,
         network_security_config: info.network_security_config,
         uses_cleartext_traffic: info.uses_cleartext_traffic,
         // `ActivityInfo.theme` decides whether AppCompat accepts the activity:

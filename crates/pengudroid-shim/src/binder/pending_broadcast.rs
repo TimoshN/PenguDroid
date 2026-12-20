@@ -1,8 +1,8 @@
-//! Local identity for immutable, explicit PendingIntent broadcasts.
+//! Local PendingIntent identities for alarms, notifications and export results.
 //!
-//! AlarmManager is not backed by a host scheduler. Creating a token lets an
-//! app register/cancel its own optional alarms, but the token does not dispatch
-//! broadcasts, wake the device, or grant access to another package.
+//! These tokens do not dispatch intents, wake the device, or grant access to
+//! another package. Notification builders still require a non-null content
+//! intent before starting work (e.g. RuStore's DownloadWorker).
 
 use super::{
     handle_for, push_flat_handle, read_string16, read_string8, u32_at, AtomicU32, Mutex, Ordering,
@@ -10,6 +10,8 @@ use super::{
 };
 
 const BROADCAST: u32 = 1;
+const ACTIVITY: u32 = 2;
+const MUTABLE: u32 = 0x0200_0000;
 const IMMUTABLE: u32 = 0x0400_0000;
 const UPDATE_CURRENT: u32 = 0x0800_0000;
 const CANCEL_CURRENT: u32 = 0x1000_0000;
@@ -47,8 +49,19 @@ pub unsafe extern "C" fn __pengudroid_binder_set_pending_broadcast_transactions(
 struct Key {
     package: String,
     request_code: u32,
-    class: String,
-    action: Option<String>,
+    target: Target,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Broadcast {
+        class: String,
+        action: Option<String>,
+    },
+    ActivityView {
+        uri: String,
+        scoped: bool,
+    },
 }
 
 fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
@@ -56,8 +69,9 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
         return None;
     }
     let (descriptor, ty) = read_string16(data, 12)?;
+    let kind = u32_at(data, ty)?;
     if descriptor.as_deref() != Some("android.app.IActivityManager")
-        || u32_at(data, ty)? != BROADCAST
+        || !matches!(kind, BROADCAST | ACTIVITY)
     {
         return None;
     }
@@ -68,7 +82,7 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
     if with_feature {
         at = read_string16(data, at)?.1;
     }
-    // getBroadcastAsUser sends a null activity token and resultWho.
+    // Both getBroadcastAsUser and getActivityAsUser send a null token and resultWho.
     if u32_at(data, at)? != BINDER_TYPE_BINDER || data.get(at + 8..at + 28)? != [0; 20] {
         return None;
     }
@@ -78,26 +92,49 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
     if who.is_some() || u32_at(data, at + 4)? != 1 || u32_at(data, at + 8)? != 1 {
         return None;
     }
-    let (action, uri) = read_string8(data, at + 12)?;
-    if u32_at(data, uri)? != 0 {
-        return None;
-    }
-    let (mime, at) = read_string8(data, uri + 4)?;
+    let (action, at) = read_string8(data, at + 12)?;
+    let (uri, at) = match (kind, u32_at(data, at)?) {
+        (BROADCAST, 0) => (None, at + 4),
+        (ACTIVITY, 1..=3) if action.as_deref() == Some("android.intent.action.VIEW") => {
+            read_string8(data, at + 4)?
+        }
+        _ => return None,
+    };
+    let (mime, at) = read_string8(data, at)?;
     let (identifier, at) = read_string8(data, at)?;
     let (scope, at) = read_string8(data, at + 8)?; // skip Intent flags
-    let (target, at) = read_string16(data, at)?;
-    let (class, at) = read_string16(data, at)?;
-    if mime.is_some()
-        || identifier.is_some()
-        || scope.as_deref().is_some_and(|scope| scope != hosted)
-        || target.as_deref() != Some(hosted)
-        || data.get(at..at + 16)? != [0; 16]
-    // no bounds, categories, selector or clip data
-    {
+    if mime.is_some() || identifier.is_some() || scope.as_deref().is_some_and(|s| s != hosted) {
         return None;
     }
-    let class = class.filter(|name| !name.is_empty())?;
-    // PendingIntent.getBroadcastAsUser sends a null resolvedTypes array
+    let (component, at) = read_string16(data, at)?;
+    let (target, at) = match (kind, component.as_deref()) {
+        (BROADCAST, Some(package)) if package == hosted => {
+            let (class, at) = read_string16(data, at)?;
+            let class = class.filter(|name| !name.is_empty())?;
+            (Target::Broadcast { class, action }, at)
+        }
+        // A null ComponentName has only one null String16. Keep the full
+        // data URI in the identity; extras such as the title are not keys.
+        (ACTIVITY, None) => {
+            let uri = uri?;
+            let (scheme, _) = uri.split_once(':')?;
+            if !super::activity_resolve::valid_scheme(scheme) {
+                return None;
+            }
+            (
+                Target::ActivityView {
+                    uri,
+                    scoped: scope.is_some(),
+                },
+                at,
+            )
+        }
+        _ => return None,
+    };
+    if data.get(at..at + 16)? != [0; 16] {
+        return None; // no bounds, categories, selector or clip data
+    }
+    // Both methods send a null resolvedTypes array
     // (not a one-element array containing null) for an untyped Intent.
     let tail = data.len().checked_sub(16)?;
     if tail < at + 16
@@ -109,8 +146,16 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
         return None;
     }
     let flags = u32_at(data, tail + 4)?;
-    if flags & IMMUTABLE == 0
-        || flags & !(IMMUTABLE | UPDATE_CURRENT | CANCEL_CURRENT | NO_CREATE) != 0
+    // Session.commit requires a mutable result sender. Expose a non-sendable
+    // identity only for the store's own explicit installer callback, never
+    // general mutable PendingIntents. RuStoreExport delivers the local result.
+    let installer_result = hosted == "ru.vk.store"
+        && flags == MUTABLE
+        && matches!(&target, Target::Broadcast { class, action: None }
+            if class == "ru.vk.store.lib.installer.session.SessionInstallerBroadcastReceiver");
+    if !installer_result
+        && (flags & IMMUTABLE == 0
+            || flags & !(IMMUTABLE | UPDATE_CURRENT | CANCEL_CURRENT | NO_CREATE) != 0)
     {
         return None;
     }
@@ -118,8 +163,7 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
         Key {
             package: package?,
             request_code,
-            class,
-            action,
+            target,
         },
         flags,
     ))
@@ -200,17 +244,19 @@ mod tests {
         Key {
             package: "example.app".into(),
             request_code,
-            class: "example.app.Receiver".into(),
-            action: Some("example.action".into()),
+            target: Target::Broadcast {
+                class: "example.app.Receiver".into(),
+                action: Some("example.action".into()),
+            },
         }
     }
 
-    fn request(feature: bool, target: &str, flags: u32) -> Vec<u8> {
+    fn header(feature: bool, kind: u32, package: &str) -> Vec<u8> {
         let mut data = vec![0; 8];
         data.extend_from_slice(b"TSYS");
         data.extend(super::super::string16("android.app.IActivityManager"));
-        data.extend(BROADCAST.to_ne_bytes());
-        data.extend(super::super::string16("example.app"));
+        data.extend(kind.to_ne_bytes());
+        data.extend(super::super::string16(package));
         if feature {
             data.extend(u32::MAX.to_ne_bytes());
         }
@@ -220,10 +266,18 @@ mod tests {
         data.extend(123u32.to_ne_bytes());
         data.extend(1u32.to_ne_bytes()); // Intent array length
         data.extend(1u32.to_ne_bytes()); // non-null Intent
-        let action = b"example.action";
-        data.extend((action.len() as u32).to_ne_bytes());
-        data.extend(action);
+        data
+    }
+
+    fn string8(data: &mut Vec<u8>, value: &str) {
+        data.extend((value.len() as u32).to_ne_bytes());
+        data.extend(value.as_bytes());
         data.resize((data.len() + 4) & !3, 0); // NUL and String8 padding
+    }
+
+    fn request(feature: bool, target: &str, flags: u32) -> Vec<u8> {
+        let mut data = header(feature, BROADCAST, "example.app");
+        string8(&mut data, "example.action");
         for word in [0u32, u32::MAX, u32::MAX, 0, 0, u32::MAX] {
             data.extend(word.to_ne_bytes()); // URI, MIME, identifier, flags, package
         }
@@ -258,6 +312,75 @@ mod tests {
                 "example.app"
             )
             .is_none());
+        }
+    }
+
+    #[test]
+    fn mutable_sender_is_limited_to_the_rustore_install_result() {
+        let request = |package, receiver, flags| {
+            let mut data = header(true, BROADCAST, package);
+            for word in [u32::MAX, 0, u32::MAX, u32::MAX, 0, 0, u32::MAX] {
+                data.extend(word.to_ne_bytes());
+            }
+            data.extend(super::super::string16(package));
+            data.extend(super::super::string16(receiver));
+            data.extend([0; 16]);
+            for word in [u32::MAX - 1, u32::MAX, u32::MAX, flags, 0, 0] {
+                data.extend(word.to_ne_bytes());
+            }
+            parse(&data, true, package)
+        };
+        let receiver = "ru.vk.store.lib.installer.session.SessionInstallerBroadcastReceiver";
+        assert!(request("ru.vk.store", receiver, MUTABLE).is_some());
+        assert!(request("ru.vk.store", "other.Receiver", MUTABLE).is_none());
+        assert!(request("other.app", receiver, MUTABLE).is_none());
+        assert!(request("ru.vk.store", receiver, MUTABLE | IMMUTABLE).is_none());
+    }
+
+    fn view_request(feature: bool, uri: &str, scope: Option<&str>, flags: u32) -> Vec<u8> {
+        let mut data = header(feature, ACTIVITY, "example.app");
+        string8(&mut data, "android.intent.action.VIEW");
+        data.extend(1u32.to_ne_bytes()); // Uri.StringUri
+        string8(&mut data, uri);
+        for word in [u32::MAX, u32::MAX, 0x1000_8000, 0] {
+            data.extend(word.to_ne_bytes()); // MIME, identifier, flags, extended flags
+        }
+        if let Some(package) = scope {
+            string8(&mut data, package);
+        } else {
+            data.extend(u32::MAX.to_ne_bytes());
+        }
+        data.extend(u32::MAX.to_ne_bytes()); // null component
+        data.extend([0; 16]);
+        for word in [u32::MAX - 1, u32::MAX, u32::MAX, flags, 0, 0] {
+            data.extend(word.to_ne_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn notification_activity_identity_includes_uri_and_package_scope() {
+        let flags = IMMUTABLE | UPDATE_CURRENT;
+        for feature in [true, false] {
+            let view = |uri, scope, flags| {
+                parse(
+                    &view_request(feature, uri, scope, flags),
+                    feature,
+                    "example.app",
+                )
+            };
+            let uri = "example://item/123";
+            let (first, _) = view(uri, None, flags).unwrap();
+            assert_ne!(first, key(123));
+            assert_ne!(first, view("example://item/456", None, flags).unwrap().0);
+            assert_ne!(first, view(uri, Some("example.app"), flags).unwrap().0);
+            assert_eq!(first, view(uri, None, IMMUTABLE | NO_CREATE).unwrap().0);
+            assert!(view(uri, Some("other.app"), flags).is_none());
+            assert!(view(uri, None, UPDATE_CURRENT).is_none());
+            assert!(view("missing-scheme", None, flags).is_none());
+            let data = view_request(feature, uri, None, flags);
+            assert!(parse(&data, feature, "other.app").is_none());
+            assert!(parse(&data[..data.len() - 4], feature, "example.app").is_none());
         }
     }
 

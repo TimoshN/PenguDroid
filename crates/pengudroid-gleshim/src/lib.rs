@@ -4467,9 +4467,9 @@ fn native_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImag
     IMAGES.get_or_init(Default::default)
 }
 
-/// Images whose buffer address a newer buffer took over. Keyed by the image
-/// itself: their own users still hold and destroy them by handle.
-fn retired_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImage>> {
+/// Images not cached by buffer address: independent dma-buf imports and
+/// displaced cache entries. Their users destroy them by EGLImage handle.
+fn uncached_images() -> &'static Mutex<std::collections::HashMap<usize, NativeImage>> {
     static RETIRED: OnceLock<Mutex<std::collections::HashMap<usize, NativeImage>>> = OnceLock::new();
     RETIRED.get_or_init(Default::default)
 }
@@ -4525,6 +4525,26 @@ unsafe fn create_native_buffer_image(
     dpy: EGLDisplay,
     buffer: EGLClientBuffer,
 ) -> EGLImageKHR {
+    if let Some(image) = dmabuf::heap::import_bitmap(host, dpy, buffer) {
+        // Each import is a fresh EGLImage. The AHB, not the temporary image,
+        // owns the backing fd between upload and rendering.
+        if !image.is_null() {
+            uncached_images()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    image as usize,
+                    NativeImage {
+                        image: image as usize,
+                        references: 1,
+                        video: None,
+                        yuv: None,
+                        storage: Storage::Plain,
+                    },
+                );
+        }
+        return image;
+    }
     let key = buffer as usize;
     // Identify the storage first: a different buffer may live at this address now.
     let video_source = if hosted_video_textures() {
@@ -4564,7 +4584,7 @@ unsafe fn create_native_buffer_image(
                     "[gleshim] AHardwareBuffer {buffer:p} now holds a different buffer; image {:#x} retired",
                     entry.image
                 );
-                retired_images().lock().unwrap_or_else(|e| e.into_inner()).insert(entry.image, entry);
+                uncached_images().lock().unwrap_or_else(|e| e.into_inner()).insert(entry.image, entry);
             }
         }
     }
@@ -4764,7 +4784,7 @@ pub unsafe extern "C" fn eglDestroyImageKHR(dpy: EGLDisplay, image: EGLImageKHR)
                 }
                 images.remove(&key)
             } else {
-                let mut retired = retired_images().lock().unwrap_or_else(|e| e.into_inner());
+                let mut retired = uncached_images().lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = retired.get_mut(&(image as usize)) else {
                     return EGL_TRUE;
                 };

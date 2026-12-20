@@ -17,9 +17,38 @@ Page {
         id: pusher
     }
 
+    // Both cold launch and OpenURI on a running instance land here. Wait
+    // for the active job and Silica transitions before leaving the old form.
+    Timer {
+        interval: 100
+        repeat: true
+        running: packageOpen.pending && !packager.busy
+        onTriggered: {
+            if (pageStack.busy || !pageStack.currentPage || pusher.running)
+                return
+            if (pageStack.currentPage !== page) {
+                pageStack.pop(page)
+                return
+            }
+            if (page.status !== PageStatus.Active)
+                return
+            var path = packageOpen.takePath()
+            if (!path || !packager.templateReady) {
+                pusher.push(pageStack, Qt.resolvedUrl("ErrorPage.qml"), {
+                    message: !path ? qsTr("Выберите доступный локальный файл APK или XAPK.")
+                                   : qsTr("Файлы среды PenguDroid не найдены. Переустановите PenguDroid Packager.")
+                })
+                return
+            }
+            packager.analyze(path)
+        }
+    }
+
     Connections {
         target: packager
         onAnalysisReady: {
+            if (packageOpen.pending)
+                return
             if (packager.analysis && packager.analysis.ok === true) {
                 pusher.push(pageStack, Qt.resolvedUrl("ConfigurePage.qml"), { analysis: packager.analysis })
             } else {
@@ -27,7 +56,10 @@ Page {
                             { message: (packager.analysis && packager.analysis.error) || qsTr("Не удалось прочитать APK") })
             }
         }
-        onFailed: pusher.push(pageStack, Qt.resolvedUrl("ErrorPage.qml"), { message: packager.lastError })
+        onFailed: {
+            if (!packageOpen.pending)
+                pusher.push(pageStack, Qt.resolvedUrl("ErrorPage.qml"), { message: packager.lastError })
+        }
     }
 
     AppBar {

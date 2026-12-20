@@ -26,7 +26,44 @@ runs on the phone; no build host or `rpmbuild` is needed.
 - For foreground GPS, the APK must declare `ACCESS_FINE_LOCATION` and the
   package must request Aurora `Location` (`--permission Location`). See
   [Android LocationManager](AURORA_QT_HOST.md#android-locationmanager).
-- APK DEX is not compiled ahead of time on the phone.
+- APK DEX is not compiled ahead of time on the phone. The launcher requests
+  ART JIT by default for all apps. To force the interpreter for one app, set
+  `PENGUDROID_ART_JIT=0` in its prefix's `pengudroid.env` and restart it.
+  Existing RPMs embed their own launcher; rebuild them with the updated
+  template to pick up the new default.
+
+## Opening a package from Files
+
+Open a local APK or XAPK in Aurora's file manager and choose **PenguDroid
+Packager**. The app handles RuntimeManager `OpenURI` as well as a local path
+or `file:` URL supplied at launch. It selects the file for analysis and opens
+the same configuration form as the built-in picker. No build starts until
+you press **Собрать RPM**. If the worker is busy, the latest new selection
+waits for it to finish.
+
+Aurora 5.2 identifies XAPKs as `application/zip`. Packager therefore appears
+in the archive chooser too; choose **Только сейчас** to keep your usual ZIP
+handler. The worker accepts only readable local files with an `.apk` or
+`.xapk` suffix, case-insensitively. The relevant folder permission (e.g.
+Downloads) is still required.
+
+## Saving APKs from RuStore
+
+For the Android package `ru.vk.store`, keep the Aurora **Downloads** permission
+enabled. The embedded [export bridge](../runtime/rustore/) receives the files
+written by RuStore's installer worker. On commit it saves a single APK as
+`~/Downloads/RuStore/<package>.apk` or keeps the APKs of a split package
+together in `~/Downloads/RuStore/<package>/`. Existing names get a numeric
+suffix. Metadata files such as `.dm` aren't exported.
+
+This is file export, not installation. No APK is launched or registered. The
+bridge reports installation as blocked by the export-only policy. Unlike an
+aborted installation, this does not ask RuStore to retry the same session.
+RuStore may show an installation error; check the saved file or the
+`RuStoreExport: Saved` log entry.
+The APKs are not re-signed or verified as trusted by the export step. Rebuild
+the bridge with `ANDROID_JAR=… R8_JAR=… runtime/rustore/build.sh` before
+rebuilding the launcher if you change the Java sources.
 
 ## What the application RPM contains
 

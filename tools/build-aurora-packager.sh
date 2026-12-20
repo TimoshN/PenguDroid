@@ -227,9 +227,25 @@ build_qt() {
     output=$2
     log=$3
     mkdir -p "$output"
+    # Some SDKs install the Qt runtime in the build target but keep its
+    # matching development headers only in the pristine .default target.
+    # sb2 cannot see the sibling target, so stage only the public headers.
+    runtime_args=
+    if [ ! -e "$SYSROOT/usr/include/RuntimeManager/RuntimeDispatcher" ] &&
+       [ -e "$SYSROOT/usr/lib/libruntime-manager-qt5.so.1" ]; then
+        # The 5.1 ARMv7 SDK ships these architecture-independent headers
+        # only in its matching emulator sysroot. Always link the target DSO.
+        for headers in "$SYSROOT.default" "${SYSROOT%-$ARCH}-x86_64.default"; do
+            [ -f "$headers/usr/include/RuntimeManager/RuntimeDispatcher" ] || continue
+            mkdir -p "$output/runtime-include"
+            cp -R "$headers/usr/include/RuntimeManager" "$output/runtime-include/"
+            runtime_args=RUNTIME_MANAGER_HEADERS=runtime-include
+            break
+        done
+    fi
     REL_BUILD=$(realpath --relative-to="$HOME" "$output")
     REL_PRO=$(realpath --relative-to="$HOME" "$project")
-    if ! "$SDK_CHROOT" bash -c "cd \"\$HOME/$REL_BUILD\" && sb2 -t $TARGET -m sdk-build bash -c 'qmake \"\$HOME/$REL_PRO\" && make -j\$(nproc)'" \
+    if ! "$SDK_CHROOT" bash -c "cd \"\$HOME/$REL_BUILD\" && sb2 -t $TARGET -m sdk-build bash -c 'qmake \"\$HOME/$REL_PRO\" $runtime_args && make -j\$(nproc)'" \
             >"$log" 2>&1; then
         echo "error: qmake/make failed; see $log" >&2
         grep -Ei 'error' -A 3 "$log" | head -40

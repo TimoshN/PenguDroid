@@ -8,7 +8,8 @@
 //!
 //! hwui only uses five entry points (`allocate`, `describe`, `acquire`,
 //! `release`, `to_ANativeWindowBuffer`), so the shim provides them itself and
-//! backs each buffer with a `memfd`. That keeps the whole pipeline inside the
+//! uses memfd storage or, for GPU-only bitmaps on supported hosts, a dma-buf.
+//! That keeps the whole pipeline inside the
 //! host process, which is the same idea as the rest of the shim: no HAL, no
 //! binder round-trip, just a file descriptor.
 
@@ -147,7 +148,7 @@ pub unsafe extern "C" fn __pengudroid_native_buffer_memfd(
         return -1;
     }
     let owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
-    if !owned.contains(&(buffer.handle as usize)) {
+    if !matches!(owned.get(&(buffer.handle as usize)), Some(None)) {
         return -1;
     }
     let fd = libc::fcntl((*buffer.handle).data[0], libc::F_DUPFD_CLOEXEC, 0);
@@ -264,8 +265,11 @@ unsafe extern "C" fn native_buffer_release(base: *mut NativeBase) {
 
 // A native_handle_t header identifies its ABI, not its allocator. Do not decode
 // arbitrary vendor handles as our memfd metadata, even if their headers match.
-fn owned_handles() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static HANDLES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+// Only dma-heap bitmaps carry an import descriptor. Keep it with the mapper
+// handle so it is removed on free even when libui releases the last RefBase.
+type HostedHandles = std::collections::HashMap<usize, Option<HardwareBufferDesc>>;
+fn owned_handles() -> &'static std::sync::Mutex<HostedHandles> {
+    static HANDLES: std::sync::OnceLock<std::sync::Mutex<HostedHandles>> =
         std::sync::OnceLock::new();
     HANDLES.get_or_init(Default::default)
 }
@@ -274,7 +278,7 @@ fn register_handle(handle: *const NativeHandle) {
     owned_handles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(handle as usize);
+        .insert(handle as usize, None);
 }
 
 fn unregister_handle(handle: *const NativeHandle) {
@@ -1079,7 +1083,7 @@ unsafe fn mapper_allocation_size(handle: *const NativeHandle, out: *mut u64) -> 
         return -libc::EINVAL;
     }
     let owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
-    if !owned.contains(&(handle as usize)) || (*handle).num_fds != 1 {
+    if !owned.contains_key(&(handle as usize)) || (*handle).num_fds != 1 {
         return -libc::ENOTSUP;
     }
 
@@ -1768,6 +1772,54 @@ pub unsafe extern "C" fn _ZN7android19GraphicBufferMapper14lockAsyncYCbCrEPK13na
     )
 }
 
+/// HWUI's immutable bitmaps are uploaded and sampled in separate EGL contexts.
+/// Only hand GPU-only RGBA buffers to the host allocator. CPU/codec buffers
+/// still need the hosted mapper and its original stride and lock semantics.
+fn gpu_bitmap(desc: &HardwareBufferDesc) -> bool {
+    const GPU_SAMPLED_IMAGE: u64 = 0x100;
+    desc.usage == GPU_SAMPLED_IMAGE && desc.format == FORMAT_RGBA_8888 && desc.layers == 1
+}
+
+unsafe fn allocate_bitmap_dma(desc: &mut HardwareBufferDesc) -> Option<i32> {
+    if !gpu_bitmap(desc) {
+        return None;
+    }
+    type Allocate = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
+    let symbol = libc::dlsym(
+        libc::RTLD_DEFAULT,
+        c"__pengudroid_allocate_bitmap_dma".as_ptr(),
+    );
+    if symbol.is_null() {
+        return None;
+    }
+    let allocate: Allocate = std::mem::transmute(symbol);
+    let fd = allocate(desc.width, desc.height, &mut desc.stride);
+    (fd >= 0).then_some(fd)
+}
+
+/// Borrow the fd only for the duration of the EGL import. The caller holds a
+/// live AHardwareBuffer (or its embedded ANativeWindowBuffer) through the call.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_bitmap_dma(
+    buffer: *const c_void,
+    desc: *mut HardwareBufferDesc,
+) -> i32 {
+    if buffer.is_null() || desc.is_null() {
+        return -1;
+    }
+    let handle = if buffer.cast::<i32>().read() == NATIVE_BUFFER_MAGIC {
+        (*buffer.cast::<NativeWindowBuffer>()).handle
+    } else {
+        AHardwareBuffer_getNativeHandle(buffer.cast_mut().cast())
+    };
+    let owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(bitmap)) = owned.get(&(handle as usize)) else {
+        return -1;
+    };
+    desc.write(*bitmap);
+    (*handle).data[0]
+}
+
 /// `AHardwareBuffer_allocate(desc, out)`.
 #[no_mangle]
 pub unsafe extern "C" fn AHardwareBuffer_allocate(
@@ -1790,15 +1842,55 @@ pub unsafe extern "C" fn AHardwareBuffer_allocate(
     if d.stride == 0 {
         d.stride = d.width;
     }
-    let size = bytes_for(&d);
-    let name = c"pengudroid-ahb";
-    let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
-    if fd < 0 {
-        return -12; // ENOMEM
-    }
-    if libc::ftruncate(fd, size as libc::off_t) != 0 {
-        libc::close(fd);
-        return -12;
+    let dma = allocate_bitmap_dma(&mut d);
+    let fd = if let Some(fd) = dma {
+        fd
+    } else {
+        let fd = libc::memfd_create(c"pengudroid-ahb".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return -12; // ENOMEM
+        }
+        if libc::ftruncate(fd, bytes_for(&d) as libc::off_t) != 0 {
+            libc::close(fd);
+            return -12;
+        }
+        fd
+    };
+    let handle = NativeHandle {
+        version: NATIVE_HANDLE_VERSION,
+        num_fds: 1,
+        num_ints: 6,
+        data: [
+            fd,
+            d.stride as i32,
+            d.format as i32,
+            d.width as i32,
+            d.height as i32,
+            d.usage as u32 as i32,
+            (d.usage >> 32) as u32 as i32,
+            0,
+        ],
+    };
+    if dma.is_some() {
+        // HWUI calls GraphicBuffer::fromAHardwareBuffer and holds an sp<>.
+        // A FakeHardwareBuffer has no C++ RefBase. Ask libnativewindow to
+        // clone our handle into a genuine GraphicBuffer through our mapper.
+        const CLONE_HANDLE: i32 = 3;
+        let status = AHardwareBuffer_createFromHandle(&d, &handle, CLONE_HANDLE, out);
+        libc::close(fd); // CLONE_HANDLE never takes the original descriptor.
+        if status != 0 {
+            return status;
+        }
+        let imported = AHardwareBuffer_getNativeHandle(*out);
+        let mut owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bitmap) = owned.get_mut(&(imported as usize)) {
+            *bitmap = Some(d);
+            return 0;
+        }
+        drop(owned);
+        AHardwareBuffer_release(*out);
+        *out = std::ptr::null_mut();
+        return -libc::ENOTSUP;
     }
     let buf = Box::new(FakeHardwareBuffer {
         magic: AHB_MAGIC,
@@ -1806,21 +1898,7 @@ pub unsafe extern "C" fn AHardwareBuffer_allocate(
         fd,
         refs: AtomicI32::new(1),
         window_buffer: NativeWindowBuffer::for_hardware_buffer(&d),
-        handle: NativeHandle {
-            version: NATIVE_HANDLE_VERSION,
-            num_fds: 1,
-            num_ints: 6,
-            data: [
-                fd,
-                d.stride as i32,
-                d.format as i32,
-                d.width as i32,
-                d.height as i32,
-                d.usage as u32 as i32,
-                (d.usage >> 32) as u32 as i32,
-                0,
-            ],
-        },
+        handle,
     });
     let mut buf = buf;
     buf.window_buffer.handle = &buf.handle;
@@ -2155,7 +2233,7 @@ pub(crate) unsafe fn graphicbuffer_handle(
     if !owned_handles()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&(handle as usize))
+        .contains_key(&(handle as usize))
     {
         return std::ptr::null();
     }
@@ -2447,6 +2525,47 @@ mod plane_layout_tests {
     }
 
     #[test]
+    fn only_gpu_sampled_single_layer_rgba_uses_bitmap_storage() {
+        let mut d = desc(92, 92, FORMAT_RGBA_8888, 92);
+        d.usage = 0x100;
+        assert!(gpu_bitmap(&d));
+        for usage in [0, 0x103, 0x130, 0x300] {
+            assert!(!gpu_bitmap(&HardwareBufferDesc { usage, ..d }));
+        }
+        assert!(!gpu_bitmap(&HardwareBufferDesc { layers: 2, ..d }));
+        assert!(!gpu_bitmap(&HardwareBufferDesc {
+            format: FORMAT_YV12,
+            ..d
+        }));
+    }
+
+    #[test]
+    fn bitmap_import_borrows_the_same_storage_through_both_client_buffer_forms() {
+        let mut buffer = std::ptr::null_mut();
+        let mut out = HardwareBufferDesc::default();
+        unsafe {
+            // Stand in for a dma-heap allocation with a real, owned memfd.
+            let d = desc(575, 431, FORMAT_RGBA_8888, 576);
+            assert_eq!(AHardwareBuffer_allocate(&d, &mut buffer), 0);
+            let native = AHardwareBuffer_to_ANativeWindowBuffer(buffer);
+            let query = |ptr, out: &mut HardwareBufferDesc| __pengudroid_bitmap_dma(ptr, out);
+            assert_eq!(query(buffer.cast(), &mut out), -1);
+            assert_eq!(query(native.cast(), &mut out), -1);
+            let handle = AHardwareBuffer_getNativeHandle(buffer) as usize;
+            *owned_handles().lock().unwrap().get_mut(&handle).unwrap() = Some(d);
+            let fd = query(buffer.cast(), &mut out);
+            assert_eq!(fd, (*buffer).fd);
+            assert_eq!((out.width, out.height, out.stride), (575, 431, 576));
+            assert_eq!(query(native.cast(), &mut out), fd);
+            let foreign = NativeWindowBuffer::default();
+            assert_eq!(query(std::ptr::from_ref(&foreign).cast(), &mut out), -1);
+            assert!(libc::fcntl(fd, libc::F_GETFD) >= 0);
+            AHardwareBuffer_release(buffer);
+            assert!(!owned_handles().lock().unwrap().contains_key(&handle));
+        }
+    }
+
+    #[test]
     fn packed_rgb_is_one_plane_with_its_pixel_size() {
         let rgba = plane_layout(&desc(4, 2, FORMAT_RGBA_8888, 5));
         assert_eq!((rgba.count, rgba.total), (1, 40));
@@ -2667,7 +2786,7 @@ mod plane_layout_tests {
             assert!(owned_handles()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&key));
+                .contains_key(&key));
             assert_eq!(libc::fcntl(fd, libc::F_GETFD) >= 0, true);
             // The dying-clone path passes whatever `sInstance` holds; it must
             // not be dereferenced, and a null handle must stay a no-op.
@@ -2685,7 +2804,7 @@ mod plane_layout_tests {
             assert!(!owned_handles()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&key));
+                .contains_key(&key));
             assert!(!mappings()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

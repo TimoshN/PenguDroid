@@ -63,7 +63,10 @@ pub(crate) unsafe fn supported(host: &Host) -> bool {
     let Some(current) = host.get_current_display else {
         return false;
     };
-    let display = current();
+    supports_import(host, current())
+}
+
+unsafe fn supports_import(host: &Host, display: crate::EGLDisplay) -> bool {
     if display.is_null() {
         return false;
     }
@@ -92,6 +95,88 @@ fn allocate(length: u64) -> Result<OwnedFd, String> {
         ));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(request.fd as i32) })
+}
+
+/// Return an owned fd and pixel stride to the guest AHardwareBuffer allocator.
+/// A decoder thread has no current EGL context; use the initialized display.
+#[no_mangle]
+pub unsafe extern "C" fn __pengudroid_allocate_bitmap_dma(
+    width: u32,
+    height: u32,
+    stride: *mut u32,
+) -> i32 {
+    let Some((pitch, length)) = layout(width, height) else {
+        return -1;
+    };
+    let Some(Ok(host)) = crate::HOST.get() else {
+        return -1;
+    };
+    if stride.is_null()
+        || host.create_image_khr.is_none()
+        || host.destroy_image_khr.is_none()
+        || host.gl_egl_image_target_texture_2d.is_none()
+        || crate::hybris_host()
+        || !supports_import(host, crate::resolve_display(std::ptr::null_mut()))
+    {
+        return -1;
+    }
+    let Ok(fd) = allocate(length) else { return -1 };
+    stride.write(pitch / 4);
+    fd.into_raw_fd()
+}
+
+fn rgba_import_attrs(width: u32, height: u32, fd: i32, pitch: u32) -> [i32; 13] {
+    [
+        0x3057,
+        width as i32,
+        0x3056,
+        height as i32, // EGL_WIDTH, EGL_HEIGHT
+        0x3271,
+        DRM_FORMAT_ABGR8888 as i32,
+        0x3272,
+        fd,
+        0x3273,
+        0,
+        0x3274,
+        pitch as i32, // plane 0
+        EGL_NONE,
+    ]
+}
+
+/// HWUI creates an image on its decoder thread before posting the upload to
+/// GrallocUploadThread. Re-import the same AHB fd on RenderThread afterwards.
+pub(crate) unsafe fn import_bitmap(
+    host: &Host,
+    display: crate::EGLDisplay,
+    buffer: crate::EGLClientBuffer,
+) -> Option<crate::EGLImageKHR> {
+    type Bitmap = unsafe extern "C" fn(*mut libc::c_void, *mut crate::AhbDesc) -> i32;
+    static BITMAP: OnceLock<Option<Bitmap>> = OnceLock::new();
+    let bitmap = BITMAP
+        .get_or_init(|| {
+            crate::sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_bitmap_dma").and_then(crate::cast_fn)
+        })
+        .as_ref()?;
+    let mut desc = crate::AhbDesc::default();
+    let fd = bitmap(buffer, &mut desc);
+    if fd < 0 {
+        return None;
+    }
+    let attrs = rgba_import_attrs(desc.width, desc.height, fd, desc.stride * 4);
+    let image = (host.create_image_khr?)(
+        display,
+        std::ptr::null_mut(),
+        EGL_LINUX_DMA_BUF_EXT,
+        std::ptr::null_mut(),
+        attrs.as_ptr(),
+    );
+    if image.is_null() {
+        crate::log_once(format_args!(
+            "bitmap dma-buf import failed: {}",
+            host_error(host)
+        ));
+    }
+    Some(image)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -157,21 +242,7 @@ pub(crate) unsafe fn snapshot(
         modifier: 0,
         offset: 0,
     };
-    let attrs = [
-        0x3057,
-        width as i32,
-        0x3056,
-        height as i32, // EGL_WIDTH, EGL_HEIGHT
-        0x3271,
-        DRM_FORMAT_ABGR8888 as i32, // EGL_LINUX_DRM_FOURCC_EXT
-        0x3272,
-        fd.as_raw_fd(),
-        0x3273,
-        0,
-        0x3274,
-        stride as i32, // plane 0
-        EGL_NONE,
-    ];
+    let attrs = rgba_import_attrs(width, height, fd.as_raw_fd(), stride);
     let image = create(
         display,
         std::ptr::null_mut(),
@@ -244,6 +315,33 @@ pub(crate) unsafe fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitmap_import_uses_visible_size_and_aligned_byte_pitch() {
+        for (w, h, stride) in [(92, 92, 96), (575, 431, 576)] {
+            let (pitch, length) = layout(w, h).unwrap();
+            assert_eq!(pitch, stride * 4);
+            assert_eq!(length, u64::from(h * pitch));
+            assert_eq!(
+                rgba_import_attrs(w, h, 17, pitch),
+                [
+                    0x3057,
+                    w as i32,
+                    0x3056,
+                    h as i32,
+                    0x3271,
+                    0x3432_4241,
+                    0x3272,
+                    17,
+                    0x3273,
+                    0,
+                    0x3274,
+                    pitch as i32,
+                    EGL_NONE,
+                ]
+            );
+        }
+    }
+
     #[test]
     fn heap_layout_has_aligned_pitch_and_bounded_allocation() {
         assert_eq!(std::mem::size_of::<Allocation>(), 24);

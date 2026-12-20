@@ -7,6 +7,11 @@ installed and launched as an ordinary Aurora application. System WebView is
 included by default; permission-dependent bridges are enabled per APK. No AOT
 compiler is bundled.
 
+Select an APK or XAPK in the app, or use **Open with → PenguDroid Packager**
+in Aurora's file manager. Both routes lead to the same build settings.
+Aurora also lists the app for ZIP files because it detects XAPK as ZIP;
+only APK and XAPK filenames are accepted for external opening.
+
 Everything happens on the device:
 
 1. The APK is read (`src/zipreader.cpp`, binary manifest in `src/axml.cpp`,

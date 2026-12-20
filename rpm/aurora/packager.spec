@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.11
+Version:        0.3.12
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,8 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Sun Dec 20 2026 PenguDroid contributors - 0.3.12-1
+- Open local APKs and XAPKs from the Aurora file manager via OpenURI.
 * Sat Dec 19 2026 PenguDroid contributors - 0.3.11-1
 - Read each Android resource configuration separately and skip transparent launcher icons.
 - Fall back to the adaptive icon when the raster alternatives cannot be decoded (e.g. Yandex Go).

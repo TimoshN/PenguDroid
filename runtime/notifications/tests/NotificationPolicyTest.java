@@ -26,6 +26,15 @@ public final class NotificationPolicyTest {
 
     public static void main(String[] args) {
         NotificationPolicy normal = policy();
+        String store = "ru.vk.store";
+        String downloads = "APP_DOWNLOADING";
+        int ongoing = Notification.FLAG_ONGOING_EVENT;
+        NotificationPolicy.Kind progress = classify(store, null, ongoing, downloads, null, null, null, false);
+        check(normal.decide(progress, null, ongoing, 3, START), NotificationPolicy.Decision.SERVICE);
+        check(classify(store, "progress", 0, downloads, null, null, null, false), NotificationPolicy.Kind.SERVICE);
+        check(classify(store, null, 0, "pengudroid.apk.exports", null, null, null, false), OTHER);
+        check(classify("other", null, ongoing, downloads, null, null, null, false), OTHER);
+        check(policy("SERVICES=1").decide(progress, null, ongoing, 3, START), POST);
         String max = "ru.oneme.app";
         check(classify(max, MSG, 0, max + ".dialogs", null, null, null, false), DIRECT);
         check(classify(max, "promo", 0, max + ".misc", null, null, null, false), NotificationPolicy.Kind.SERVICE);

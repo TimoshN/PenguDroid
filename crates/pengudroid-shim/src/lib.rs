@@ -3751,18 +3751,52 @@ unsafe fn strlcat_impl(dst: *mut c_char, src: *const c_char, siz: usize) -> usiz
     dst_len + src_len
 }
 
+#[cfg(any(target_arch = "arm", target_arch = "aarch64", test))]
+unsafe fn is_art_jit_cache(name: *const c_char, setting: Option<&str>) -> bool {
+    !name.is_null() && CStr::from_ptr(name) == c"jit-cache" && env_flag(setting)
+}
+
+// ART can select its anonymous single-view cache if memfd creation fails,
+// but not if the executable view fails later. Check only the fresh JIT fd.
+// Linux rounds the length up to a page. Never touch the mapping: ART hasn't
+// sized the file yet. No fixed address, writable mapping or code execution.
+#[cfg(any(target_arch = "aarch64", test))]
+unsafe fn probe_jit_cache_rx(fd: RawFd) -> Result<(), c_int> {
+    let view = libc::mmap(
+        std::ptr::null_mut(),
+        1,
+        libc::PROT_READ | libc::PROT_EXEC,
+        libc::MAP_SHARED,
+        fd,
+        0,
+    );
+    if view == libc::MAP_FAILED {
+        return Err(*libc::__errno_location());
+    }
+    libc::munmap(view, 1);
+    Ok(())
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+unsafe fn checked_jit_cache_fd(fd: RawFd, probe: Result<(), c_int>) -> RawFd {
+    if let Err(error @ (libc::EACCES | libc::EPERM)) = probe {
+        libc::close(fd);
+        eprintln!("art: shared JIT cache RX denied (errno {error}); requesting ART single-view fallback");
+        *libc::__errno_location() = error;
+        return -1;
+    }
+    fd
+}
+
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: libc::c_uint) -> c_int {
     type Real = unsafe extern "C" fn(*const c_char, libc::c_uint) -> c_int;
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
-    if !name.is_null()
-        && std::ffi::CStr::from_ptr(name).to_bytes() == b"jit-cache"
-        && std::env::var_os("PENGUDROID_ART_JIT").is_some()
-    {
+    if is_art_jit_cache(name, std::env::var("PENGUDROID_ART_JIT").ok().as_deref()) {
         // This kernel/sandbox denies PROT_EXEC on a shared memfd. ART has a
         // documented anonymous single-view fallback for kernels without
-        // memfd_create; select it only for the explicit JIT opt-in.
+        // memfd_create; select it only when the launcher enables JIT.
         *libc::__errno_location() = libc::ENOSYS;
         return -1;
     }
@@ -3773,31 +3807,36 @@ pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: libc::c_uint) 
     real(name, flags)
 }
 
-#[cfg(target_arch = "arm")]
+// AArch64 libart calls this C++ entry point directly. Leave libc's
+// memfd_create alone there, including calls made by the host graphics stack.
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 #[export_name = "_ZN3art12memfd_createEPKcj"]
 pub unsafe extern "C" fn art_memfd_create(name: *const c_char, flags: libc::c_uint) -> c_int {
     type Real = unsafe extern "C" fn(*const c_char, libc::c_uint) -> c_int;
-    if !name.is_null()
-        && std::ffi::CStr::from_ptr(name).to_bytes() == b"jit-cache"
-        && std::env::var_os("PENGUDROID_ART_JIT").is_some()
-    {
+    let jit = is_art_jit_cache(name, std::env::var("PENGUDROID_ART_JIT").ok().as_deref());
+    #[cfg(target_arch = "arm")]
+    if jit {
         *libc::__errno_location() = libc::ENOSYS;
         return -1;
     }
-    let library = CString::new("libartbase.so").unwrap();
-    let symbol = CString::new("_ZN3art12memfd_createEPKcj").unwrap();
-    let handle = libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
-    let real = if handle.is_null() {
-        std::ptr::null_mut()
-    } else {
-        libc::dlsym(handle, symbol.as_ptr())
+    static NEXT: OnceLock<Option<Real>> = OnceLock::new();
+    let Some(real) = *NEXT.get_or_init(|| {
+        let handle = libc::dlopen(c"libartbase.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = libc::dlsym(handle, c"_ZN3art12memfd_createEPKcj".as_ptr());
+        (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, Real>(symbol))
+    }) else {
+        *libc::__errno_location() = libc::ENOSYS;
+        return -1;
     };
-    if real.is_null() {
-        *libc::__errno_location() = libc::ENOSYS;
-        return -1;
+    let fd = real(name, flags);
+    #[cfg(target_arch = "aarch64")]
+    if jit && fd >= 0 {
+        return checked_jit_cache_fd(fd, probe_jit_cache_rx(fd));
     }
-    let real: Real = std::mem::transmute(real);
-    real(name, flags)
+    fd
 }
 
 #[cfg(target_arch = "arm")]
@@ -9296,6 +9335,49 @@ mod tests {
         // `static mut` (which the `static_mut_refs` lint rejects).
         let p: *const [u64; 128] = &raw const __sF;
         assert_eq!(std::mem::size_of_val(unsafe { &*p }), 1024);
+    }
+
+    #[test]
+    fn only_enabled_art_jit_cache_requests_are_probed() {
+        unsafe {
+            assert!(is_art_jit_cache(c"jit-cache".as_ptr(), Some("1")));
+            assert!(!is_art_jit_cache(c"jit-cache".as_ptr(), Some("0")));
+            assert!(!is_art_jit_cache(c"jit-cache".as_ptr(), None));
+            assert!(!is_art_jit_cache(c"other".as_ptr(), Some("1")));
+            assert!(!is_art_jit_cache(std::ptr::null(), Some("1")));
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    #[test]
+    fn jit_cache_probe_leaves_size_and_fd_untouched() {
+        unsafe {
+            let fd = libc::memfd_create(c"probe-test".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            let file = std::fs::File::from_raw_fd(fd);
+            let result = probe_jit_cache_rx(fd);
+            assert!(matches!(result, Ok(()) | Err(libc::EACCES | libc::EPERM)));
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            assert_eq!(checked_jit_cache_fd(fd, Ok(())), fd);
+            assert_eq!(checked_jit_cache_fd(fd, Err(libc::ENOMEM)), fd);
+            file.set_len(4096).unwrap();
+        }
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    #[test]
+    fn jit_cache_permission_denial_closes_fd_and_reports_errno() {
+        for error in [libc::EACCES, libc::EPERM] {
+            unsafe {
+                let mut pipe = [-1; 2];
+                assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK), 0);
+                let mut reader = std::fs::File::from_raw_fd(pipe[0]);
+                assert_eq!(checked_jit_cache_fd(pipe[1], Err(error)), -1);
+                assert_eq!(*libc::__errno_location(), error);
+                // EOF proves the write end was closed, even if its number is reused.
+                assert_eq!(std::io::Read::read(&mut reader, &mut [0]).unwrap(), 0);
+            }
+        }
     }
 
     #[test]

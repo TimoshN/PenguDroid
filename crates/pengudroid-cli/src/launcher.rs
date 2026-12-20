@@ -854,44 +854,23 @@ pub fn launch(args: &[String]) -> i32 {
                      (set PENGUDROID_NATIVE_BRIDGE_LIB)"
                 );
             }
-            // JIT improves warm scrolling and installs the nterp implicit-null
-            // recovery handler. ARM32 uses ART's anonymous code-cache fallback.
-            // Keep Xint as the predictable default; explicit 1 enables JIT,
-            // explicit 0 forces the interpreter.
-            let jit_flag = |value: &str| {
-                let value = value.trim();
-                value == "1"
-                    || value.eq_ignore_ascii_case("true")
-                    || value.eq_ignore_ascii_case("yes")
-            };
-            let jit_setting = std::env::var("PENGUDROID_ART_JIT")
-                .ok()
-                .map(|v| jit_flag(&v))
-                .or_else(|| {
-                    env.iter()
-                        .find(|(key, _)| key == "PENGUDROID_ART_JIT")
-                        .map(|(_, value)| jit_flag(value))
-                });
-            let jit = jit_setting.unwrap_or(false);
-            // Code compiled ahead of time on the build host
-            // (tools/aot-compile-apk.sh, shipped in oat/arm64/<APK stem>/)
-            // only executes without -Xint; the JIT covers everything it did
-            // not compile and the nterp recovery handler is installed as for
-            // JIT. An explicit PENGUDROID_ART_JIT keeps its meaning.
-            let precompiled = crate::apk::precompiled_odex_count(&app_path);
-            let aot = precompiled > 0 && jit_setting.is_none();
-            if aot {
-                cmd.env("PENGUDROID_ART_JIT", "1");
-                eprintln!(
-                    "pengudroid launch: {precompiled} precompiled odex file(s) beside the APK; ART runs them without -Xint"
-                );
+            apply_aurora_package_env(&mut cmd, &info.package, &env);
+            apply_art_guest_env(
+                &mut cmd,
+                &env,
+                std::env::var_os("PENGUDROID_QT_HOST").is_some(),
+            );
+            if info.package == "ru.vk.store" {
+                // The child's HOME is the private Android prefix. Export to
+                // the launcher's Downloads instead, under Aurora's own grant.
+                if let Some(home) = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                {
+                    cmd.env("PENGUDROID_RUSTORE_DOWNLOADS", home.join("Downloads"));
+                    cmd.env("PENGUDROID_PROP_fw.revocable_fd", "1");
+                }
             }
-            if !jit && !aot {
-                cmd.arg("--vm-option").arg("-Xint");
-            } else if !aot {
-                eprintln!("pengudroid launch: ART JIT enabled (without -Xint)");
-            }
-            // Diagnostic escape hatch: extra ART options, e.g. `-verbose:oat`.
             let setting = |key: &str| {
                 std::env::var(key)
                     .ok()
@@ -901,20 +880,16 @@ pub fn launch(args: &[String]) -> i32 {
                             .map(|(_, value)| value.clone())
                     })
             };
-            let extra = setting("PENGUDROID_ART_VM_OPTIONS");
-            let options = extra.as_deref().or_else(|| default_jit_options(&info.package, aot));
-            for option in options.unwrap_or_default().split_whitespace() {
-                cmd.arg("--vm-option").arg(option);
-            }
+            configure_art_execution(
+                &mut cmd,
+                &info.package,
+                crate::apk::precompiled_odex_count(&app_path),
+                setting("PENGUDROID_ART_JIT").as_deref(),
+                setting("PENGUDROID_ART_VM_OPTIONS").as_deref(),
+            );
             if !app_args.is_empty() {
                 cmd.arg("--").args(&app_args);
             }
-            apply_aurora_package_env(&mut cmd, &info.package, &env);
-            apply_art_guest_env(
-                &mut cmd,
-                &env,
-                std::env::var_os("PENGUDROID_QT_HOST").is_some(),
-            );
             if let Some(dir) = asset_root(&app_path, &prefix, &split_paths) {
                 cmd.current_dir(dir);
             }
@@ -1570,6 +1545,39 @@ fn mt6765_qt_host() -> bool {
         && std::env::var_os("PENGUDROID_QT_HOST").is_some()
         && aurora_hybris_host()
         && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file()
+}
+
+/// Use JIT for every APK by default, with or without precompiled DEX. Apply
+/// this after the prefix environment: ART and the shim must agree on whether
+/// to install nterp recovery and the ARM32 anonymous code-cache fallback.
+fn configure_art_execution(
+    cmd: &mut std::process::Command,
+    package: &str,
+    precompiled: usize,
+    jit_setting: Option<&str>,
+    extra: Option<&str>,
+) {
+    const JIT: &str = "PENGUDROID_ART_JIT";
+    let jit = jit_setting.is_none_or(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+    });
+    let explicit_xint = extra.is_some_and(|s| s.split_whitespace().any(|arg| arg == "-Xint"));
+    let auto_aot = precompiled > 0 && jit_setting.is_none();
+    if jit && !explicit_xint {
+        cmd.env(JIT, "1");
+        eprintln!("pengudroid launch: ART JIT requested ({precompiled} precompiled odex files)");
+    } else {
+        // Some shim hooks check presence, not the value of the variable.
+        cmd.env_remove(JIT);
+        if !explicit_xint {
+            cmd.arg("--vm-option").arg("-Xint");
+        }
+    }
+    let options = extra.or_else(|| default_jit_options(package, auto_aot));
+    for option in options.unwrap_or_default().split_whitespace() {
+        cmd.arg("--vm-option").arg(option);
+    }
 }
 
 fn default_jit_options(package: &str, aot: bool) -> Option<&'static str> {
@@ -2638,6 +2646,38 @@ mod tests {
         let p = default_prefix("com.example.game");
         assert!(p.ends_with("com.example.game"));
         assert!(p.to_string_lossy().contains("pengudroid/prefixes"));
+    }
+
+    #[test]
+    fn art_defaults_to_jit_and_keeps_interpreter_opt_out() {
+        for precompiled in [0, 3] {
+            for (setting, extra, enabled) in [
+                (None, None, true),
+                (Some("1"), None, true),
+                (Some(" yes "), Some("-verbose:oat"), true),
+                (Some("0"), None, false),
+                (Some("false"), None, false),
+                (None, Some("-Xint -verbose:oat"), false),
+            ] {
+                let mut cmd = std::process::Command::new("guest");
+                cmd.env("PENGUDROID_ART_JIT", "0");
+                configure_art_execution(&mut cmd, "org.example.app", precompiled, setting, extra);
+                let args: Vec<_> = cmd.get_args().collect();
+                assert_eq!(
+                    args.windows(2)
+                        .filter(|pair| pair[0] == "--vm-option" && pair[1] == "-Xint")
+                        .count(),
+                    usize::from(!enabled)
+                );
+                assert_eq!(
+                    cmd.get_envs().next(),
+                    Some(("PENGUDROID_ART_JIT".as_ref(), enabled.then_some("1".as_ref())))
+                );
+                if extra.is_some() {
+                    assert!(args.contains(&"-verbose:oat".as_ref()));
+                }
+            }
+        }
     }
 
     #[test]

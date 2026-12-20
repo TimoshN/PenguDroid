@@ -7,6 +7,7 @@
  *
  * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
  */
+#include "packageopen.h"
 #include "packager.h"
 #include "packagerbackend.h"
 #include "tool.h"
@@ -67,8 +68,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
 
     PackagerBackend backend;
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
+    PackageOpen packageOpen(view.data());
     view->rootContext()->setContextProperty(QStringLiteral("packager"), &backend);
+    view->rootContext()->setContextProperty(QStringLiteral("packageOpen"), &packageOpen);
     view->setSource(QUrl(QStringLiteral("qrc:/qml/packager.qml")));
     view->show();
+    // Older launchers expand Exec's %u instead of invoking OpenURI.
+    const QStringList args = application->arguments();
+    if (args.size() == 2 && !args.at(1).startsWith(QLatin1Char('-'))
+            && args.at(1) != QLatin1String("%u"))
+        packageOpen.request(args.at(1));
     return application->exec();
 }

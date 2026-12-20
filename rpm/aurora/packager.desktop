@@ -7,13 +7,16 @@ GenericName=APK to RPM packager
 GenericName[ru]=Упаковщик APK в RPM
 Comment=Build Aurora OS packages with the PenguDroid runtime from Android APKs
 Comment[ru]=Сборка пакетов для ОС Аврора со средой PenguDroid из APK
-Exec=io.github.denizomer10.PenguDroidPackager
+Exec=io.github.denizomer10.PenguDroidPackager %u
+MimeType=application/vnd.android.package-archive;application/x-xapk;application/zip;
+SupportMimeParents=false
 Icon=io.github.denizomer10.PenguDroidPackager
 Terminal=false
 Categories=Utility;Development;
 X-Nemo-Single-Instance=yes
 
 [X-Application]
+Intents=OpenURI;Start
 Permissions=Documents;Downloads;Pictures;RemovableMedia;Internet
 OrganizationName=io.github.denizomer10
 ApplicationName=PenguDroidPackager

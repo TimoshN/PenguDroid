@@ -891,6 +891,50 @@ pub extern "C" fn __pengudroid_binder_set_package_transactions(
     true
 }
 
+const PACKAGE_INSTALLER: &str = "package_installer";
+
+#[derive(Clone, Copy)]
+struct PackageInstallerCodes {
+    get_installer: u32,
+    lists: [u32; 3],
+    session_info: u32,
+    callbacks: [u32; 2],
+}
+
+static PACKAGE_INSTALLER_CODES: Mutex<Option<PackageInstallerCodes>> = Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_binder_set_package_installer_transactions(
+    get_installer: u32,
+    all: u32,
+    mine: u32,
+    staged: u32,
+    session_info: u32,
+    register: u32,
+    unregister: u32,
+) -> bool {
+    // getPackageInstaller belongs to a different Stub and may share a code.
+    let installer = [all, mine, staged, session_info, register, unregister];
+    if !(1..0x00ff_fffe).contains(&get_installer)
+        || installer
+            .iter()
+            .enumerate()
+            .any(|(i, code)| !(1..0x00ff_fffe).contains(code) || installer[..i].contains(code))
+    {
+        return false;
+    }
+    let codes = PackageInstallerCodes {
+        get_installer,
+        lists: [all, mine, staged],
+        session_info,
+        callbacks: [register, unregister],
+    };
+    *PACKAGE_INSTALLER_CODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(codes);
+    true
+}
+
 static IPM_GET_PACKAGES_FOR_UID: Mutex<u32> = Mutex::new(20);
 
 /// `IPackageManager.getPackagesForUid`, read from the loaded Stub.
@@ -3523,6 +3567,7 @@ fn hosted_interface_descriptor(handle: u32) -> Option<&'static str> {
         "display_event_connection" => Some("android.gui.IDisplayEventConnection"),
         "pengudroid.activity_host" => Some(ACTIVITY_HOST_DESCRIPTOR),
         "clipboard" => Some("android.content.IClipboard"),
+        PACKAGE_INSTALLER => Some("android.content.pm.IPackageInstaller"),
         "input_method" => Some("com.android.internal.view.IInputMethodManager"),
         "ime_tracker" => Some("com.android.internal.inputmethod.IImeTracker"),
         BILLING_SERVICE => Some("com.android.vending.billing.IInAppBillingService"),
@@ -4239,7 +4284,7 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         return reply;
     }
     if pending_broadcast::is_token(tr.target_handle) {
-        return Reply::unknown_transaction(tr, "hosted broadcast tokens are not dispatchable");
+        return Reply::unknown_transaction(tr, "hosted PendingIntent tokens are not dispatchable");
     }
     let mut parcel = Vec::new();
     let mut objects = Vec::new();
@@ -4543,7 +4588,39 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             ));
         }
     }
+    if tr.target_handle == handle_for(PACKAGE_INSTALLER) {
+        let Some(codes) = *PACKAGE_INSTALLER_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Reply::unknown_transaction(tr, "PackageInstaller codes unavailable");
+        };
+        // No hosted install sessions: callbacks have no events to deliver.
+        if codes.lists.contains(&tr.code) {
+            parcel.extend_from_slice(&1u32.to_ne_bytes()); // present ParceledListSlice
+            parcel.extend_from_slice(&0u32.to_ne_bytes()); // empty
+        } else if tr.code == codes.session_info {
+            parcel.extend_from_slice(&0u32.to_ne_bytes()); // null SessionInfo
+        } else if !codes.callbacks.contains(&tr.code) {
+            // A status-only reply would report success for e.g. uninstall().
+            parcel.clear();
+            parcel.extend_from_slice(&(-7i32).to_ne_bytes()); // EX_UNSUPPORTED_OPERATION
+            parcel.extend_from_slice(&string16("Package installation is not supported"));
+            parcel.extend_from_slice(&0u32.to_ne_bytes()); // no remote stack trace
+        }
+    }
     if tr.target_handle == handle_for("package") {
+        let installer = *PACKAGE_INSTALLER_CODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if installer.is_some_and(|codes| tr.code == codes.get_installer) {
+            push_flat_handle(&mut parcel, &mut objects, handle_for(PACKAGE_INSTALLER));
+            return Reply {
+                parcel,
+                objects,
+                flags: 0,
+            };
+        }
         let queries = SERVICE_QUERIES.lock().unwrap_or_else(|e| e.into_inner());
         let mut own_service_answered = false;
         if tr.code == queries.0 && queries.0 != 0 && tr.data_size > 0 && tr.data_ptr != 0 {
@@ -8696,6 +8773,41 @@ mod tests {
         }
         // A handle this broker does not host is not given an invented identity.
         assert_eq!(hosted_interface_descriptor(handle_for("netstats")), None);
+    }
+
+    #[test]
+    fn package_installer_exposes_empty_sessions_without_install_support() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = reset_table(&PACKAGE_INSTALLER_CODES, None);
+        let manager = handle_for("package");
+        let installer = handle_for(PACKAGE_INSTALLER);
+        let call = |target, code| unsafe { make_reply(&transaction(target, code, &[]), 1) };
+        let set = __pengudroid_binder_set_package_installer_transactions;
+
+        assert_unknown_transaction(call(installer, 503));
+        // The same code can denote different methods on the two interfaces.
+        assert!(set(503, 503, 507, 509, 511, 513, 515));
+        assert!(!set(0, 503, 507, 509, 511, 513, 515));
+        assert!(!set(504, 503, 507, 509, 511, 513, 513));
+        assert_handle_reply(call(manager, 503), PACKAGE_INSTALLER);
+        assert!(call(manager, 507).objects.is_empty());
+        assert_eq!(
+            call(installer, IBINDER_INTERFACE_TRANSACTION).parcel,
+            string16("android.content.pm.IPackageInstaller")
+        );
+        for code in [503, 507, 509] {
+            let reply = call(installer, code);
+            assert!(reply.objects.is_empty());
+            assert_eq!(
+                &reply.parcel[..12],
+                [0u32, 1, 0].map(u32::to_ne_bytes).concat()
+            );
+        }
+        assert_eq!(call(installer, 511).parcel, [0; 8]); // null SessionInfo
+        for code in [513, 515] {
+            assert_eq!(&call(installer, code).parcel[..4], &[0; 4]);
+        }
+        assert_eq!(&call(installer, 1).parcel[..4], &(-7i32).to_ne_bytes());
     }
 
     #[test]

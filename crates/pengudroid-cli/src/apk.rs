@@ -76,6 +76,8 @@ pub struct ApkInfo {
     pub target_sdk: Option<u32>,
     /// `android:label` when it is an inline string (not a resource reference).
     pub label: Option<String>,
+    /// Resource-backed application label, resolved by Android for the current locale.
+    pub label_res: Option<u32>,
     /// `android:name` of `<application>` (custom Application subclass).
     pub application_class: Option<String>,
     /// `android:theme` of `<application>` as a resource id.
@@ -1379,9 +1381,10 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                     }
                     "application" => {
                         frame.is_application = true;
-                        // A label that is a resource reference is not resolvable
-                        // here, so only inline strings are kept.
-                        info.label = attr_str(&pool, &attrs, "label");
+                        info.label_res = attr_ref(&attrs, "label");
+                        if info.label_res.is_none() {
+                            info.label = attr_str(&pool, &attrs, "label");
+                        }
                         info.application_theme = attr_ref(&attrs, "theme");
                         info.network_security_config = attr_ref(&attrs, "networkSecurityConfig");
                         info.uses_cleartext_traffic = attr_bool(&attrs, "usesCleartextTraffic");
@@ -2129,6 +2132,23 @@ mod tests {
     }
 
     #[test]
+    fn application_label_preserves_resource_id_for_android() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("com.example.demo"))]);
+        b.start("application", &[("label", A::Ref(0x7f13_0092))]);
+        b.start(
+            "activity",
+            &[("name", A::Str(".Main")), ("label", A::Ref(0x7f13_0093))],
+        );
+        b.end("activity");
+        b.end("application");
+        b.end("manifest");
+        let (info, _) = parse_axml(&b.finish()).unwrap();
+        assert_eq!(info.label_res, Some(0x7f13_0092));
+        assert_eq!(info.label, None);
+    }
+
+    #[test]
     fn queries_provider_does_not_require_a_component_name() {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.demo"))]);
@@ -2335,6 +2355,7 @@ mod tests {
         assert_eq!(info.min_sdk, Some(21));
         assert_eq!(info.target_sdk, Some(36));
         assert_eq!(info.label.as_deref(), Some("Demo"));
+        assert_eq!(info.label_res, None);
         assert_eq!(info.network_security_config, Some(0x7f15_0008));
         assert_eq!(info.uses_cleartext_traffic, Some(true));
         assert_eq!(

@@ -6,11 +6,23 @@
 #[allow(dead_code)]
 #[path = "../src/ahardwarebuffer.rs"]
 mod ahardwarebuffer;
+#[allow(dead_code)]
+#[path = "../src/gralloc_buffer.rs"]
+mod gralloc_buffer;
 
 use ahardwarebuffer::*;
 use std::ffi::{c_void, CStr, CString};
 use std::io::Write;
 use std::process::{Command, Stdio};
+
+// This test compiles the mapper outside the preload library. Match its
+// RTLD_NEXT lookup so allocation-size queries use the host fstat ABI.
+unsafe fn dlsym_next<T: Copy>(name: &[u8]) -> Option<T> {
+    let name = CStr::from_bytes_with_nul(name).ok()?;
+    let symbol = libc::dlsym(libc::RTLD_NEXT, name.as_ptr());
+    assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&symbol));
+    (!symbol.is_null()).then(|| std::mem::transmute_copy(&symbol))
+}
 
 const FIXTURE: &str = r#"
 #include <stddef.h>

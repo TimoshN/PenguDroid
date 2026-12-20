@@ -474,8 +474,8 @@ PENGUDROID_LAUNCH_ACTIVITY=org.schabi.newpipe.MainActivity \
 ```
 
 The first collection that compacts still kills it, so this is a *diagnostic*,
-not a shipping configuration: `launcher.rs` keeps the imageless `-Xint` path as
-the default.
+not a shipping configuration. The launcher still defaults to an imageless
+runtime, now with JIT enabled independently of the boot image.
 
 ### MS + stock image experiment on AArch64 Aurora (2026-11-28)
 

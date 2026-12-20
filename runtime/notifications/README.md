@@ -33,7 +33,9 @@ feeds: for a group without explicit chat type, the bridge infers a feed if
 every sender matches the conversation title. This heuristic runs locally,
 doesn't inspect message text or log names, and excludes comments. MAX's
 downloaded update notice (`promo` on `ru.oneme.app.misc`) follows the service
-switch. Unclassified messages stay enabled even when individual kinds are
+switch. RuStore's `APP_DOWNLOADING` channel follows the same switch: download
+and install progress are hidden by default, but the separate APK export receipt
+is not filtered by this rule. Unclassified messages stay enabled even when individual kinds are
 muted. `MESSAGES_ONLY` is stricter: some apps omit Android's category.
 
 The newest timestamp in `android.messages` takes precedence over

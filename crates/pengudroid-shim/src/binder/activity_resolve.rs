@@ -15,7 +15,7 @@ struct Handler {
 
 static RESOLVER: Mutex<(u32, BTreeMap<String, Handler>)> = Mutex::new((0, BTreeMap::new()));
 
-fn valid_scheme(scheme: &str) -> bool {
+pub(super) fn valid_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))

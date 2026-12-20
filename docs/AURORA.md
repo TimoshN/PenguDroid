@@ -543,7 +543,7 @@ in the package library directory, the runtime tree contains
 `system/framework/framework.jar` and no `services.jar`/`boot.art`, and both
 `usr/bin/<pkg> --version` binaries run under `qemu-aarch64`/`qemu-arm` with the
 Aurora 5.2.0.180 sysroot. The runtime checker still reports the boot image as
-missing, which is expected: the minimal runtime is imageless `-Xint` only.
+missing, which is expected: the minimal runtime is imageless.
 Neither package has been installed or launched on a device from this build;
 the Dialog-S and ARMv7 test phones were offline, and PSB's DGis blocker and the
 absence of a completed login flow are unchanged.
@@ -1241,8 +1241,8 @@ fatal.
 
 **JIT** (`PENGUDROID_ART_JIT=1`) lowers the main thread from 50-70% to 30-40%
 in the Chats list. Scrolling a channel chat with images, the per-second rate
-never fell below 50 swaps/s with JIT against 21.9 without it. JIT remains
-opt-in.
+never fell below 50 swaps/s with JIT against 21.9 without it. These are
+MAX measurements, not guaranteed rates for other apps.
 
 The daemon's presenter no longer clears its back buffer before drawing the
 guest texture: the opaque full-screen quad replaces it completely, and its
@@ -1257,11 +1257,27 @@ build host, and the package ships the result in
 (`PENGUDROID_AOT=0` skips it); about 100 s for MAX's three DEX files with
 `speed`, 79 MB of odex. The launcher links the files into the DEX cache it
 unpacks (`oat/arm64/` beside the DEX files, where
-`OatFileAssistant::DexLocationToOdexFilename` looks) and omits `-Xint` when it
-finds them; the JIT still compiles what the filter did not, and
-`PENGUDROID_ART_JIT=0` forces the interpreter as before. `PENGUDROID_ART_VM_OPTIONS`
+`OatFileAssistant::DexLocationToOdexFilename` looks). The launcher requests JIT
+by default, with or without these files. If present, ART can execute the
+precompiled code and JIT the remaining methods. `PENGUDROID_ART_JIT=0` in the
+environment or the app prefix's `pengudroid.env` forces the interpreter
+(`-Xint`) even with precompiled files. `PENGUDROID_ART_VM_OPTIONS`
 adds ART options for diagnostics (`-verbose:oat` shows whether an odex is
 `kOatUpToDate` and `executable=1`; `-verbose:signals` the fault handler's work).
+
+Omitting `-Xint` does not guarantee compilation. On KVADRA_T (.119), ART
+could create the `jit-cache` memfd but not its shared executable mapping.
+On AArch64 the shim now probes that mapping on the new fd before ART commits
+to dual views. Only `EACCES` or `EPERM` triggers the fallback. Other memfds
+and the host libc entry point are unaffected. ART decides whether it can use
+its anonymous single-view cache (temporarily writable during code updates).
+No device policy or application permissions are changed.
+
+RuStore Android 1117100-8 on .119, without odex: the shim reported errno 13
+and requested the fallback. The process had a `Jit thread pool` worker and
+1,300 KiB of private dirty pages in the 32 MiB executable
+`[anon:dalvik-jit-code-cache]`. Check these rather than the launcher's JIT
+request alone. This verifies compilation, not a particular frame rate.
 
 What it took to get there, in the order the device rejected the output:
 
@@ -1403,7 +1419,11 @@ frame by 132 px and 923 px. In Chats → Favorites the input field ended up at
 y=614, one keyboard height above Maliit, with the header pushed down by a
 second status bar; now the field sits directly above the keyboard and the
 header keeps its place. `PENGUDROID_SAFE_AREA_FALLBACK=1` restores the old
-always-reserve behaviour, and `PENGUDROID_TRACE_INSETS=1` dumps the view tree's
+always-reserve behaviour. For an edge-to-edge app that ignores only the top
+inset (e.g. RuStore Android), set `PENGUDROID_SAFE_AREA_FALLBACK=top` in its
+prefix's `pengudroid.env` and restart the app. This reserves missing top space
+with a dark background for the white status icons, without forcing a keyboard
+resize. `PENGUDROID_TRACE_INSETS=1` dumps the view tree's
 frames, padding and margins at every inset dispatch (the dump that located the
 app's own 923 px bottom padding on the Compose view). Evidence:
 `target/aurora/fps110/ime1-ime.png` (before), `ime8-ime.png` (after),
@@ -1475,9 +1495,8 @@ opt-in and can itself affect timing. Evidence:
 `target/aurora/maxnext-list-after-swipe1.png`, and
 `target/aurora/maxnext-list-after-swipe2.png`.
 
-MAX normally runs with ART `-Xint`; interpreting Kotlin/Compose is a major
-performance limitation. `PENGUDROID_ART_JIT=1` omits `-Xint` (including when set
-in the app prefix's `pengudroid.env`). The former nterp failure was an implicit
+Interpreting Kotlin/Compose with ART `-Xint` was a major performance
+limitation for MAX. The former nterp failure was an implicit
 null check at `nterp0_op_invoke_virtual+36`: ART's frame validations pass, but
 the fault is not recovered through the generated-code handler. The AArch64
 signal boundary now recognizes that exact PC, calls ART's own IsValidMethod and
@@ -1505,8 +1524,7 @@ AArch64 `.108`, with five recovered null checks in each final run. ARMv7 also
 passed a separate cold restart. Evidence:
 `target/aurora/nterp412-arm-recovery.log`,
 `target/aurora/nterp412-arm-recovery-cold.log`, and
-`target/aurora/nterp412-aarch64-recovery.log`. JIT remains opt-in; the normal
-launch default is still `-Xint`.
+`target/aurora/nterp412-aarch64-recovery.log`. JIT was opt-in in release 412.
 
 A controlled Chats-list scroll comparison used the same four 600 ms swipes on
 the device. Interpreter-only execution delivered 30.2 swaps/s with a 34 ms

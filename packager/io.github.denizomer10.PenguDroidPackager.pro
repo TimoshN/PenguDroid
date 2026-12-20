@@ -7,7 +7,7 @@
 
 TARGET = io.github.denizomer10.PenguDroidPackager
 TEMPLATE = app
-VERSION = 0.3.11
+VERSION = 0.3.12
 # make tracks the included header, but not a changed -D flag.
 VERSION_DEFINE = "$${LITERAL_HASH}define PENGUDROID_PACKAGER_VERSION \"$$VERSION\""
 !write_file($$OUT_PWD/packager-version.h, VERSION_DEFINE): error(Cannot write Packager version header)
@@ -17,6 +17,15 @@ CONFIG += auroraapp auroraapp_no_deploy_qml c++14
 CONFIG -= app_bundle
 
 QT += core gui
+
+# OpenURI is delivered through RuntimeManager even for an existing instance.
+!isEmpty(RUNTIME_MANAGER_HEADERS) {
+    INCLUDEPATH += $$RUNTIME_MANAGER_HEADERS
+    LIBS += -l:libruntime-manager-qt5.so.1
+} else {
+    CONFIG += link_pkgconfig
+    PKGCONFIG += runtime-manager-qt5
+}
 
 # Link libauroraapp directly instead of through pkg-config: the pkg-config
 # chain (auroraapp -> appdir-cpp -> appdir -> appmanifest-glib, glib) would add
@@ -30,6 +39,7 @@ PKGCONFIG += zlib
 
 SOURCES += \
     src/main.cpp \
+    src/packageopen.cpp \
     src/apkinfo.cpp \
     src/axml.cpp \
     src/drawable.cpp \
@@ -44,6 +54,7 @@ SOURCES += \
     src/zipreader.cpp
 
 HEADERS += \
+    src/packageopen.h \
     src/apkinfo.h \
     src/axml.h \
     src/drawable.h \

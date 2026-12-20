@@ -179,6 +179,8 @@ pub struct AppSpec<'a> {
     pub activities: &'a [crate::apk::Component],
     /// `android:theme` of `<application>`, used when an activity declares none.
     pub application_theme: Option<u32>,
+    /// Resource ID of the application label, not the launch activity's label.
+    pub label_res: Option<u32>,
     /// `android:networkSecurityConfig` resource from the real application
     /// manifest. Android's NetworkSecurityConfigProvider reads this field.
     pub network_security_config: Option<u32>,
@@ -311,6 +313,9 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
         }
     }
     set_int("flags", application_flags);
+    if let Some(resource) = spec.label_res {
+        set_int("labelRes", resource as i32);
+    }
     if let Some(resource) = spec.network_security_config {
         set_int("networkSecurityConfigRes", resource as i32);
         println!("apphost: ApplicationInfo.networkSecurityConfigRes = 0x{resource:08x}");
@@ -8658,6 +8663,15 @@ fn safe_area_policy(decor_fits_system_windows: Option<bool>, forced: bool) -> Sa
     }
 }
 
+/// A top-only override leaves the app's IME contract intact.
+fn safe_area_policies(decor_fits: Option<bool>, fallback: &str) -> (SafeAreaPolicy, SafeAreaPolicy) {
+    let forced = matches!(fallback, "1" | "true" | "yes");
+    (
+        safe_area_policy(decor_fits, forced || fallback == "top"),
+        safe_area_policy(decor_fits, forced),
+    )
+}
+
 /// `Window.getDecorFitsSystemWindows()` of the window behind a DecorView.
 fn window_decor_fits_system_windows(env: &JniEnv, decor: JObject) -> Option<bool> {
     let decor_class = env.find_class("com/android/internal/policy/DecorView")?;
@@ -8776,6 +8790,47 @@ fn missing_top_safe_area(
     }
 }
 
+/// In top-only compatibility mode the new margin exposes the window background,
+/// which can be white even for a dark app. Lipstick's white icons need contrast.
+/// Use a drawable in the decor overlay, not a child that participates in layout
+/// or input. Keep it clipped to the reserved strip and collapse it on hide.
+fn update_status_bar_backdrop(
+    env: &JniEnv,
+    decor: JObject,
+    existing: Option<usize>,
+    height: i32,
+) -> Option<usize> {
+    let _frame = env.local_frame(8)?;
+    let view = env.find_class("android/view/View")?;
+    let width = env.call_int(decor, env.method_id(view, "getWidth", "()I")?, &[])?;
+    let drawable = env.find_class("android/graphics/drawable/ColorDrawable")?;
+    let background = match existing {
+        Some(reference) => reference as JObject,
+        None => {
+            let ctor = env.method_id(drawable, "<init>", "(I)V")?;
+            env.new_object(drawable, ctor, &[JValue { i: 0xff171c22u32 as i32 }])?
+        }
+    };
+    let bounds = env.method_id(drawable, "setBounds", "(IIII)V")?;
+    let rect = [0, 0, width, height].map(|i| JValue { i });
+    if !env.call_void(background, bounds, &rect) {
+        return None;
+    }
+    if existing.is_some() {
+        let invalidate = env.method_id(view, "invalidate", "()V")?;
+        env.call_void(decor, invalidate, &[]);
+        return existing;
+    }
+    let overlay = env.method_id(view, "getOverlay", "()Landroid/view/ViewOverlay;")?;
+    let overlay = env.call_object(decor, overlay, &[])?;
+    let class = env.find_class("android/view/ViewOverlay")?;
+    let add = env.method_id(class, "add", "(Landroid/graphics/drawable/Drawable;)V")?;
+    if !env.call_void(overlay, add, &[JValue { l: background }]) {
+        return None;
+    }
+    Some(env.new_global_ref(background)? as usize)
+}
+
 /// After the app-driven layout has completed, reserve only safe-area space the
 /// app did not consume itself. In particular, do not add a second IME inset to
 /// an app that already honored WindowInsets. The tracked bottom addition is
@@ -8832,7 +8887,7 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
             0
         }
     };
-    let old_top_added = {
+    let (old_top_added, backdrop) = {
         let mut states = SAFE_AREA_TOP_ADDITIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8840,14 +8895,15 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
             .iter()
             .position(|state| env.is_same_object(state.content as JObject, content))
         {
-            states[index].added
+            (states[index].added, states[index].backdrop)
         } else {
             let global = env.new_global_ref(content)? as usize;
             states.push(SafeAreaTopAddition {
                 content: global,
                 added: 0,
+                backdrop: None,
             });
-            0
+            (0, None)
         }
     };
     // Give the application a traversal to consume WindowInsets itself, but do
@@ -8877,14 +8933,27 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
         [content_left, content_top, content_right, content_bottom],
         0,
     );
-    let forced = std::env::var("PENGUDROID_SAFE_AREA_FALLBACK")
-        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
-    let policy = safe_area_policy(window_decor_fits_system_windows(env, view), forced);
-    let new_top_added = if policy == SafeAreaPolicy::AppHandlesInsets {
+    let fallback = std::env::var("PENGUDROID_SAFE_AREA_FALLBACK").unwrap_or_default();
+    let (top_policy, ime_policy) =
+        safe_area_policies(window_decor_fits_system_windows(env, view), fallback.trim());
+    let new_top_added = if top_policy == SafeAreaPolicy::AppHandlesInsets {
         0
     } else {
         missing_top_safe_area(height, content_top, old_top_added, nested_top)
     };
+    if fallback.trim() == "top" && (new_top_added > 0 || backdrop.is_some()) {
+        let strip = if new_top_added > 0 { height } else { 0 };
+        if let Some(reference) = update_status_bar_backdrop(env, view, backdrop, strip) {
+            if backdrop.is_none() {
+                let mut states = SAFE_AREA_TOP_ADDITIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(state) = states.iter_mut().find(|state| {
+                    env.is_same_object(state.content as JObject, content)
+                }) {
+                    state.backdrop = Some(reference);
+                }
+            }
+        }
+    }
     let top_delta = new_top_added - old_top_added;
     // Remove our previous bottom margin before deciding whether the app
     // consumed the IME inset itself. If the content still extends into the
@@ -8894,11 +8963,11 @@ fn ensure_safe_area_layout_insets(env: &JniEnv, root: JObject) -> Option<()> {
     let desired_bottom = root_height - ime_height;
     let base_bottom = content_bottom + old_bottom_added;
     let consumed_by_app = ime_height > 0
-        && (policy == SafeAreaPolicy::AppHandlesInsets
+        && (ime_policy == SafeAreaPolicy::AppHandlesInsets
             || IME_INSET_CONSUMED_BY_APP.load(std::sync::atomic::Ordering::Acquire));
     let new_bottom_added = missing_bottom_safe_area(base_bottom, desired_bottom, ime_height, consumed_by_app);
     let bottom_delta = new_bottom_added - old_bottom_added;
-    if policy == SafeAreaPolicy::AppHandlesInsets && (old_top_added != 0 || old_bottom_added != 0) {
+    if top_policy == SafeAreaPolicy::AppHandlesInsets && (top_delta < 0 || bottom_delta < 0) {
         println!(
             "apphost: edge-to-edge window handles its insets; removing host safe-area space top {old_top_added}px bottom {old_bottom_added}px"
         );
@@ -9459,6 +9528,7 @@ static SAFE_AREA_BOTTOM_ADDITIONS: std::sync::Mutex<Vec<SafeAreaBottomAddition>>
 struct SafeAreaTopAddition {
     content: usize,
     added: i32,
+    backdrop: Option<usize>,
 }
 static SAFE_AREA_TOP_ADDITIONS: std::sync::Mutex<Vec<SafeAreaTopAddition>> =
     std::sync::Mutex::new(Vec::new());
@@ -16835,6 +16905,55 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
         install_reply(&data, "__pengudroid_binder_set_application_info");
     }
     install_install_source_reply(env);
+    if install_package_installer_transactions(env).is_none() {
+        env.describe_exception();
+        eprintln!("apphost: PackageInstaller session queries unavailable");
+    } else if spec.package == "ru.vk.store" && install_rustore_export(env).is_none() {
+        env.describe_exception();
+        eprintln!("apphost: RuStore APK export unavailable; installer remains read-only");
+    }
+}
+
+fn install_rustore_export(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(20)?;
+    let downloads = std::env::var("PENGUDROID_RUSTORE_DOWNLOADS").ok()?;
+    let bridge = env.load_embedded_class(
+        include_bytes!("../../../runtime/rustore/classes.dex"),
+        "org.pengudroid.runtime.RuStoreExport",
+    )?;
+    let install = env.static_method_id(bridge, "install", "(Ljava/lang/String;)V")?;
+    let path = env.new_string_utf16(&downloads)?;
+    if !env.call_static_void(bridge, install, &[JValue { l: path }]) {
+        return None;
+    }
+    println!("apphost: RuStore export-only installer enabled");
+    Some(())
+}
+
+/// ApplicationPackageManager constructs PackageInstaller with a non-null
+/// IPackageInstaller even when the caller only wants to inspect sessions.
+fn install_package_installer_transactions(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(4)?;
+    let manager = env.find_class("android/content/pm/IPackageManager$Stub")?;
+    let installer = env.find_class("android/content/pm/IPackageInstaller$Stub")?;
+    let code = |class, name| {
+        u32::try_from(env.static_int_field(class, env.static_field_id(class, name, "I")?)).ok()
+    };
+    let setter = shim_symbol("__pengudroid_binder_set_package_installer_transactions")?;
+    let setter: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, u32) -> bool =
+        unsafe { std::mem::transmute(setter) };
+    unsafe {
+        setter(
+            code(manager, "TRANSACTION_getPackageInstaller")?,
+            code(installer, "TRANSACTION_getAllSessions")?,
+            code(installer, "TRANSACTION_getMySessions")?,
+            code(installer, "TRANSACTION_getStagedSessions")?,
+            code(installer, "TRANSACTION_getSessionInfo")?,
+            code(installer, "TRANSACTION_registerCallback")?,
+            code(installer, "TRANSACTION_unregisterCallback")?,
+        )
+    }
+    .then_some(())
 }
 
 /// Answer PackageManager.getInstallSourceInfo with the APK's hosted origin.
@@ -18724,6 +18843,16 @@ mod tests {
         // Escape hatch for an app that opted into edge-to-edge but ignores
         // the keyboard.
         assert_eq!(safe_area_policy(Some(false), true), HostFits);
+    }
+
+    #[test]
+    fn top_fallback_does_not_force_keyboard_resize() {
+        use SafeAreaPolicy::*;
+        let edge = Some(false);
+        assert_eq!(safe_area_policies(edge, "top"), (HostFits, AppHandlesInsets));
+        assert_eq!(safe_area_policies(edge, "1"), (HostFits, HostFits));
+        assert_eq!(safe_area_policies(edge, ""), (AppHandlesInsets, AppHandlesInsets));
+        assert_eq!(safe_area_policies(Some(true), "top"), (HostFits, HostFits));
     }
 
     #[test]
