@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QTimer>
+#include <QVariantMap>
 
 // The runtime resolves the APK and its private storage. QML never supplies a
 // path or package name, and a reset must wait for the supervised guest to exit.
@@ -16,6 +17,9 @@ class HostStorage : public QObject
     Q_PROPERTY(qint64 dataBytes READ dataBytes NOTIFY usageChanged)
     Q_PROPERTY(qint64 cacheBytes READ cacheBytes NOTIFY usageChanged)
     Q_PROPERTY(bool measuring READ measuring NOTIFY usageChanged)
+    Q_PROPERTY(QVariantMap launchSettings READ launchSettings NOTIFY changed)
+    Q_PROPERTY(bool invalidSettings READ invalidSettings NOTIFY changed)
+    Q_PROPERTY(bool restartRequired READ restartRequired NOTIFY changed)
     Q_PROPERTY(bool ready READ ready NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
@@ -29,6 +33,9 @@ public:
     qint64 dataBytes() const { return m_dataBytes; }
     qint64 cacheBytes() const { return m_cacheBytes; }
     bool measuring() const { return m_scan.state() != QProcess::NotRunning; }
+    QVariantMap launchSettings() const { return m_launchSettings; }
+    bool invalidSettings() const { return m_invalidSettings; }
+    bool restartRequired() const { return m_restartRequired; }
     bool ready() const { return m_launchAttempted && !m_package.isEmpty() && !busy(); }
     bool busy() const { return m_action != Idle; }
     bool resetting() const { return m_action == Stopping || m_action == ClearData; }
@@ -38,16 +45,18 @@ public:
     void watchLauncher(QProcess *launcher);
     Q_INVOKABLE qint64 guestMemoryBytes() const;
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void saveSettings(const QVariantMap &values);
     Q_INVOKABLE void clearCache();
     Q_INVOKABLE void clearData();
 
 signals:
     void changed();
     void usageChanged();
+    void settingsSaved();
 
 private:
-    enum Action { Idle, Info, ClearCache, Stopping, ClearData };
-    void start(Action action);
+    enum Action { Idle, Info, SaveSettings, ClearCache, Stopping, ClearData };
+    void start(Action action, const QString &settings = QString());
     void finish(bool success);
     void measure();
     void finishMeasurement(bool success);
@@ -59,6 +68,8 @@ private:
     QPointer<QProcess> m_launcher;
     QTimer m_stopTimeout;
     QString m_androidId, m_package, m_message;
+    QVariantMap m_launchSettings;
+    bool m_invalidSettings = false, m_restartRequired = false;
     Action m_action = Idle;
     bool m_failed = false;
     bool m_launchAttempted = false;

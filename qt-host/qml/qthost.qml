@@ -28,6 +28,8 @@ ApplicationWindow {
         target: hostDiagnostics
         onInfoRequested: {
             var current = window.pageStack.currentPage
+            if (current && current.objectName === "pengudroidLaunchSettingsPage")
+                return
             if (current && current.objectName === "pengudroidLogsPage")
                 window.pageStack.pop()
             else if (!current || current.objectName !== "pengudroidInfoPage")

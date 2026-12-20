@@ -159,6 +159,91 @@ Page {
                 font.pixelSize: Theme.fontSizeSmall
                 color: hostStorage.failed ? Theme.errorColor : Theme.secondaryColor
             }
+            SectionHeader { text: qsTr("Параметры запуска") }
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: qsTr("Настройки запуска")
+                enabled: hostStorage.ready
+                onClicked: pageStack.push(Qt.resolvedUrl("LaunchSettingsPage.qml"))
+            }
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * x
+                visible: hostStorage.restartRequired || hostStorage.invalidSettings
+                text: hostStorage.invalidSettings
+                      ? qsTr("Не удалось прочитать launch.json. Используются настройки по умолчанию.")
+                      : qsTr("Настройки сохранены. Перезапустите приложение, чтобы применить их. Ниже показан текущий запуск.")
+                color: hostStorage.invalidSettings ? Theme.errorColor : Theme.secondaryColor
+                font.pixelSize: Theme.fontSizeSmall
+                wrapMode: Text.Wrap
+            }
+            DetailItem {
+                visible: !profileSection.profile.abi
+                label: qsTr("Профиль ART")
+                value: hostDiagnostics.error || hostDiagnostics.firstFrameSeen
+                       ? qsTr("Нет данных") : qsTr("Определяется…")
+            }
+            Column {
+                id: profileSection
+                readonly property var profile: hostDiagnostics.launchProfile
+                visible: !!profile.abi
+                width: parent.width
+                spacing: Theme.paddingMedium
+
+                DetailItem {
+                    label: qsTr("Архитектура ART")
+                    value: profileSection.profile.abi || ""
+                }
+                DetailItem {
+                    label: qsTr("Режим -Xint")
+                    value: profileSection.profile.xint === "true" ? qsTr("Включён") : qsTr("Выключен")
+                }
+                DetailItem {
+                    label: "JIT"
+                    value: profileSection.profile.jit === "true" ? qsTr("Включён") : qsTr("Выключен")
+                }
+                DetailItem {
+                    visible: profileSection.profile.jit === "true" && profileSection.profile.warmup !== "default"
+                    label: qsTr("Порог прогрева JIT")
+                    value: profileSection.profile.warmup || ""
+                }
+                DetailItem {
+                    visible: profileSection.profile.jit === "true" && profileSection.profile.threshold !== "default"
+                    label: qsTr("Порог компиляции JIT")
+                    value: profileSection.profile.threshold || ""
+                }
+                DetailItem {
+                    label: qsTr("AOT приложения")
+                    value: profileSection.profile.aot === "off" ? qsTr("Отключена")
+                           : profileSection.profile.aot === "error" ? qsTr("Ошибка подготовки")
+                           : profileSection.profile.aot === "0" ? qsTr("Нет файлов")
+                           : qsTr("Пар ODEX/VDEX: %1").arg(profileSection.profile.aot || "")
+                }
+                DetailItem {
+                    label: qsTr("Лимит кучи ART")
+                    value: profileSection.profile.heap === "unknown" ? qsTr("Нет данных")
+                           : "-Xmx" + (profileSection.profile.heap || "")
+                }
+                DetailItem {
+                    label: qsTr("Профиль кодеков (Codec2)")
+                    value: profileSection.profile.codec2 === "streamcamera" ? "AVC (StreamCamera) + AAC"
+                           : profileSection.profile.codec2 === "software" ? qsTr("AVC (программно) + AAC")
+                           : profileSection.profile.codec2 === "off" ? qsTr("Сервис отключён") : qsTr("По умолчанию")
+                }
+                DetailItem {
+                    label: qsTr("Графика")
+                    value: profileSection.profile.graphics === "ring" ? "Gralloc Ring"
+                           : profileSection.profile.graphics === "gralloc" ? "Gralloc"
+                           : profileSection.profile.graphics === "dmabuf" ? "DMA-BUF"
+                           : profileSection.profile.graphics === "shm" ? "SHM" : qsTr("Авто")
+                }
+                DetailItem {
+                    label: "WebView"
+                    value: profileSection.profile.webview === "off" ? qsTr("Отключён")
+                           : profileSection.profile.webview === "software" ? qsTr("Программный рендеринг")
+                           : qsTr("Авто")
+                }
+            }
             SectionHeader { text: qsTr("Запуск Android") }
             DetailItem {
                 label: qsTr("Состояние")

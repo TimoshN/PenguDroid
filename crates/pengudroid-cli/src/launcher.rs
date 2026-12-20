@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 use crate::apk::{self, ApkInfo};
 use crate::aurora_settings::{NightMode, Setting, COLOR_SCHEME_KEY, NIGHT_MODE_ENV, WATCH_FD_ENV};
 
+mod settings;
 pub(crate) mod storage;
+
+use settings::{Execution, Settings};
 
 /// Which runtime to use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -431,7 +434,7 @@ pub fn launch(args: &[String]) -> i32 {
     let prefix = prefix_arg
         .map(PathBuf::from)
         .unwrap_or_else(|| default_prefix(&info.package));
-    let env = match create_prefix(&prefix, &info.package) {
+    let mut env = match create_prefix(&prefix, &info.package) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("pengudroid launch: {e}");
@@ -859,6 +862,11 @@ pub fn launch(args: &[String]) -> i32 {
                      (set PENGUDROID_NATIVE_BRIDGE_LIB)"
                 );
             }
+            let preferences = Settings::load(&prefix).unwrap_or_else(|error| {
+                eprintln!("pengudroid launch: ignoring launch.json ({error}); using defaults");
+                Settings::default()
+            });
+            preferences.apply_media(&mut env);
             apply_aurora_package_env(&mut cmd, &info, &env);
             apply_art_guest_env(
                 &mut cmd,
@@ -890,6 +898,7 @@ pub fn launch(args: &[String]) -> i32 {
                 crate::apk::precompiled_odex_count(&app_path),
                 setting("PENGUDROID_ART_JIT").as_deref(),
                 setting("PENGUDROID_ART_VM_OPTIONS").as_deref(),
+                &preferences,
             );
             if !app_args.is_empty() {
                 cmd.arg("--").args(&app_args);
@@ -1590,14 +1599,28 @@ fn configure_art_execution(
     precompiled: usize,
     jit_setting: Option<&str>,
     extra: Option<&str>,
+    preferences: &Settings,
 ) {
     const JIT: &str = "PENGUDROID_ART_JIT";
+    if let Some(heap) = preferences.heap_mb {
+        cmd.arg("--xmx").arg(format!("{heap}m"));
+    }
+    let jit_setting = match preferences.execution {
+        Execution::Auto => jit_setting,
+        Execution::Jit => Some("1"),
+        Execution::Xint => Some("0"),
+    };
+    let disable_aot = preferences.disable_aot || preferences.execution == Execution::Xint;
+    if disable_aot {
+        cmd.arg("--disable-app-aot");
+    }
     let jit = jit_setting.is_none_or(|value| {
         let value = value.trim();
         value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
     });
-    let explicit_xint = extra.is_some_and(|s| s.split_whitespace().any(|arg| arg == "-Xint"));
-    let auto_aot = precompiled > 0 && jit_setting.is_none();
+    let explicit_xint = preferences.execution == Execution::Auto
+        && extra.is_some_and(|s| s.split_whitespace().any(|arg| arg == "-Xint"));
+    let auto_aot = !disable_aot && precompiled > 0 && jit_setting.is_none();
     if jit && !explicit_xint {
         cmd.env(JIT, "1");
         eprintln!("pengudroid launch: ART JIT requested ({precompiled} precompiled odex files)");
@@ -1617,8 +1640,22 @@ fn configure_art_execution(
             std::thread::available_parallelism().map_or(1, usize::from)
         })
     });
+    let thresholds = preferences.jit_warmup.zip(preferences.jit_threshold);
     for option in options.unwrap_or_default().split_whitespace() {
+        // Preserve unrelated diagnostic options from pengudroid.env.
+        if (preferences.heap_mb.is_some() && option.starts_with("-Xmx"))
+            || (preferences.execution != Execution::Auto
+                && (option == "-Xint" || option.starts_with("-Xusejit:")))
+            || (thresholds.is_some()
+                && (option.starts_with("-Xjitwarmupthreshold:") || option.starts_with("-Xjitthreshold:")))
+        {
+            continue;
+        }
         cmd.arg("--vm-option").arg(option);
+    }
+    if let Some((warmup, threshold)) = thresholds.filter(|_| jit && !explicit_xint) {
+        cmd.arg("--vm-option").arg(format!("-Xjitwarmupthreshold:{warmup}"));
+        cmd.arg("--vm-option").arg(format!("-Xjitthreshold:{threshold}"));
     }
 }
 
@@ -2698,7 +2735,7 @@ mod tests {
             ] {
                 let mut cmd = std::process::Command::new("guest");
                 cmd.env("PENGUDROID_ART_JIT", "0");
-                configure_art_execution(&mut cmd, precompiled, setting, extra);
+                configure_art_execution(&mut cmd, precompiled, setting, extra, &Settings::default());
                 let args: Vec<_> = cmd.get_args().collect();
                 assert_eq!(
                     args.windows(2)
@@ -2715,6 +2752,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn saved_art_settings_replace_only_the_selected_vm_options() {
+        let settings = Settings::parse(
+            br#"{"execution":"jit","heapMb":768,"jitWarmup":256,"jitThreshold":4096,"disableAot":true}"#,
+        ).unwrap();
+        let mut cmd = std::process::Command::new("guest");
+        configure_art_execution(
+            &mut cmd, 3, Some("0"),
+            Some("-Xmx128m -Xint -Xusejit:false -Xjitthreshold:64 -verbose:oat"), &settings,
+        );
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, [
+            "--xmx", "768m", "--disable-app-aot", "--vm-option", "-verbose:oat",
+            "--vm-option", "-Xjitwarmupthreshold:256", "--vm-option", "-Xjitthreshold:4096",
+        ]);
+        assert_eq!(cmd.get_envs().next(), Some(("PENGUDROID_ART_JIT".as_ref(), Some("1".as_ref()))));
+
+        let mut cmd = std::process::Command::new("guest");
+        let settings = Settings::parse(br#"{"execution":"xint"}"#).unwrap();
+        configure_art_execution(&mut cmd, 3, Some("1"), Some("-Xusejit:true -Xint"), &settings);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--disable-app-aot", "--vm-option", "-Xint"]);
+        assert_eq!(cmd.get_envs().next(), Some(("PENGUDROID_ART_JIT".as_ref(), None)));
     }
 
     #[test]

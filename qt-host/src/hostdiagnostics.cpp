@@ -19,6 +19,7 @@
 
 namespace {
 constexpr qint64 kPollBytes = 128 * 1024;
+constexpr char kProfilePrefix[] = "pengudroid launch profile: ";
 constexpr qint64 kErrorTail = 8 * 1024;
 constexpr qint64 kPreviewTail = 16 * 1024;
 
@@ -133,6 +134,20 @@ void HostDiagnostics::handleLine(const QString &line)
         const QString message = cleanLine(line.mid(abortMessage.size()));
         fail(message.isEmpty() ? tr("Аварийное завершение Android (abort).")
                               : tr("Аварийное завершение Android: %1").arg(message));
+    } else if (m_launchProfile.isEmpty() && line.startsWith(QLatin1String(kProfilePrefix))) {
+        // Accept only the first complete, typed snapshot from this launch.
+        static const QRegularExpression profile(QStringLiteral(
+            "^abi=(?<abi>[a-zA-Z0-9_-]+) xint=(?<xint>true|false) jit=(?<jit>true|false) "
+            "aot=(?<aot>[0-9]+|error|off) heap=(?<heap>[0-9]+[kKmMgG]?|unknown) "
+            "warmup=(?<warmup>[0-9]+|default) threshold=(?<threshold>[0-9]+|default) "
+            "codec2=(?<codec2>off|default|software|streamcamera) "
+            "graphics=(?<graphics>dmabuf|shm|auto|ring|gralloc) webview=(?<webview>off|software|auto)$"));
+        const auto match = profile.match(line.mid(sizeof(kProfilePrefix) - 1));
+        if (match.hasMatch()) {
+            for (const auto &name : profile.namedCaptureGroups().mid(1))
+                m_launchProfile.insert(name, match.captured(name));
+            emit launchProfileChanged();
+        }
     } else if (line.startsWith(stage)) {
         const QString text = line.mid(stage.size());
         const int time = text.lastIndexOf(QStringLiteral(" (at "));
@@ -176,6 +191,17 @@ void HostDiagnostics::pollLogs()
         if (size == log.readPosition)
             continue;
         const bool skip = size - log.readPosition > kPollBytes;
+        // A verbose ART startup can push the one-time profile out of the
+        // tail before the next poll. Search the beginning of that burst too.
+        if (skip && m_launchProfile.isEmpty() && file.seek(log.readPosition)) {
+            const QByteArray head = log.partial + file.read(kPollBytes);
+            const int start = head.indexOf(kProfilePrefix);
+            if (start >= 0 && (start == 0 || head.at(start - 1) == '\n')) {
+                const int end = head.indexOf('\n', start);
+                if (end > start)
+                    handleLine(QString::fromUtf8(head.constData() + start, end - start));
+            }
+        }
         if (!file.seek(skip ? size - kPollBytes : log.readPosition))
             continue;
         QByteArray bytes = (skip ? QByteArray() : log.partial) + file.read(kPollBytes);

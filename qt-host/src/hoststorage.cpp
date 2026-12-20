@@ -3,6 +3,8 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 using ProcessFinished = void (QProcess::*)(int, QProcess::ExitStatus);
 
@@ -119,6 +121,14 @@ void HostStorage::refresh()
         start(Info);
 }
 
+void HostStorage::saveSettings(const QVariantMap &values)
+{
+    if (ready()) {
+        const auto json = QJsonDocument(QJsonObject::fromVariantMap(values)).toJson(QJsonDocument::Compact);
+        start(SaveSettings, QString::fromUtf8(json));
+    }
+}
+
 void HostStorage::clearCache()
 {
     if (ready())
@@ -143,7 +153,7 @@ void HostStorage::clearData()
     m_launcher->terminate();
 }
 
-void HostStorage::start(Action action)
+void HostStorage::start(Action action, const QString &settings)
 {
     m_action = action;
     m_failed = false;
@@ -151,6 +161,9 @@ void HostStorage::start(Action action)
     if (action == Info) {
         args << QStringLiteral("info");
         m_message.clear();
+    } else if (action == SaveSettings) {
+        args << QStringLiteral("save-settings") << m_package << settings;
+        m_message = tr("Сохранение настроек…");
     } else if (action == ClearCache) {
         args << QStringLiteral("clear-cache") << m_package;
         m_message = tr("Очистка кэша…");
@@ -165,14 +178,28 @@ void HostStorage::start(Action action)
 void HostStorage::finish(bool success)
 {
     if (m_action == Info) {
-        // Only accept the helper's private, two-line response. In particular,
+        // Read the package, ID and preferences over the private pipe. In particular,
         // never include this output in the session logs or log export.
         const auto lines = m_helper.readAllStandardOutput().split('\n');
-        success = success && lines.size() == 3 && !lines.first().isEmpty() && lines.last().isEmpty();
+        success = success && lines.size() == 4 && !lines.first().isEmpty() && lines.last().isEmpty();
+        const auto settings = QJsonDocument::fromJson(lines.value(2));
+        m_invalidSettings = success && !settings.isObject();
+        m_launchSettings = settings.object().toVariantMap();
         m_package = success ? QString::fromLatin1(lines.first()) : QString();
         m_androidId = success ? QString::fromLatin1(lines.at(1)) : QString();
         if (!success)
             m_message = tr("Не удалось прочитать сведения о хранилище.");
+    } else if (m_action == SaveSettings) {
+        const auto settings = QJsonDocument::fromJson(m_helper.readAllStandardOutput());
+        success = success && settings.isObject();
+        if (success) {
+            m_launchSettings = settings.object().toVariantMap();
+            m_invalidSettings = false;
+            m_restartRequired = true;
+            m_message.clear();
+        } else {
+            m_message = tr("Не удалось сохранить настройки. Проверьте значения и доступ к файлу.");
+        }
     } else if (m_action == ClearCache) {
         m_message = success ? tr("Кэш очищен.") : tr("Не удалось полностью очистить кэш.");
     } else if (m_action == Stopping) {
@@ -184,9 +211,12 @@ void HostStorage::finish(bool success)
         }
         m_message = tr("Не удалось полностью очистить данные. Повторите попытку.");
     }
-    if (!m_package.isEmpty() && m_action != Stopping)
+    const bool saved = m_action == SaveSettings && success;
+    if (!m_package.isEmpty() && m_action != Stopping && m_action != SaveSettings)
         measure();
     m_action = Idle;
     m_failed = !success;
     emit changed();
+    if (saved)
+        emit settingsSaved();
 }

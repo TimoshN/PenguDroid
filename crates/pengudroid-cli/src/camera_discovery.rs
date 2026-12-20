@@ -77,14 +77,14 @@ fn is_preview_transport(fd: i32) -> bool {
         let unnamed = std::mem::offset_of!(libc::sockaddr_un, sun_path) as libc::socklen_t;
         len = size;
         if libc::getsockname(fd, (&raw mut addr).cast(), &mut len) != 0
-            || addr.sun_family != libc::AF_UNIX as _
+            || addr.sun_family != libc::AF_UNIX as libc::sa_family_t
             || len != unnamed
         {
             return false;
         }
         len = size;
         libc::getpeername(fd, (&raw mut addr).cast(), &mut len) == 0
-            && addr.sun_family == libc::AF_UNIX as _
+            && addr.sun_family == libc::AF_UNIX as libc::sa_family_t
             && len == unnamed
             && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
     }

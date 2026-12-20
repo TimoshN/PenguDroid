@@ -1691,6 +1691,7 @@ pub fn art_main(args: &[String]) -> i32 {
     let mut dump_class: Option<String> = None;
     let mut java_props = false;
     let mut xmx: String = "512m".to_string();
+    let mut app_aot = true;
     let mut vm_extra: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1733,6 +1734,7 @@ pub fn art_main(args: &[String]) -> i32 {
             "--bind-app" => bind_app = true,
             "--dump-class" => dump_class = it.next().cloned(),
             "--java-props" => java_props = true,
+            "--disable-app-aot" => app_aot = false,
             "--xmx" => {
                 if let Some(v) = it.next() {
                     xmx = v.clone();
@@ -1848,14 +1850,17 @@ pub fn art_main(args: &[String]) -> i32 {
     };
 
     crate::launcher::report_launch_stage("7/25 CONFIGURING ART VM OPTIONS...");
-    let runtime_classpath = {
+    let (runtime_classpath, aot_pairs) = {
         let _span = crate::launcher::launch_span("art.resolve_dex_and_aot");
         match crate::apk::prepare_runtime_dex_class_path(&classpath) {
-            Ok(Some(path)) => path,
-            Ok(None) => classpath.join(":"),
+            Ok(Some(path)) => {
+                let pairs = crate::apk::report_precompiled_odex(&classpath, &path, app_aot);
+                (path, pairs)
+            }
+            Ok(None) => (classpath.join(":"), Some(0)),
             Err(error) => {
                 eprintln!("dex-cache: {error}; using the original APK class path");
-                classpath.join(":")
+                (classpath.join(":"), None)
             }
         }
     };
@@ -1899,6 +1904,9 @@ pub fn art_main(args: &[String]) -> i32 {
     ];
     for opt in &vm_extra {
         options.push(CString::new(opt.as_str()).unwrap_or_default());
+    }
+    if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
+        crate::launch_profile::report(&xmx, &vm_extra, aot_pairs, app_aot);
     }
     if !classpath.is_empty() {
         options.push(

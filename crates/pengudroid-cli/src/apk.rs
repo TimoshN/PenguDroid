@@ -596,7 +596,6 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
     let cached = prepare_dex_cache(classpath, &root)?;
     if let Some(cached) = &cached {
         let _ = RUNTIME_DEX_CLASSPATH.set(cached.clone());
-        report_precompiled_odex(classpath, cached);
     }
     Ok(cached)
 }
@@ -725,13 +724,18 @@ fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Opt
     Ok(Some(cached_classpath))
 }
 
-fn report_precompiled_odex(classpath: &[String], dex_paths: &str) {
-    match install_precompiled_odex(classpath, dex_paths) {
-        Ok(0) => {}
-        Ok(count) => println!(
-            "dex-cache: {count} precompiled odex/vdex pair(s) installed beside the DEX files"
-        ),
-        Err(error) => eprintln!("dex-cache: {error}"),
+pub fn report_precompiled_odex(classpath: &[String], dex_paths: &str, enabled: bool) -> Option<usize> {
+    match install_precompiled_odex(classpath, dex_paths, enabled) {
+        Ok(count) => {
+            if count > 0 {
+                println!("dex-cache: {count} precompiled odex/vdex pair(s) installed beside the DEX files");
+            }
+            Some(count)
+        }
+        Err(error) => {
+            eprintln!("dex-cache: {error}");
+            None
+        }
     }
 }
 
@@ -785,7 +789,7 @@ fn android_isa() -> &'static str {
 /// package's own copy under /opt/app is mapped executable like its native
 /// libraries. Where a link cannot be made the file is copied for hosts whose
 /// home directory allows it.
-pub fn install_precompiled_odex(classpath: &[String], dex_paths: &str) -> Result<usize, String> {
+fn install_precompiled_odex(classpath: &[String], dex_paths: &str, enabled: bool) -> Result<usize, String> {
     let mut installed = 0;
     for dex in dex_paths.split(':').filter(|path| path.ends_with(".dex")) {
         let dex_path = PathBuf::from(dex);
@@ -804,7 +808,7 @@ pub fn install_precompiled_odex(classpath: &[String], dex_paths: &str) -> Result
         };
         let stem = name.strip_suffix(".dex").unwrap_or(name);
         let artifacts = [format!("{stem}.odex"), format!("{stem}.vdex")];
-        if !artifacts.iter().all(|name| source_dir.join(name).is_file()) {
+        if !enabled || !artifacts.iter().all(|name| source_dir.join(name).is_file()) {
             // A DEX cache can now outlive the RPM that supplied these links.
             // A new release without a complete pair must not use the old code.
             for name in artifacts {
@@ -1824,7 +1828,7 @@ mod tests {
         .map(|path| path.display().to_string())
         .join(":");
         let classpath = [apk.display().to_string()];
-        assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths, true).unwrap(), 2);
         let oat_dir = cache.join("oat").join(android_isa());
         for name in ["000-classes.odex", "000-classes.vdex", "000-classes2.odex", "000-classes2.vdex"] {
             let target = oat_dir.join(name);
@@ -1836,10 +1840,15 @@ mod tests {
             );
         }
         assert!(!oat_dir.join("000-classes3.odex").exists());
+        // Opting out also removes previously installed links without
+        // deleting the packaged artifacts, so AOT can be enabled again.
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths, false).unwrap(), 0);
+        assert!(oat_dir.join("000-classes.odex").symlink_metadata().is_err());
+        assert!(oat_dir.join("000-classes2.vdex").symlink_metadata().is_err());
         // Installing again is idempotent, and a link follows its package file.
-        assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths, true).unwrap(), 2);
         std::fs::write(shipped.join("000-classes.odex"), b"oat2").unwrap();
-        assert_eq!(install_precompiled_odex(&classpath, &dex_paths).unwrap(), 2);
+        assert_eq!(install_precompiled_odex(&classpath, &dex_paths, true).unwrap(), 2);
         assert_eq!(std::fs::read(oat_dir.join("000-classes.odex")).unwrap(), b"oat2");
         // A later RPM can supply a replacement pair or none at all.
         let new_apk = dir.join("new").join("MaxNext.apk");
@@ -1848,7 +1857,7 @@ mod tests {
         std::fs::create_dir_all(&new_oat).unwrap();
         std::fs::write(new_oat.join("000-classes.odex"), b"new-oat").unwrap();
         std::fs::write(new_oat.join("000-classes.vdex"), b"new-vdex").unwrap();
-        assert_eq!(install_precompiled_odex(&[new_path], &dex_paths).unwrap(), 1);
+        assert_eq!(install_precompiled_odex(&[new_path], &dex_paths, true).unwrap(), 1);
         assert_eq!(std::fs::read(oat_dir.join("000-classes.odex")).unwrap(), b"new-oat");
         assert!(oat_dir.join("000-classes2.vdex").symlink_metadata().is_err());
         assert!(oat_dir.join("000-classes2.odex").symlink_metadata().is_err());

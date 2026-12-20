@@ -63,6 +63,51 @@ The info page also retains the startup outcome, last ART stage, elapsed
 startup time and recent substeps. **Посмотреть журналы** opens a refreshable
 preview of recent messages from the current session.
 
+**Параметры запуска** shows the current ART ABI, `-Xint`, JIT and any explicit
+warm-up/compilation thresholds, the heap limit, and the number of AOT
+ODEX/VDEX pairs prepared for this launch. It also shows the requested Codec2,
+graphics and WebView profiles. These are startup settings, not proof that
+ART accepted every AOT file or that a video used hardware acceleration.
+The guest reports only these fields, not arbitrary VM options or environment
+variables.
+
+### Launch settings
+
+Open **Настройки запуска** on the info page. **Сохранить** atomically writes
+`launch.json` in the APK's private prefix alongside `pengudroid.env`. On Aurora
+this is normally `~/.local/share/<organization>/<app>/pengudroid/prefixes/<android-package>/`.
+The running session does not change. **По умолчанию** resets the form; save
+and restart to return to automatic selection. Neither Android storage action
+removes this file. A missing or invalid file falls back to defaults; invalid
+settings can be replaced from the same page.
+
+Example (all keys are optional):
+
+```json
+{
+  "execution": "jit",
+  "disableAot": false,
+  "heapMb": 768,
+  "jitWarmup": 512,
+  "jitThreshold": 4096,
+  "codec2": "software",
+  "graphics": "auto",
+  "webview": "auto"
+}
+```
+
+- `execution`: `auto`, `jit`, or interpreter-only `xint`. The latter also
+  skips app AOT. `disableAot` skips packaged pairs without deleting the originals.
+- `heapMb`: 64–2048 MiB of ART heap, not total process RSS. Set both JIT
+  thresholds together (1 ≤ warm-up < compilation ≤ 65535). Empty numeric
+  fields use the launcher defaults.
+- `codec2`: `auto`, `software`, `streamcamera`, `off`; `graphics`: `auto`,
+  `gralloc`, `ring`, `dmabuf`, `shm`; `webview`: `auto`, `software`, `hardware`
+  (allow acceleration), `off`. These choices still require device and package
+  support. Auto preserves manual options in `pengudroid.env`.
+
+### Storage and memory
+
 **Device ID** shows the guest’s `Settings.Secure.ANDROID_ID`, read separately
 from the logs. **Очистить кэш** removes cached files without stopping the app.
 **Очистить данные** requires confirmation and stops Android before removing

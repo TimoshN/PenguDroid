@@ -11,6 +11,7 @@
 #include <QObject>
 #include <QStringList>
 #include <QTimer>
+#include <QVariantMap>
 #include <QVector>
 
 class HostDiagnostics : public QObject
@@ -22,6 +23,7 @@ class HostDiagnostics : public QObject
     Q_PROPERTY(QString apkId READ apkId NOTIFY changed)
     Q_PROPERTY(QString apkVersion READ apkVersion NOTIFY changed)
     Q_PROPERTY(QString apkVersionCode READ apkVersionCode NOTIFY changed)
+    Q_PROPERTY(QVariantMap launchProfile READ launchProfile NOTIFY launchProfileChanged)
     Q_PROPERTY(QString status READ status NOTIFY changed)
     Q_PROPERTY(int stage READ stage NOTIFY changed)
     Q_PROPERTY(int stageCount READ stageCount NOTIFY changed)
@@ -43,6 +45,7 @@ public:
     QString apkId() const { return m_apkId; }
     QString apkVersion() const { return m_apkVersion; }
     QString apkVersionCode() const { return m_apkVersionCode; }
+    QVariantMap launchProfile() const { return m_launchProfile; }
     QString status() const { return m_status; }
     int stage() const { return m_stage; }
     int stageCount() const { return m_stageCount; }
@@ -72,6 +75,7 @@ public:
 
 signals:
     void changed();
+    void launchProfileChanged();
     void exportChanged();
     void infoRequested();
 
@@ -91,6 +95,7 @@ private:
 
     QString m_packageId, m_runtimeVersion, m_rpmVersion, m_apkId, m_apkVersion, m_apkVersionCode;
     QString m_status, m_error, m_errorDetails, m_savedPath, m_saveError;
+    QVariantMap m_launchProfile;
     QStringList m_details;
     QVector<Log> m_logs;
     QElapsedTimer m_clock;

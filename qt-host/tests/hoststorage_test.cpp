@@ -41,7 +41,10 @@ int main(int argc, char **argv)
     const QString marker = root.path() + QStringLiteral("/reset");
     HostStorage storage({"/bin/sh", "-c", R"(
         case "$1" in
-            info) printf 'org.example\n0123456789abcdef\n' ;;
+            info) printf 'org.example\n0123456789abcdef\n{"execution":"auto"}\n' ;;
+            save-settings) test "$2" = org.example || exit 1
+                           test "$3" = '{"heapMb":768}' || exit 1
+                           printf '%s\n' "$3" ;;
             usage) test "$2" = org.example || exit 1
                    if test -f "$0.cache"; then echo '5368709120 6144 0'; else echo '5368709120 6144 1024'; fi ;;
             clear-cache) test "$2" = org.example && touch "$0.cache" ;;
@@ -66,6 +69,19 @@ int main(int argc, char **argv)
     VERIFY(storage.ready() && storage.androidId() == QStringLiteral("0123456789abcdef"));
     waitForUsage(storage);
     VERIFY(storage.appBytes() == 5368709120LL && storage.dataBytes() == 6144 && storage.cacheBytes() == 1024);
+    VERIFY(storage.launchSettings().value("execution") == QStringLiteral("auto"));
+    VERIFY(!storage.restartRequired() && !storage.invalidSettings());
+    int saves = 0;
+    QObject::connect(&storage, &HostStorage::settingsSaved, [&]() { ++saves; });
+    storage.saveSettings({{"heapMb", 1}});
+    waitForResult(storage);
+    VERIFY(storage.failed() && saves == 0 && !storage.restartRequired());
+    VERIFY(storage.launchSettings().value("execution") == QStringLiteral("auto"));
+    storage.saveSettings({{"heapMb", 768}});
+    waitForResult(storage);
+    VERIFY(!storage.failed() && storage.restartRequired() && saves == 1);
+    VERIFY(storage.launchSettings().value("heapMb").toInt() == 768);
+    VERIFY(guest.state() == QProcess::Running);
     storage.clearCache();
     VERIFY(storage.busy() && !storage.ready());
     storage.clearData(); // ignored while clearing cache

@@ -36,6 +36,7 @@ mod isolate;
 mod jni;
 mod keyboard;
 mod keymap_gesture;
+mod launch_profile;
 mod launcher;
 mod locale;
 mod main_thread_probe;

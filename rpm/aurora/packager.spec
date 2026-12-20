@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.12
+Version:        0.3.13
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,10 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Sun Dec 20 2026 PenguDroid contributors - 0.3.13-1
+- Bundle PenguDroid 0.3.8 with capability-based launch defaults and ART, graphics and codec diagnostics.
+- Show Android ID, storage and memory usage and allow cache and data clearing without changing the ID.
+- Configure per-APK launch settings from the Qt host without repackaging.
 * Sun Dec 20 2026 PenguDroid contributors - 0.3.12-1
 - Open local APKs and XAPKs from the Aurora file manager via OpenURI.
 * Sat Dec 19 2026 PenguDroid contributors - 0.3.11-1

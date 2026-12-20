@@ -66,6 +66,39 @@ static void readsMetadataAndAppliesStages()
     COMPARE(failed.elapsedMs(), failedAt);
 }
 
+static void readsOnlyCurrentLaunchProfile()
+{
+    QTemporaryDir root;
+    VERIFY(root.isValid());
+    const QString log = QDir(root.path()).filePath(QStringLiteral("launch.log"));
+    const QByteArray stale("pengudroid launch profile: abi=armeabi-v7a xint=true jit=false aot=0 heap=128m "
+                           "warmup=default threshold=default codec2=off graphics=shm webview=off\n");
+    const QByteArray profile("pengudroid launch profile: abi=arm64-v8a xint=false jit=true aot=4 heap=512m "
+                             "warmup=512 threshold=4096 codec2=streamcamera graphics=ring webview=software\n");
+    VERIFY(put(log, stale + "pengudroid launch profile: invalid\n" + profile));
+    HostDiagnostics host({}, {}, root.path(), {});
+    host.addLog(QStringLiteral("Guest"), log, stale.size(), true);
+    host.firstFrame();
+    const auto values = host.launchProfile();
+    COMPARE(values.value("abi").toString(), QStringLiteral("arm64-v8a"));
+    COMPARE(values.value("xint").toString(), QStringLiteral("false"));
+    COMPARE(values.value("jit").toString(), QStringLiteral("true"));
+    COMPARE(values.value("aot").toInt(), 4);
+    COMPARE(values.value("heap").toString(), QStringLiteral("512m"));
+    COMPARE(values.value("warmup").toInt(), 512);
+    COMPARE(values.value("threshold").toInt(), 4096);
+    COMPARE(values.value("codec2").toString(), QStringLiteral("streamcamera"));
+    COMPARE(values.value("graphics").toString(), QStringLiteral("ring"));
+    COMPARE(values.value("webview").toString(), QStringLiteral("software"));
+
+    VERIFY(put(log, stale + QByteArray(150 * 1024, 'x') + '\n' + profile));
+    HostDiagnostics burst({}, {}, root.path(), {});
+    burst.addLog(QStringLiteral("Guest"), log, 0, true);
+    burst.firstFrame();
+    COMPARE(burst.launchProfile().value("xint").toString(), QStringLiteral("true"));
+    COMPARE(burst.launchProfile().value("jit").toString(), QStringLiteral("false"));
+}
+
 static void reportsAnAbortBeforeTheProcessExits()
 {
     QTemporaryDir root;
@@ -155,6 +188,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     readsMetadataAndAppliesStages();
+    readsOnlyCurrentLaunchProfile();
     reportsAnAbortBeforeTheProcessExits();
     reportsArtExitFromTheLogAfterFirstFrame();
     exportsOnlyCurrentSession();

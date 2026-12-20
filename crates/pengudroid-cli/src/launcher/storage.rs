@@ -3,6 +3,8 @@
 
 mod usage;
 
+use super::settings::Settings;
+
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -37,7 +39,23 @@ fn execute(args: &[String]) -> Result<(), String> {
         let id = open_dir(&dir, &[])
             .and_then(|root| crate::android_id::read(&pinned(&root)))
             .unwrap_or_default();
-        println!("{package}\n{id}");
+        // A broken hand-edited config must not lock users out of the editor.
+        let settings = Settings::load(&prefix).ok();
+        let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+        println!("{package}\n{id}\n{json}");
+        return Ok(());
+    }
+    if action == "save-settings" {
+        let [expected, json] = rest else {
+            return Err("expected package and launch settings".into());
+        };
+        if expected != &package {
+            return Err("APK changed since opening app info".into());
+        }
+        let settings = Settings::parse(json.as_bytes()).map_err(|e| e.to_string())?;
+        let root = open_dir(&prefix, &[]).map_err(|e| e.to_string())?;
+        settings.save(&pinned(&root)).map_err(|e| e.to_string())?;
+        println!("{}", serde_json::to_string(&settings).map_err(|e| e.to_string())?);
         return Ok(());
     }
     if rest != [package.as_str()] {
