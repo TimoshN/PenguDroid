@@ -525,9 +525,13 @@ fn compile_c_shims(out_dir: &PathBuf) {
 /// version node is hidden by it. Naming them here is what makes them visible.
 fn write_version_script(out_dir: &PathBuf) {
     let map = out_dir.join("pengudroid-versions.map");
-    let mut libc_globals = String::from("__pengudroid_ver_libc");
+    // Bind unversioned guest exit() to the shim without interposing on a
+    // host DSO's explicit exit@GLIBC_* reference.
+    let mut libc_globals = String::from("__pengudroid_ver_libc; exit");
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
-        libc_globals.push_str("; dlsym; dladdr");
+        libc_globals.push_str(
+            "; dlsym; dladdr; read; close; lseek; malloc; free; munmap; mprotect; strstr",
+        );
     }
     if matches!(
         std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),

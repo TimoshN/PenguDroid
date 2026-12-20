@@ -109,6 +109,11 @@ preparing the provider on the first request, not unconditionally at launch.
 An APK that uses WebView in its own startup code can still request it before
 the first frame.
 
+On AArch64 the packaged Bionic provider is `lib/pengudroid-bionic/libc.so`.
+The launcher also accepts the old `lib/libpengudroid_shim.so` layout. Rebuild
+the runtime binary and the provider together, then rebuild the application
+RPM: updating Packager alone does not change installed applications.
+
 ### Opt-in compact templates and split WebView
 
 The layout above is the default. To build the smaller template for a known app:

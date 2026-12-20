@@ -131,6 +131,8 @@ mod codec2_arm32;
 #[cfg(target_arch = "arm")]
 mod video_handoff;
 mod font_io_trace;
+#[cfg(all(target_arch = "aarch64", target_env = "gnu", not(test)))]
+mod guest_libc;
 mod gralloc_buffer;
 mod host_surface;
 mod mediasession;
@@ -7174,6 +7176,38 @@ pub fn destructors_suppressed() -> bool {
         let raw = std::env::var("PENGUDROID_SUPPRESS_DESTRUCTORS").ok();
         env_flag(raw.as_deref())
     })
+}
+
+// Only Android's unversioned and LIBC imports should reach this entry.
+// Host exit@GLIBC_* must keep normal libc teardown.
+#[cfg(not(test))]
+std::arch::global_asm!(".symver __pengudroid_bionic_exit, exit@@LIBC");
+
+/// glibc's exit handlers also run DT_FINI_ARRAY, even if the guest called
+/// exit from a constructor and the DSO never finished initializing. These
+/// callbacks bypass __cxa_atexit. Only suppress this path during a load;
+/// ordinary exit must still flush stdio and run the loader's finalizers.
+#[cfg(not(test))]
+#[no_mangle]
+unsafe extern "C" fn __pengudroid_bionic_exit(status: c_int) -> ! {
+    if !IN_DLOPEN.get() || !destructors_suppressed() {
+        type HostExit = unsafe extern "C" fn(c_int) -> !;
+        if let Some(real) = dlsym_next::<HostExit>(b"exit\0") {
+            real(status);
+        }
+    }
+
+    // Avoid stdio locks and allocation on the way out of the loader.
+    use std::io::Write;
+    let mut line = [0u8; 96];
+    let mut buf = &mut line[..];
+    let _ = writeln!(
+        buf,
+        "[pengudroid] guest exit({status}) during dlopen; skipping finalizers"
+    );
+    let remaining = buf.len();
+    libc::write(2, line.as_ptr().cast(), line.len() - remaining);
+    libc::_exit(status)
 }
 
 type CxaAtexit = unsafe extern "C" fn(

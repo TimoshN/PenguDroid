@@ -299,6 +299,14 @@ done
 install -m 0644 "$PAYLOAD/template/lib/libpengudroid_gleshim.so" "$PAYLOAD/template/lib/libEGL.so"
 install -m 0644 "$PAYLOAD/template/lib/libpengudroid_shim.so" "$PAYLOAD/template/lib/libaaudio.so"
 install -m 0644 "$PAYLOAD/template/lib/libpengudroid_shim.so" "$PAYLOAD/template/lib/libOpenSLES.so"
+# The Bionic provider is also the preload shim. Give it a real libc.so
+# basename outside LD_LIBRARY_PATH, not a second copy with independent state.
+SHIM_PATH="$PAYLOAD/template/lib/libpengudroid_shim.so"
+if [ "$ARCH" = aarch64 ]; then
+    mkdir -p "$PAYLOAD/template/lib/pengudroid-bionic"
+    mv "$SHIM_PATH" "$PAYLOAD/template/lib/pengudroid-bionic/libc.so"
+    SHIM_PATH="$PAYLOAD/template/lib/pengudroid-bionic/libc.so"
+fi
 SHIM_SONAMES="libc.so libm.so libdl.so liblog.so libdl_android.so"
 dirs="$GSI_ROOT/system/$GSI_LIBDIR $GSI_ROOT/system/apex/com.android.art/$GSI_LIBDIR"
 for extra in "$GSI_ROOT"/system/apex/*/"$GSI_LIBDIR"; do
@@ -375,7 +383,7 @@ fi
 echo "=== $ARCH: verify payload ==="
 test -f "$PAYLOAD/template/pengudroid"
 test -f "$PAYLOAD/template/lib/libart.so"
-test -f "$PAYLOAD/template/lib/libpengudroid_shim.so"
+test -f "$SHIM_PATH"
 test -f "$PAYLOAD/template/runtime/$RUNTIME_NAME/system/framework/framework.jar"
 test -f "$PAYLOAD/bin/rpmsign-external"
 readelf -d "$STAGE/usr/bin/$PKG" | grep -q 'libauroraapp.so.2'

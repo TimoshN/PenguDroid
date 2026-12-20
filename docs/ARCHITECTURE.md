@@ -241,6 +241,11 @@ and requires `free@LIBC`, `__cxa_finalize@LIBC`, ... which glibc's versioned
 `pengudroid_elf::strip_android_versions` fixes the *per-symbol* half: it rewrites
 every non-zero `.gnu.version` entry to *global* (`1`), so references become
 unversioned and resolve normally against glibc (or the shim if it defines them).
+When the version sections have been stripped, the same pass locates
+`DT_VERSYM` and `DT_VERNEED` through `PT_DYNAMIC`. It counts symbols using
+`.dynsym`, the SysV hash chain count or the last GNU hash chain, rather than
+assuming the tables are adjacent. Imports explicitly kept versioned by the
+caller are preserved on both paths.
 
 Two plausible-looking alternatives were tried and rejected:
 
@@ -257,15 +262,25 @@ The *file-level* requirement remains: the object's `VERNEED` says its `libc.so`
 must provide `LIBC`. So the provider must actually carry that node. Rather than
 ship a separate stub, the **shim itself** is given the nodes: its build script
 (`crates/pengudroid-shim/build.rs`) links a version script assigning three
-anchor symbols to `LIBC`, `LIBM` and `LD`, leaving the rest of its exports
-global and unversioned.
+anchor symbols to `LIBC`, `LIBM` and `LD`. Selected ABI entry points also
+carry explicit symbol versions.
 
 `pengudroid libpath` then materialises a cache directory where every Bionic
 soname — `libc.so`, `libm.so`, `libdl.so`, `liblog.so`, `libandroid.so`, ... —
 is a symlink to the shim. That satisfies the requirement *and* supplies the
-Bionic symbols; glibc's `libc.so.6` is already loaded in the process, so
-unversioned references like `free` resolve from there. `libz`/`libstdc++` map to
-the host libraries. The directory is used as `LD_LIBRARY_PATH`.
+Bionic symbols; glibc's `libc.so.6` supplies the remaining compatible symbols.
+`libz`/`libstdc++` map to the host libraries. The directory is used as
+`LD_LIBRARY_PATH`.
+
+Some ARM64 DSOs inspect the mapped libc ELF directly, so resolving imports
+via the process-wide symbol scope is not enough. Aurora Packager installs
+the preload shim as `lib/pengudroid-bionic/libc.so` outside the host search
+path, keeping its `libpengudroid_shim.so` SONAME. The compat aliases and
+the preload refer to the same file. For ABI-identical memory, string and
+file operations, `guest_libc.rs` exports `@@LIBC` tail calls to explicit
+`@GLIBC_2.17` imports. In particular, both sides use the same allocator.
+The ARM64 probe in `crates/pengudroid-shim/tests/guest_libc.c` checks this
+contract, including loader identity and host/guest symbol separation.
 
 ### 8.4 Put it together (`nativelib`)
 
@@ -303,6 +318,14 @@ is a no-op; otherwise the calls are forwarded to glibc via `dlsym(RTLD_NEXT)`.
 `pengudroid nativelib --dlclose` sets it for guests and exercises the teardown
 path, so the difference is observable (faulting destructor: 139 → 0).
 
+The loader also calls `DT_FINI_ARRAY` directly, independently of `atexit`.
+If a guest calls `exit` while the same thread is inside `dlopen`, the loader
+could finalize a DSO whose constructors never finished. With suppression
+enabled, the shim's `exit@@LIBC` logs that request and calls `_exit` with
+the original status. This exceptional path skips all process finalizers
+and stdio flushing. Guest exits outside a load and host `exit@GLIBC_*`
+calls still use glibc. This does not cancel an application's exit request.
+
 **`__sF`.** Bionic exposes `FILE __sF[3]` with `stdout`/`stderr` as
 `&__sF[1..2]`. glibc has no such symbol and a different `FILE` layout, so the
 shim interposes the common stdio calls and rewrites an `__sF`-resident `FILE*`
@@ -327,7 +350,7 @@ list); without that, `__android_log_print` was silently absent from the `.so`.
 
 ### 8.6 Android's packed relocations (`APS2`)
 
-A modern Android `.so` does not carry a plain `.rela.dyn`. It carries an
+An Android `.so` may replace its plain `.rela.dyn` with an
 `APS2`-compressed stream tagged `DT_ANDROID_RELA` (and relative relocations
 tagged `DT_ANDROID_RELR`), neither of which glibc recognises. The failure mode
 is nasty: the library *loads* — every symbol resolves — but **no relocations are
@@ -344,6 +367,14 @@ A new segment is used rather than extending the last one because that segment
 usually carries `.bss`, and growing its file size would overwrite the
 zero-filled tail. This is what makes `libc++.so` — and therefore ART — load at
 all.
+
+For both plain and unpacked tables, `de-bionic` checks `DT_RELACOUNT` and
+`DT_RELCOUNT` against the leading run of symbol-free `RELATIVE` records.
+Glibc skips type checks for that run, so an inflated count can turn a `NONE`
+entry at offset zero into a write to the ELF header. Only the count is reduced;
+the remaining entries stay in order for glibc's type-aware relocation loop.
+Existing RPMs need to be rebuilt because Packager prepares the libraries at
+build time.
 
 ## 9. GPU path: host EGL/GLES and dma-buf presentation
 

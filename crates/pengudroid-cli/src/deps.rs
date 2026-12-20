@@ -75,6 +75,16 @@ pub(crate) fn package_libdir() -> Option<PathBuf> {
     candidates.into_iter().find(|lib| lib.is_dir())
 }
 
+// Only look in the package's private provider directory. A bare libc.so
+// in a search path can be a host linker script or an unrelated guest DSO.
+fn packaged_shim(dir: &Path) -> Option<PathBuf> {
+    ["pengudroid-bionic/libc.so", "libpengudroid_shim.so"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+}
+
 /// Locate the built shim: explicit override, then the package's own library
 /// directory (compile-time or derived from the executable name), then next to
 /// this executable.
@@ -89,17 +99,11 @@ pub(crate) fn find_shim() -> Option<PathBuf> {
             return Some(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
-    if let Some(dir) = option_env!("PENGUDROID_AURORA_LIBDIR") {
-        let candidate = PathBuf::from(dir).join("libpengudroid_shim.so");
-        if candidate.exists() {
-            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-        }
-    }
-    if let Some(dir) = package_libdir() {
-        let candidate = dir.join("libpengudroid_shim.so");
-        if candidate.exists() {
-            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-        }
+    if let Some(path) = option_env!("PENGUDROID_AURORA_LIBDIR")
+        .and_then(|dir| packaged_shim(Path::new(dir)))
+        .or_else(|| package_libdir().and_then(|dir| packaged_shim(&dir)))
+    {
+        return Some(path);
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -218,6 +222,21 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_shim_uses_only_the_private_provider_or_legacy_shim() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        std::fs::write(dir.join("libc.so"), b"unrelated").unwrap();
+        assert_eq!(packaged_shim(&dir), None);
+        let old = dir.join("libpengudroid_shim.so");
+        std::fs::write(&old, b"legacy").unwrap();
+        assert_eq!(packaged_shim(&dir), Some(old));
+        let provider = dir.join("pengudroid-bionic/libc.so");
+        std::fs::create_dir(provider.parent().unwrap()).unwrap();
+        std::fs::write(&provider, b"provider").unwrap();
+        assert_eq!(packaged_shim(&dir), Some(provider));
+    }
 
     #[test]
     fn classifies_bionic_symbols() {

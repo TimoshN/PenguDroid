@@ -57,8 +57,10 @@ def exclusions(template, runtime, host, traces, extra):
         for event in ('read', 'open', 'mapped', 'executable'):
             seen.update(name[5:] for name in session[event] if name.startswith('data/'))
     files = {str(f.relative_to(template)): f for f in template.rglob('*') if f.is_file()}
+    provider = 'lib/pengudroid-bionic/libc.so'
     required = {'lib/libart.so', 'lib/libandroid_runtime.so', 'lib/libhwui.so',
-                'lib/libpengudroid_shim.so', 'pengudroid', 'qt-host', 'webview/webview.apk'}
+                'pengudroid', 'qt-host', 'webview/webview.apk'}
+    required.add(provider if provider in files else 'lib/libpengudroid_shim.so')
     if not required <= files.keys():
         raise ValueError(f'incomplete template: {sorted(required - files.keys())}')
     for index, path in enumerate(extra):

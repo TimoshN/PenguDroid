@@ -321,6 +321,8 @@ const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_REL: i64 = 17;
 const DT_RELSZ: i64 = 18;
+const DT_RELACOUNT: u64 = 0x6fff_fff9;
+const DT_RELCOUNT: u64 = 0x6fff_fffa;
 const DT_ANDROID_REL: i64 = 0x6000_000f;
 const DT_ANDROID_RELSZ: i64 = 0x6000_0010;
 const DT_ANDROID_RELA: i64 = 0x6000_0011;
@@ -817,7 +819,8 @@ fn segment_file_offset(
                 .checked_add(relative)
                 .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| ElfError("ELF virtual address overflows file offset".into()))?;
-            let length = length as usize;
+            let length = usize::try_from(length)
+                .map_err(|_| ElfError("ELF mapping length overflows file offset".into()))?;
             if offset.checked_add(length).is_some_and(|end| end <= d.len()) {
                 return Ok(offset);
             }
@@ -828,12 +831,72 @@ fn segment_file_offset(
     ))
 }
 
-/// Bionic ignores null entries in DT_INIT_ARRAY. glibc calls every entry and
-/// therefore jumps to address zero for Android objects which use an
-/// unrelocated trailing null as a sentinel. Exclude only that trailing run;
-/// zero entries with a relocation are retained because their load-time value
-/// may be a real constructor.
-fn trim_null_init_array_sentinels(out: &mut [u8], is64: bool) -> Result<usize> {
+#[derive(Default)]
+struct RelocationTable {
+    address: Option<u64>,
+    size: u64,
+    entry_size: Option<u64>,
+    count: Option<(usize, u64)>, // offset of the dynamic value and its declared count
+}
+
+impl RelocationTable {
+    // glibc applies the first DT_REL[A]COUNT records as RELATIVE without
+    // inspecting r_info. Some Android DSOs interleave other types, including
+    // NONE with r_offset=0. Leave those to the normal type-aware loop.
+    fn clamp_relative_count(
+        &self,
+        out: &mut [u8],
+        segments: &[LoadSegment],
+        is64: bool,
+        stride: u64,
+    ) -> Result<()> {
+        let Some((offset, declared)) = self.count else {
+            return Ok(());
+        };
+        if declared == 0 {
+            return Ok(());
+        }
+        let relative = match (rd_u16(out, 18)?, is64) {
+            (183, true) => 1027,          // R_AARCH64_RELATIVE
+            (40, false) => 23,            // R_ARM_RELATIVE
+            (62, true) | (3, false) => 8, // R_X86_64_RELATIVE / R_386_RELATIVE
+            (243, _) => 3,                // R_RISCV_RELATIVE
+            _ => return Ok(()),
+        };
+        let mut prefix = 0;
+        if let Some(address) = self.address.filter(|_| self.size != 0) {
+            if self.entry_size.unwrap_or(stride) != stride || self.size % stride != 0 {
+                return err("invalid ELF relocation table size or stride");
+            }
+            let limit = declared.min(self.size / stride);
+            let start = segment_file_offset(out, segments, address, limit * stride)?;
+            while prefix < limit {
+                let entry = start + (prefix * stride) as usize;
+                // A plain RELATIVE has symbol index zero in either class.
+                let info = if is64 {
+                    rd_u64(out, entry + 8)?
+                } else {
+                    rd_u32(out, entry + 4)? as u64
+                };
+                if info != relative {
+                    break;
+                }
+                prefix += 1;
+            }
+        }
+        if prefix != declared {
+            if is64 {
+                w_u64(out, offset, prefix);
+            } else {
+                w_u32(out, offset, prefix as u32);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Use the loader's PT_DYNAMIC view, including tables expanded from APS2.
+fn normalize_dynamic_metadata(out: &mut [u8], is64: bool, keep: &[&str]) -> Result<usize> {
     let (phoff, phentsize, phnum) = if is64 {
         (
             rd_u64(out, 0x20)? as usize,
@@ -848,15 +911,14 @@ fn trim_null_init_array_sentinels(out: &mut [u8], is64: bool) -> Result<usize> {
         )
     };
     let (segments, dynamic) = load_and_dynamic_segments(out, is64, phoff, phentsize, phnum)?;
-    let Some((dynamic_offset, dynamic_size)) = dynamic else {
-        return Ok(0);
-    };
+    let (dynamic_offset, dynamic_size) = dynamic.unwrap_or_default();
+    let mut versions = VersionTags::default();
     let entry_size = if is64 { 16 } else { 8 };
     let mut array_address = None;
     let mut array_size = None;
     let mut array_size_value_offset = None;
-    let mut rela = None;
-    let mut rel = None;
+    let mut rela = RelocationTable::default();
+    let mut rel = RelocationTable::default();
     for index in 0..(dynamic_size / entry_size) {
         let base = dynamic_offset + index * entry_size;
         let tag = if is64 {
@@ -870,9 +932,24 @@ fn trim_null_init_array_sentinels(out: &mut [u8], is64: bool) -> Result<usize> {
             (rd_u32(out, base + 4)? as u64, base + 4)
         };
         match tag {
-            0 => break,                        // DT_NULL
-            7 => rela = Some((value, base)),   // DT_RELA
-            17 => rel = Some((value, base)),   // DT_REL
+            0 => break, // DT_NULL
+            4 => versions.hash = Some(value),
+            5 => versions.strtab = Some(value),
+            6 => versions.symtab = Some(value),
+            10 => versions.strsz = Some(value),
+            11 => versions.syment = Some(value),
+            0x6fff_fef5 => versions.gnu_hash = Some(value),
+            0x6fff_fff0 => versions.versym = Some(value),
+            0x6fff_fffe => versions.verneed = Some(value),
+            0x6fff_ffff => versions.verneed_num = Some(value),
+            7 => rela.address = Some(value),
+            8 => rela.size = value,
+            9 => rela.entry_size = Some(value),
+            DT_RELACOUNT => rela.count = Some((value_offset, value)),
+            17 => rel.address = Some(value),
+            18 => rel.size = value,
+            19 => rel.entry_size = Some(value),
+            DT_RELCOUNT => rel.count = Some((value_offset, value)),
             25 => array_address = Some(value), // DT_INIT_ARRAY
             27 => {
                 // DT_INIT_ARRAYSZ
@@ -882,58 +959,34 @@ fn trim_null_init_array_sentinels(out: &mut [u8], is64: bool) -> Result<usize> {
             _ => {}
         }
     }
-    // Read the size/entry tags in a second pass, independent of tag order.
-    let dynamic_value = |wanted: u64| -> Result<Option<u64>> {
-        for index in 0..(dynamic_size / entry_size) {
-            let base = dynamic_offset + index * entry_size;
-            let tag = if is64 {
-                rd_u64(out, base)?
-            } else {
-                rd_u32(out, base)? as u64
-            };
-            if tag == 0 {
-                break;
-            }
-            if tag == wanted {
-                return Ok(Some(if is64 {
-                    rd_u64(out, base + 8)?
-                } else {
-                    rd_u32(out, base + 4)? as u64
-                }));
-            }
-        }
-        Ok(None)
-    };
+    let word = if is64 { 8u64 } else { 4u64 };
+    versions.normalize(out, &segments, is64, keep)?;
+    let tables = [(&rela, 3 * word), (&rel, 2 * word)];
+    for (table, stride) in tables {
+        table.clamp_relative_count(out, &segments, is64, stride)?;
+    }
+
+    // Bionic ignores null DT_INIT_ARRAY entries, glibc calls them. Trim only
+    // trailing null sentinels without a relocation, not real constructors.
     let (Some(array_address), Some(mut size), Some(size_offset)) =
         (array_address, array_size, array_size_value_offset)
     else {
         return Ok(0);
     };
-    let word = if is64 { 8u64 } else { 4u64 };
-    let rela_size = dynamic_value(8)?.unwrap_or(0); // DT_RELASZ
-    let rela_ent = dynamic_value(9)?.unwrap_or(if is64 { 24 } else { 12 }); // DT_RELAENT
-    let rel_size = dynamic_value(18)?.unwrap_or(0); // DT_RELSZ
-    let rel_ent = dynamic_value(19)?.unwrap_or(if is64 { 16 } else { 8 }); // DT_RELENT
     let has_relocation = |target: u64, out: &[u8]| -> Result<bool> {
-        for (table, bytes, ent, addend) in [
-            (rela, rela_size, rela_ent, true),
-            (rel, rel_size, rel_ent, false),
-        ] {
-            let Some((address, _)) = table else { continue };
-            if bytes == 0 {
+        for (table, expected) in tables {
+            let Some(address) = table.address else {
+                continue;
+            };
+            if table.size == 0 {
                 continue;
             }
-            let expected = match (is64, addend) {
-                (true, true) => 24,
-                (true, false) => 16,
-                (false, true) => 12,
-                (false, false) => 8,
-            };
+            let ent = table.entry_size.unwrap_or(expected);
             if ent < expected {
                 return err("invalid ELF relocation entry size");
             }
-            let table_offset = segment_file_offset(out, &segments, address, bytes)?;
-            for index in 0..(bytes / ent) as usize {
+            let table_offset = segment_file_offset(out, &segments, address, table.size)?;
+            for index in 0..(table.size / ent) as usize {
                 let entry = table_offset + index * ent as usize;
                 let offset = if is64 {
                     rd_u64(out, entry)?
@@ -1026,47 +1079,6 @@ pub fn strip_android_versions_except(d: &[u8], keep: &[&str]) -> Result<Vec<u8>>
     if d[5] != 1 {
         return err("only little-endian ELF is supported");
     }
-    let (shoff, shentsize, shnum) = if is64 {
-        (
-            rd_u64(d, 0x28)? as usize,
-            rd_u16(d, 0x3A)? as usize,
-            rd_u16(d, 0x3C)? as usize,
-        )
-    } else {
-        (
-            rd_u32(d, 0x20)? as usize,
-            rd_u16(d, 0x2E)? as usize,
-            rd_u16(d, 0x30)? as usize,
-        )
-    };
-    if shoff == 0 || shnum == 0 || shentsize == 0 {
-        return err("ELF has no section header table");
-    }
-
-    // Find the symbol-version array and the version-requirement table.
-    let mut versym: Option<(usize, usize)> = None;
-    let mut verneed: Option<(usize, usize)> = None;
-    for i in 0..shnum {
-        let base = shoff + i * shentsize;
-        let sh_type = rd_u32(d, base + 4)?;
-        let (off, size) = if is64 {
-            (
-                rd_u64(d, base + 24)? as usize,
-                rd_u64(d, base + 32)? as usize,
-            )
-        } else {
-            (
-                rd_u32(d, base + 16)? as usize,
-                rd_u32(d, base + 20)? as usize,
-            )
-        };
-        if sh_type == SHT_GNU_VERSYM {
-            versym = Some((off, size));
-        } else if sh_type == SHT_GNU_VERNEED {
-            verneed = Some((off, size));
-        }
-    }
-
     let mut out = d.to_vec();
 
     // Android's 32-bit ARM objects carry EF_ARM_ABI_FLOAT_SOFT (softfp),
@@ -1083,71 +1095,180 @@ pub fn strip_android_versions_except(d: &[u8], keep: &[&str]) -> Result<Vec<u8>>
         }
     }
 
-    // Drop per-symbol version selection: every non-zero entry becomes *global*.
-    if let Some((off, size)) = versym {
-        let retained = versioned_import_indices(d, keep)?;
-        for k in 0..(size / 2) {
-            let p = off + k * 2;
-            if p + 2 <= out.len()
-                && (out[p] != 0 || out[p + 1] != 0)
-                && retained.binary_search(&k).is_err()
-            {
-                out[p] = 1; // *global*
-                out[p + 1] = 0;
-            }
-        }
-    }
-
-    // Mark every version requirement weak, so a node no host library carries
-    // (Android's `ZLIB_NDK`, `LIBUNWINDSTACK`, ...) is not a load error.
-    if let Some((off, size)) = verneed {
-        mark_verneed_weak(&mut out, off, size);
-    }
-
-    trim_null_init_array_sentinels(&mut out, is64)?;
+    normalize_dynamic_metadata(&mut out, is64, keep)?;
     Ok(out)
 }
 
-fn versioned_import_indices(d: &[u8], keep: &[&str]) -> Result<Vec<usize>> {
-    if keep.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (class, sections) = sections(d)?;
-    let Some(symbols) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) else {
-        return Ok(Vec::new());
-    };
-    let strings = sections
-        .get(symbols.link as usize)
-        .ok_or_else(|| ElfError("bad .dynsym sh_link".into()))?;
-    let range = |section: &Section| -> Result<&[u8]> {
-        let start = usize::try_from(section.offset)
-            .map_err(|_| ElfError("invalid section offset".into()))?;
-        section
-            .offset
-            .checked_add(section.size)
-            .and_then(|end| usize::try_from(end).ok())
-            .and_then(|end| d.get(start..end))
-            .ok_or_else(|| ElfError("truncated section".into()))
-    };
-    let table = range(symbols)?;
-    let strings = range(strings)?;
-    let (default_size, shndx) = match class {
-        Class::Elf64 => (24, 6),
-        Class::Elf32 => (16, 14),
-    };
-    let size = usize::try_from(symbols.entsize).unwrap_or(0);
-    let size = if size == 0 { default_size } else { size };
-    let mut retained = Vec::new();
-    for (index, symbol) in table.chunks_exact(size).enumerate() {
-        if rd_u16(symbol, shndx)? != SHN_UNDEF {
+#[derive(Default)]
+struct VersionTags {
+    versym: Option<u64>,
+    verneed: Option<u64>,
+    verneed_num: Option<u64>,
+    hash: Option<u64>,
+    gnu_hash: Option<u64>,
+    symtab: Option<u64>,
+    syment: Option<u64>,
+    strtab: Option<u64>,
+    strsz: Option<u64>,
+}
+
+// DT_GNU_HASH and DT_VERNEED have no byte-size tag. Never follow their
+// variable-length chains past the file-backed part of the containing PT_LOAD.
+fn mapped_tail(d: &[u8], segments: &[LoadSegment], addr: u64) -> Result<std::ops::Range<usize>> {
+    for segment in segments {
+        let Some(delta) = addr.checked_sub(segment.vaddr) else {
             continue;
-        }
-        let name = rd_u32(symbol, 0)? as usize;
-        if name != 0 && keep.contains(&strz(strings, name)?.as_str()) {
-            retained.push(index);
+        };
+        if delta < segment.filesz {
+            let len = segment.filesz - delta;
+            let start = segment_file_offset(d, std::slice::from_ref(segment), addr, len)?;
+            return Ok(start..start + len as usize);
         }
     }
-    Ok(retained)
+    err(format!("unmapped ELF table at {addr:#x}"))
+}
+
+impl VersionTags {
+    // DT_VERSYM has one halfword per dynamic symbol. SysV hash gives the
+    // count directly; for GNU hash the last nonempty bucket's chain ends
+    // at the last symbol. Table order and padding are not significant.
+    fn symbol_count(&self, d: &[u8], segments: &[LoadSegment], is64: bool) -> Result<u64> {
+        if let Some(addr) = self.hash {
+            let start = segment_file_offset(d, segments, addr, 8)?;
+            return Ok(rd_u32(d, start + 4)? as u64); // nchain
+        }
+        let addr = self
+            .gnu_hash
+            .ok_or_else(|| ElfError("no hash table for DT_VERSYM".into()))?;
+        let hash = &d[mapped_tail(d, segments, addr)?];
+        let nbuckets = rd_u32(hash, 0)? as u64;
+        let first = rd_u32(hash, 4)? as u64;
+        let bloom = rd_u32(hash, 8)? as u64;
+        let buckets = 16 + bloom * if is64 { 8 } else { 4 };
+        let chains = buckets + 4 * nbuckets;
+        if chains > hash.len() as u64 {
+            return err("truncated GNU hash buckets");
+        }
+        let mut last = 0;
+        for bucket in hash[buckets as usize..chains as usize].chunks_exact(4) {
+            last = last.max(rd_u32(bucket, 0)? as u64);
+        }
+        if last == 0 {
+            return Ok(first);
+        }
+        if last < first || chains + 4 * (last - first) > hash.len() as u64 {
+            return err("invalid GNU hash bucket");
+        }
+        let chain = &hash[(chains + 4 * (last - first)) as usize..];
+        let end = chain
+            .chunks_exact(4)
+            .position(|entry| entry[0] & 1 != 0)
+            .ok_or_else(|| ElfError("unterminated GNU hash chain".into()))?;
+        Ok(last + end as u64 + 1)
+    }
+
+    fn normalize(
+        &self,
+        out: &mut [u8],
+        segments: &[LoadSegment],
+        is64: bool,
+        keep: &[&str],
+    ) -> Result<()> {
+        let shoff = if is64 {
+            rd_u64(out, 0x28)?
+        } else {
+            rd_u32(out, 0x20)? as u64
+        };
+        let headers = if shoff == 0 && !segments.is_empty() {
+            Vec::new()
+        } else {
+            sections(out)?.1
+        };
+        let section = |ty| headers.iter().find(|s| s.sh_type == ty);
+        let range = |s: &Section| -> Result<std::ops::Range<usize>> {
+            let end = s
+                .offset
+                .checked_add(s.size)
+                .filter(|&end| end <= out.len() as u64)
+                .ok_or_else(|| ElfError("truncated ELF section".into()))?;
+            Ok(s.offset as usize..end as usize)
+        };
+
+        // Stripped DSOs can omit .gnu.version, .gnu.version_r and .dynsym
+        // independently, even when other section headers are present.
+        let symbols = section(SHT_DYNSYM);
+        let stride = if is64 { 24 } else { 16 };
+        let versions = if let Some(s) = section(SHT_GNU_VERSYM) {
+            Some(range(s)?)
+        } else if let Some(addr) = self.versym {
+            let count = if let Some(s) = symbols {
+                range(s)?.len() as u64 / stride
+            } else {
+                let count = self.symbol_count(out, segments, is64)?;
+                if let Some(sym) = self.symtab {
+                    segment_file_offset(out, segments, sym, count * stride)?;
+                }
+                count
+            };
+            let size = count * 2;
+            let start = segment_file_offset(out, segments, addr, size)?;
+            Some(start..start + size as usize)
+        } else {
+            None
+        };
+        let requirements = if let Some(s) = section(SHT_GNU_VERNEED) {
+            Some((range(s)?, self.verneed_num.unwrap_or(s.size / 16)))
+        } else if let Some(addr) = self.verneed {
+            let count = self
+                .verneed_num
+                .ok_or_else(|| ElfError("missing DT_VERNEEDNUM".into()))?;
+            Some((mapped_tail(out, segments, addr)?, count))
+        } else {
+            None
+        };
+        if let Some(versions) = versions {
+            let mut retained = Vec::new();
+            if !keep.is_empty() {
+                let (table, strings) = if let Some(s) = symbols {
+                    let names = headers
+                        .get(s.link as usize)
+                        .ok_or_else(|| ElfError("bad .dynsym sh_link".into()))?;
+                    (&out[range(s)?], &out[range(names)?])
+                } else {
+                    let (Some(sym), Some(names), Some(len)) =
+                        (self.symtab, self.strtab, self.strsz)
+                    else {
+                        return err("missing dynamic symbol or string table");
+                    };
+                    if self.syment.unwrap_or(stride) != stride {
+                        return err("invalid DT_SYMENT");
+                    }
+                    let bytes = (versions.len() / 2) as u64 * stride;
+                    let p = segment_file_offset(out, segments, sym, bytes)?;
+                    let q = segment_file_offset(out, segments, names, len)?;
+                    (&out[p..p + bytes as usize], &out[q..q + len as usize])
+                };
+                for (i, sym) in table.chunks_exact(stride as usize).enumerate() {
+                    let name = rd_u32(sym, 0)? as usize;
+                    if name != 0
+                        && rd_u16(sym, if is64 { 6 } else { 14 })? == SHN_UNDEF
+                        && keep.contains(&strz(strings, name)?.as_str())
+                    {
+                        retained.push(i);
+                    }
+                }
+            }
+            for (i, version) in out[versions].chunks_exact_mut(2).enumerate() {
+                if version != [0, 0] && retained.binary_search(&i).is_err() {
+                    version.copy_from_slice(&1u16.to_le_bytes()); // VER_NDX_GLOBAL
+                }
+            }
+        }
+        if let Some((range, count)) = requirements {
+            mark_verneed_weak(&mut out[range], count)?;
+        }
+        Ok(())
+    }
 }
 
 /// Set `DF_SYMBOLIC` so a DSO prefers its own definitions. Unlike
@@ -1193,46 +1314,40 @@ pub fn prefer_local_definitions(d: &mut [u8]) -> Result<()> {
     err("ELF has no DT_FLAGS entry for DF_SYMBOLIC")
 }
 
-/// Walk the `.gnu.version_r` (`Verneed`/`Vernaux`) chain and set `VER_FLG_WEAK`
-/// on every auxiliary entry.
-///
-/// `Elf{32,64}_Verneed` and `Elf{32,64}_Vernaux` share the same field offsets in
-/// both classes, so one walker covers ELF32 and ELF64. Offsets are bounds-checked
-/// against `out`; a malformed table simply stops the walk.
-fn mark_verneed_weak(out: &mut [u8], off: usize, size: usize) {
-    let end = off.saturating_add(size).min(out.len());
-    let mut vn = off;
-    // A `Verneed` is 16 bytes; guard against a zero/looping `vn_next`.
-    while vn + 16 <= end {
-        let vn_cnt = u16::from_le_bytes([out[vn + 2], out[vn + 3]]) as usize;
-        let vn_aux =
-            u32::from_le_bytes([out[vn + 8], out[vn + 9], out[vn + 10], out[vn + 11]]) as usize;
-        let vn_next =
-            u32::from_le_bytes([out[vn + 12], out[vn + 13], out[vn + 14], out[vn + 15]]) as usize;
-
-        // Each `Vernaux` is 16 bytes; `vna_flags` is a u16 at +4.
-        let mut va = vn + vn_aux;
-        for _ in 0..vn_cnt {
-            if va + 16 > end {
-                break;
-            }
-            let flags = u16::from_le_bytes([out[va + 4], out[va + 5]]);
-            let flags = flags | VER_FLG_WEAK;
-            out[va + 4..va + 6].copy_from_slice(&flags.to_le_bytes());
-            let vna_next =
-                u32::from_le_bytes([out[va + 12], out[va + 13], out[va + 14], out[va + 15]])
-                    as usize;
-            if vna_next == 0 {
-                break;
-            }
-            va += vna_next;
+/// Both ELF classes use the same Verneed and Vernaux layout. Relative
+/// offsets are bounded by the section or load segment and the record counts.
+fn mark_verneed_weak(mut table: &mut [u8], count: u64) -> Result<()> {
+    for _ in 0..count {
+        let aux_count = rd_u16(table, 2)?;
+        let aux = rd_u32(table, 8)? as usize;
+        let next = rd_u32(table, 12)? as usize;
+        // LLD can place all Verneed headers before all Vernaux lists.
+        // vn_next points to the next header, not the end of this list.
+        let end = table.len();
+        if (next != 0 && next < 16) || next > end || (aux_count != 0 && aux < 16) {
+            return err("invalid ELF version requirement");
         }
-
-        if vn_next == 0 {
+        let mut va = aux;
+        for i in 0..aux_count {
+            if end.saturating_sub(va) < 16 {
+                return err("truncated ELF version auxiliary entry");
+            }
+            let flags = rd_u16(table, va + 4)? | VER_FLG_WEAK;
+            w_u16(table, va + 4, flags);
+            if i + 1 < aux_count {
+                let step = rd_u32(table, va + 12)? as usize;
+                if step < 16 || step > end - va {
+                    return err("invalid ELF version auxiliary offset");
+                }
+                va += step;
+            }
+        }
+        if next == 0 {
             break;
         }
-        vn += vn_next;
+        table = &mut table[next..];
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1352,6 +1467,111 @@ mod tests {
         assert_eq!(&prepared[0x3c0..0x3c6], &[0, 0, 2, 0, 1, 0]);
         let prepared = strip_android_versions(&elf).unwrap();
         assert_eq!(&prepared[0x3c0..0x3c6], &[0, 0, 1, 0, 1, 0]);
+    }
+
+    fn stripped_versions_fixture(gnu: bool) -> Vec<u8> {
+        let mut elf = init_array_fixture(false);
+        // Nonzero load bias, no section headers. The three symbols have
+        // indices 0 (local), 1 (import), 2 (definition).
+        w_u64(&mut elf, 0x50, 0x10000);
+        w_u64(&mut elf, 0x88, 0x10200);
+        w_u64(&mut elf, 0x98, 0xa0);
+        elf[0x200..0x400].fill(0);
+        for (i, (tag, value)) in [
+            (0x6fff_fff0, 0x10350), // DT_VERSYM
+            (0x6fff_fffe, 0x10360), // DT_VERNEED
+            (0x6fff_ffff, 1),       // DT_VERNEEDNUM
+            (6, 0x10300),           // DT_SYMTAB
+            (11, 24),
+            (5, 0x103a0), // DT_STRTAB
+            (10, 9),
+            (if gnu { 0x6fff_fef5 } else { 4 }, 0x103c0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            w_u64(&mut elf, 0x200 + i * 16, tag);
+            w_u64(&mut elf, 0x208 + i * 16, value);
+        }
+        w_u32(&mut elf, 0x318, 1);
+        w_u32(&mut elf, 0x330, 1);
+        w_u16(&mut elf, 0x336, 1); // Not an import, even with the same name.
+        elf[0x350..0x358].copy_from_slice(&[0, 0, 3, 0, 2, 0, 0xaa, 0xbb]);
+        w_u16(&mut elf, 0x362, 1);
+        w_u32(&mut elf, 0x368, 16);
+        elf[0x3a0..0x3a9].copy_from_slice(b"\0environ\0");
+        w_u32(&mut elf, 0x3c0, 1); // One bucket
+        if gnu {
+            w_u32(&mut elf, 0x3c4, 2); // First hashed symbol
+            w_u32(&mut elf, 0x3c8, 1); // One 64-bit bloom word
+            w_u32(&mut elf, 0x3d8, 2);
+            w_u32(&mut elf, 0x3dc, 1); // Last chain entry
+        } else {
+            w_u32(&mut elf, 0x3c4, 3); // nchain
+        }
+        elf
+    }
+
+    #[test]
+    fn dynamic_versions_work_with_missing_or_partial_section_headers() {
+        for gnu in [false, true] {
+            let mut elf = stripped_versions_fixture(gnu);
+            if !gnu {
+                w_u64(&mut elf, 0x28, 0x100);
+                w_u16(&mut elf, 0x3a, 64);
+                w_u16(&mut elf, 0x3c, 1); // Only SHT_NULL
+            }
+            let mut want = elf.clone();
+            w_u16(&mut want, 0x352, 1);
+            w_u16(&mut want, 0x354, 1);
+            w_u16(&mut want, 0x374, VER_FLG_WEAK);
+            let prepared = strip_android_versions(&elf).unwrap();
+            assert_eq!(prepared, want);
+            assert_eq!(strip_android_versions(&prepared).unwrap(), want);
+            w_u16(&mut want, 0x352, 3);
+            assert_eq!(
+                strip_android_versions_except(&elf, &["environ"]).unwrap(),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn gnu_hash_uses_32_bit_bloom_words_and_the_last_bucket_chain() {
+        let mut data = [0u8; 40];
+        w_u32(&mut data, 0, 2); // nbuckets
+        w_u32(&mut data, 4, 3); // symoffset
+        w_u32(&mut data, 8, 1); // bloom_size
+        w_u32(&mut data, 20, 4);
+        w_u32(&mut data, 24, 3);
+        w_u32(&mut data, 28, 1); // symbol 3 ends its chain
+        w_u32(&mut data, 32, 2); // symbol 4
+        w_u32(&mut data, 36, 3); // symbol 5 ends its chain
+        let segment = LoadSegment {
+            offset: 0,
+            vaddr: 0x1000,
+            filesz: 40,
+            mem_end: 0x1028,
+        };
+        let tags = VersionTags {
+            gnu_hash: Some(0x1000),
+            ..Default::default()
+        };
+        assert_eq!(tags.symbol_count(&data, &[segment], false).unwrap(), 6);
+    }
+
+    #[test]
+    fn rejects_unmapped_or_unterminated_dynamic_version_metadata() {
+        for (offset, value) in [
+            (0x3dc, 0),        // No chain terminator
+            (0x3d8, u32::MAX), // Bucket beyond PT_LOAD
+            (0x368, 0xa0),     // Auxiliary record past the segment
+            (0x208, 0x103fc),  // Only two of three version entries mapped
+        ] {
+            let mut elf = stripped_versions_fixture(true);
+            w_u32(&mut elf, offset, value);
+            assert!(strip_android_versions(&elf).is_err());
+        }
     }
 
     #[test]
@@ -1548,9 +1768,83 @@ mod tests {
     }
 
     #[test]
+    fn rela_count_only_covers_the_leading_relative_run() {
+        let mut elf = init_array_fixture(true);
+        w_u16(&mut elf, 18, 183); // AArch64
+        w_u64(&mut elf, 0x28, 0x280);
+        w_u16(&mut elf, 0x3a, 64);
+        w_u16(&mut elf, 0x3c, 1); // No relocation section, only PT_DYNAMIC.
+        w_u64(&mut elf, 0x200, DT_RELACOUNT);
+        w_u64(&mut elf, 0x210, 0x6fff_fffb); // DT_FLAGS_1, no init array
+        w_u64(&mut elf, 0x218, 0);
+        for (declared, middle_info, expected) in [
+            (3, (7 << 32) | 1025, 1), // GLOB_DAT, then another RELATIVE
+            (3, 0, 1),                // NONE
+            (3, 1027, 3),
+            (1, 1027, 1), // Never extend a conservative hint.
+            (u64::MAX, 1027, 3),
+        ] {
+            w_u64(&mut elf, 0x208, declared);
+            w_u64(&mut elf, 0x3a0, middle_info);
+            let mut want = elf.clone();
+            w_u64(&mut want, 0x208, expected);
+            let prepared = strip_android_versions(&elf).unwrap();
+            assert_eq!(prepared, want);
+            assert_eq!(strip_android_versions(&prepared).unwrap(), prepared);
+        }
+    }
+
+    #[test]
+    fn rela_count_uses_the_expanded_table_after_aps2_unpacking() {
+        let mut elf = packed_relocation_fixture(Some(SHT_ANDROID_RELA));
+        w_u16(&mut elf, 18, 183);
+        w_u64(&mut elf, 0x230, DT_RELACOUNT);
+        w_u64(&mut elf, 0x238, 2);
+        let prepared = strip_android_versions(&elf).unwrap();
+        assert_eq!(rd_u64(&prepared, 0x238).unwrap(), 1);
+    }
+
+    #[test]
+    fn rela_count_rejects_bad_stride_and_unmapped_entries() {
+        let mut elf = init_array_fixture(true);
+        w_u16(&mut elf, 18, 183);
+        w_u64(&mut elf, 0x250, DT_RELACOUNT);
+        w_u64(&mut elf, 0x258, 3);
+        w_u64(&mut elf, 0x248, 0); // DT_RELAENT
+        assert!(strip_android_versions(&elf).is_err());
+        w_u64(&mut elf, 0x248, 24);
+        w_u64(&mut elf, 0x228, 0x3e0); // DT_RELA crosses the PT_LOAD boundary.
+        assert!(strip_android_versions(&elf).is_err());
+    }
+
+    #[test]
+    fn rel_count_can_shrink_to_zero_on_arm32() {
+        let mut elf = vec![0u8; 0x200];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        w_u16(&mut elf, 18, 40);
+        w_u32(&mut elf, 0x1c, 0x40);
+        w_u16(&mut elf, 0x2a, 32);
+        w_u16(&mut elf, 0x2c, 2);
+        w_u32(&mut elf, 0x40, PT_LOAD);
+        w_u32(&mut elf, 0x50, 0x200);
+        w_u32(&mut elf, 0x60, PT_DYNAMIC);
+        w_u32(&mut elf, 0x64, 0x100);
+        w_u32(&mut elf, 0x70, 32);
+        w_u32(&mut elf, 0x100, DT_REL as u32);
+        w_u32(&mut elf, 0x104, 0x180);
+        w_u32(&mut elf, 0x108, DT_RELSZ as u32);
+        w_u32(&mut elf, 0x10c, 16);
+        w_u32(&mut elf, 0x110, DT_RELCOUNT as u32);
+        w_u32(&mut elf, 0x114, 2);
+        w_u32(&mut elf, 0x18c, 23); // NONE, then R_ARM_RELATIVE
+        let elf = strip_android_versions(&elf).unwrap();
+        assert_eq!(rd_u32(&elf, 0x114).unwrap(), 0);
+    }
+
+    #[test]
     fn trailing_unrelocated_null_init_sentinel_is_excluded() {
         let mut elf = init_array_fixture(false);
-        assert_eq!(trim_null_init_array_sentinels(&mut elf, true).unwrap(), 1);
+        assert_eq!(normalize_dynamic_metadata(&mut elf, true, &[]).unwrap(), 1);
         assert_eq!(rd_u64(&elf, 0x218).unwrap(), 16);
         // The relocated entries themselves remain untouched.
         assert_eq!(&elf[0x300..0x318], &[0; 24]);
@@ -1559,7 +1853,7 @@ mod tests {
     #[test]
     fn relocated_zero_init_entry_is_not_mistaken_for_a_sentinel() {
         let mut elf = init_array_fixture(true);
-        assert_eq!(trim_null_init_array_sentinels(&mut elf, true).unwrap(), 0);
+        assert_eq!(normalize_dynamic_metadata(&mut elf, true, &[]).unwrap(), 0);
         assert_eq!(rd_u64(&elf, 0x218).unwrap(), 24);
     }
 }
