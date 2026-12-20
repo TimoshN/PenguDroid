@@ -1169,7 +1169,7 @@ pub(super) unsafe fn queue_gralloc_async(surface: EGLSurface, host: &Host) -> Re
 }
 
 // ---------------------------------------------------------------------------
-// Ring rendering (opt-in `PENGUDROID_GRALLOC_RING=1`)
+// Ring rendering (`PENGUDROID_GRALLOC_RING=1` on compatible Qt transports)
 // ---------------------------------------------------------------------------
 
 /// Render directly into the presented gralloc buffers instead of drawing the
@@ -1217,6 +1217,7 @@ pub(super) fn ring_active(target: &Target) -> bool {
         && wlegl_requested()
         && !wlegl_buffer_requested()
         && async_requested()
+        && async_depth_limit() < RING_SLOTS
         && std::env::var_os("PENGUDROID_GRALLOC_SHM").is_some()
         && target.gralloc.is_some()
         && target

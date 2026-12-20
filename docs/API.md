@@ -55,8 +55,11 @@ override in `pengudroid.env` and restart the app to change one setting.
 | `PENGUDROID_MALLOC_TUNING` | `1` | ART and native guests on glibc. Set `0` to skip PenguDroid's allocator defaults. |
 | `PENGUDROID_BOOT_DEX_ON_DEMAND` | `1` | ART guests with a visible activity. Set `0` to keep the original framework working set. |
 | `PENGUDROID_QT_DMA_HEAP_ASYNC` | `1` | Qt DMA-heap SurfaceViews only. Set `0` to wait synchronously for each GPU copy. |
-| `PENGUDROID_STREAMCAMERA` | On for supported ARMv7 MTK Qt player packages | H.264 playback through the StreamCamera decoder. Set `0` to opt out. This does not open the camera. |
-| `PENGUDROID_VIDEO_ZERO_COPY` | `1` with that player profile; `window` on other packages using the tested ARMv7 Hybris gralloc; otherwise off | `window`: direct YV12 EGLImage import for Qt CPU window producers. `1`: also import gralloc-backed Codec2 output. `0`: use memfd. This controls presentation, not hardware decode. |
+| `PENGUDROID_FORCE_TRAVERSAL` | Off | Wait for Choreographer's first timestamp. `1` restores the legacy synchronous traversal, which can abort HWUI before the first frame. |
+| `PENGUDROID_VSYNC_INTERVAL_US` | Qt output period at launch (24–240 Hz); otherwise 60 Hz | A valid explicit interval retains the manual profile's request pacing. Automatic pacing serves at most one timed request per connection per display period, without generating idle ticks. |
+| `PENGUDROID_GRALLOC_RING` | Requested on Qt/Hybris with default gralloc transport | Requires asynchronous EGL presentation, three buffers and at most two frames in flight. Set `0` to retain the copy. |
+| `PENGUDROID_STREAMCAMERA` | Automatic for ARMv7 Qt players with the host runtime and C ABI; ARM64 opt-in | H.264 playback only. The daemon checks decoder support on open. Set `0` for software decoding. |
+| `PENGUDROID_VIDEO_ZERO_COPY` | Qt/Hybris gralloc: `1` with the ARM32 Codec2 store; `window` otherwise. Off on other transports. | `window`: direct YV12 EGLImage import for Qt CPU window producers. `1`: also import gralloc-backed Codec2 output. `0`: use memfd. This controls presentation, not hardware decode. |
 
 The allocator defaults are `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`
 and `MALLOC_TRIM_THRESHOLD_=131072`. Explicit values, including the corresponding

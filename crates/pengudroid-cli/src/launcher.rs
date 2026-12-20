@@ -859,7 +859,7 @@ pub fn launch(args: &[String]) -> i32 {
                      (set PENGUDROID_NATIVE_BRIDGE_LIB)"
                 );
             }
-            apply_aurora_package_env(&mut cmd, &info.package, &env);
+            apply_aurora_package_env(&mut cmd, &info, &env);
             apply_art_guest_env(
                 &mut cmd,
                 &env,
@@ -887,7 +887,6 @@ pub fn launch(args: &[String]) -> i32 {
             };
             configure_art_execution(
                 &mut cmd,
-                &info.package,
                 crate::apk::precompiled_odex_count(&app_path),
                 setting("PENGUDROID_ART_JIT").as_deref(),
                 setting("PENGUDROID_ART_VM_OPTIONS").as_deref(),
@@ -1517,7 +1516,7 @@ fn has_armv7_player(lib: &Path) -> bool {
         ])
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArmPlayer {
     Disabled,
     Software,
@@ -1545,11 +1544,42 @@ fn arm_player(
     }
 }
 
-fn mt6765_qt_host() -> bool {
-    cfg!(target_arch = "arm")
-        && std::env::var_os("PENGUDROID_QT_HOST").is_some()
-        && aurora_hybris_host()
-        && Path::new("/vendor/lib/hw/gralloc.mt6765.so").is_file()
+// A Qt host does not imply a Qt guest. Inspect only this APK's staged ABI
+// (including its splits), not the system Qt libraries or the launcher.
+fn qt_android_guest(info: &ApkInfo, app_lib: &Path) -> bool {
+    if [info.application_class.as_deref(), info.main_activity_name()]
+        .into_iter()
+        .flatten()
+        .any(|class| {
+            class.starts_with("org.qtproject.qt.android.")
+                || class.starts_with("org.qtproject.qt5.android.")
+        })
+    {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(app_lib) else { return false };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".so") else {
+            continue;
+        };
+        let base = stem.split('_').next().unwrap_or_default();
+        if base == "libqtforandroid"
+            || stem == "libplugins_platforms_qtforandroid"
+            || stem.starts_with("libplugins_platforms_qtforandroid_")
+        {
+            return true;
+        }
+        // Some builds link the platform plugin statically. Require Core
+        // and Gui from the same Qt major and ABI, not a lone SDK dependency.
+        if matches!(base, "libQt5Core" | "libQt6Core")
+            && app_lib.join(name.replacen("Core", "Gui", 1)).is_file()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Use JIT for every APK by default, with or without precompiled DEX. Apply
@@ -1557,7 +1587,6 @@ fn mt6765_qt_host() -> bool {
 /// to install nterp recovery and the ARM32 anonymous code-cache fallback.
 fn configure_art_execution(
     cmd: &mut std::process::Command,
-    package: &str,
     precompiled: usize,
     jit_setting: Option<&str>,
     extra: Option<&str>,
@@ -1579,36 +1608,48 @@ fn configure_art_execution(
             cmd.arg("--vm-option").arg("-Xint");
         }
     }
-    let options = extra.or_else(|| default_jit_options(package, auto_aot));
+    // AOT covers app DEX, not hot framework methods. Leave a CPU for
+    // foreground work when asking ART to compile those methods earlier.
+    let options = extra.or_else(|| {
+        let hosted = cfg!(any(target_arch = "arm", target_arch = "aarch64"))
+            && std::env::var_os("PENGUDROID_QT_HOST").is_some();
+        default_jit_options(hosted, auto_aot, || {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        })
+    });
     for option in options.unwrap_or_default().split_whitespace() {
         cmd.arg("--vm-option").arg(option);
     }
 }
 
-fn default_jit_options(package: &str, aot: bool) -> Option<&'static str> {
-    // AOT covers the APK, not hot framework methods. On AArch64 opt in only
-    // the dedicated MaxNext build, not other wrappers of the same APK.
-    if !aot || package != "ru.oneme.app" {
-        return None;
-    }
-    let maxnext64 = cfg!(target_arch = "aarch64")
-        && option_env!("PENGUDROID_AURORA_PACKAGE") == Some("io.github.denizomer10.MaxNext")
-        && std::env::var_os("PENGUDROID_QT_HOST").is_some();
-    (maxnext64 || mt6765_qt_host()).then_some("-Xjitwarmupthreshold:512 -Xjitthreshold:4096")
+fn default_jit_options(hosted: bool, auto_aot: bool, cpus: impl FnOnce() -> usize) -> Option<&'static str> {
+    (hosted && auto_aot && cpus() >= 2).then_some("-Xjitwarmupthreshold:512 -Xjitthreshold:4096")
 }
 
-fn use_default_ring(package: &str, mtk_armv7: bool, overridden: impl Fn(&str) -> bool) -> bool {
-    // The three-slot ring requires at most two frames in flight. Leave
-    // custom presentation profiles alone, even if they only change depth.
-    mtk_armv7 && package == "ru.oneme.app"
-        && ![
-            "PENGUDROID_GRALLOC_RING",
-            "PENGUDROID_ASYNC_DEPTH",
-            "PENGUDROID_GRALLOC_ASYNC",
-            "PENGUDROID_GRALLOC_WLEGL",
-            "PENGUDROID_WLEGL_BUFFER",
-            "PENGUDROID_FORCE_DMABUF",
-        ].into_iter().any(overridden)
+fn apply_qt_gralloc_env(
+    cmd: &mut std::process::Command,
+    player: ArmPlayer,
+    overridden: impl Fn(&str) -> bool,
+) {
+    // Don't change custom presentation profiles. The graphics shim verifies
+    // the actual transport, fence support, buffer count and in-flight depth.
+    if ![
+        "PENGUDROID_GRALLOC",
+        "PENGUDROID_GRALLOC_SHM",
+        "PENGUDROID_GRALLOC_RING",
+        "PENGUDROID_ASYNC_DEPTH",
+        "PENGUDROID_GRALLOC_ASYNC",
+        "PENGUDROID_GRALLOC_WLEGL",
+        "PENGUDROID_WLEGL_BUFFER",
+    ].into_iter().any(&overridden) {
+        cmd.env("PENGUDROID_GRALLOC_RING", "1");
+    }
+    // Gralloc and Qt validate allocation and EGLImage import at use time.
+    // Only the source-built ARM32 store supplies compatible decoder blocks.
+    if !overridden("PENGUDROID_VIDEO_ZERO_COPY") {
+        let mode = if player == ArmPlayer::Disabled { "window" } else { "1" };
+        cmd.env("PENGUDROID_VIDEO_ZERO_COPY", mode);
+    }
 }
 
 fn apply_packaged_webview_env(
@@ -1636,9 +1677,10 @@ fn apply_packaged_webview_env(
 
 fn apply_aurora_package_env(
     cmd: &mut std::process::Command,
-    package: &str,
+    info: &ApkInfo,
     configured_env: &[(String, String)],
 ) {
+    let package = info.package.as_str();
     if !cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
         return;
     }
@@ -1668,7 +1710,8 @@ fn apply_aurora_package_env(
             })
     };
     cmd.env("PENGUDROID_ART_LIBS", &lib);
-    if package == "ru.dublgis.dgismobile" {
+    let app_lib = lib.join(package);
+    if qt_android_guest(info, &app_lib) {
         // Bionic's native locale has a dot decimal separator. With glibc's
         // ru_RU locale, 2GIS rejects its own JSON numbers (e.g. 2.5).
         // Retain the host's UI language for Android before changing libc's locale.
@@ -1678,12 +1721,15 @@ fn apply_aurora_package_env(
         );
         cmd.env("LC_ALL", "C.UTF-8");
         cmd.env("QT_QPA_PLATFORM", "android");
-        // Source QML is stripped from this APK; Qt must use the embedded
-        // compiled units even if it would otherwise disable its disk cache.
-        cmd.env("QML_FORCE_DISK_CACHE", "1");
+        // Qt APKs can ship only compiled QML units, without sources.
+        if !overridden("QML_FORCE_DISK_CACHE") && !overridden("QML_DISABLE_DISK_CACHE") {
+            cmd.env("QML_FORCE_DISK_CACHE", "1");
+        }
         // Qt consumes real Android objects for AConfiguration and renders
         // into a SurfaceView, not the Java splash screen's ViewRoot.
-        cmd.env("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS", "1");
+        if !overridden("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS") {
+            cmd.env("PENGUDROID_FRAMEWORK_NATIVE_OBJECTS", "1");
+        }
         // Use the logical EGL binding for Qt and support its embedded
         // SurfaceTextures. Do not expose a working current context to a
         // 2GIS still bundled with Bionic's non-forwarded GLES trampolines:
@@ -1733,9 +1779,6 @@ fn apply_aurora_package_env(
             // compatibility behavior as an explicit override.
             cmd.env("PENGUDROID_VSYNC_ON_PRESENT", "0");
         }
-        if !overridden("PENGUDROID_VSYNC_INTERVAL_US") {
-            cmd.env("PENGUDROID_VSYNC_INTERVAL_US", "33333");
-        }
         if !overridden("PENGUDROID_CLEAR_FOCUS_ON_OUTSIDE") {
             // Keep MAX's phone/country editors focused when tapping elsewhere;
             // its nested login/BottomSheet flow relies on that focus. Other
@@ -1756,16 +1799,13 @@ fn apply_aurora_package_env(
         }
     }
     let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
-    let mtk_armv7 = mt6765_qt_host();
-    if use_default_ring(package, mtk_armv7, overridden) {
-        cmd.env("PENGUDROID_GRALLOC_RING", "1");
-    }
-    // Only the hardware default and zero-copy transport are MT6765 specific.
-    // The source-built software components also run without a camera driver.
+    // The daemon checks the actual decoder and opens it for the stream's
+    // dimensions. A missing plugin or first-submit failure keeps libavc.
     let player = if cfg!(target_arch = "arm") && qt_host {
         arm_player(
             &lib,
-            mtk_armv7 && Path::new("/usr/lib/libstreamcamera.so.0").is_file(),
+            Path::new("/usr/lib/libstreamcamera-compat.so.0").is_file()
+                && Path::new("/usr/lib/libstreamcamera.so.0").is_file(),
             |key| overridden(key).then(|| flagged(key)),
         )
     } else {
@@ -1793,12 +1833,8 @@ fn apply_aurora_package_env(
         if !overridden("PENGUDROID_GRALLOC_SHM") {
             cmd.env("PENGUDROID_GRALLOC_SHM", "1");
         }
-        // Include Codec2 output blocks only with the tested player store.
-        if mtk_armv7
-            && !overridden("PENGUDROID_VIDEO_ZERO_COPY")
-            && (!overridden("PENGUDROID_GRALLOC") || flagged("PENGUDROID_GRALLOC"))
-        {
-            cmd.env("PENGUDROID_VIDEO_ZERO_COPY", if streamcamera { "1" } else { "window" });
+        if qt_host && (!overridden("PENGUDROID_GRALLOC") || flagged("PENGUDROID_GRALLOC")) {
+            apply_qt_gralloc_env(cmd, player, overridden);
         }
         // The daemon's WLEGL path imports guest gralloc buffers as EGLImages
         // and presents through its own EGLSurface/eglSwapBuffers. Use it by
@@ -1839,9 +1875,6 @@ fn apply_aurora_package_env(
         // Native Qt hosts with Linux DMA heaps can use EGL import even if
         // the driver lacks MESA export. Other hosts retain the SHM default.
         cmd.env("PENGUDROID_FORCE_SHM", "1");
-    }
-    if !overridden("PENGUDROID_FORCE_TRAVERSAL") {
-        cmd.env("PENGUDROID_FORCE_TRAVERSAL", "1");
     }
     if std::env::var_os("PENGUDROID_SUPPRESS_DESTRUCTORS").is_none() {
         cmd.env("PENGUDROID_SUPPRESS_DESTRUCTORS", "1");
@@ -1900,7 +1933,6 @@ fn apply_aurora_package_env(
             }
         }
     }
-    let app_lib = lib.join(package);
     if app_lib.is_dir() {
         cmd.env("PENGUDROID_NATIVE_LIB_DIR", &app_lib);
         cmd.env("PENGUDROID_NATIVE_LIB_DIRS", &app_lib);
@@ -2666,7 +2698,7 @@ mod tests {
             ] {
                 let mut cmd = std::process::Command::new("guest");
                 cmd.env("PENGUDROID_ART_JIT", "0");
-                configure_art_execution(&mut cmd, "org.example.app", precompiled, setting, extra);
+                configure_art_execution(&mut cmd, precompiled, setting, extra);
                 let args: Vec<_> = cmd.get_args().collect();
                 assert_eq!(
                     args.windows(2)
@@ -2686,30 +2718,34 @@ mod tests {
     }
 
     #[test]
-    fn early_jit_requires_max_and_automatic_aot() {
-        assert_eq!(default_jit_options("other", true), None);
-        assert_eq!(default_jit_options("ru.oneme.app", false), None);
-        if cfg!(target_arch = "aarch64") {
-            let dedicated = option_env!("PENGUDROID_AURORA_PACKAGE")
-                == Some("io.github.denizomer10.MaxNext");
-            let hosted = std::env::var_os("PENGUDROID_QT_HOST").is_some();
-            assert_eq!(
-                default_jit_options("ru.oneme.app", true),
-                (dedicated && hosted).then_some("-Xjitwarmupthreshold:512 -Xjitthreshold:4096")
-            );
-        }
+    fn early_jit_requires_hosted_auto_aot_and_parallelism() {
+        assert_eq!(default_jit_options(false, true, || panic!()), None);
+        assert_eq!(default_jit_options(true, false, || panic!()), None);
+        assert_eq!(default_jit_options(true, true, || 1), None);
+        assert_eq!(default_jit_options(true, true, || 2),
+                   Some("-Xjitwarmupthreshold:512 -Xjitthreshold:4096"));
     }
 
     #[test]
-    fn gralloc_ring_default_is_limited_to_the_measured_qt_profile() {
-        let max = "ru.oneme.app";
-        assert!(use_default_ring(max, true, |_| false));
-        assert!(!use_default_ring(max, false, |_| false));
-        assert!(!use_default_ring("other", true, |_| false));
-        for key in ["PENGUDROID_GRALLOC_RING", "PENGUDROID_ASYNC_DEPTH",
-                    "PENGUDROID_GRALLOC_WLEGL", "PENGUDROID_GRALLOC_ASYNC",
-                    "PENGUDROID_WLEGL_BUFFER", "PENGUDROID_FORCE_DMABUF"] {
-            assert!(!use_default_ring(max, true, |name| name == key));
+    fn qt_gralloc_defaults_follow_the_store_and_preserve_custom_profiles() {
+        let profile = |player, key: &str| {
+            let mut cmd = std::process::Command::new("guest");
+            apply_qt_gralloc_env(&mut cmd, player, |name| name == key);
+            cmd
+        };
+        let ring = "PENGUDROID_GRALLOC_RING";
+        let video = "PENGUDROID_VIDEO_ZERO_COPY";
+        for (player, mode) in [(ArmPlayer::Disabled, "window"), (ArmPlayer::Software, "1"),
+                               (ArmPlayer::StreamCamera, "1")] {
+            let cmd = profile(player, "");
+            assert!(cmd.get_envs().any(|(k, v)| k == ring && v == Some("1".as_ref())));
+            assert!(cmd.get_envs().any(|(k, v)| k == video && v == Some(mode.as_ref())));
+            assert!(profile(player, video).get_envs().all(|(k, _)| k != video));
+        }
+        for key in [ring, "PENGUDROID_ASYNC_DEPTH", "PENGUDROID_GRALLOC_WLEGL",
+                    "PENGUDROID_GRALLOC_ASYNC", "PENGUDROID_WLEGL_BUFFER",
+                    "PENGUDROID_GRALLOC", "PENGUDROID_GRALLOC_SHM"] {
+            assert!(profile(ArmPlayer::Disabled, key).get_envs().all(|(k, _)| k != ring));
         }
     }
 
@@ -2785,6 +2821,26 @@ mod tests {
             dir.join("002.apk").display().to_string(),
         ]);
         assert!(packaged_split_paths(&temp.path().join("other.apk")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn qt_guest_detection_uses_manifest_or_matching_guest_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path();
+        let mut info = ApkInfo::default();
+        assert!(!qt_android_guest(&info, lib));
+        let add = |name| std::fs::write(lib.join(name), []).unwrap();
+        add("libQt6Core_arm64-v8a.so");
+        add("libQt5Gui_arm64-v8a.so");
+        add("libQt6Gui_armeabi-v7a.so");
+        assert!(!qt_android_guest(&info, lib));
+        add("libQt6Gui_arm64-v8a.so");
+        assert!(qt_android_guest(&info, lib));
+        let plugins = tempfile::tempdir().unwrap();
+        std::fs::write(plugins.path().join("libplugins_platforms_qtforandroid_arm64-v8a.so"), []).unwrap();
+        assert!(qt_android_guest(&info, plugins.path()));
+        info.main_activity = Some("org.qtproject.qt5.android.bindings.QtActivity".into());
+        assert!(qt_android_guest(&info, &lib.join("missing")));
     }
 
     #[test]

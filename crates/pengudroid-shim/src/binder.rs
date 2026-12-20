@@ -1555,16 +1555,32 @@ const DISPLAY_EVENT_SIZE: usize = 224;
 const DISPLAY_EVENT_VSYNC: u32 = 0x7673_796e;
 const VSYNC_FRAME_INTERVAL_NS: i64 = 16_666_666;
 
+struct VsyncTiming {
+    interval: i64,
+    request_spacing: i64,
+}
+
+fn vsync_timing(override_us: Option<i64>, display_ns: Option<i64>) -> VsyncTiming {
+    let explicit = override_us.filter(|us| (4_000..=1_000_000).contains(us));
+    if explicit.is_none() {
+        if let Some(interval) = display_ns.filter(|ns| (4_166_666..=41_666_667).contains(ns)) {
+            // One outstanding request per connection. A slow renderer simply
+            // requests later; idle time is not a measurement of display Hz.
+            return VsyncTiming { interval, request_spacing: interval };
+        }
+    }
+    // Preserve legacy pacing for manual profiles and hosts without a screen hint.
+    let interval = explicit.map_or(VSYNC_FRAME_INTERVAL_NS, |us| us * 1_000);
+    VsyncTiming { interval, request_spacing: VSYNC_FRAME_INTERVAL_NS.max(interval) / 2 }
+}
+
+static VSYNC_TIMING: std::sync::LazyLock<VsyncTiming> = std::sync::LazyLock::new(|| {
+    let read = |key| std::env::var(key).ok()?.parse().ok();
+    vsync_timing(read("PENGUDROID_VSYNC_INTERVAL_US"), read("PENGUDROID_QT_FRAME_INTERVAL_NS"))
+});
+
 fn frame_interval_ns() -> i64 {
-    static INTERVAL: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
-        std::env::var("PENGUDROID_VSYNC_INTERVAL_US")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .filter(|value| (4_000..=1_000_000).contains(value))
-            .map(|value| value * 1_000)
-            .unwrap_or(VSYNC_FRAME_INTERVAL_NS)
-    });
-    *INTERVAL
+    VSYNC_TIMING.interval
 }
 
 /// `ILocaleManager` transaction codes.
@@ -3203,7 +3219,7 @@ fn send_requested_vsync_to(connection: u32) -> Result<(), String> {
     static TIMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // A long gap between submissions is not a slower display. Do not
     // feed it back into the delay of the next one-shot request.
-    let minimum = VSYNC_FRAME_INTERVAL_NS.max(frame_interval_ns()) / 2;
+    let minimum = VSYNC_TIMING.request_spacing;
     let mut requests = VSYNC_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     let request = requests.entry(connection).or_default();
     match request.schedule(monotonic_ns(), minimum) {
@@ -7888,6 +7904,20 @@ mod tests {
         assert_eq!(clock.timestamp(900_000_000), 900_000_000);
         clock.edge = 950_000_000; // future clock
         assert_eq!(clock.timestamp(910_000_000), 910_000_000);
+    }
+
+    #[test]
+    fn display_period_paces_requests_unless_explicitly_overridden() {
+        for period in [41_666_667, 16_666_667, 11_111_111, 8_333_333, 4_166_667] {
+            let timing = vsync_timing(None, Some(period));
+            assert_eq!(timing.interval, period);
+            assert_eq!(timing.request_spacing, period);
+        }
+        let manual = vsync_timing(Some(33_333), Some(8_333_333));
+        assert_eq!(manual.interval, 33_333_000);
+        assert_eq!(manual.request_spacing, 16_666_500);
+        assert_eq!(vsync_timing(Some(i64::MAX), Some(0)).interval, VSYNC_FRAME_INTERVAL_NS);
+        assert_eq!(vsync_timing(None, None).request_spacing, VSYNC_FRAME_INTERVAL_NS / 2);
     }
 
     #[test]

@@ -26,6 +26,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QScreen>
 #include <QMutex>
 #include <QProcess>
 #include <QQuickView>
@@ -874,6 +875,16 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             }
             if (!options.launchGuest)
                 return;
+            // The daemon doesn't own the Qt window. Supply the actual output
+            // period as a hint, not a profile override or a free-running timer.
+            if (QScreen *screen = view->screen()) {
+                const qreal hz = screen->refreshRate();
+                if (hz >= 24 && hz <= 240) {
+                    const auto period = qRound64(1.0e9 / hz);
+                    qputenv("PENGUDROID_QT_FRAME_INTERVAL_NS", QByteArray::number(period));
+                    qInfo("guest display: %.2f Hz, %lld ns", double(hz), period);
+                }
+            }
             // Pass the theme height even when the bar starts hidden: the
             // launcher also needs it when the user turns the bar back on.
             const int top = surface ? view->rootObject()->property("guestStatusHeight").toInt() : 0;

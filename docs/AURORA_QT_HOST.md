@@ -357,11 +357,11 @@ order rather than their numeric type.
 
 ### Direct import of CPU-written YV12 video
 
-The ARMv7 Qt launcher selects `PENGUDROID_VIDEO_ZERO_COPY=window` on
-Hybris with `/vendor/lib/hw/gralloc.mt6765.so`, unless overridden or
-using a forced SHM/dma-buf backend. This covers YV12 allocations inside
-`ANativeWindow_lock`. The StreamCamera player profile below selects `1`
-instead to include Codec2 blocks. Other drivers remain opt-in.
+The Qt launcher selects `PENGUDROID_VIDEO_ZERO_COPY=window` on ARM32
+and ARM64 Hybris gralloc unless overridden or using a forced SHM/dma-buf
+backend. This covers YV12 allocations inside `ANativeWindow_lock`.
+The source-built ARM32 player selects `1` to include Codec2 blocks,
+independently of whether libavc or StreamCamera decodes the video.
 Set `PENGUDROID_VIDEO_ZERO_COPY=0` to force the original memfd path.
 
 For software decoders the output is a CPU-writable gralloc
@@ -681,6 +681,15 @@ Build them from the same source revision. The converter keeps the original
 APK, launcher identity and icon, native APK libraries, and runtime data. It
 installs the Qt host as the package's main executable and signs and validates
 the resulting RPM. MaxNext does not need to be installed.
+
+### Qt inside the APK
+
+The Android Qt profile is selected by a Qt Android Application or launcher
+class, the Android platform plugin, or a matching Qt 5/6 Core and Gui pair
+in the APK's staged native libraries. The Aurora host itself does not count.
+The profile preserves the Android language, selects C.UTF-8 for libc numeric
+parsing and the Android QPA plugin, and supports compiled-only QML and real
+framework assets. Video textures still require the ABI's GLES forwarder.
 
 ### Android locale
 
@@ -2829,13 +2838,12 @@ Android playback tests.
 
 #### ARMv7 Qt player selection and H.264 configuration
 
-On ARMv7 Hybris with `gralloc.mt6765.so`, packages launched with
-`--media-codec2` now select StreamCamera AVC when the host library and
-the packaged source-built AVC bridge, HIDL allocator/store and AAC libraries
-are present. The launcher enables the ARM32 store, AVC, AAC, video textures
-and direct YV12 presentation together. With the same player libraries on
-other ARMv7 devices, or with `PENGUDROID_STREAMCAMERA=0`, the launcher
-keeps the software AVC/AAC store. `PENGUDROID_CODEC2_ARM32=0` disables this
+ARMv7 Qt packages launched with `--media-codec2` try StreamCamera AVC
+when `libstreamcamera.so.0`, `libstreamcamera-compat.so.0` and the packaged
+source-built AVC bridge, HIDL allocator/store and AAC libraries are present.
+The daemon checks the actual decoder at open, not the SoC or gralloc filename.
+Without those host libraries, or with `PENGUDROID_STREAMCAMERA=0`, the
+same store uses software AVC/AAC. Direct presentation is negotiated separately. `PENGUDROID_CODEC2_ARM32=0` disables this
 automatic ARM32 profile. The camera capture API and its permissions are not
 used by this decoder. See [ARMv7 multimedia](PACKAGER.md#armv7-multimedia)
 for packaging the decoder-only and recording variants.

@@ -72,7 +72,7 @@
 
 - Штатный запуск читает только центральный каталог и нужные записи APK. Для APK WebView 145.0.7632.218 контрольный `strace` команды `pengudroid info --plain` показал **226 469 257 → 1 007 309 байт** чтения самого APK, с тем же результатом. Это замер чтения *метаданных Rust*, а не отмена или сокращение проверки подписи фреймворком. На телефоне отдельный этап `webview.read_service_metadata` занял 15–34 мс.
 - DEX/resources имеют content receipt SHA-256 по списку APK/сплитов в порядке загрузки. На обычном запуске достаточно файлового stamp. Если он устарел, но содержимое совпало, существующие DEX/resources сохраняются, а ODEX/VDEX снова привязываются к активному RPM. На `.50` имитация смены stamp дала **565 мс** на SHA-256 и сохранила inode первого DEX; реальная смена пути, изменение байтов и замена/удаление AOT-ссылок дополнительно проверены тестами. Старый кеш без content receipt один раз распаковывается заново; при APM-переходе с r101 на r102 это заняло 10,7 с.
-- Настройки A/B: `PENGUDROID_WEBVIEW_PARALLEL=1` переносит **проверку архива** в worker во время `handleBindApplication`; публикация провайдера по-прежнему до Activity, на главном потоке. `PENGUDROID_FORCE_TRAVERSAL=0` отключает прямой `doTraversal`, оставляя запланированный callback. Оба эксперимента управляются через профиль, не переключают значение по умолчанию. Обычный запуск больше не делает выборки Java-стеков для BindTrace и принудительного traversal.
+- Настройки A/B: `PENGUDROID_WEBVIEW_PARALLEL=1` переносит **проверку архива** в worker во время `handleBindApplication`; публикация провайдера по-прежнему до Activity, на главном потоке. В текущем лаунчере по умолчанию первый кадр назначает Choreographer. Для сравнения `PENGUDROID_FORCE_TRAVERSAL=1` возвращает прямой `doTraversal`: до первого VSync он может привести к аварийному завершению HWUI. Обычный запуск больше не делает выборки Java-стеков для BindTrace и принудительного traversal.
 - `--armv7-boot-image-from SYSROOT` добавляет ARM32-образ в отдельный каталог тестового RPM. Без `PENGUDROID_ART_BOOT_IMAGE=1` он не открывается. ART по-прежнему проверяет GC/BCP/OAT; заглушки или патчи, отключающие валидацию образа, не используются.
 
 Сборку r102 подписали, проверили `rpm-validator` (существующее предупреждение RPATH) и установили через APM на `.50`. Прошли 144 теста библиотеки CLI. Снимок загрузочного экрана: [progress.png](../target/aurora/qthost-50/startup/r102/progress.png). Логи: [тесты на телефоне](../target/aurora/qthost-50/startup/r102/trials.log), [установка](../target/aurora/qthost-50/startup/r102/install-apm.log), [тесты CLI](../target/aurora/qthost-50/startup/r102/cli-tests.log).
@@ -195,11 +195,12 @@ MAX все три ODEX из установленной r161 отображены
 `PENGUDROID_AOT=1` и укажите `PENGUDROID_AOT_TOOLCHAIN` — каталог `system`
 полного GSI Android 17 с `dex2oat64`. Нужна пересборка CLI, а не `--pack-only`.
 
-В AArch64 Qt-хосте пороги `-Xjitwarmupthreshold:512 -Xjitthreshold:4096`
-включаются только для `ru.oneme.app` при сборочном `PENGUDROID_AURORA_PACKAGE=io.github.denizomer10.MaxNext`
-и автоматическом выборе AOT. Явные `PENGUDROID_ART_JIT` или
-`PENGUDROID_ART_VM_OPTIONS` сохраняют приоритет. Настройки gralloc MT6765
-не переносятся. QEMU проверяет выбор параметров, а не ускорение на телефоне.
+В текущем Qt-хосте ARM32 и ARM64 пороги `-Xjitwarmupthreshold:512 -Xjitthreshold:4096`
+применяются при автоматическом выборе AOT и доступности как минимум двух
+логических процессоров независимо от имени пакета. Явные `PENGUDROID_ART_JIT`
+и `PENGUDROID_ART_VM_OPTIONS` сохраняют приоритет. Кольцо gralloc выбирается
+по возможностям транспорта, а не по модели SoC. Измерения выше относятся
+к указанным сборкам, а не к произвольному APK.
 
 ## Что ещё стоит улучшать и кешировать
 
