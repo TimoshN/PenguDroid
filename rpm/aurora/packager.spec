@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.9
+Version:        0.3.11
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,12 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Sat Dec 19 2026 PenguDroid contributors - 0.3.11-1
+- Read each Android resource configuration separately and skip transparent launcher icons.
+- Fall back to the adaptive icon when the raster alternatives cannot be decoded (e.g. Yandex Go).
+* Sat Dec 19 2026 PenguDroid contributors - 0.3.10-1
+- Bundle PenguDroid 0.3.7 with Android fullscreen support in the Qt host.
+- Derive readable Aurora package IDs from Android manifests, with an explicit legacy ID for upgrades.
 * Fri Dec 18 2026 PenguDroid contributors - 0.3.9-1
 - Bundle PenguDroid 0.3.6 with Android-compatible errors for closing a null library handle.
 * Fri Dec 18 2026 PenguDroid contributors - 0.3.8-1

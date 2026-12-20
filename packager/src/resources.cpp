@@ -101,6 +101,71 @@ QString localeOf(const uchar *config, int configSize)
     return locale;
 }
 
+// Each type chunk describes one configuration and owns its offset table.
+bool configValue(const uchar *chunk, int size, quint32 index, ConfigValue *out)
+{
+    if (size < 24)
+        return false;
+    const quint32 header = le16(chunk + 2);
+    const quint8 flags = chunk[9];
+    const quint32 entryCount = le32(chunk + 12);
+    const quint32 entriesStart = le32(chunk + 16);
+    const quint32 configSize = le32(chunk + 20);
+    if (header < 24 || header > entriesStart || entriesStart > quint32(size)
+        || configSize < 4 || configSize > header - 20)
+        return false;
+
+    const bool sparse = flags & 0x01;
+    const bool offset16 = !sparse && (flags & 0x02);
+    const quint32 stride = offset16 ? 2 : 4;
+    if (entryCount > (entriesStart - header) / stride || (!sparse && index >= entryCount))
+        return false;
+
+    const uchar *offsets = chunk + header;
+    quint32 offset = NoIndex;
+    if (sparse) {
+        // Sparse entryCount is the number of pairs, not the largest ID.
+        for (quint32 i = 0; i < entryCount; ++i) {
+            if (le16(offsets + i * 4) == index) {
+                offset = quint32(le16(offsets + i * 4 + 2)) * 4;
+                break;
+            }
+        }
+    } else if (offset16) {
+        const quint16 raw = le16(offsets + index * 2);
+        if (raw != 0xffff)
+            offset = quint32(raw) * 4;
+    } else {
+        offset = le32(offsets + index * 4);
+    }
+
+    const quint32 entriesSize = quint32(size) - entriesStart;
+    if (offset > entriesSize || entriesSize - offset < 8)
+        return false;
+    const uchar *entry = chunk + entriesStart + offset;
+    const quint16 entryFlags = le16(entry + 2);
+    if (entryFlags & 0x0001)
+        return false;
+    if (entryFlags & 0x0008) {
+        // Compact entry: {u16 key, u8 flags, u8 type, u32 data}.
+        out->value.type = entry[3];
+        out->value.data = le32(entry + 4);
+    } else {
+        const quint32 entrySize = le16(entry);
+        if (entrySize < 8 || entrySize > entriesSize - offset - 8)
+            return false;
+        const uchar *value = entry + entrySize;
+        out->value.type = value[3];
+        out->value.data = le32(value + 4);
+    }
+
+    const uchar *config = chunk + 20;
+    out->density = configSize >= 16 ? le16(config + 14) : 0;
+    out->sdk = configSize >= 28 ? le16(config + 24) : 0;
+    out->locale = localeOf(config, int(configSize));
+    return true;
+}
+
 } // namespace
 
 bool ResourceTable::parse(const QByteArray &data, QString *error)
@@ -155,59 +220,6 @@ bool ResourceTable::parsePackage(const uchar *at, int size, QString *error)
     return true;
 }
 
-bool ResourceTable::entry(const Package &package, quint8 typeId, quint32 index,
-                          const uchar **entryOut) const
-{
-    const uchar *start = byte(package.offset);
-    const int headerSize = le16(start + 2);
-    int at = headerSize;
-    while (at + 8 <= package.size) {
-        const uchar *chunk = start + at;
-        const quint16 type = le16(chunk);
-        const int size = int(le32(chunk + 4));
-        if (size < 8)
-            return false;
-        if (type == ResTableTypeType) {
-            const int chunkHeader = le16(chunk + 2);
-            const quint8 id = chunk[8];
-            const quint8 flags = chunk[9];
-            const quint32 entryCount = le32(chunk + 12);
-            const quint32 entriesStart = le32(chunk + 12 + 4);
-            const bool matches = id == typeId || (package.typeIdOffset != 0 && id == typeId - package.typeIdOffset);
-            if (matches && index < entryCount && chunkHeader <= size && entriesStart < quint32(size)) {
-                const uchar *offsets = chunk + chunkHeader;
-                const uchar *entries = chunk + entriesStart;
-                int entryOffset = -1;
-                if (flags & 0x01) {
-                    // Sparse: {u16 index, u16 offset/4} pairs.
-                    for (quint32 i = 0; i < entryCount && int(i) * 4 + 4 <= size - chunkHeader; ++i) {
-                        if (le16(offsets + i * 4) == index) {
-                            entryOffset = int(le16(offsets + i * 4 + 2)) * 4;
-                            break;
-                        }
-                    }
-                } else if (flags & 0x02) {
-                    if (int(index) * 2 + 2 > size - chunkHeader)
-                        return false;
-                    const quint16 raw = le16(offsets + index * 2);
-                    entryOffset = raw == 0xffff ? -1 : int(raw) * 4;
-                } else {
-                    if (int(index) * 4 + 4 > size - chunkHeader)
-                        return false;
-                    const quint32 raw = le32(offsets + index * 4);
-                    entryOffset = raw == NoIndex ? -1 : int(raw);
-                }
-                if (entryOffset < 0 || entryOffset + 8 > size - int(entriesStart))
-                    return false;
-                *entryOut = entries + entryOffset;
-                return true;
-            }
-        }
-        at += size;
-    }
-    return false;
-}
-
 QList<ConfigValue> ResourceTable::values(quint32 id) const
 {
     QList<ConfigValue> out;
@@ -225,40 +237,14 @@ QList<ConfigValue> ResourceTable::values(quint32 id) const
             const uchar *chunk = start + at;
             const quint16 type = le16(chunk);
             const int size = int(le32(chunk + 4));
-            if (size < 8)
+            if (size < 8 || size > package.size - at)
                 break;
-            if (type == ResTableTypeType) {
+            if (type == ResTableTypeType && size >= 24) {
                 const quint8 cid = chunk[8];
                 if (cid == typeId || (package.typeIdOffset != 0 && cid == typeId - package.typeIdOffset)) {
-                    // ResTable_config starts with its own size; every field
-                    // offset below is relative to that start.
-                    const uchar *config = chunk + 20;
-                    const quint32 configSize = le32(config);
-                    const uchar *entryPtr = nullptr;
-                    if (entry(package, typeId, index, &entryPtr)) {
-                        const quint16 entryFlags = le16(entryPtr + 2);
-                        ResValue value;
-                        bool simple = false;
-                        if (entryFlags & 0x0008) {
-                            // Compact entry: {u16 key, u8 res0, u8 type, u32 data}.
-                            value.type = entryPtr[3];
-                            value.data = le32(entryPtr + 4);
-                            simple = true;
-                        } else if (!(entryFlags & 0x0001)) {
-                            const int entrySize = qMax<int>(le16(entryPtr), 8);
-                            value.type = entryPtr[entrySize + 3];
-                            value.data = le32(entryPtr + entrySize + 4);
-                            simple = true;
-                        }
-                        if (simple) {
-                            ConfigValue cv;
-                            cv.density = configSize >= 16 ? le16(config + 14) : 0;
-                            cv.sdk = configSize >= 28 ? le16(config + 24) : 0;
-                            cv.locale = localeOf(config, int(configSize));
-                            cv.value = value;
-                            out.append(cv);
-                        }
-                    }
+                    ConfigValue cv;
+                    if (configValue(chunk, size, index, &cv))
+                        out.append(cv);
                 }
             }
             at += size;

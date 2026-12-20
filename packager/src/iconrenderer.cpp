@@ -10,10 +10,11 @@
 
 #include <QBuffer>
 #include <QColor>
-#include <QImageReader>
 #include <QPainter>
 #include <QRegularExpression>
 #include <QSet>
+
+#include <algorithm>
 
 namespace Apk {
 
@@ -22,6 +23,23 @@ namespace {
 /** Adaptive layers are 108dp wide with a 72dp visible area in the middle. */
 const int kAdaptiveVisibleRatio = 72;
 const int kAdaptiveCanvasRatio = 108;
+const int kDrawableProbeSize = 64;
+
+bool hasVisiblePixels(const QImage &image)
+{
+    if (image.isNull())
+        return false;
+    if (!image.hasAlphaChannel())
+        return true;
+    const QImage rgba = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < rgba.height(); ++y) {
+        const auto *pixels = reinterpret_cast<const QRgb *>(rgba.constScanLine(y));
+        for (int x = 0; x < rgba.width(); ++x)
+            if (qAlpha(pixels[x]))
+                return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -47,21 +65,9 @@ IconRenderer::IconRenderer(ZipReader &zip, const ResourceTable *table)
 {
 }
 
-bool IconRenderer::findAdaptive(quint32 id, IconSource *source)
+bool IconRenderer::findAdaptive(const QString &xmlPath, const DrawableRenderer &renderer,
+                                IconSource *source) const
 {
-    if (!m_table || !id)
-        return false;
-    QString xmlPath;
-    for (const ConfigValue &cv : m_table->values(id)) {
-        if (cv.value.isString() && m_table->stringValue(cv.value).endsWith(QLatin1String(".xml"))
-            && cv.locale.isEmpty()) {
-            xmlPath = m_table->stringValue(cv.value);
-            break;
-        }
-    }
-    if (xmlPath.isEmpty() || !m_zip.entry(xmlPath))
-        return false;
-    DrawableRenderer renderer(m_zip, m_table);
     XmlNode root;
     if (!renderer.loadXmlPublic(xmlPath, &root) || root.name != QLatin1String("adaptive-icon"))
         return false;
@@ -70,7 +76,7 @@ bool IconRenderer::findAdaptive(quint32 id, IconSource *source)
     if (!fg || !fg->attr(QStringLiteral("drawable")))
         return false;
     Drawable foreground = renderer.resolveValue(*fg->attr(QStringLiteral("drawable")));
-    if (foreground.isNull())
+    if (foreground.isNull() || !hasVisiblePixels(renderer.render(foreground, kDrawableProbeSize)))
         return false;
     Drawable background;
     if (bg && bg->attr(QStringLiteral("drawable")))
@@ -82,7 +88,7 @@ bool IconRenderer::findAdaptive(quint32 id, IconSource *source)
     return true;
 }
 
-QString IconRenderer::heuristicRaster() const
+QString IconRenderer::heuristicRaster(const DrawableRenderer &renderer) const
 {
     const QRegularExpression pattern(
         QStringLiteral("^res/(mipmap|drawable)[^/]*/(ic_launcher|ic_launcher_round|icon|logo|app_icon)[^/]*\\.(png|webp|jpg|jpeg)$"),
@@ -94,7 +100,8 @@ QString IconRenderer::heuristicRaster() const
             if (entry.isDir() || !pattern.match(entry.name).hasMatch())
                 continue;
             const QString folder = entry.name.section(QLatin1Char('/'), 1, 1);
-            if (QString::fromLatin1(density).isEmpty() || folder.contains(needle))
+            if ((*density == '\0' || folder.contains(needle))
+                && hasVisiblePixels(renderer.loadRaster(entry.name)))
                 return entry.name;
         }
     }
@@ -113,78 +120,58 @@ bool IconRenderer::select(const Manifest &manifest, IconSource *source, QString 
             ids.append(launcher->icon);
     if (manifest.appRoundIcon)
         ids.append(manifest.appRoundIcon);
+    auto useDrawable = [&](const Drawable &drawable) {
+        const bool visible = drawable.kind == Drawable::Raster
+            ? hasVisiblePixels(renderer.loadRaster(drawable.rasterEntry))
+            : !drawable.isNull() && hasVisiblePixels(renderer.render(drawable, kDrawableProbeSize));
+        if (!visible)
+            return false;
+        source->kind = IconSource::Drawable;
+        source->drawable = drawable;
+        return true;
+    };
+    auto drawableAt = [&](const QString &path) {
+        return renderer.resolveValue(AttrValue::typed(0x03, 0, path, QStringList()));
+    };
     QSet<quint32> seen;
     for (quint32 id : ids) {
-        if (seen.contains(id))
+        if (!m_table || seen.contains(id))
             continue;
         seen.insert(id);
-        // A raster of the icon resource itself is the most faithful choice;
-        // vectors and other drawables come next, adaptive layers last.
-        QList<ConfigValue> all = m_table ? m_table->values(id) : QList<ConfigValue>();
-        int bestRank = -1002;
-        QString bestRaster;
-        const QList<QByteArray> formats = QImageReader::supportedImageFormats();
-        auto decodable = [&](const QString &path) {
-            const QByteArray suffix = path.section(QLatin1Char('.'), -1).toLower().toLatin1();
-            return formats.contains(suffix) || suffix == "png"; // PNG is built into Qt
-        };
+        // Prefer visible rasters in descending density order. A transparent
+        // stub or an undecodable raster (e.g. WebP without a plugin) must not
+        // prevent trying the other configurations or adaptive XML.
+        QList<QPair<int, QString>> rasters;
+        QStringList xmlPaths;
+        const QList<ConfigValue> all = m_table->values(id);
         for (const ConfigValue &cv : all) {
             if (!cv.value.isString() || !cv.locale.isEmpty())
                 continue;
             const QString path = m_table->stringValue(cv.value);
             const QString lower = path.toLower();
-            if (!(lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".webp"))
-                  || lower.endsWith(QStringLiteral(".jpg")) || lower.endsWith(QStringLiteral(".jpeg"))))
-                continue;
-            if (!m_zip.entry(path))
-                continue;
-            const int density = cv.density == 0xfffe || cv.density == 0xffff ? -1 : int(cv.density);
-            // Formats without a decoder (WebP needs the device plugin) rank
-            // below anything decodable so a fallback is still produced.
-            const int rank = density + (decodable(path) ? 0 : -1000);
-            if (rank > bestRank) {
-                bestRank = rank;
-                bestRaster = path;
+            if (lower.endsWith(QLatin1String(".xml"))) {
+                xmlPaths.append(path);
+            } else if (lower.endsWith(QLatin1String(".png")) || lower.endsWith(QLatin1String(".webp"))
+                       || lower.endsWith(QLatin1String(".jpg")) || lower.endsWith(QLatin1String(".jpeg"))) {
+                const int density = cv.density >= 0xfffe ? -1 : int(cv.density);
+                rasters.append(qMakePair(density, path));
             }
         }
-        if (!bestRaster.isEmpty()) {
-            source->kind = IconSource::Drawable;
-            source->drawable = renderer.resolveValue(AttrValue::typed(0x03, 0, bestRaster, QStringList()));
-            if (source->drawable.kind == Drawable::Raster && bestRank < -1000) {
-                // Undecodable here: try vectors or adaptive layers first.
-                IconSource alternative;
-                const Drawable resolved = renderer.resolve(id);
-                if (!resolved.isNull() && resolved.kind != Drawable::Raster
-                    && (resolved.kind == Drawable::Vector || resolved.kind == Drawable::Shape
-                        || resolved.kind == Drawable::Layer || resolved.kind == Drawable::Inset)) {
-                    alternative.kind = IconSource::Drawable;
-                    alternative.drawable = resolved;
-                    *source = alternative;
-                    return true;
-                }
-                if (findAdaptive(id, &alternative)) {
-                    *source = alternative;
-                    return true;
-                }
-            }
-            return true;
-        }
-        const Drawable resolved = renderer.resolve(id);
-        if (!resolved.isNull() && resolved.kind != Drawable::Unknown) {
-            if (resolved.kind == Drawable::Vector || resolved.kind == Drawable::Shape
-                || resolved.kind == Drawable::Layer || resolved.kind == Drawable::Inset) {
-                source->kind = IconSource::Drawable;
-                source->drawable = resolved;
+        std::stable_sort(rasters.begin(), rasters.end(),
+                         [](const QPair<int, QString> &a, const QPair<int, QString> &b) {
+            return a.first > b.first;
+        });
+        for (const auto &raster : rasters)
+            if (useDrawable(drawableAt(raster.second)))
                 return true;
-            }
-        }
-        IconSource adaptive;
-        if (findAdaptive(id, &adaptive)) {
-            *source = adaptive;
+        for (const QString &xmlPath : xmlPaths)
+            if (useDrawable(drawableAt(xmlPath)) || findAdaptive(xmlPath, renderer, source))
+                return true;
+        // The resource may be an alias rather than a file path.
+        if (useDrawable(renderer.resolve(id)))
             return true;
-        }
     }
-    const QString heuristic = heuristicRaster();
+    const QString heuristic = heuristicRaster(renderer);
     if (!heuristic.isEmpty()) {
         source->kind = IconSource::Heuristic;
         source->drawable = renderer.resolveValue(AttrValue::typed(0x03, 0, heuristic, QStringList()));
@@ -211,11 +198,10 @@ QImage IconRenderer::renderImage(const IconSource &source, int size, QString *er
     }
     case IconSource::Adaptive: {
         const int canvas = size * kAdaptiveCanvasRatio / kAdaptiveVisibleRatio;
-        QImage base(canvas, canvas, QImage::Format_ARGB32_Premultiplied);
-        if (source.background.isNull()) {
+        QImage base = source.background.isNull() ? QImage() : renderer.render(source.background, canvas);
+        if (base.isNull()) {
+            base = QImage(canvas, canvas, QImage::Format_ARGB32_Premultiplied);
             base.fill(Qt::transparent);
-        } else {
-            base = renderer.render(source.background, canvas);
         }
         const QImage foreground = renderer.render(source.foreground, canvas);
         if (!foreground.isNull()) {

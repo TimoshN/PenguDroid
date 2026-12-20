@@ -58,7 +58,6 @@ private:
     };
     bool parsePackage(const uchar *at, int size, QString *error);
     const uchar *byte(int offset) const { return reinterpret_cast<const uchar *>(m_data.constData()) + offset; }
-    bool entry(const Package &package, quint8 typeId, quint32 index, const uchar **entryOut) const;
 
     QByteArray m_data;
     QStringList m_globalStrings;

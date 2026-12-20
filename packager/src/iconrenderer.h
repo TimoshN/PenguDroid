@@ -45,8 +45,8 @@ public:
     static bool encodePng(const QImage &image, QByteArray *png);
 
 private:
-    bool findAdaptive(quint32 id, IconSource *source);
-    QString heuristicRaster() const;
+    bool findAdaptive(const QString &xmlPath, const DrawableRenderer &renderer, IconSource *source) const;
+    QString heuristicRaster(const DrawableRenderer &renderer) const;
 
     ZipReader &m_zip;
     const ResourceTable *m_table;
