@@ -1512,8 +1512,7 @@ struct ProbeNativeBase {
 extern "C" fn probe_noop_ref(_: *mut ProbeNativeBase) {}
 
 /// A client-buffer record for any host gralloc handle. The window targets
-/// above are BGRA; decoder output buffers are YUV and carry their own
-/// dimensions, stride, format and usage.
+/// above are BGRA; video and bitmap imports carry their own format and usage.
 pub(super) fn host_client_buffer(
     handle: *mut c_void,
     width: u32,
@@ -1521,8 +1520,8 @@ pub(super) fn host_client_buffer(
     stride: u32,
     format: i32,
     usage: u64,
-) -> Box<ProbeNativeWindowBuffer> {
-    Box::new(ProbeNativeWindowBuffer {
+) -> ProbeNativeWindowBuffer {
+    ProbeNativeWindowBuffer {
         common: ProbeNativeBase {
             magic: i32::from_be_bytes(*b"_bfr"),
             version: std::mem::size_of::<ProbeNativeWindowBuffer>() as i32,
@@ -1540,10 +1539,21 @@ pub(super) fn host_client_buffer(
         handle,
         usage,
         reserved_proc: [std::ptr::null_mut(); 7],
-    })
+    }
 }
 
-// A plain client-buffer record; its pointers name process-lifetime objects.
+impl ProbeNativeWindowBuffer {
+    pub(super) fn set_refs(
+        &mut self,
+        acquire: unsafe extern "C" fn(*const c_void),
+        release: unsafe extern "C" fn(*const c_void),
+    ) {
+        self.common.inc_ref = acquire as *mut c_void;
+        self.common.dec_ref = release as *mut c_void;
+    }
+}
+
+// A plain client-buffer record, with lifetime managed by its owner.
 unsafe impl Send for ProbeNativeWindowBuffer {}
 
 #[repr(C)]

@@ -7,7 +7,7 @@
 
 TARGET = io.github.denizomer10.PenguDroidPackager
 TEMPLATE = app
-VERSION = 0.3.13
+VERSION = 0.3.15
 # make tracks the included header, but not a changed -D flag.
 VERSION_DEFINE = "$${LITERAL_HASH}define PENGUDROID_PACKAGER_VERSION \"$$VERSION\""
 !write_file($$OUT_PWD/packager-version.h, VERSION_DEFINE): error(Cannot write Packager version header)

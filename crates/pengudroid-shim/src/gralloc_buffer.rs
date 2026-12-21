@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::ahardwarebuffer::{NativeHandle, NativeWindowBuffer};
+use crate::ahardwarebuffer::NativeWindowBuffer;
 
 /// One buffer as the graphics shim allocated it. The layout is shared with
 /// `crates/pengudroid-gleshim/src/video_gralloc.rs`.
@@ -49,7 +49,7 @@ struct GrallocInfo {
     num_fds: i32,
     num_ints: i32,
     fds: [i32; 8],
-    ints: [i32; 48],
+    ints: [i32; MAX_INTS],
 }
 
 impl Default for GrallocInfo {
@@ -64,7 +64,7 @@ impl Default for GrallocInfo {
             num_fds: 0,
             num_ints: 0,
             fds: [0; 8],
-            ints: [0; 48],
+            ints: [0; MAX_INTS],
         }
     }
 }
@@ -115,7 +115,7 @@ fn api() -> Option<&'static Api> {
         let ready = libc::dlsym(libc::RTLD_DEFAULT, symbol(b"__pengudroid_gralloc_ready\0"));
         let allocate = libc::dlsym(
             libc::RTLD_DEFAULT,
-            symbol(b"__pengudroid_gralloc_allocate\0"),
+            symbol(b"__pengudroid_gralloc_allocate_v2\0"),
         );
         let lock = libc::dlsym(libc::RTLD_DEFAULT, symbol(b"__pengudroid_gralloc_lock\0"));
         let unlock = libc::dlsym(libc::RTLD_DEFAULT, symbol(b"__pengudroid_gralloc_unlock\0"));
@@ -191,7 +191,8 @@ pub fn enabled() -> bool {
 /// `num_ints` opaque words.
 const NATIVE_HANDLE_VERSION: i32 = 12;
 const MAX_FDS: usize = 8;
-const MAX_INTS: usize = 48;
+// v2 supports vendor handles larger than the Qt video transport limit.
+const MAX_INTS: usize = 128;
 
 unsafe fn header(handle: *const c_void) -> Option<(i32, i32)> {
     if handle.is_null() {
@@ -291,7 +292,11 @@ unsafe fn copy_of(
             .map(|fd| fd.as_raw_fd())
             .collect::<Vec<_>>(),
     )?;
-    let (handle, words) = build_handle(&owned, ints);
+    Some(insert_copy(state, cookie, owned, ints))
+}
+
+fn insert_copy(state: &mut State, cookie: u64, owned: Vec<OwnedFd>, ints: &[i32]) -> *mut c_void {
+    let (handle, words) = unsafe { build_handle(&owned, ints) };
     state.copies.insert(
         handle as usize,
         Copy {
@@ -300,8 +305,8 @@ unsafe fn copy_of(
             words,
         },
     );
-    state.allocations.get_mut(&cookie)?.copies += 1;
-    Some(handle)
+    state.allocations.get_mut(&cookie).unwrap().copies += 1;
+    handle
 }
 
 /// The descriptors and opaque words of a guest handle, borrowed.
@@ -361,10 +366,32 @@ pub fn allocate(width: u32, height: u32, format: i32, usage: u64) -> Option<(*mu
             return None;
         }
     }
+    register_allocation(api, info, width, storage_width, window)
+}
+
+/// HWUI uploads immutable RGBA bitmaps on a separate thread. Unlike decoder
+/// output they need neither a video opt-in nor YV12 crop/pitch adjustments.
+pub(crate) fn allocate_bitmap(width: u32, height: u32) -> Option<(*mut c_void, u32)> {
+    let api = api()?;
+    let mut info = GrallocInfo::default();
+    // Only the Hybris host accepts the RGBA_8888 / GPU_SAMPLED_IMAGE pair.
+    if unsafe { (api.allocate)(width, height, 1, 0x100, &mut info) } != 0 {
+        return None;
+    }
+    register_allocation(api, info, width, width, false)
+}
+
+fn register_allocation(
+    api: &Api,
+    info: GrallocInfo,
+    width: u32,
+    storage_width: u32,
+    window: bool,
+) -> Option<(*mut c_void, u32)> {
     let fds = &info.fds[..info.num_fds as usize];
     let ints = &info.ints[..info.num_ints as usize];
     let cookie = info.cookie;
-    if window && (info.stride < storage_width || info.stride % 32 != 0 || info.stride > 16384) {
+    if info.stride < storage_width || (window && (info.stride % 32 != 0 || info.stride > 16384)) {
         unsafe { (api.release)(cookie) };
         return None;
     }
@@ -391,13 +418,12 @@ pub fn allocate(width: u32, height: u32, format: i32, usage: u64) -> Option<(*mu
                 copies: 0,
             },
         );
-        let descriptors: Vec<OwnedFd> = state.allocations[&cookie]
-            .identity
-            .iter()
-            .map(|fd| fd.try_clone().ok())
-            .collect::<Option<_>>()?;
-        // SAFETY: `info` carries `num_fds`/`num_ints` valid words of a fresh allocation.
-        unsafe { copy_of(state, cookie, &descriptors, ints) }.map(|handle| (handle, info.stride))
+        let Some(descriptors) = duplicate(fds) else {
+            state.allocations.remove(&cookie);
+            return None;
+        };
+        let handle = insert_copy(state, cookie, descriptors, ints);
+        Some((handle, info.stride))
     });
     if result.is_none() {
         // SAFETY: the allocation was just made and has no user yet.
@@ -405,7 +431,10 @@ pub fn allocate(width: u32, height: u32, format: i32, usage: u64) -> Option<(*mu
         return None;
     }
     trace(format_args!(
-        "allocate {width}x{height} format={format:#x} usage={usage32:#x} stride={} cookie={cookie:#x} fds={} ints={}",
+        "allocate {width}x{} format={:#x} usage={:#x} stride={} cookie={cookie:#x} fds={} ints={}",
+        info.height,
+        info.format,
+        info.usage,
         info.stride,
         info.num_fds,
         info.num_ints
@@ -476,11 +505,9 @@ pub(crate) unsafe fn export(handle: *const c_void) -> Option<(u32, u32, Vec<i32>
 /// A new guest handle for the buffer `handle` refers to, as `importBuffer`
 /// needs. `None` when it is not one of ours.
 pub fn import(handle: *const c_void) -> Option<*mut c_void> {
-    if !enabled() {
-        return None;
-    }
-    // SAFETY: the guest passes the address of a `native_handle_t` it owns.
-    let (fds, ints) = (unsafe { words_of(handle) })?;
+    // The caller already checked ownership or video support. Bitmap imports
+    // must also work when video zero-copy is disabled.
+    let (_, ints) = (unsafe { words_of(handle) })?;
     let view = find(handle)?;
     state(|state| {
         let descriptors: Vec<OwnedFd> = state
@@ -567,10 +594,10 @@ pub unsafe fn free(handle: *const c_void) -> bool {
     let Some((words, last, cookie)) = released else {
         return false;
     };
-    drop(std::slice::from_raw_parts_mut(
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
         handle.cast::<i32>().cast_mut(),
         words,
-    ));
+    )));
     if last {
         if let Some(api) = api() {
             // SAFETY: no copy is left, so nobody can lock or import it.
@@ -595,14 +622,11 @@ pub unsafe extern "C" fn __pengudroid_native_buffer_gralloc(
     buffer: *const NativeWindowBuffer,
     out: *mut GrallocView,
 ) -> i32 {
-    if buffer.is_null()
-        || out.is_null()
-        || (*buffer).common.magic != crate::ahardwarebuffer::NATIVE_BUFFER_MAGIC
-        || (*buffer).handle.is_null()
-    {
+    if buffer.is_null() || out.is_null() {
         return -1;
     }
-    match find((*buffer).handle.cast()) {
+    let handle = crate::ahardwarebuffer::client_buffer_handle(buffer.cast());
+    match find(handle.cast()) {
         Some(view) => {
             out.write(view);
             0
@@ -613,7 +637,7 @@ pub unsafe extern "C" fn __pengudroid_native_buffer_gralloc(
 
 // Shared byte for byte with the graphics shim's `YuvBufferInfo`: any padding
 // difference would read one field as another.
-const _: () = assert!(std::mem::size_of::<GrallocInfo>() == 264);
+const _: () = assert!(std::mem::size_of::<GrallocInfo>() == 584);
 const _: () = assert!(std::mem::offset_of!(GrallocInfo, num_fds) == 28);
 const _: () = assert!(std::mem::offset_of!(GrallocInfo, fds) == 36);
 const _: () = assert!(std::mem::offset_of!(GrallocInfo, ints) == 68);
@@ -635,7 +659,8 @@ mod tests {
                 identity.push(OwnedFd::from_raw_fd(fd));
             }
         }
-        let cookie = 0x1000 + state(|s| s.allocations.len() as u64 * 0x100);
+        static NEXT_COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x1000);
+        let cookie = u64::from(NEXT_COOKIE.fetch_add(1, Ordering::Relaxed));
         let ints = vec![0x32315659, width as i32, height as i32, 0, 7, 39, 1];
         state(|state| {
             state.allocations.insert(
@@ -654,6 +679,36 @@ mod tests {
             );
         });
         (cookie, identity, ints)
+    }
+
+    #[test]
+    fn bitmap_clone_preserves_host_identity_without_video_opt_in() {
+        let (cookie, identity, mut ints) = register(575, 431);
+        // The Dialog-S Mali handle has 76 vendor words, more than the old 48.
+        ints.resize(76, 0x1234);
+        ints[0] = 1;
+        let handle = state(|state| {
+            let allocation = state.allocations.get_mut(&cookie).unwrap();
+            allocation.format = 1;
+            allocation.usage = 0x100;
+            allocation.stride = 576;
+            unsafe { copy_of(state, cookie, &identity, &ints) }.unwrap()
+        });
+        let cloned = import(handle).unwrap();
+        unsafe {
+            assert!(free(handle));
+            assert_eq!(words_of(cloned).unwrap().1, ints);
+            let native = NativeWindowBuffer {
+                handle: cloned.cast(),
+                ..Default::default()
+            };
+            let mut view = GrallocView::default();
+            assert_eq!(__pengudroid_native_buffer_gralloc(&native, &mut view), 0);
+            assert_eq!((view.cookie, view.width, view.height), (cookie, 575, 431));
+            assert_eq!((view.stride, view.format, view.usage), (576, 1, 0x100));
+            assert!(free(cloned));
+        }
+        assert!(!state(|s| s.allocations.contains_key(&cookie)));
     }
 
     #[test]
@@ -686,10 +741,10 @@ mod tests {
                 .copies
                 .contains_key(&(foreign.0 as usize))));
             drop(foreign_fds);
-            drop(std::slice::from_raw_parts_mut(
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 foreign.0.cast::<i32>(),
                 foreign.1,
-            ));
+            )));
         }
     }
 

@@ -17,7 +17,7 @@
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 
 use libc::{c_int, c_ulong, c_void};
@@ -53,8 +53,7 @@ static BINDER_FD: AtomicI32 = AtomicI32::new(-1);
 /// Address and length of the transfer area `libbinder` mapped for the device.
 /// Replies have to be placed here: the receiver reads its parcels out of this
 /// mapping and hands the pointer back in `BC_FREE_BUFFER`.
-static MAP_BASE: AtomicUsize = AtomicUsize::new(0);
-static MAP_LEN: AtomicUsize = AtomicUsize::new(0);
+static TRANSFER: Mutex<TransferArea> = Mutex::new(TransferArea::new(0, 0));
 
 /// Binder commands that appear on the write side.
 ///
@@ -89,6 +88,7 @@ const BC_REPLY_SG: u32 = 0x4048_6312;
 const BR_TRANSACTION_COMPLETE: u32 = 0x0000_7206;
 const BR_REPLY: u32 = 0x8040_7203;
 const BR_TRANSACTION: u32 = 0x8040_7202;
+const BR_FAILED_REPLY: u32 = 0x0000_7211;
 
 /// `flat_binder_object.type` for a reference to a binder *in this process*.
 ///
@@ -177,28 +177,39 @@ const TF_STATUS_CODE: u32 = 0x8;
 /// `utils/Errors.h`: an unimplemented Binder transaction.
 const UNKNOWN_TRANSACTION: i32 = -libc::EBADMSG;
 
-/// Number of reply regions carved out of the transfer area.
-///
-/// Replies used to come from one shared bump pointer (`REPLY_OFFSET`) that was
-/// read and written non-atomically. Two threads transacting at the same time
-/// therefore got the **same** offset and overwrote each other's reply, and when
-/// the pointer wrapped it could reuse bytes another thread was still reading.
-/// The symptom was window state that never arrived: a clobbered relayout reply
-/// reads back as "no ClientWindowFrames", and `ViewRootImpl` then keeps its
-/// empty frame (`mWidth = 0`, `SurfaceView` 0×0, no BLAST queue).
-///
-/// Each thread now owns a region. That is sufficient because the emulated
-/// transaction runs on the *caller's* thread: the reply is written and consumed
-/// before that thread leaves `ioctl`. The region still bumps, so a thread never
-/// overwrites its own not-yet-read reply ordering.
-const REPLY_SLOTS: usize = 16;
+/// Parcel data outlives ioctl and can even be passed to another thread. Never
+/// recycle it by thread ID or on wraparound: only BC_FREE_BUFFER ends the loan.
+struct TransferArea {
+    base: usize,
+    len: usize,
+    // Address -> aligned size, including the object offsets.
+    live: std::collections::BTreeMap<usize, usize>,
+}
 
-/// Next region to hand out (wraps around `REPLY_SLOTS`).
-static NEXT_REPLY_SLOT: AtomicUsize = AtomicUsize::new(0);
+impl TransferArea {
+    const fn new(base: usize, len: usize) -> Self {
+        Self { base, len, live: std::collections::BTreeMap::new() }
+    }
 
-thread_local! {
-    /// `(slot, next free offset inside the slot)`, `usize::MAX` until assigned.
-    static REPLY_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+    fn reserve(&mut self, size: usize) -> Option<usize> {
+        if self.base == 0 {
+            return None;
+        }
+        // Even empty Parcels need a unique address to return to the driver.
+        let size = size.max(8).checked_next_multiple_of(8)?;
+        let mut start = self.base;
+        for (&addr, &span) in &self.live {
+            if addr - start >= size {
+                break;
+            }
+            start = addr + span;
+        }
+        if start.checked_add(size)? > self.base.checked_add(self.len)? {
+            return None;
+        }
+        self.live.insert(start, size);
+        Some(start)
+    }
 }
 
 /// Handles handed out to the guest for brokered services.
@@ -6270,46 +6281,23 @@ fn probe_parcel() -> Vec<u8> {
 ///
 /// Returns the address of the parcel and of the object-offset table.
 unsafe fn place_reply(reply: &Reply) -> Option<(u64, u64)> {
-    let base = MAP_BASE.load(Ordering::Relaxed);
-    let len = MAP_LEN.load(Ordering::Relaxed);
-    if base == 0 || len == 0 {
-        return None;
-    }
     let parcel_len = reply.parcel.len();
-    let offsets_len = reply.objects.len() * 8;
-    let parcel_span = (parcel_len + 7) & !7;
-    let offsets_span = (offsets_len + 7) & !7;
-    let total = parcel_span + offsets_span;
-    // Each thread gets its own region so two concurrent transactions cannot
-    // clobber each other's reply (see `REPLY_SLOTS`).
-    let region = ((len / REPLY_SLOTS) & !7).max(64);
-    if total > region {
-        return None;
-    }
-    let (slot, mut used) = REPLY_SLOT.with(|c| c.get());
-    let slot = if slot == usize::MAX {
-        let s = NEXT_REPLY_SLOT.fetch_add(1, Ordering::Relaxed) % REPLY_SLOTS;
-        REPLY_SLOT.with(|c| c.set((s, 0)));
-        s
-    } else {
-        slot
-    };
-    if used + total > region {
-        used = 0;
-    }
-    let off = slot * region + used;
-    let p = (base + off) as *mut u8;
+    let offsets_len = reply.objects.len().checked_mul(8)?;
+    let parcel_span = parcel_len.checked_next_multiple_of(8)?;
+    let mut area = TRANSFER.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = area.reserve(parcel_span.checked_add(offsets_len)?)?;
+    let p = addr as *mut u8;
     std::ptr::copy_nonoverlapping(reply.parcel.as_ptr(), p, parcel_len);
     let offsets_addr = if offsets_len > 0 {
-        let o = (base + off + parcel_span) as *mut u8;
+        let o = p.add(parcel_span);
         for (i, v) in reply.objects.iter().enumerate() {
             std::ptr::copy_nonoverlapping(v.to_ne_bytes().as_ptr(), o.add(i * 8), 8);
         }
-        (base + off + parcel_span) as u64
+        o as u64
     } else {
         0
     };
-    REPLY_SLOT.with(|c| c.set((slot, used + total)));
+    drop(area);
     if trace_enabled() {
         let mut verify = String::from("[binder]   verify:");
         for i in 0..parcel_len.min(32) {
@@ -6318,7 +6306,7 @@ unsafe fn place_reply(reply: &Reply) -> Option<(u64, u64)> {
         verify.push('\n');
         diag(&verify);
     }
-    Some(((base + off) as u64, offsets_addr))
+    Some((addr as u64, offsets_addr))
 }
 
 /// Read a `TransactionData` from a binder command stream.
@@ -6365,6 +6353,12 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
         };
         if off + size > wr.write_size {
             break;
+        }
+        if cmd == BC_FREE_BUFFER {
+            let addr = std::ptr::read_unaligned((wr.write_buffer + off) as *const u64);
+            if let Ok(addr) = usize::try_from(addr) {
+                TRANSFER.lock().unwrap_or_else(|e| e.into_inner()).live.remove(&addr);
+            }
         }
         if cmd == BC_TRANSACTION || cmd == BC_TRANSACTION_SG {
             // The command stream is only 4-byte aligned (a `u32` command code
@@ -6425,6 +6419,17 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
         push_u32(&mut out, BR_TRANSACTION_COMPLETE);
     }
 
+    // Reserve room before lending any buffers. An undelivered transaction
+    // can't ever send BC_FREE_BUFFER, including on an undersized read.
+    let transaction_size = 4 + std::mem::size_of::<TransactionData>() as u64;
+    let replies_size = pending.len() as u64 * 4
+        + pending.iter().flatten().count() as u64 * transaction_size;
+    if out.len() as u64 + replies_size > wr.read_size {
+        *libc::__errno_location() = libc::ENOSPC;
+        return -1;
+    }
+    let callback_limit = wr.read_size - replies_size;
+
     // Deliver a queued transaction to the app's own binder node *before* the
     // reply that this call is waiting for.
     //
@@ -6436,21 +6441,19 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     if APP_THREAD_PROBE.load(Ordering::Relaxed) {
         let weak = APP_THREAD_WEAK.load(Ordering::Relaxed);
         let cookie = APP_THREAD_COOKIE.load(Ordering::Relaxed);
-        if weak != 0 && wr.read_size > 0 {
+        if weak != 0 && out.len() as u64 + transaction_size <= callback_limit {
             // One code per read call; stop when the list is exhausted.
             if let Some(code) = next_probe_code() {
                 if let Some(bytes) =
                     unsafe { incoming_transaction(weak, cookie, code, 0, &probe_parcel()) }
                 {
-                    if bytes.len() as u64 <= wr.read_size {
-                        diag(&format!(
-                            "[binder] delivering code={code:#x} to app node weak={weak:#x} cookie={cookie:#x} (read_size={}, cmd_len={}, before {} reply/replies)\n",
-                            wr.read_size,
-                            bytes.len(),
-                            pending.len()
-                        ));
-                        out.extend_from_slice(&bytes);
-                    }
+                    diag(&format!(
+                        "[binder] delivering code={code:#x} to app node weak={weak:#x} cookie={cookie:#x} (read_size={}, cmd_len={}, before {} reply/replies)\n",
+                        wr.read_size,
+                        bytes.len(),
+                        pending.len()
+                    ));
+                    out.extend_from_slice(&bytes);
                 }
             } else {
                 APP_THREAD_PROBE.store(false, Ordering::Relaxed);
@@ -6471,7 +6474,7 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     let synchronous_reply = pending.len() == 1 && pending.first().is_some_and(Option::is_some);
     if (wr.write_size == 0 || synchronous_reply) && wr.read_size > 0 {
         loop {
-            if out.len() as u64 >= wr.read_size {
+            if out.len() as u64 + transaction_size > callback_limit {
                 break;
             }
             let Some(tx) = APP_TX_QUEUE
@@ -6489,14 +6492,6 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
                 }
                 break;
             };
-            if out.len() as u64 + bytes.len() as u64 > wr.read_size {
-                // No room in this read buffer; keep it for the next call.
-                APP_TX_QUEUE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_front(tx);
-                break;
-            }
             if trace_enabled() {
                 diag(&format!(
                     "[binder]   delivering code={} to app node cookie={:#x} ({} byte parcel)\n",
@@ -6512,23 +6507,20 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     for entry in &pending {
         push_u32(&mut out, BR_TRANSACTION_COMPLETE);
         let Some(reply) = entry else { continue };
+        let Some((data_ptr, offsets_ptr)) = place_reply(reply) else {
+            push_u32(&mut out, BR_FAILED_REPLY);
+            continue;
+        };
         push_u32(&mut out, BR_REPLY);
-        let mut tr = TransactionData {
+        let tr = TransactionData {
+            data_ptr,
+            offsets_ptr,
             flags: reply.flags,
             sender_pid: pid,
             data_size: reply.parcel.len() as u64,
             offsets_size: (reply.objects.len() * 8) as u64,
             ..TransactionData::default()
         };
-        if let Some((buf, offs)) = place_reply(reply) {
-            tr.data_ptr = buf;
-            tr.offsets_ptr = offs;
-        } else {
-            // No transfer area: report an empty parcel rather than a bogus
-            // pointer, which libbinder would dereference.
-            tr.data_size = 0;
-            tr.offsets_size = 0;
-        }
         push_transaction(&mut out, &tr);
         if trace_enabled() {
             let mut hex = String::from("[binder]   reply parcel:");
@@ -6544,17 +6536,7 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     }
 
     if !out.is_empty() {
-        if out.len() as u64 > wr.read_size {
-            if trace_enabled() {
-                diag(&format!(
-                    "[binder]   reply {} bytes does not fit read_size {}\n",
-                    out.len(),
-                    wr.read_size
-                ));
-            }
-            *libc::__errno_location() = libc::ENOSPC;
-            return -1;
-        }
+        debug_assert!(out.len() as u64 <= wr.read_size);
         std::ptr::copy_nonoverlapping(out.as_ptr(), wr.read_buffer as *mut u8, out.len());
         wr.read_consumed = out.len() as u64;
         if trace_enabled() {
@@ -6580,8 +6562,7 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
 /// Record the transfer area mapped by `libbinder` for the emulated device.
 pub fn record_mapping(fd: RawFd, addr: usize, len: usize) {
     if is_device(fd) && addr != usize::MAX {
-        MAP_BASE.store(addr, Ordering::Relaxed);
-        MAP_LEN.store(len, Ordering::Relaxed);
+        *TRANSFER.lock().unwrap_or_else(|e| e.into_inner()) = TransferArea::new(addr, len);
         if trace_enabled() {
             let mut line = format!("[binder] mapped {:#x} len {:#x}\n", addr, len);
             line.retain(|c| c != '\0');
@@ -10531,6 +10512,86 @@ mod tests {
     }
 
     #[test]
+    fn replies_survive_more_than_sixteen_binder_callers() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mapping = vec![0u8; MAP_SIZE as usize];
+        let _restore = reset_table(
+            &TRANSFER, TransferArea::new(mapping.as_mut_ptr() as usize, mapping.len()),
+        );
+        // Keep all Parcels live, but serialize writes to detect aliasing without a data race.
+        let mut parcels = Vec::new();
+        for n in 1..=32u8 {
+            parcels.push(std::thread::spawn(move || {
+                let reply = Reply { parcel: vec![n; 257], objects: vec![8], flags: 0 };
+                unsafe { place_reply(&reply).unwrap() }
+            }).join().unwrap());
+        }
+        let first = parcels[0].0;
+        for (i, (data, offsets)) in parcels.into_iter().enumerate() {
+            assert_eq!(offsets, data + 264);
+            assert_eq!(unsafe { *(data as *const u8) }, (i + 1) as u8);
+            assert_eq!(unsafe { (offsets as *const u64).read_unaligned() }, 8);
+        }
+
+        let mut write = BC_FREE_BUFFER.to_ne_bytes().to_vec();
+        write.extend_from_slice(&first.to_ne_bytes());
+        let mut wr = WriteRead {
+            write_size: write.len() as u64,
+            write_buffer: write.as_ptr() as u64,
+            ..WriteRead::default()
+        };
+        assert_eq!(unsafe { handle_write_read(&mut wr) }, 0);
+        let mut area = TRANSFER.lock().unwrap();
+        assert_eq!(area.live.len(), 31);
+        assert_eq!(area.reserve(272), Some(first as usize));
+    }
+
+    #[test]
+    fn transfer_exhaustion_preserves_outstanding_parcels() {
+        let mut area = TransferArea::new(1024, 24);
+        assert_eq!(area.reserve(0), Some(1024));
+        assert_eq!(area.reserve(9), Some(1032));
+        assert_eq!(area.reserve(1), None);
+        area.live.remove(&1024);
+        assert_eq!(area.reserve(9), None);
+        assert_eq!(area.reserve(8), Some(1024));
+    }
+
+    #[test]
+    fn binder_loan_failure_is_explicit_and_short_reads_do_not_leak() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mapping = [0u64; 1];
+        let _restore = reset_table(
+            &TRANSFER,
+            TransferArea::new(mapping.as_mut_ptr() as usize, std::mem::size_of_val(&mapping)),
+        );
+        let data = service_request("android.gui.ISurfaceComposer", "");
+        let tr = transaction(handle_for("SurfaceFlingerAIDL"), 9999, &data);
+        let mut write = BC_TRANSACTION.to_ne_bytes().to_vec();
+        push_transaction(&mut write, &tr);
+        let mut read = [0u8; 128];
+        let mut wr = WriteRead {
+            write_size: write.len() as u64,
+            write_buffer: write.as_ptr() as u64,
+            read_size: 4,
+            read_buffer: read.as_mut_ptr() as u64,
+            ..WriteRead::default()
+        };
+        assert_eq!(unsafe { handle_write_read(&mut wr) }, -1);
+        assert!(TRANSFER.lock().unwrap().live.is_empty());
+        wr.read_size = read.len() as u64;
+        wr.write_consumed = 0;
+        assert_eq!(unsafe { handle_write_read(&mut wr) }, 0);
+        assert_eq!(read[4..8], BR_REPLY.to_ne_bytes());
+        wr.write_consumed = 0;
+        wr.read_consumed = 0;
+        assert_eq!(unsafe { handle_write_read(&mut wr) }, 0);
+        assert_eq!(read[4..8], BR_FAILED_REPLY.to_ne_bytes());
+        assert_eq!(wr.read_consumed, 8);
+        assert_eq!(TRANSFER.lock().unwrap().live.len(), 1);
+    }
+
+    #[test]
     fn unknown_transaction_is_a_transport_status_not_an_aidl_exception() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let data = service_request("android.gui.ISurfaceComposer", "");
@@ -10540,8 +10601,9 @@ mod tests {
         push_transaction(&mut write, &tr);
         let mut read = vec![0u8; 256];
         let mut mapping = vec![0u8; MAP_SIZE as usize];
-        let old_base = MAP_BASE.swap(mapping.as_mut_ptr() as usize, Ordering::Relaxed);
-        let old_len = MAP_LEN.swap(mapping.len(), Ordering::Relaxed);
+        let _restore = reset_table(
+            &TRANSFER, TransferArea::new(mapping.as_mut_ptr() as usize, mapping.len()),
+        );
         let mut wr = WriteRead {
             write_size: write.len() as u64,
             write_buffer: write.as_ptr() as u64,
@@ -10556,8 +10618,6 @@ mod tests {
             .checked_sub(mapping.as_ptr() as u64)
             .and_then(|at| mapping.get(at as usize..at as usize + 4))
             .map(|bytes| i32::from_ne_bytes(bytes.try_into().unwrap()));
-        MAP_BASE.store(old_base, Ordering::Relaxed);
-        MAP_LEN.store(old_len, Ordering::Relaxed);
         assert_eq!(rc, 0);
         assert_eq!(wr.write_consumed, write.len() as u64);
         assert_eq!(

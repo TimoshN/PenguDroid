@@ -193,7 +193,7 @@ fn android17_audio_track_under_checkjni() {
         &[("PENGUDROID_PROBE_AUDIO_API37", "1")],
     );
     assert!(
-        text.contains("audio: hosted API37 AudioSystem=2 AudioTrack=57"),
+        text.contains("audio: hosted API37 AudioSystem=5 AudioTrack=57 AudioRecord=27"),
         "{text}"
     );
     assert!(
@@ -319,6 +319,7 @@ fn android17_core_services_under_checkjni() {
         "audio: AIDL focus granted, current gain verified, abandon cleared",
         "window: local WindowLayout.computeFrames = 720x1280",
         "window: API-37 resized parcel typed result and flags passed",
+        "window: status bar ignoring visibility survives IME and fullscreen transitions",
         "native KeyCharacterMap: 6 Unicode cases passed",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");

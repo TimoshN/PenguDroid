@@ -830,13 +830,19 @@ unsafe fn import_handle_copy(handle: *const NativeHandle, out: *mut *const Nativ
     if handle.is_null() || out.is_null() {
         return -22;
     }
-    if crate::gralloc_buffer::owns(handle.cast()) || crate::gralloc_buffer::enabled() {
+    let gralloc = crate::gralloc_buffer::owns(handle.cast());
+    if gralloc || crate::gralloc_buffer::enabled() {
         if let Some(copy) = crate::gralloc_buffer::import(handle.cast()) {
             *out = copy.cast();
             if std::env::var_os("PENGUDROID_TRACE_AHB").is_some() {
                 eprintln!("[ahb] gralloc import {handle:p} -> {:p}", copy);
             }
             return 0;
+        }
+        // A variable-size vendor handle must never be copied into the
+        // fixed-size memfd representation, even under fd pressure.
+        if gralloc {
+            return -libc::ENOMEM;
         }
     }
     let src = &*handle;
@@ -1797,6 +1803,15 @@ unsafe fn allocate_bitmap_dma(desc: &mut HardwareBufferDesc) -> Option<i32> {
     (fd >= 0).then_some(fd)
 }
 
+/// EGL clients pass either a live AHardwareBuffer or its ANativeWindowBuffer.
+pub(crate) unsafe fn client_buffer_handle(buffer: *const c_void) -> *const NativeHandle {
+    if buffer.cast::<i32>().read() == NATIVE_BUFFER_MAGIC {
+        (*buffer.cast::<NativeWindowBuffer>()).handle
+    } else {
+        AHardwareBuffer_getNativeHandle(buffer.cast_mut().cast())
+    }
+}
+
 /// Borrow the fd only for the duration of the EGL import. The caller holds a
 /// live AHardwareBuffer (or its embedded ANativeWindowBuffer) through the call.
 #[no_mangle]
@@ -1807,11 +1822,7 @@ pub unsafe extern "C" fn __pengudroid_bitmap_dma(
     if buffer.is_null() || desc.is_null() {
         return -1;
     }
-    let handle = if buffer.cast::<i32>().read() == NATIVE_BUFFER_MAGIC {
-        (*buffer.cast::<NativeWindowBuffer>()).handle
-    } else {
-        AHardwareBuffer_getNativeHandle(buffer.cast_mut().cast())
-    };
+    let handle = client_buffer_handle(buffer);
     let owned = owned_handles().lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(bitmap)) = owned.get(&(handle as usize)) else {
         return -1;
@@ -1842,7 +1853,18 @@ pub unsafe extern "C" fn AHardwareBuffer_allocate(
     if d.stride == 0 {
         d.stride = d.width;
     }
+    const CLONE_HANDLE: i32 = 3;
     let dma = allocate_bitmap_dma(&mut d);
+    if dma.is_none() && gpu_bitmap(&d) {
+        if let Some((handle, stride)) = crate::gralloc_buffer::allocate_bitmap(d.width, d.height) {
+            d.stride = stride;
+            // Keep a real GraphicBuffer for HWUI. The mapper registers the
+            // clone against the same host allocation before we drop our copy.
+            let status = AHardwareBuffer_createFromHandle(&d, handle.cast(), CLONE_HANDLE, out);
+            crate::gralloc_buffer::free(handle);
+            return status;
+        }
+    }
     let fd = if let Some(fd) = dma {
         fd
     } else {
@@ -1875,7 +1897,6 @@ pub unsafe extern "C" fn AHardwareBuffer_allocate(
         // HWUI calls GraphicBuffer::fromAHardwareBuffer and holds an sp<>.
         // A FakeHardwareBuffer has no C++ RefBase. Ask libnativewindow to
         // clone our handle into a genuine GraphicBuffer through our mapper.
-        const CLONE_HANDLE: i32 = 3;
         let status = AHardwareBuffer_createFromHandle(&d, &handle, CLONE_HANDLE, out);
         libc::close(fd); // CLONE_HANDLE never takes the original descriptor.
         if status != 0 {

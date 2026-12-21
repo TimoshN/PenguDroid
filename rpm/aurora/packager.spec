@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.13
+Version:        0.3.15
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,11 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Mon Dec 21 2026 PenguDroid contributors - 0.3.15-1
+- Bundle PenguDroid 0.3.10 with Hybris hardware bitmap support.
+- Preserve Binder replies until release and report stable status bar insets to Android.
+* Sun Dec 20 2026 PenguDroid contributors - 0.3.14-1
+- Bundle PenguDroid 0.3.9 with improved Android ELF loading and Bionic compatibility.
 * Sun Dec 20 2026 PenguDroid contributors - 0.3.13-1
 - Bundle PenguDroid 0.3.8 with capability-based launch defaults and ART, graphics and codec diagnostics.
 - Show Android ID, storage and memory usage and allow cache and data clearing without changing the ID.

@@ -8272,6 +8272,8 @@ fn note_ime_request(show: bool) {
 
 struct HostedTopInsets {
     status: i32,
+    // InsetsState retains the source frame even when its visibility is false.
+    max_status: i32,
     cutout: i32,
 }
 
@@ -8282,11 +8284,11 @@ impl HostedTopInsets {
 
     fn for_visibility(merged: i32, cutout: i32, hidden: bool) -> Self {
         if hidden {
-            Self { status: 0, cutout }
+            Self { status: 0, max_status: merged, cutout }
         } else {
             // Preserve the existing contract for ordinary windows: Aurora's
             // top reserve is already max(status bar, cutout).
-            Self { status: merged, cutout: 0 }
+            Self { status: merged, max_status: merged, cutout: 0 }
         }
     }
 }
@@ -8377,36 +8379,8 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) ->
         "dispatchApplyWindowInsets",
         "(Landroid/view/WindowInsets;)Landroid/view/WindowInsets;",
     )?;
-    let insets_class = env.find_class("android/graphics/Insets")?;
-    let of = env.static_method_id(insets_class, "of", "(IIII)Landroid/graphics/Insets;")?;
     let ime_height = ime_inset_height();
-    let types = env.find_class("android/view/WindowInsets$Type")?;
-    let kind = |name| env.call_static_int(types, env.static_method_id(types, name, "()I")?, &[]);
-    let status = kind("statusBars")?;
-    let cutout = kind("displayCutout")?;
-    let ime = kind("ime")?;
-    let (builder_class, builder) = new_instance(env, "android/view/WindowInsets$Builder")?;
-    let set = env.method_id(
-        builder_class,
-        "setInsets",
-        "(ILandroid/graphics/Insets;)Landroid/view/WindowInsets$Builder;",
-    )?;
-    let set_visible = env.method_id(
-        builder_class,
-        "setVisible",
-        "(IZ)Landroid/view/WindowInsets$Builder;",
-    )?;
-    for (kind, top, bottom) in [(status, top.status, 0), (cutout, top.cutout, 0), (ime, 0, ime_height)] {
-        let insets = env.call_static_object(insets_class, of, &[
-            JValue { i: 0 }, JValue { i: top }, JValue { i: 0 }, JValue { i: bottom },
-        ])?;
-        env.call_object(builder, set, &[JValue { i: kind }, JValue { l: insets }])?;
-        env.call_object(builder, set_visible, &[
-            JValue { i: kind }, JValue { z: u8::from(top > 0 || bottom > 0) },
-        ])?;
-    }
-    let build = env.method_id(builder_class, "build", "()Landroid/view/WindowInsets;")?;
-    let window_insets = env.call_object(builder, build, &[])?;
+    let (window_insets, ime) = build_safe_area_insets(env, &top, ime_height)?;
     // Update the live root as well as future relayout replies. Dispatching a
     // WindowInsets object directly to the View does not update the root's
     // cached WindowInsets or AttachInfo.mVisibleInsets. Attachment sheets
@@ -8428,6 +8402,56 @@ fn apply_safe_area_insets(env: &JniEnv, root: JObject, _include_status: bool) ->
         "apphost: applied safe-area insets top={height}px ime={ime_height}px ime-consumed-by-app={ime_consumed}"
     );
     Some(())
+}
+
+/// Build the same typed WindowInsets for initial layout and later IME changes.
+fn build_safe_area_insets(
+    env: &JniEnv,
+    top: &HostedTopInsets,
+    ime_height: i32,
+) -> Option<(JObject, i32)> {
+    let insets_class = env.find_class("android/graphics/Insets")?;
+    let of = env.static_method_id(insets_class, "of", "(IIII)Landroid/graphics/Insets;")?;
+    let types = env.find_class("android/view/WindowInsets$Type")?;
+    let kind = |name| env.call_static_int(types, env.static_method_id(types, name, "()I")?, &[]);
+    let status = kind("statusBars")?;
+    let cutout = kind("displayCutout")?;
+    let ime = kind("ime")?;
+    let (builder_class, builder) = new_instance(env, "android/view/WindowInsets$Builder")?;
+    let signature = "(ILandroid/graphics/Insets;)Landroid/view/WindowInsets$Builder;";
+    let set = env.method_id(builder_class, "setInsets", signature)?;
+    let set_max = env.method_id(builder_class, "setInsetsIgnoringVisibility", signature)?;
+    let set_visible = env.method_id(
+        builder_class,
+        "setVisible",
+        "(IZ)Landroid/view/WindowInsets$Builder;",
+    )?;
+    let make_insets = |top, bottom| {
+        env.call_static_object(insets_class, of, &[
+            JValue { i: 0 }, JValue { i: top }, JValue { i: 0 }, JValue { i: bottom },
+        ])
+    };
+    // WindowInsets keeps independent visible and ignoring-visibility maps.
+    // Populate both on every dispatch, including IME-only updates. Android
+    // explicitly forbids setting a maximum inset for the IME itself.
+    for (kind, current, bottom, maximum) in [
+        (status, top.status, 0, Some(top.max_status)),
+        (cutout, top.cutout, 0, Some(top.cutout)),
+        (ime, 0, ime_height, None),
+    ] {
+        let insets = make_insets(current, bottom)?;
+        env.call_object(builder, set, &[JValue { i: kind }, JValue { l: insets }])?;
+        if let Some(maximum) = maximum {
+            let stable = if maximum == current { insets } else { make_insets(maximum, 0)? };
+            env.call_object(builder, set_max, &[JValue { i: kind }, JValue { l: stable }])?;
+        }
+        env.call_object(builder, set_visible, &[
+            JValue { i: kind }, JValue { z: u8::from(current > 0 || bottom > 0) },
+        ])?;
+    }
+    let build = env.method_id(builder_class, "build", "()Landroid/view/WindowInsets;")?;
+    let window_insets = env.call_object(builder, build, &[])?;
+    Some((window_insets, ime))
 }
 
 /// Deliver the simulated WM state to the active ViewRootImpl. Force a cache
@@ -15641,6 +15665,35 @@ pub fn probe_blast_lifecycle(env: &JniEnv) -> bool {
     }
 }
 
+/// Read back both maps through the platform API used by View and Compose.
+fn probe_safe_area_insets(env: &JniEnv) -> Option<()> {
+    let _frame = env.local_frame(32)?;
+    let types = env.find_class("android/view/WindowInsets$Type")?;
+    let status = env.call_static_int(types, env.static_method_id(types, "statusBars", "()I")?, &[])?;
+    let class = env.find_class("android/view/WindowInsets")?;
+    let get = env.method_id(class, "getInsets", "(I)Landroid/graphics/Insets;")?;
+    let maximum = env.method_id(class, "getInsetsIgnoringVisibility", "(I)Landroid/graphics/Insets;")?;
+    let insets = env.find_class("android/graphics/Insets")?;
+    let top = env.field_id(insets, "top", "I")?;
+    let bottom = env.field_id(insets, "bottom", "I")?;
+    for (hidden, ime_height) in [(false, 0), (false, 400), (true, 0)] {
+        let _iteration = env.local_frame(32)?;
+        let geometry = HostedTopInsets::for_visibility(132, 40, hidden);
+        let (window, ime) = build_safe_area_insets(env, &geometry, ime_height)?;
+        let current = env.call_object(window, get, &[JValue { i: status }])?;
+        let stable = env.call_object(window, maximum, &[JValue { i: status }])?;
+        let keyboard = env.call_object(window, get, &[JValue { i: ime }])?;
+        if env.int_field(current, top) != geometry.status
+            || env.int_field(stable, top) != 132
+            || env.int_field(keyboard, bottom) != ime_height
+        {
+            return None;
+        }
+    }
+    println!("window: status bar ignoring visibility survives IME and fullscreen transitions");
+    Some(())
+}
+
 pub fn probe_window_configuration(env: &JniEnv) -> bool {
     let run = || -> Option<()> {
         let _frame = env.local_frame(48)?;
@@ -15722,6 +15775,7 @@ pub fn probe_window_configuration(env: &JniEnv) -> bool {
             return None;
         }
         probe_window_resized_payload(env)?;
+        probe_safe_area_insets(env)?;
         Some(())
     };
     run().is_some()
@@ -17686,7 +17740,7 @@ fn build_window_insets_state(env: &JniEnv) -> Option<JObject> {
     let top = hosted_top_insets();
     let ime_height = ime_inset_height();
     for (kind, top, bottom, visible) in [
-        (status_type, 0, top.status, top.status > 0),
+        (status_type, 0, top.max_status, top.status > 0),
         (cutout_type, 0, top.cutout, top.cutout > 0),
         (ime_type, surface_h() - ime_height, surface_h(), ime_height > 0),
     ] {
@@ -18966,11 +19020,13 @@ mod tests {
 
     #[test]
     fn hiding_status_bar_keeps_the_hardware_cutout_and_restores_the_original_inset() {
-        for (height, cutout) in [(68, 0), (68, 40), (96, 96)] {
+        for (height, cutout) in [(0, 0), (68, 0), (68, 40), (96, 96), (132, 0)] {
             let normal = HostedTopInsets::for_visibility(height, cutout, false);
             let fullscreen = HostedTopInsets::for_visibility(height, cutout, true);
             assert_eq!((normal.status, normal.height()), (height, height));
             assert_eq!((fullscreen.status, fullscreen.height()), (0, cutout));
+            assert_eq!(normal.max_status, height);
+            assert_eq!(fullscreen.max_status, height);
             assert_eq!(HostedTopInsets::for_visibility(height, cutout, false).height(), height);
         }
     }

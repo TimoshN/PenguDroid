@@ -4365,8 +4365,8 @@ struct NativeImage {
     image: usize,
     references: usize,
     video: Option<VideoImage>,
-    /// A YUV image over a host gralloc buffer; zero-copy, nothing to refresh.
-    yuv: Option<video_gralloc::YuvImage>,
+    /// An image over a host gralloc buffer; zero-copy, nothing to refresh.
+    gralloc: Option<video_gralloc::GrallocImage>,
     storage: Storage,
 }
 struct VideoImage {
@@ -4477,9 +4477,9 @@ fn uncached_images() -> &'static Mutex<std::collections::HashMap<usize, NativeIm
 /// Client-buffer records of destroyed YUV images. The vendor driver may still
 /// call `dec_ref` on a record after `eglDestroyImageKHR`, so they are not
 /// freed at once; a bounded queue keeps the last few around.
-fn late_clients() -> &'static Mutex<std::collections::VecDeque<video_gralloc::ClientRecord>> {
-    static CLIENTS: OnceLock<Mutex<std::collections::VecDeque<video_gralloc::ClientRecord>>> =
-        OnceLock::new();
+type LateClients = Mutex<std::collections::VecDeque<std::sync::Arc<video_gralloc::ClientRecord>>>;
+fn late_clients() -> &'static LateClients {
+    static CLIENTS: OnceLock<LateClients> = OnceLock::new();
     CLIENTS.get_or_init(Default::default)
 }
 
@@ -4489,7 +4489,7 @@ fn release_native_image(entry: NativeImage) {
     if let Some(video) = entry.video {
         defer_gl_deletes(video.group, PendingDeletes { textures: vec![video.texture], ..Default::default() });
     }
-    if let Some(yuv) = entry.yuv {
+    if let Some(yuv) = entry.gralloc.filter(|_| matches!(entry.storage, Storage::Gralloc(_))) {
         let mut clients = late_clients().lock().unwrap_or_else(|e| e.into_inner());
         while clients.len() >= 32 {
             let _ = clients.pop_front();
@@ -4525,9 +4525,21 @@ unsafe fn create_native_buffer_image(
     dpy: EGLDisplay,
     buffer: EGLClientBuffer,
 ) -> EGLImageKHR {
-    if let Some(image) = dmabuf::heap::import_bitmap(host, dpy, buffer) {
-        // Each import is a fresh EGLImage. The AHB, not the temporary image,
-        // owns the backing fd between upload and rendering.
+    let gralloc = if hybris_host() || video_gralloc::enabled() {
+        video_texture::gralloc(buffer)
+    } else {
+        None
+    };
+    // Each bitmap import is a fresh EGLImage. The AHB owns the storage
+    // between upload and rendering, not the temporary EGLImage or GL context.
+    let mut client = None;
+    let imported = if let Some(view) = gralloc.filter(|v| v.format == 1 && v.usage == 0x100) {
+        client = video_gralloc::create_image(dpy, view.cookie);
+        Some(client.as_ref().map_or(std::ptr::null_mut(), |g| g.image as EGLImageKHR))
+    } else {
+        dmabuf::heap::import_bitmap(host, dpy, buffer)
+    };
+    if let Some(image) = imported {
         if !image.is_null() {
             uncached_images()
                 .lock()
@@ -4538,7 +4550,7 @@ unsafe fn create_native_buffer_image(
                         image: image as usize,
                         references: 1,
                         video: None,
-                        yuv: None,
+                        gralloc: client,
                         storage: Storage::Plain,
                     },
                 );
@@ -4549,11 +4561,6 @@ unsafe fn create_native_buffer_image(
     // Identify the storage first: a different buffer may live at this address now.
     let video_source = if hosted_video_textures() {
         video_texture::Source::open(buffer)
-    } else {
-        None
-    };
-    let gralloc = if video_gralloc::enabled() {
-        video_texture::gralloc(buffer)
     } else {
         None
     };
@@ -4591,7 +4598,7 @@ unsafe fn create_native_buffer_image(
     if let Some(view) = gralloc.as_ref() {
         // The real Android path: the vendor driver imports its own gralloc
         // buffer and the GPU converts YUV while sampling.
-        match video_gralloc::create_yuv_image(dpy, view.cookie) {
+        match video_gralloc::create_image(dpy, view.cookie) {
             Some(yuv) => {
                 let image = yuv.image;
                 native_images().lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -4600,7 +4607,7 @@ unsafe fn create_native_buffer_image(
                         image,
                         references: 1,
                         video: None,
-                        yuv: Some(yuv),
+                        gralloc: Some(yuv),
                         storage,
                     },
                 );
@@ -4727,7 +4734,7 @@ unsafe fn create_native_buffer_image(
                 image: image as usize,
                 references: 1,
                 video,
-                yuv: None,
+                gralloc: None,
                 storage,
             },
         );
@@ -4795,13 +4802,14 @@ pub unsafe extern "C" fn eglDestroyImageKHR(dpy: EGLDisplay, image: EGLImageKHR)
                 retired.remove(&(image as usize))
             }
         };
+        let result = match host.destroy_image_khr {
+            Some(destroy) => destroy(dpy, image),
+            None => EGL_FALSE,
+        };
         if let Some(entry) = entry {
             release_native_image(entry);
         }
-    }
-    match host.destroy_image_khr {
-        Some(destroy) => destroy(dpy, image),
-        None => EGL_FALSE,
+        result
     }
 }
 

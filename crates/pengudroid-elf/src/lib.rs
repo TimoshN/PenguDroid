@@ -1366,7 +1366,12 @@ mod tests {
         // undefined dynamic symbols (libc imports) and parse cleanly.
         let exe = std::env::current_exe().expect("current_exe");
         let info = read_file(exe.to_str().unwrap()).expect("parse test binary");
-        assert_eq!(info.class, Class::Elf64);
+        let expected = if cfg!(target_pointer_width = "32") {
+            Class::Elf32
+        } else {
+            Class::Elf64
+        };
+        assert_eq!(info.class, expected);
         assert!(
             !info.imports.is_empty(),
             "a linked ELF should import symbols"

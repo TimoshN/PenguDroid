@@ -850,6 +850,25 @@ Binder/Hybris TLS separation is in `hybris_tls.rs` with independent
 `hybris_tls/aarch64.rs` and `hybris_tls/arm.rs` layouts. The common dma-buf path
 does not call it. ARM never inherits AArch64 offsets or object sizes.
 
+### Hardware bitmaps across EGL contexts
+
+Frame presentation and HWUI bitmap storage are separate. For a single-layer
+RGBA_8888 AHardwareBuffer with exactly GPU_SAMPLED_IMAGE usage, HWUI uploads
+pixels on one thread and samples them on another. Creating a temporary
+texture in the caller's current context cannot provide that storage.
+
+* Linux: import the same DMA-heap fd for both operations.
+* Hybris: allocate through host gralloc, clone the handle into a real guest
+  GraphicBuffer, and import the original host handle with EGL_NO_CONTEXT.
+  The private v2 allocator supports up to 128 opaque handle words (Dialog-S
+  uses 3 fds and 76 words). This is not a Qt video frame: the 48-word video
+  transport limit and the video zero-copy setting do not control bitmaps.
+  Driver incRef/decRef callbacks pin the native client buffer when a texture
+  survives its EGLImage.
+
+Both shims must be updated together. CPU-mapped buffers, codec output and
+other formats do not opt into this bitmap path.
+
 ### Static TLS surplus: host Hybris EGL on the tetris VM
 
 On the tetris Aurora VM, PSB died immediately after the first
@@ -1420,10 +1439,19 @@ y=614, one keyboard height above Maliit, with the header pushed down by a
 second status bar; now the field sits directly above the keyboard and the
 header keeps its place. `PENGUDROID_SAFE_AREA_FALLBACK=1` restores the old
 always-reserve behaviour. For an edge-to-edge app that ignores only the top
-inset (e.g. RuStore Android), set `PENGUDROID_SAFE_AREA_FALLBACK=top` in its
-prefix's `pengudroid.env` and restart the app. This reserves missing top space
-with a dark background for the white status icons, without forcing a keyboard
-resize. `PENGUDROID_TRACE_INSETS=1` dumps the view tree's
+inset, `PENGUDROID_SAFE_AREA_FALLBACK=top` in the prefix's `pengudroid.env`
+reserves missing top space with a dark background without forcing a keyboard
+resize. Do not force this on apps that already pad their Compose content.
+
+Android keeps the current and ignoring-visibility insets in separate maps.
+RuStore 1.117.1.0, for example, disables decor fitting in MainActivity and
+uses Compose `WindowInsets.statusBarsIgnoringVisibility` in its showcase
+scaffold and status bar. Setting only `setInsets` and `setVisible` leaves
+that query at zero. Each dispatch now also calls `setInsetsIgnoringVisibility`
+for the status bar and cutout, never for IME. A hidden status source keeps its
+frame in the relayout state, but contributes zero to visible bar insets.
+
+`PENGUDROID_TRACE_INSETS=1` dumps the view tree's
 frames, padding and margins at every inset dispatch (the dump that located the
 app's own 923 px bottom padding on the Compose view). Evidence:
 `target/aurora/fps110/ime1-ime.png` (before), `ime8-ime.png` (after),

@@ -1,6 +1,6 @@
-//! Host half of zero-copy video: YV12 buffers from the host gralloc for the
-//! guest's software decoder and real `EGL_NATIVE_BUFFER_ANDROID` images over
-//! them.
+//! Host gralloc allocations for zero-copy YV12 video and HWUI RGBA bitmaps.
+//! The upload and render contexts import the same backing storage through
+//! `EGL_NATIVE_BUFFER_ANDROID`, even with no current GL context on the caller.
 //!
 //! The guest allocator (`libpengudroid_shim`) calls the exports below instead
 //! of backing a decoder output buffer with a memfd. The software decoder then
@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::gralloc::{gralloc_api, host_client_buffer, GrallocApi, ProbeNativeWindowBuffer};
 use super::{env_truthy, host, EGLDisplay};
@@ -37,14 +37,17 @@ pub struct YuvBufferInfo {
     pub num_fds: i32,
     pub num_ints: i32,
     pub fds: [i32; 8],
-    pub ints: [i32; 48],
+    pub ints: [i32; MAX_INTS],
 }
 
 const MAX_FDS: usize = 8;
-const MAX_INTS: usize = 48;
+// Private v2 ABI: never write this larger struct into a v1 caller's buffer.
+// Some Mali gralloc implementations carry 76 opaque words per handle.
+const MAX_INTS: usize = 128;
+const VIDEO_MAX_INTS: usize = 48; // Qt HostLink transport limit
 
 // Shared byte for byte with the shim's `GrallocInfo` (see the same asserts there).
-const _: () = assert!(std::mem::size_of::<YuvBufferInfo>() == 264);
+const _: () = assert!(std::mem::size_of::<YuvBufferInfo>() == 584);
 const _: () = assert!(std::mem::offset_of!(YuvBufferInfo, num_fds) == 28);
 const _: () = assert!(std::mem::offset_of!(YuvBufferInfo, fds) == 36);
 const _: () = assert!(std::mem::offset_of!(YuvBufferInfo, ints) == 68);
@@ -81,7 +84,7 @@ struct Allocation {
 }
 
 impl Allocation {
-    fn client_buffer(&self) -> Box<ProbeNativeWindowBuffer> {
+    fn client_buffer(&self) -> ProbeNativeWindowBuffer {
         host_client_buffer(
             self.handle as *mut c_void,
             self.width,
@@ -140,7 +143,7 @@ fn trace(message: std::fmt::Arguments<'_>) {
 /// descriptors in `info` belong to this process and must be duplicated by the
 /// caller; `cookie` stays valid until `__pengudroid_gralloc_release`.
 #[no_mangle]
-pub unsafe extern "C" fn __pengudroid_gralloc_allocate(
+pub unsafe extern "C" fn __pengudroid_gralloc_allocate_v2(
     width: u32,
     height: u32,
     format: i32,
@@ -151,6 +154,18 @@ pub unsafe extern "C" fn __pengudroid_gralloc_allocate(
         return -22;
     }
     info.write(YuvBufferInfo::default());
+    if format == 1 {
+        let Some(Ok(host)) = super::HOST.get() else { return -19 };
+        if usage != 0x100
+            || !super::hybris_host()
+            || std::env::var_os("PENGUDROID_FORCE_DMABUF").is_some()
+            || host.create_image_khr.is_none()
+            || host.destroy_image_khr.is_none()
+            || host.gl_egl_image_target_texture_2d.is_none()
+        {
+            return -19;
+        }
+    }
     let Ok(api) = api() else {
         return -19;
     };
@@ -167,7 +182,9 @@ pub unsafe extern "C" fn __pengudroid_gralloc_allocate(
     let header = handle as *const i32;
     let num_fds = *header.add(1);
     let num_ints = *header.add(2);
-    if !(1..=MAX_FDS as i32).contains(&num_fds) || !(0..=MAX_INTS as i32).contains(&num_ints) {
+    let limit = if format == 1 { MAX_INTS } else { VIDEO_MAX_INTS };
+    if !(1..=MAX_FDS as i32).contains(&num_fds) || !(0..=limit as i32).contains(&num_ints) {
+        trace(format_args!("unsupported handle format={format} fds={num_fds} ints={num_ints}"));
         (api.release)(handle, 1);
         return -5;
     }
@@ -329,9 +346,24 @@ fn finish_releases() -> i32 {
 
 /// The client-buffer record of one image. Dropping it is what may finally let
 /// a released allocation go.
+#[repr(C)]
 pub(super) struct ClientRecord {
+    // Must be first: android_native_base_t ref callbacks receive this address.
+    buffer: ProbeNativeWindowBuffer,
     cookie: u64,
-    buffer: Box<ProbeNativeWindowBuffer>,
+}
+
+// Immutable after publication, with the original handle pinned by clients.
+unsafe impl Sync for ClientRecord {}
+
+// On Mali, the texture can retain the native buffer well past eglDestroyImage.
+// Pair the vendor's incRef/decRef with the Arc retained by the EGLImage.
+unsafe extern "C" fn acquire_client(ptr: *const c_void) {
+    Arc::increment_strong_count(ptr.cast::<ClientRecord>());
+}
+
+unsafe extern "C" fn release_client(ptr: *const c_void) {
+    Arc::decrement_strong_count(ptr.cast::<ClientRecord>());
 }
 
 impl Drop for ClientRecord {
@@ -347,35 +379,36 @@ impl Drop for ClientRecord {
 
 /// An imported image plus the client-buffer record the vendor driver keeps
 /// reading. Both outlive the image and any deferred driver work.
-pub(super) struct YuvImage {
+pub(super) struct GrallocImage {
     /// The host EGLImage handle, as an integer so the tables can be shared between threads.
     pub(super) image: usize,
-    pub(super) client: ClientRecord,
+    pub(super) client: Arc<ClientRecord>,
 }
 
-/// Import a live gralloc buffer as a YUV EGLImage on the guest's display.
+/// Import a live gralloc buffer as an EGLImage on the guest's display.
 ///
 /// SAFETY: `dpy` is the guest's initialized host display; the allocation stays
 /// mapped until its last client record is dropped, whatever the guest does.
-pub(super) unsafe fn create_yuv_image(dpy: EGLDisplay, cookie: u64) -> Option<YuvImage> {
-    let client = allocations(|map| {
+pub(super) unsafe fn create_image(dpy: EGLDisplay, cookie: u64) -> Option<GrallocImage> {
+    let create = host().ok()?.create_image_khr?;
+    let buffer = allocations(|map| {
         let allocation = map.get_mut(&(cookie as usize))?;
         if allocation.released {
             return None;
         }
         allocation.clients += 1;
-        Some(allocation.client_buffer())
+        let mut buffer = allocation.client_buffer();
+        if allocation.format == 1 {
+            buffer.set_refs(acquire_client, release_client);
+        }
+        Some(buffer)
     })?;
-    let create = host().ok()?.create_image_khr?;
-    let mut client = ClientRecord {
-        cookie,
-        buffer: client,
-    };
+    let client = Arc::new(ClientRecord { buffer, cookie });
     let image = create(
         dpy,
         std::ptr::null_mut(),
         0x3140, // EGL_NATIVE_BUFFER_ANDROID
-        (&mut *client.buffer as *mut ProbeNativeWindowBuffer).cast(),
+        Arc::as_ptr(&client).cast_mut().cast(),
         std::ptr::null(),
     );
     if image.is_null() {
@@ -383,8 +416,28 @@ pub(super) unsafe fn create_yuv_image(dpy: EGLDisplay, cookie: u64) -> Option<Yu
         return None;
     }
     trace(format_args!("image {image:p} for cookie={cookie:#x}"));
-    Some(YuvImage {
+    Some(GrallocImage {
         image: image as usize,
         client,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_client_record_outlives_image_until_vendor_release() {
+        let mut buffer = host_client_buffer(std::ptr::null_mut(), 575, 431, 576, 1, 0x100);
+        buffer.set_refs(acquire_client, release_client);
+        let client = Arc::new(ClientRecord { buffer, cookie: 0 });
+        let weak = Arc::downgrade(&client);
+        let ptr = std::ptr::addr_of!(client.buffer).cast();
+        assert_eq!(ptr, Arc::as_ptr(&client).cast());
+        unsafe { acquire_client(ptr) };
+        drop(client);
+        assert!(weak.upgrade().is_some());
+        unsafe { release_client(ptr) };
+        assert!(weak.upgrade().is_none());
+    }
 }

@@ -2244,9 +2244,18 @@ closed, correctly typed registration boundary and a new CheckJNI audio gate.
 
 Other blockers remain: API-37 video Codec2/gralloc integration, the boot-image
 read-barrier mismatch, real hardware media integration, ARM64 translation, and
-resource lifetime auditing. In particular the Binder transfer area's 16-slot
-wraparound does not track `BC_FREE_BUFFER`; caching these HIDL pointees does
-not prove transfer-buffer ownership or whole-app leak freedom.
+resource lifetime auditing. Caching these HIDL pointees does not prove
+whole-app leak freedom.
+
+**Update — Binder reply lifetime.** The previous 16-slot transfer area could
+overwrite a Parcel before its reader finished: the 17th caller reused the
+first caller's address. The shim now reserves aligned ranges for the parcel
+and object offsets until libbinder returns that address in `BC_FREE_BUFFER`.
+Exhaustion returns `BR_FAILED_REPLY` instead of overwriting live data.
+A regression test holds replies from 32 callers and verifies reuse only after
+release. This addresses a possible source of corrupt input to
+`Parcel.nativeReadString8` observed during the first RuStore launch on Dialog-S;
+the original crash log does not identify which bytes were overwritten.
 
 ## Prior handoff — API-37 runtime restored, CheckJNI gates pass (2026-10-27)
 
