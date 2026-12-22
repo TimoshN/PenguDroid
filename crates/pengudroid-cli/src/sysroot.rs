@@ -1336,12 +1336,6 @@ pub fn art_test(args: &[String]) -> i32 {
             cmd.env_remove("PENGUDROID_ARM64_GUEST_ROOT");
         }
     }
-    let mut ld_path = format!(
-        "{}:{}:{}",
-        art_libs.display(),
-        compat.display(),
-        layout.ld_library_path()
-    );
     // The shim's asset manager reads `assets/` straight out of the archive, so
     // the guest's `AAssetManager_*` calls -- which the ARM64 bridge routes
     // through the host `libandroid` proxy -- need the APK the class path names.
@@ -1390,9 +1384,14 @@ pub fn art_test(args: &[String]) -> i32 {
                 }
             }
         }
-        ld_path = format!("{}:{ld_path}", dir.display());
         native_lib_dirs.push(dir);
     }
+    let mut ld_path = art_helper_library_path(
+        &art_libs,
+        &compat,
+        &native_lib_dirs,
+        &layout.ld_library_path(),
+    );
     if let Some(dir) = &bridge_lib {
         // The translator is a normal x86-64 `.so` but carries Bionic VERNEED
         // entries (`LIBLOG`, `LIBC`, ...) and references like
@@ -1652,20 +1651,52 @@ const JNI_VERSION_1_6: c_int = 0x0001_0006;
 const JNI_OK: c_int = 0;
 const JNI_ERR: c_int = -1;
 
-/// The VM's `java.library.path`: the sysroot's public libraries plus the app's
-/// own extracted `lib/<abi>` directories.
-///
-/// `LoadedApk` puts `java.library.path` into the class loader's library search
-/// path, and `libnativeloader` decides whether a class loader namespace is
-/// bridged by looking for `/lib/arm64` in that path (`NativeBridgeIsPathSupported`).
-/// Without the app directory there, the namespace is created as a *host*
-/// namespace and `System.loadLibrary` reaches glibc, which cannot load an
-/// ARM64 guest library.
-fn java_library_path(layout: &Layout) -> String {
+/// glibc resolves ELF dependencies in one search path, unlike Android's
+/// separate platform and app namespaces. Search prepared platform libraries
+/// before same-named APK libraries and prefer app libraries over unprepared
+/// sysroot fallbacks. Java's class loader still gets its own app-first path
+/// and can load libraries by full path.
+fn art_helper_library_path(
+    platform: &Path,
+    compat: &Path,
+    app_dirs: &[PathBuf],
+    sysroot_fallbacks: &str,
+) -> String {
+    let mut path = format!("{}:{}", platform.display(), compat.display());
+    for dir in app_dirs.iter().rev() {
+        path.push(':');
+        path.push_str(&dir.to_string_lossy());
+    }
+    if !sysroot_fallbacks.is_empty() {
+        path.push(':');
+        path.push_str(sysroot_fallbacks);
+    }
+    path
+}
+
+/// In a bound Android process the APK and its private libraries belong to
+/// LoadedApk's PathClassLoader, not its parent. Otherwise parent delegation
+/// defines the app classes in the system loader and DexPathList reports the
+/// app library directory as a system one. Standalone probes and NativeBridge
+/// still require the VM search paths for their initial class/ABI discovery.
+fn use_application_loader(bind_app: bool, bridged: bool) -> bool {
+    bind_app && !bridged
+}
+
+fn java_library_path(
+    layout: &Layout,
+    prepared: Option<&Path>,
+    app_dirs: Option<&std::ffi::OsStr>,
+) -> String {
+    if let Some(platform) = prepared {
+        // Data-only images don't contain the platform DSOs. Native dependency
+        // resolvers inspect these directories directly, not just LD_LIBRARY_PATH.
+        return format!("{}:{}", platform.display(), crate::nativelib::compat_dir().display());
+    }
     let mut parts: Vec<String> = Vec::new();
-    if let Some(dirs) = std::env::var_os("PENGUDROID_NATIVE_LIB_DIRS") {
+    if let Some(dirs) = app_dirs {
         parts.extend(
-            std::env::split_paths(&dirs)
+            std::env::split_paths(dirs)
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.display().to_string()),
         );
@@ -1881,6 +1912,16 @@ pub fn art_main(args: &[String]) -> i32 {
     // ART. Libcore reads user.locale when it first initializes Locale.
     let language_tag = crate::locale::guest_language_tag();
     println!("art: Android locale = {language_tag}");
+    let app_loader = use_application_loader(
+        bind_app && main_class.is_some(),
+        bridge_isa.is_some() || std::env::var_os("PENGUDROID_NATIVE_BRIDGE_LIB").is_some(),
+    );
+    let native_dirs = std::env::var_os("PENGUDROID_NATIVE_LIB_DIRS");
+    let library_path = if app_loader {
+        java_library_path(&layout, libs.as_deref(), None)
+    } else {
+        java_library_path(&layout, None, native_dirs.as_deref())
+    };
     let mut options: Vec<CString> = vec![
         CString::new(format!("-Xbootclasspath:{}", layout.boot_classpath())).unwrap_or_default(),
         CString::new(format!(
@@ -1894,11 +1935,7 @@ pub fn art_main(args: &[String]) -> i32 {
         // `framework/x86_64/boot.art` instead makes ART look for
         // `framework/x86_64/x86_64/boot.art` and miss.
         CString::new(format!("-Ximage:{}", image_location.display())).unwrap_or_default(),
-        CString::new(format!(
-            "-Djava.library.path={}",
-            java_library_path(&layout)
-        ))
-        .unwrap_or_default(),
+        CString::new(format!("-Djava.library.path={library_path}")).unwrap_or_default(),
         CString::new(format!("-Xmx{xmx}")).unwrap_or_default(),
         CString::new(format!("-Duser.locale={language_tag}")).unwrap_or_default(),
     ];
@@ -1908,7 +1945,7 @@ pub fn art_main(args: &[String]) -> i32 {
     if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
         crate::launch_profile::report(&xmx, &vm_extra, aot_pairs, app_aot);
     }
-    if !classpath.is_empty() {
+    if !app_loader && !classpath.is_empty() {
         options.push(
             CString::new(format!("-Djava.class.path={runtime_classpath}")).unwrap_or_default(),
         );
@@ -3061,6 +3098,22 @@ fn app_target_sdk(target_sdk: Option<u32>) -> i32 {
     target_sdk.map(|sdk| sdk as i32).unwrap_or(37)
 }
 
+/// Android's RuntimeInit sets the process target before running app code.
+/// ApplicationInfo.targetSdkVersion alone does not configure libcore, ART's
+/// reflection compatibility rules or the native loader's target SDK.
+pub(crate) fn set_runtime_target_sdk(env: &crate::jni::JniEnv, target: i32) -> Option<()> {
+    let _frame = env.local_frame(4)?;
+    let class = env.find_class("dalvik/system/VMRuntime")?;
+    let get = env.static_method_id(class, "getRuntime", "()Ldalvik/system/VMRuntime;")?;
+    let runtime = env.call_static_object(class, get, &[])?;
+    if runtime.is_null() {
+        return None;
+    }
+    let set = env.method_id(class, "setTargetSdkVersion", "(I)V")?;
+    env.call_void(runtime, set, &[crate::jni::JValue { i: target }])
+        .then_some(())
+}
+
 /// Bind an APK on the prepared ActivityThread's main Looper thread.
 /// Failure must propagate before the caller enters the application's main loop.
 fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool {
@@ -3093,6 +3146,12 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
             return false;
         }
     };
+    let target_sdk = app_target_sdk(info.target_sdk);
+    if set_runtime_target_sdk(env, target_sdk).is_none() {
+        eprintln!("apphost: cannot set VMRuntime target SDK to {target_sdk}");
+        return false;
+    }
+    println!("apphost: VMRuntime target SDK = {target_sdk}");
     let package = if info.package.is_empty() {
         "org.pengudroid.app".to_string()
     } else {
@@ -3269,7 +3328,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         data_dir: &data_dir,
         native_lib_dir: &lib_dir,
         native_abi,
-        target_sdk: app_target_sdk(info.target_sdk),
+        target_sdk,
         min_sdk: info.min_sdk.map(|v| v as i32).unwrap_or(23),
         declares_nfc: info.permissions.iter().any(|name| name == "android.permission.NFC"),
         declares_calls: info.permissions.iter().any(|name| name == "android.permission.MANAGE_OWN_CALLS"),
@@ -3465,6 +3524,42 @@ mod tests {
         assert_eq!(
             resolve_launch_geometry(inherited, None, None, None),
             inherited
+        );
+    }
+
+    #[test]
+    fn art_helper_resolves_prepared_platform_libraries_before_apk_libraries() {
+        assert_eq!(
+            art_helper_library_path(
+                Path::new("/prepared"),
+                Path::new("/compat"),
+                &[PathBuf::from("/apk/base"), PathBuf::from("/apk/split")],
+                "/system/lib:/apex/lib",
+            ),
+            "/prepared:/compat:/apk/split:/apk/base:/system/lib:/apex/lib"
+        );
+        assert_eq!(
+            art_helper_library_path(Path::new("/prepared"), Path::new("/compat"), &[], ""),
+            "/prepared:/compat"
+        );
+    }
+
+    #[test]
+    fn bound_native_app_keeps_private_libraries_off_system_path() {
+        let fixture = Fixture::android17();
+        let layout = Layout::detect(&fixture.0).unwrap();
+        assert!(use_application_loader(true, false));
+        assert!(!use_application_loader(false, false));
+        assert!(!use_application_loader(true, true));
+        assert_eq!(java_library_path(&layout, None, None), layout.ld_library_path());
+        let dirs = std::ffi::OsStr::new("/app/lib/arm64:/split/lib/arm64");
+        assert_eq!(
+            java_library_path(&layout, Some(Path::new("/prepared")), None),
+            format!("/prepared:{}", crate::nativelib::compat_dir().display())
+        );
+        assert_eq!(
+            java_library_path(&layout, None, Some(dirs)),
+            format!("/app/lib/arm64:/split/lib/arm64:{}", layout.ld_library_path())
         );
     }
 

@@ -337,6 +337,8 @@ if [ -n "$CODEC2_ARMV7_RUNTIME" ]; then
 elif [ "$ARCH" = armv7hl ]; then
     echo 'warning: no ARM32 Codec2 runtime; building without media playback profile and recording' >&2
 fi
+# Keep Conscrypt's private BoringSSL dependencies distinct from APK OpenSSL.
+python3 "$ROOT/tools/aurora_platform_sonames.py" "$PAYLOAD/template/lib"
 echo "prepared libraries: $(find "$PAYLOAD/template/lib" -maxdepth 1 -type f | wc -l)"
 
 rm -rf "$PAYLOAD/template/runtime/$RUNTIME_NAME"

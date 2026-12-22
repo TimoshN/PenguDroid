@@ -1410,6 +1410,37 @@ fn common_interface(code: u32) -> Option<Reply> {
     }
 }
 
+// Store.keys is ordered by (domain, namespace, alias). Android's
+// KeyEntriesEnumerator sends the last alias back until it gets an empty
+// array. The cursor is exclusive, including when that key has been deleted.
+fn list_entries<'a>(
+    descriptors: impl Iterator<Item = &'a Descriptor>,
+    reader: &mut Reader<'_>,
+    batched: bool,
+) -> Result<Reply> {
+    let domain = reader.i32()?;
+    let nspace = reader.i64()?;
+    let start_after = if batched { reader.string()? } else { None };
+    // Alias strings are limited to 4096 bytes, potentially twice that in
+    // UTF-16. Bound batched replies well below the Binder transaction limit.
+    let limit = if batched { 32 } else { MAX_KEYS };
+    let entries: Vec<_> = descriptors
+        .filter(|descriptor| {
+            let id = &descriptor.id;
+            id.domain == domain
+                && id.nspace == nspace
+                && start_after.as_ref().is_none_or(|alias| id.alias > *alias)
+        })
+        .take(limit)
+        .collect();
+    let mut out = Out::new();
+    out.i32(entries.len() as i32);
+    for descriptor in entries {
+        write_descriptor(&mut out, descriptor);
+    }
+    Ok(out.finish())
+}
+
 fn service_transaction(code: u32, data: &[u8]) -> Result<Reply> {
     let mut reader = Reader::new(data);
     match code {
@@ -1442,27 +1473,13 @@ fn service_transaction(code: u32, data: &[u8]) -> Result<Reply> {
         }
         4 | 9 => {
             // listEntries/listEntriesBatched
-            let domain = reader.i32()?;
-            let nspace = reader.i64()?;
-            if code == 9 {
-                let _start_after = reader.string()?;
-            }
             let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
             store.load()?;
-            let descriptors: Vec<Descriptor> = store
-                .keys
-                .values()
-                .filter(|record| {
-                    record.descriptor.id.domain == domain && record.descriptor.id.nspace == nspace
-                })
-                .map(|record| record.descriptor.clone())
-                .collect();
-            let mut out = Out::new();
-            out.i32(descriptors.len() as i32);
-            for descriptor in descriptors {
-                write_descriptor(&mut out, &descriptor);
-            }
-            Ok(out.finish())
+            list_entries(
+                store.keys.values().map(|record| &record.descriptor),
+                &mut reader,
+                code == 9,
+            )
         }
         5 => {
             // deleteKey
@@ -1695,6 +1712,54 @@ mod tests {
         assert_eq!(reader.string().unwrap().as_deref(), Some("key not found"));
         assert_eq!(reader.i32().unwrap(), 0); // remote stack trace size
         assert_eq!(reader.i32().unwrap(), RESPONSE_KEY_NOT_FOUND);
+    }
+
+    #[test]
+    fn list_entries_batched_advances_past_last_alias_and_terminates() {
+        let mut keys = BTreeMap::new();
+        for index in 0..70 {
+            for (domain, nspace) in [(0, -1), (0, 7), (2, -1)] {
+                let id = KeyId {
+                    domain,
+                    nspace,
+                    alias: format!("item-{index:02}"),
+                };
+                keys.insert(id.clone(), Descriptor { id, blob: None });
+            }
+        }
+        let page = |batched: bool, cursor: Option<&str>| {
+            let mut request = Out {
+                parcel: vec![],
+                objects: vec![],
+            };
+            request.i32(0);
+            request.i64(-1);
+            if let Some(alias) = cursor {
+                request.string(alias);
+            } else if batched {
+                request.i32(-1);
+            }
+            let reply =
+                list_entries(keys.values(), &mut Reader::new(&request.parcel), batched).unwrap();
+            let mut reader = Reader::new(&reply.parcel);
+            assert_eq!(reader.i32().unwrap(), 0);
+            (0..reader.i32().unwrap())
+                .map(|_| read_descriptor(&mut reader).unwrap().unwrap().id.alias)
+                .collect::<Vec<_>>()
+        };
+        let expected = (0..70).map(|i| format!("item-{i:02}")).collect::<Vec<_>>();
+        assert_eq!(page(false, None), expected);
+        let mut seen: Vec<String> = vec![];
+        loop {
+            let batch = page(true, seen.last().map(String::as_str));
+            if batch.is_empty() {
+                break;
+            }
+            seen.extend(batch);
+            assert!(seen.len() <= expected.len());
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(page(true, Some("item-68a")), ["item-69"]);
     }
 
     #[test]

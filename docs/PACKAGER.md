@@ -114,6 +114,13 @@ The launcher also accepts the old `lib/libpengudroid_shim.so` layout. Rebuild
 the runtime binary and the provider together, then rebuild the application
 RPM: updating Packager alone does not change installed applications.
 
+The template builder gives the framework's private BoringSSL libraries distinct
+ELF names (`pdtcrypto.so` and `pdtssl.so`). This keeps Android's Conscrypt
+provider separate from a guest's own OpenSSL libraries on glibc. The original
+APK is not edited. When binding the app, PenguDroid sets `VMRuntime` to the
+same target SDK as `ApplicationInfo`, so ART uses the APK's compatibility
+rules rather than the defaults for an unconfigured process.
+
 ### Opt-in compact templates and split WebView
 
 The layout above is the default. To build the smaller template for a known app:

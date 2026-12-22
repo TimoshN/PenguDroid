@@ -1516,6 +1516,16 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         ) {
             match env.call_object(thread, get_info, &[JValue { l: app_info }, JValue { l: compat }]) {
                 Some(apk) if !apk.is_null() => {
+                    // A stored, aligned split APK needs no unpacked DEX cache.
+                    // Its classes must still be visible to the app loader when
+                    // the system class path no longer contains the APKs.
+                    let split_path = (!spec.splits.is_empty()).then(|| {
+                        std::iter::once(spec.apk)
+                            .chain(spec.splits.iter().map(|p| p.as_path()))
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(":")
+                    });
                     if !install_class_loader_on(
                         env,
                         apk,
@@ -1523,7 +1533,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
                         spec.native_lib_dir,
                         spec.package,
                         spec.version_name,
-                        crate::apk::runtime_dex_class_path(),
+                        crate::apk::runtime_dex_class_path().or(split_path.as_deref()),
                         ApkLoaderParent::System,
                     ) {
                         return false;
@@ -14141,8 +14151,8 @@ fn install_class_loader_on(
     let parent = match parent {
         ApkLoaderParent::System => system,
         ApkLoaderParent::Boot => {
-            // In hosted ART the system loader can see the guest APK. WebView
-            // must resolve Chromium classes from its own provider instead.
+            // WebView must resolve Chromium classes from its own provider,
+            // even if the system loader has a guest or diagnostic class path.
             let Some(get_parent) = env.method_id(cl_class, "getParent", "()Ljava/lang/ClassLoader;")
             else {
                 return false;

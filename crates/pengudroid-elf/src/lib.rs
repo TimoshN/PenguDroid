@@ -1128,6 +1128,35 @@ fn mapped_tail(d: &[u8], segments: &[LoadSegment], addr: u64) -> Result<std::ops
     err(format!("unmapped ELF table at {addr:#x}"))
 }
 
+/// Number of dynamic symbols described by a GNU hash table. The caller
+/// bounds the slice to the segment containing the table.
+pub fn gnu_hash_symbol_count(hash: &[u8], is64: bool) -> Result<u64> {
+    let nbuckets = rd_u32(hash, 0)? as u64;
+    let first = rd_u32(hash, 4)? as u64;
+    let bloom = rd_u32(hash, 8)? as u64;
+    let buckets = 16 + bloom * if is64 { 8 } else { 4 };
+    let chains = buckets + 4 * nbuckets;
+    if chains > hash.len() as u64 {
+        return err("truncated GNU hash buckets");
+    }
+    let mut last = 0;
+    for bucket in hash[buckets as usize..chains as usize].chunks_exact(4) {
+        last = last.max(rd_u32(bucket, 0)? as u64);
+    }
+    if last == 0 {
+        return Ok(first);
+    }
+    if last < first || chains + 4 * (last - first) > hash.len() as u64 {
+        return err("invalid GNU hash bucket");
+    }
+    let chain = &hash[(chains + 4 * (last - first)) as usize..];
+    let end = chain
+        .chunks_exact(4)
+        .position(|entry| entry[0] & 1 != 0)
+        .ok_or_else(|| ElfError("unterminated GNU hash chain".into()))?;
+    Ok(last + end as u64 + 1)
+}
+
 impl VersionTags {
     // DT_VERSYM has one halfword per dynamic symbol. SysV hash gives the
     // count directly; for GNU hash the last nonempty bucket's chain ends
@@ -1141,30 +1170,7 @@ impl VersionTags {
             .gnu_hash
             .ok_or_else(|| ElfError("no hash table for DT_VERSYM".into()))?;
         let hash = &d[mapped_tail(d, segments, addr)?];
-        let nbuckets = rd_u32(hash, 0)? as u64;
-        let first = rd_u32(hash, 4)? as u64;
-        let bloom = rd_u32(hash, 8)? as u64;
-        let buckets = 16 + bloom * if is64 { 8 } else { 4 };
-        let chains = buckets + 4 * nbuckets;
-        if chains > hash.len() as u64 {
-            return err("truncated GNU hash buckets");
-        }
-        let mut last = 0;
-        for bucket in hash[buckets as usize..chains as usize].chunks_exact(4) {
-            last = last.max(rd_u32(bucket, 0)? as u64);
-        }
-        if last == 0 {
-            return Ok(first);
-        }
-        if last < first || chains + 4 * (last - first) > hash.len() as u64 {
-            return err("invalid GNU hash bucket");
-        }
-        let chain = &hash[(chains + 4 * (last - first)) as usize..];
-        let end = chain
-            .chunks_exact(4)
-            .position(|entry| entry[0] & 1 != 0)
-            .ok_or_else(|| ElfError("unterminated GNU hash chain".into()))?;
-        Ok(last + end as u64 + 1)
+        gnu_hash_symbol_count(hash, is64)
     }
 
     fn normalize(

@@ -29,7 +29,7 @@ use crate::apk;
 use crate::deps::find_shim;
 
 /// Directory that holds the Bionic-soname symlinks, under the user's cache.
-fn compat_dir() -> PathBuf {
+pub(crate) fn compat_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))

@@ -311,6 +311,23 @@ fn probe_checked(env: &JniEnv) -> IdentityResult<()> {
     if !install(env, PROBE_APP_UID) {
         return Err("identity installation rejected");
     }
+    // Use an older app target than the device SDK. ApplicationInfo alone
+    // must not be mistaken for configuring the process's actual VMRuntime.
+    let target = 34;
+    crate::sysroot::set_runtime_target_sdk(env, target).ok_or("target SDK installation failed")?;
+    let class = env.find_class("dalvik/system/VMRuntime").ok_or("VMRuntime missing")?;
+    let get = env
+        .static_method_id(class, "getRuntime", "()Ldalvik/system/VMRuntime;")
+        .ok_or("VMRuntime.getRuntime missing")?;
+    let runtime = env
+        .call_static_object(class, get, &[])
+        .filter(|value| !value.is_null())
+        .ok_or("VMRuntime.getRuntime failed")?;
+    let sdk = env.method_id(class, "getTargetSdkVersion", "()I").ok_or("target SDK getter missing")?;
+    if env.call_int(runtime, sdk, &[]) != Some(target) {
+        return Err("VMRuntime target SDK mismatch");
+    }
+    println!("process-identity: VMRuntime target SDK = {target}");
     let linux_class = env
         .find_class("libcore/io/Linux")
         .ok_or("probe Linux missing")?;

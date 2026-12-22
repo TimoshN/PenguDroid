@@ -530,7 +530,7 @@ fn write_version_script(out_dir: &PathBuf) {
     let mut libc_globals = String::from("__pengudroid_ver_libc; exit");
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
         libc_globals.push_str(
-            "; dlsym; dladdr; read; close; lseek; malloc; free; munmap; mprotect; strstr",
+            "; read; close; lseek; malloc; free; munmap; mprotect; strstr",
         );
     }
     if matches!(
@@ -538,7 +538,7 @@ fn write_version_script(out_dir: &PathBuf) {
         Ok("aarch64" | "arm")
     ) {
         libc_globals.push_str(
-            "; pthread_key_create; pthread_key_delete; pthread_getspecific; pthread_setspecific",
+            "; dlsym; dladdr; pthread_key_create; pthread_key_delete; pthread_getspecific; pthread_setspecific",
         );
     }
     // On AArch64 these are the default LIBC implementations. Keeping them

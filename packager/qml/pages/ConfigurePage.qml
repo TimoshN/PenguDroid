@@ -72,6 +72,7 @@ Page {
     }
 
     readonly property bool ready: !packager.busy && page.analysis.ok === true
+                                    && page.analysis.hostAbiPresent === true
                                     && (releaseField.acceptableInput || releaseField.text === "")
 
     AppBar {
@@ -140,7 +141,9 @@ Page {
                     Label {
                         width: parent.width
                         visible: !page.analysis.hostAbiPresent
-                        text: qsTr("Требуется архитектура: %1").arg((page.analysis.abis || []).join(", "))
+                        text: qsTr("Пакет требует %1, а Packager использует %2.")
+                                  .arg((page.analysis.abis || []).join(", ")).arg(page.analysis.hostAbi || "")
+                        wrapMode: Text.WordWrap
                         color: Theme.errorColor
                         font.pixelSize: Theme.fontSizeSmall
                     }
@@ -153,10 +156,11 @@ Page {
                     }
                     Label {
                         width: parent.width
+                        visible: page.analysis.hostAbiPresent === true
                         text: page.analysis.nativeLibCount > 0
                               ? qsTr("Нативных библиотек: %1").arg(page.analysis.nativeLibCount)
                               : qsTr("Без нативных библиотек")
-                        color: page.analysis.hostAbiPresent ? Theme.secondaryColor : Theme.errorColor
+                        color: Theme.secondaryColor
                         font.pixelSize: Theme.fontSizeSmall
                     }
                 }

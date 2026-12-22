@@ -131,12 +131,14 @@ mod codec2_arm32;
 #[cfg(target_arch = "arm")]
 mod video_handoff;
 mod font_io_trace;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod funopen;
 #[cfg(all(target_arch = "aarch64", target_env = "gnu", not(test)))]
 mod guest_libc;
 mod gralloc_buffer;
 mod host_surface;
 mod mediasession;
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
 mod memdl;
 mod netdb;
 mod pathshim;
@@ -2658,7 +2660,7 @@ unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
         return std::ptr::null_mut();
     };
     let handle = during_dlopen(|| libc::dlopen(path.as_ptr(), flags));
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if handle.is_null() {
         let loaded = memdl::dlopen_fallback(path.as_ptr(), flags);
         if !loaded.is_null() {
@@ -2701,21 +2703,70 @@ fn prefers_private_app_symbols(path: &std::path::Path, dirs: &std::ffi::OsStr) -
 
 fn prefers_private_openssl(path: &std::path::Path, parent: &std::path::Path) -> bool {
     // OpenSSL's opaque objects are not ABI-compatible with BoringSSL's.
-    const OPENSSL: [&str; 2] = ["libcrypto-1.1.so", "libssl-1.1.so"];
-    if !OPENSSL.iter().all(|name| parent.join(name).is_file()) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
+    };
+    let pairs = [
+        ["libcrypto-1.1.so", "libssl-1.1.so"],
+        ["libcrypto.so", "libssl.so"],
+    ];
+    let providers: Vec<_> = pairs
+        .into_iter()
+        .filter(|pair| pair.iter().all(|name| parent.join(name).is_file()))
+        .flatten()
+        .collect();
+    !providers.is_empty() && needs_private_provider(name, &providers, |library| {
+        let file = parent.join(library);
+        if !file.is_file() {
+            return None;
+        }
+        pengudroid_elf::needed_libraries(&std::fs::read(file).ok()?).ok()
+    })
+}
+
+// glibc resolves the whole local group when loading the top-level library.
+// A codec, for example, may use OpenSSL through a media library.
+fn needs_private_provider(
+    name: &str,
+    providers: &[&str],
+    mut dependencies: impl FnMut(&str) -> Option<Vec<String>>,
+) -> bool {
+    let mut pending = vec![name.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(file) = pending.pop() {
+        if providers.contains(&file.as_str()) {
+            return true;
+        }
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        if let Some(needs) = dependencies(&file) {
+            for dep in needs {
+                if providers.contains(&dep.as_str()) {
+                    return true;
+                }
+                if !dep.contains('/') && dep.ends_with(".so") {
+                    pending.push(dep);
+                }
+            }
+        }
     }
-    if path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| OPENSSL.contains(&name))
-    {
-        return true;
-    }
-    std::fs::read(path)
-        .ok()
-        .and_then(|image| pengudroid_elf::needed_libraries(&image).ok())
-        .is_some_and(|needs| needs.iter().any(|name| OPENSSL.contains(&name.as_str())))
+    false
+}
+
+#[test]
+fn private_openssl_follows_local_dependencies_and_stops_at_cycles() {
+    let deps = |name: &str| match name {
+        "libcodec.so" => Some(vec!["libmedia.so".into()]),
+        "libmedia.so" => Some(vec!["libcrypto.so".into()]),
+        "libplain.so" => Some(vec!["libplain.so".into(), "../libmedia.so".into()]),
+        _ => None,
+    };
+    let providers = ["libcrypto.so", "libssl.so"];
+    assert!(needs_private_provider("libssl.so", &providers, deps));
+    assert!(needs_private_provider("libcodec.so", &providers, deps));
+    assert!(!needs_private_provider("libplain.so", &providers, deps));
+    assert!(!needs_private_provider("libcodec.so", &["libcrypto-1.1.so"], deps));
 }
 
 #[test]
@@ -2767,7 +2818,7 @@ fn resolve_app_library_path(name: String) -> String {
 /// `__loader_dlsym(handle, symbol)` — see `dlsym(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if memdl::is_handle(handle) {
         return memdl::dlsym(handle, symbol);
     }
@@ -2782,7 +2833,7 @@ pub unsafe extern "C" fn __loader_dlvsym(
     symbol: *const c_char,
     _version: *const c_char,
 ) -> *mut c_void {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if memdl::is_handle(handle) {
         return memdl::dlsym(handle, symbol);
     }
@@ -2809,6 +2860,37 @@ fn android_dlopen_defaults_the_binding_mode_only_when_absent() {
     );
     let explicit = libc::RTLD_LAZY | libc::RTLD_NODELETE;
     assert_eq!(host_dlopen_mode(explicit), explicit);
+}
+
+/// glibc does not search the compat directory for an absolute dlopen path.
+/// Resolve only the guest ABI's canonical Bionic aliases to our preloaded
+/// provider, just as we do for the corresponding DT_NEEDED sonames.
+#[cfg(any(test, target_arch = "arm", target_arch = "aarch64"))]
+fn bionic_library_alias(path: &[u8], is_64: bool) -> Option<&'static CStr> {
+    let name = if is_64 {
+        path.strip_prefix(b"/system/lib64/")
+            .or_else(|| path.strip_prefix(b"/apex/com.android.runtime/lib64/bionic/"))?
+    } else {
+        path.strip_prefix(b"/system/lib/")
+            .or_else(|| path.strip_prefix(b"/apex/com.android.runtime/lib/bionic/"))?
+    };
+    matches!(name, b"libc.so" | b"libdl.so" | b"libm.so").then_some(c"libpengudroid_shim.so")
+}
+
+#[test]
+fn bionic_library_alias_is_abi_specific_and_preserves_unrelated_paths() {
+    for (is_64, dir) in [(true, "lib64"), (false, "lib")] {
+        for prefix in [format!("/system/{dir}"), format!("/apex/com.android.runtime/{dir}/bionic")] {
+            for name in ["libc.so", "libm.so", "libdl.so"] {
+                let path = format!("{prefix}/{name}");
+                assert_eq!(bionic_library_alias(path.as_bytes(), is_64), Some(c"libpengudroid_shim.so"));
+                assert_eq!(bionic_library_alias(path.as_bytes(), !is_64), None);
+            }
+        }
+        for path in ["libc.so", "/data/app/libc.so", "/system/lib64/vendor/libc.so", "/system/lib/libcrypto.so"] {
+            assert_eq!(bionic_library_alias(path.as_bytes(), is_64), None);
+        }
+    }
 }
 
 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
@@ -2838,6 +2920,14 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     #[cfg(all(feature = "aurora-yandex-taxi-test", target_arch = "aarch64"))]
     let filename = installed.as_ref().map_or(filename, |path| path.as_ptr());
     let host_flags = host_dlopen_mode(flags);
+    if !filename.is_null() {
+        if let Some(alias) = bionic_library_alias(
+            CStr::from_ptr(filename).to_bytes(),
+            cfg!(target_pointer_width = "64"),
+        ) {
+            return during_dlopen(|| real(alias.as_ptr(), host_flags));
+        }
+    }
     let handle = during_dlopen(|| real(filename, host_flags));
     if handle.is_null() && std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {
         let name = if filename.is_null() {
@@ -2853,7 +2943,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         };
         eprintln!("[pengudroid:dlopen] {name} flags={flags:#x}: {error}");
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if handle.is_null() {
         let loaded = memdl::dlopen_fallback(filename, host_flags);
         if !loaded.is_null() {
@@ -2883,7 +2973,13 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
     handle
 }
 
+// The baseline libdl symbol version is specific to the host ABI.
 #[cfg(target_arch = "aarch64")]
+const HOST_DL_VERSION: &CStr = c"GLIBC_2.17";
+#[cfg(target_arch = "arm")]
+const HOST_DL_VERSION: &CStr = c"GLIBC_2.4";
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
     if memdl::is_handle(handle) {
@@ -2897,14 +2993,14 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
         let pointer = libc::dlvsym(
             RTLD_NEXT,
             b"dlsym\0".as_ptr().cast(),
-            b"GLIBC_2.17\0".as_ptr().cast(),
+            HOST_DL_VERSION.as_ptr(),
         );
         (!pointer.is_null()).then(|| std::mem::transmute(pointer))
     });
     real.map_or(std::ptr::null_mut(), |real| real(handle, symbol))
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut libc::Dl_info) -> c_int {
     if memdl::dladdr(addr, info) != 0 {
@@ -2916,7 +3012,7 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut libc::Dl_info) -
         let pointer = libc::dlvsym(
             RTLD_NEXT,
             b"dladdr\0".as_ptr().cast(),
-            b"GLIBC_2.17\0".as_ptr().cast(),
+            HOST_DL_VERSION.as_ptr(),
         );
         (!pointer.is_null()).then(|| std::mem::transmute(pointer))
     });
@@ -2932,9 +3028,9 @@ unsafe fn guest_dlerror() -> *mut c_char {
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
     let host_error = (*NEXT.get_or_init(|| dlsym_next(b"dlerror\0")))
         .map_or(std::ptr::null_mut(), |real| real());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let memory_error = memdl::take_error();
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if !memory_error.is_null() {
         return memory_error;
     }
@@ -2955,7 +3051,7 @@ unsafe fn guest_dlclose(handle: *mut c_void) -> c_int {
         NULL_DLCLOSE_ERROR.with(|error| error.set(true));
         return -1;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if memdl::is_handle(handle) {
         return memdl::close(handle);
     }
@@ -3014,7 +3110,7 @@ fn android_dlclose_rejects_null_without_closing_a_valid_handle() {
 /// `__loader_dladdr(addr, info)` — see `dladdr(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dladdr(addr: *const c_void, info: *mut libc::Dl_info) -> c_int {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     if memdl::dladdr(addr, info) != 0 {
         return 1;
     }
@@ -3033,7 +3129,14 @@ pub unsafe extern "C" fn __loader_dl_iterate_phdr(
     >,
     data: *mut c_void,
 ) -> c_int {
-    libc::dl_iterate_phdr(callback, data)
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    {
+        memdl::dl_iterate_phdr(callback, data)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        libc::dl_iterate_phdr(callback, data)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6642,6 +6745,9 @@ pub unsafe extern "C" fn pthread_getattr_np(
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn dl_unwind_find_exidx(pc: *mut c_void, count: *mut c_int) -> *mut c_void {
+    if let Some(table) = memdl::find_exidx(pc, count) {
+        return table;
+    }
     type Real = unsafe extern "C" fn(*mut c_void, *mut c_int) -> *mut c_void;
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
     match NEXT.get_or_init(|| dlsym_next(b"__gnu_Unwind_Find_exidx\0")) {

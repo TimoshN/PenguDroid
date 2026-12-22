@@ -163,8 +163,27 @@ snapshot of declarations only. It does not import system accounts, provide
 account storage or implement sign-in. Float manifest values retain their
 Android `Bundle` type.
 
+The opt-in `PENGUDROID_MEMDL` fallback is shared between ARMv7 and AArch64.
+It loads only the process's own ELF class: an armv7hl package still needs
+`armeabi-v7a` native libraries, even on a 64-bit kernel. ARMv7 uses REL,
+eager PLT binding, dynamic TLS via `__tls_get_addr`, and ARM EHABI unwind
+tables. Static TLS, ARM GNU TLS descriptors and text relocations are not
+supported. As for normal guest loading, softfp calls with floating-point
+arguments require ABI wrappers. To exercise the preload shim under QEMU,
+run `bash crates/pengudroid-shim/tests/memdl.sh arm /path/to/libpengudroid_shim.so`
+or use `aarch64` with the matching shim.
+
 The opt-in AArch64 `aurora-yandex-taxi-test` shim confirms the exact Go
-5.98.6 APK and packaged library digests before enabling its CLI adapter.
+5.98.6 APK, cache DSO and packaged library digests before enabling its CLI
+adapter. To build without a copy of the cache DSO, use
+`bash tools/diagnostics/build-aurora-yandex-taxi-test.sh BASE_RPM NEW_RELEASE OUTPUT_DIR`
+with a regular release-1 RPM. In the app's `pengudroid.env`, set
+`PENGUDROID_MEMDL=1` and set `PENGUDROID_MEMDL_DIRS` to the absolute path of
+the guest's private `data/ru.yandex.taxi/cache` directory. The original APK
+creates its library at runtime; ELF preparation is in memory only. Supplying
+`ORIGINAL_SO` before `OUTPUT_DIR` still builds the legacy control for use
+with memdl disabled.
+
 Go normally runs its `:passport` startup delegate in another process. The
 test host calls that delegate once after application binding, after the
 app's own provider starts and before Chromium creates the WebView profile.

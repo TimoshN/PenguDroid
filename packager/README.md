@@ -19,9 +19,11 @@ Everything happens on the device:
    Android manifest and the relevant splits are kept as unchanged APKs.
 2. The launcher icon is selected and rendered, including adaptive and vector
    icons (`src/iconrenderer.cpp`, `src/drawable.cpp`).
-3. The APK's native libraries for the device ABI are extracted and de-bionic'd
-   by the bundled PenguDroid multi-call binary. With WebView on, two native
-   libraries from the signed provider APK are also prepared at this stage.
+3. The APK's `.so` files for the Packager ABI are extracted. The bundled
+   PenguDroid multi-call binary adapts ELF libraries; non-ELF data files are
+   kept unchanged in the application's native library directory. APKs that
+   ship native files but don't include the Packager ABI cannot be built.
+   With WebView on, two libraries from the signed provider APK are also prepared.
 4. The runtime and library files are streamed from the installed `template.tar`
    into the new payload without unpacking a temporary runtime tree. The RPM
    is written directly (`src/rpmwriter.cpp`: lead, headers, cpio, gzip and

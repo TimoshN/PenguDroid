@@ -4,11 +4,11 @@
 //! deliberately limited to explicit opt-in directories: the application's
 //! private `code_cache`, its per-package XDG cache, or directories listed in
 //! PENGUDROID_MEMDL_DIRS. The signed package library directory is excluded.
-//! It is an AArch64 prototype, not a general replacement for glibc's loader.
+//! This is a native-class loader (ARM ELF32 or AArch64 ELF64), not an ISA translator.
 
 use std::path::{Path, PathBuf};
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var("PENGUDROID_MEMDL").is_ok_and(|value| {
         let value = value.trim();
         value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
@@ -62,7 +62,14 @@ fn allowed_path(path: &Path) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub use imp::{close, dladdr, dlopen_fallback, dlsym, is_handle, take_error};
+mod aarch64;
+#[cfg(target_arch = "arm")]
+mod arm;
+#[cfg(target_arch = "arm")]
+pub use imp::find_exidx;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+pub use imp::{close, dl_iterate_phdr, dladdr, dlopen_fallback, dlsym, is_handle, take_error};
 
 #[cfg(test)]
 mod tests {
@@ -113,18 +120,24 @@ mod tests {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 mod imp {
+    #[cfg(target_arch = "aarch64")]
+    use super::aarch64 as abi;
     use super::allowed_path;
+    #[cfg(target_arch = "arm")]
+    use super::arm as abi;
+    use abi::{Ehdr, Phdr, Rel, Sym};
     use libc::{c_char, c_int, c_void};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::ffi::{CStr, CString};
+    use std::mem::size_of;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    const EM_AARCH64: u16 = 183;
     const ET_DYN: u16 = 3;
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
@@ -132,47 +145,67 @@ mod imp {
     const PF_X: u32 = 1;
     const PF_W: u32 = 2;
     const PF_R: u32 = 4;
-    const DT_NEEDED: i64 = 1;
-    const DT_PLTRELSZ: i64 = 2;
-    const DT_HASH: i64 = 4;
-    const DT_STRTAB: i64 = 5;
-    const DT_SYMTAB: i64 = 6;
-    const DT_RELA: i64 = 7;
-    const DT_RELASZ: i64 = 8;
-    const DT_RELAENT: i64 = 9;
-    const DT_STRSZ: i64 = 10;
-    const DT_SYMENT: i64 = 11;
-    const DT_INIT: i64 = 12;
-    const DT_FINI: i64 = 13;
-    const DT_SONAME: i64 = 14;
-    const DT_RPATH: i64 = 15;
-    const DT_PLTREL: i64 = 20;
-    const DT_JMPREL: i64 = 23;
-    const DT_INIT_ARRAY: i64 = 25;
-    const DT_FINI_ARRAY: i64 = 26;
-    const DT_INIT_ARRAYSZ: i64 = 27;
-    const DT_FINI_ARRAYSZ: i64 = 28;
-    const DT_RUNPATH: i64 = 29;
-    const DT_FLAGS: i64 = 30;
-    const DT_FLAGS_1: i64 = 0x6fff_fffb;
-    const DT_TEXTREL: i64 = 22;
-    const DT_GNU_HASH: i64 = 0x6fff_fef5;
+    const DT_NEEDED: isize = 1;
+    const DT_PLTRELSZ: isize = 2;
+    const DT_HASH: isize = 4;
+    const DT_STRTAB: isize = 5;
+    const DT_SYMTAB: isize = 6;
+    const DT_STRSZ: isize = 10;
+    const DT_SYMENT: isize = 11;
+    const DT_INIT: isize = 12;
+    const DT_FINI: isize = 13;
+    const DT_SONAME: isize = 14;
+    const DT_RPATH: isize = 15;
+    const DT_PLTREL: isize = 20;
+    const DT_JMPREL: isize = 23;
+    const DT_INIT_ARRAY: isize = 25;
+    const DT_FINI_ARRAY: isize = 26;
+    const DT_INIT_ARRAYSZ: isize = 27;
+    const DT_FINI_ARRAYSZ: isize = 28;
+    const DT_RUNPATH: isize = 29;
+    const DT_FLAGS: isize = 30;
+    const DT_FLAGS_1: isize = 0x6fff_fffb;
+    const DT_TEXTREL: isize = 22;
+    const DT_GNU_HASH: isize = 0x6fff_fef5;
     const SHN_UNDEF: u16 = 0;
     const STB_LOCAL: u8 = 0;
     const STB_WEAK: u8 = 2;
+    const STT_TLS: u8 = 6;
     const STT_GNU_IFUNC: u8 = 10;
     const STV_PROTECTED: u8 = 3;
-    const R_NONE: u32 = 0;
-    const R_COPY: u32 = 1024;
-    const R_GLOB_DAT: u32 = 1025;
-    const R_JUMP_SLOT: u32 = 1026;
-    const R_RELATIVE: u32 = 1027;
-    const R_ABS64: u32 = 257;
-    const R_TLSDESC: u32 = 1031;
-    const R_TLS_DTPMOD: u32 = 1028;
-    const R_TLS_DTPREL: u32 = 1029;
-    const R_TLS_TPREL: u32 = 1030;
-    const R_IRELATIVE: u32 = 1032;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Reloc {
+        None,
+        Absolute,
+        Global,
+        JumpSlot,
+        Relative,
+        IRelative,
+        TlsModule,
+        TlsOffset,
+        TlsStatic,
+        #[cfg(target_arch = "arm")]
+        PcRelative,
+        #[cfg(target_arch = "aarch64")]
+        Copy,
+        #[cfg(target_arch = "aarch64")]
+        TlsDesc,
+        Unsupported(u32),
+    }
+
+    impl Reloc {
+        fn is_tls_descriptor(self) -> bool {
+            #[cfg(target_arch = "aarch64")]
+            {
+                self == Self::TlsDesc
+            }
+            #[cfg(target_arch = "arm")]
+            {
+                false
+            }
+        }
+    }
+
     const MAX_NEEDED: usize = 64;
 
     type Result<T> = std::result::Result<T, String>;
@@ -203,6 +236,7 @@ mod imp {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[derive(Clone, Copy)]
     enum LazyTarget {
         Direct(usize),
@@ -213,21 +247,25 @@ mod imp {
         },
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn lazy_bindings() -> &'static Mutex<HashMap<usize, LazyTarget>> {
         static BINDINGS: OnceLock<Mutex<HashMap<usize, LazyTarget>>> = OnceLock::new();
         BINDINGS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn active_sessions() -> &'static Mutex<HashMap<usize, usize>> {
         static SESSIONS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
         SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn next_session_id() -> usize {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[no_mangle]
     unsafe extern "C" fn __pengudroid_memdl_lazy_resolve(got: *mut usize) -> usize {
         let entry = lazy_bindings()
@@ -254,7 +292,7 @@ mod imp {
                     libc::_exit(127);
                 };
                 let session = &*(session as *const Session);
-                let resolved = match session.resolve(requester, symbol as *mut libc::Elf64_Sym) {
+                let resolved = match session.resolve(requester, symbol as *mut Sym) {
                     Ok(resolved) => resolved,
                     Err(error) => {
                         eprintln!("[pengudroid:memdl] lazy resolution failed: {error}");
@@ -281,6 +319,7 @@ mod imp {
         target
     }
 
+    #[cfg(target_arch = "aarch64")]
     std::arch::global_asm!(
         ".p2align 2",
         ".global __pengudroid_memdl_lazy_trampoline",
@@ -316,18 +355,18 @@ mod imp {
         ".size __pengudroid_memdl_lazy_trampoline, .-__pengudroid_memdl_lazy_trampoline",
     );
 
+    #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
         fn __pengudroid_memdl_lazy_trampoline();
     }
 
-    #[derive(Clone)]
     struct TlsTemplate {
-        module_id: usize,
         size: usize,
         align: usize,
         image: Vec<u8>,
     }
 
+    #[cfg(target_arch = "aarch64")]
     struct TlsDesc {
         module_id: usize,
         offset: usize,
@@ -364,8 +403,8 @@ mod imp {
         }
     }
 
-    fn tls_modules() -> &'static Mutex<HashMap<usize, TlsTemplate>> {
-        static MODULES: OnceLock<Mutex<HashMap<usize, TlsTemplate>>> = OnceLock::new();
+    fn tls_modules() -> &'static Mutex<HashMap<usize, Arc<TlsTemplate>>> {
+        static MODULES: OnceLock<Mutex<HashMap<usize, Arc<TlsTemplate>>>> = OnceLock::new();
         MODULES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -401,15 +440,16 @@ mod imp {
     }
 
     #[no_mangle]
-    unsafe extern "C" fn __pengudroid_memdl_tls_get_addr(index: *const u64) -> *mut u8 {
+    unsafe extern "C" fn __pengudroid_memdl_tls_get_addr(index: *const usize) -> *mut u8 {
         if index.is_null() {
             return ptr::null_mut();
         }
-        let module = *index as usize;
-        let offset = *index.add(1) as usize;
+        let module = *index;
+        let offset = *index.add(1);
         tls_address(module, offset).unwrap_or(ptr::null_mut())
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[no_mangle]
     unsafe extern "C" fn __pengudroid_memdl_tlsdesc_resolve(got: *const usize) -> usize {
         if got.is_null() {
@@ -429,6 +469,7 @@ mod imp {
         (address as usize).wrapping_sub(thread_pointer)
     }
 
+    #[cfg(target_arch = "aarch64")]
     std::arch::global_asm!(
         ".p2align 2",
         ".global __pengudroid_memdl_tlsdesc_trampoline",
@@ -460,15 +501,16 @@ mod imp {
         ".size __pengudroid_memdl_tlsdesc_trampoline, .-__pengudroid_memdl_tlsdesc_trampoline",
     );
 
+    #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
         fn __pengudroid_memdl_tlsdesc_trampoline();
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Elf64_Dyn {
-        d_tag: i64,
-        d_val: u64,
+    struct Dyn {
+        d_tag: isize,
+        d_val: usize,
     }
 
     #[derive(Clone, Copy)]
@@ -486,61 +528,142 @@ mod imp {
         mapping: *mut u8,
         span: usize,
         bias: usize,
-        phdr: Vec<libc::Elf64_Phdr>,
-        dynamic: *mut Elf64_Dyn,
+        phdr: Vec<Phdr>,
+        dynamic: *mut Dyn,
         dynamic_entries: usize,
-        symtab: *mut libc::Elf64_Sym,
+        symtab: *mut Sym,
         strtab: *mut c_char,
         strsz: usize,
-        sysv_hash: *mut u32,
-        gnu_hash: *mut u32,
+        symbol_count: usize,
+        exports: HashMap<String, usize>,
         soname: Option<usize>,
         rpath: Option<usize>,
         runpath: Option<usize>,
-        flags: u64,
-        flags_1: u64,
-        tls: Option<TlsTemplate>,
+        flags: usize,
+        flags_1: usize,
+        tls_module: Option<usize>,
         needed: Vec<usize>,
-        rela: u64,
-        relasz: u64,
-        relaent: u64,
-        jmprel: u64,
-        pltrelsz: u64,
-        pltrel: u64,
-        init: u64,
-        init_array: u64,
-        init_array_size: u64,
-        fini: u64,
-        fini_array: u64,
-        fini_array_size: u64,
-        initialized: bool,
+        relr: usize,
+        relrsz: usize,
+        reloc: usize,
+        relocsz: usize,
+        relocent: usize,
+        jmprel: usize,
+        pltrelsz: usize,
+        pltrel: usize,
+        init: usize,
+        init_array: usize,
+        init_array_size: usize,
+        fini: usize,
+        fini_array: usize,
+        fini_array_size: usize,
+        initialized: AtomicBool,
     }
 
-    // The mappings and dynamic tables are owned by their session. All access
-    // to a published session is serialized by the handle registry lock.
+    // The mappings and dynamic tables are owned by their session.
     unsafe impl Send for Object {}
 
     impl Object {
-        unsafe fn ptr<T>(&self, address: u64) -> Result<*mut T> {
-            let offset =
-                usize::try_from(address).map_err(|_| "ELF address overflow".to_string())?;
-            let pointer = self
+        fn mapped<T>(&self, address: usize, bytes: usize, flags: u32) -> Result<*mut T> {
+            let start = self
                 .bias
-                .checked_add(offset)
-                .ok_or_else(|| "ELF pointer overflow".to_string())?;
-            let start = self.mapping as usize;
-            let end = start + self.span;
-            if pointer < start || pointer >= end {
-                return Err(format!("{}: dynamic address outside mapping", self.name));
+                .checked_add(address)
+                .ok_or_else(|| "ELF address overflow".to_string())?;
+            let valid = self.phdr.iter().any(|p| {
+                p.p_type == PT_LOAD
+                    && p.p_flags & flags == flags
+                    && address
+                        .checked_sub(p.p_vaddr as usize)
+                        .and_then(|offset| offset.checked_add(bytes))
+                        .is_some_and(|end| end <= p.p_memsz as usize)
+            });
+            if !valid || bytes % size_of::<T>() != 0 || start % std::mem::align_of::<T>() != 0 {
+                return Err(format!("{}: invalid ELF range at {address:#x}", self.name));
             }
-            Ok(pointer as *mut T)
+            Ok(start as *mut T)
+        }
+
+        fn table<T>(&self, address: usize, bytes: usize) -> Result<*mut T> {
+            self.mapped(address, bytes, PF_R)
+        }
+
+        fn relocation_slot(&self, address: usize) -> Result<*mut usize> {
+            self.mapped(address, size_of::<usize>(), PF_W)
+        }
+
+        // .tdata can contain relocated pointers. Copy the mapped template
+        // after relocation, not the unrelocated bytes in the ELF file.
+        fn register_tls(&self) -> Result<()> {
+            let Some(module) = self.tls_module else {
+                return Ok(());
+            };
+            let p = self
+                .phdr
+                .iter()
+                .find(|p| p.p_type == PT_TLS && p.p_memsz != 0)
+                .ok_or_else(|| "missing PT_TLS".to_string())?;
+            let len = p.p_filesz as usize;
+            let image = if len == 0 {
+                Vec::new()
+            } else {
+                let start = self.table::<u8>(p.p_vaddr as usize, len)?;
+                unsafe { std::slice::from_raw_parts(start, len) }.to_vec()
+            };
+            let template = TlsTemplate {
+                size: p.p_memsz as usize,
+                align: p.p_align as usize,
+                image,
+            };
+            tls_modules()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(module, Arc::new(template));
+            Ok(())
+        }
+
+        // RELR encodes one direct address or a bitmap of the next 31/63
+        // native words. Android and standard tags have the same encoding.
+        fn relocate_relr(&self) -> Result<()> {
+            if self.relrsz == 0 {
+                return Ok(());
+            }
+            let word = size_of::<usize>();
+            let entries = self.table::<usize>(self.relr, self.relrsz)?;
+            let mut cursor = None;
+            let apply = |address| -> Result<()> {
+                let slot = self.relocation_slot(address)?;
+                unsafe { *slot = (*slot).wrapping_add(self.bias) };
+                Ok(())
+            };
+            for i in 0..self.relrsz / word {
+                let value = unsafe { *entries.add(i) };
+                if value & 1 == 0 {
+                    apply(value)?;
+                    cursor = value.checked_add(word);
+                } else {
+                    let start = cursor.ok_or_else(|| "invalid RELR bitmap".to_string())?;
+                    let end = start
+                        .checked_add((usize::BITS as usize - 1) * word)
+                        .ok_or_else(|| "RELR address overflow".to_string())?;
+                    let mut bits = value >> 1;
+                    while bits != 0 {
+                        apply(start + bits.trailing_zeros() as usize * word)?;
+                        bits &= bits - 1;
+                    }
+                    cursor = Some(end);
+                }
+            }
+            Ok(())
         }
 
         unsafe fn string(&self, offset: usize) -> Result<&str> {
             if offset >= self.strsz || self.strtab.is_null() {
                 return Err(format!("{}: invalid dynamic string offset", self.name));
             }
-            let bytes = CStr::from_ptr(self.strtab.add(offset)).to_bytes();
+            let data = std::slice::from_raw_parts(self.strtab.add(offset), self.strsz - offset);
+            let bytes = CStr::from_bytes_until_nul(data)
+                .map_err(|_| format!("{}: unterminated dynamic string", self.name))?
+                .to_bytes();
             std::str::from_utf8(bytes).map_err(|_| format!("{}: non-UTF-8 ELF string", self.name))
         }
     }
@@ -564,14 +687,17 @@ mod imp {
     }
 
     struct Session {
+        #[cfg(target_arch = "aarch64")]
         id: usize,
         objects: Vec<Box<Object>>,
         copy_overrides: Mutex<HashMap<String, usize>>,
         copy_allocations: RefCell<Vec<*mut c_void>>,
         ifunc_cache: Mutex<HashMap<usize, usize>>,
+        #[cfg(target_arch = "aarch64")]
         lazy: bool,
+        #[cfg(target_arch = "aarch64")]
         lazy_keys: RefCell<Vec<usize>>,
-        tls_modules: RefCell<Vec<usize>>,
+        #[cfg(target_arch = "aarch64")]
         tls_descs: RefCell<Vec<Box<TlsDesc>>>,
     }
 
@@ -582,17 +708,19 @@ mod imp {
     }
 
     struct DeferredIfunc {
-        destination: *mut u64,
+        destination: *mut usize,
+        addend: usize,
         resolver: usize,
     }
 
     impl Drop for Session {
         fn drop(&mut self) {
+            #[cfg(target_arch = "aarch64")]
             active_sessions()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.id);
-            for module in self.tls_modules.borrow_mut().drain(..) {
+            for module in self.objects.iter().filter_map(|obj| obj.tls_module) {
                 tls_modules()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -601,11 +729,13 @@ mod imp {
                     blocks.borrow_mut().remove(&module);
                 });
             }
-            let mut bindings = lazy_bindings().lock().unwrap_or_else(|e| e.into_inner());
-            for key in self.lazy_keys.borrow().iter() {
-                bindings.remove(key);
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut bindings = lazy_bindings().lock().unwrap_or_else(|e| e.into_inner());
+                for key in self.lazy_keys.borrow().iter() {
+                    bindings.remove(key);
+                }
             }
-            drop(bindings);
             for allocation in self.copy_allocations.borrow_mut().drain(..) {
                 unsafe { libc::free(allocation) };
             }
@@ -618,7 +748,12 @@ mod imp {
         session: Box<Session>,
     }
 
-    unsafe impl Send for Handle {}
+    // After relocation the only changes to a published Handle are the
+    // atomic initialization flags and synchronized caches. The metadata
+    // remains immutable until the last Arc drops (including
+    // the RefCells used only for setup/teardown); lazy bindings and IFUNC
+    // caches use their own synchronization. Lookups only read ELF tables.
+    unsafe impl Sync for Handle {}
 
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -626,25 +761,24 @@ mod imp {
             // dependencies. Object Drop subsequently unmaps/closes libraries.
             for index in 0..self.session.objects.len() {
                 let obj = &mut self.session.objects[index];
-                if !matches!(obj.kind, Kind::Memory) || !obj.initialized {
+                if !matches!(obj.kind, Kind::Memory) || !obj.initialized.load(Ordering::Acquire) {
                     continue;
                 }
                 unsafe {
                     if obj.fini_array != 0 {
-                        let count = obj.fini_array_size as usize / 8;
-                        if let Ok(array) = obj.ptr::<u64>(obj.fini_array) {
+                        let count = obj.fini_array_size / size_of::<usize>();
+                        if let Ok(array) = obj.table::<usize>(obj.fini_array, obj.fini_array_size) {
                             for entry in (0..count).rev() {
                                 let function = *array.add(entry);
-                                if function != 0 {
-                                    let function: extern "C" fn() =
-                                        std::mem::transmute(function as usize);
+                                if function != 0 && function != usize::MAX {
+                                    let function: extern "C" fn() = std::mem::transmute(function);
                                     function();
                                 }
                             }
                         }
                     }
                     if obj.fini != 0 {
-                        if let Ok(function) = obj.ptr::<()>(obj.fini) {
+                        if let Ok(function) = obj.mapped::<u8>(obj.fini, 1, PF_X) {
                             let function: extern "C" fn() = std::mem::transmute(function);
                             function();
                         }
@@ -654,8 +788,8 @@ mod imp {
         }
     }
 
-    fn handles() -> &'static Mutex<HashMap<usize, Box<Handle>>> {
-        static HANDLES: OnceLock<Mutex<HashMap<usize, Box<Handle>>>> = OnceLock::new();
+    fn handles() -> &'static Mutex<HashMap<usize, Arc<Handle>>> {
+        static HANDLES: OnceLock<Mutex<HashMap<usize, Arc<Handle>>>> = OnceLock::new();
         HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -686,8 +820,15 @@ mod imp {
             return ptr::null_mut();
         }
         let name = CStr::from_ptr(symbol).to_string_lossy().into_owned();
-        let handles = handles().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(handle) = handles.get(&(handle as usize)) else {
+        // A miss falls through to libc::dlsym, which may re-enter our
+        // interposer (is_handle). IFUNC resolvers can call the loader too.
+        // Pin the mapping, but never hold the registry lock across lookup.
+        let handle = handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(handle as usize))
+            .cloned();
+        let Some(handle) = handle else {
             set_error("invalid anonymous-loader handle");
             return ptr::null_mut();
         };
@@ -713,6 +854,87 @@ mod imp {
         0
     }
 
+    // ARM EHABI uses an index of 8-byte PREL31 pairs, not .eh_frame.
+    // Return the mapped table itself: its entries are relative to their PC.
+    #[cfg(target_arch = "arm")]
+    pub unsafe fn find_exidx(pc: *mut c_void, count: *mut c_int) -> Option<*mut c_void> {
+        if count.is_null() {
+            return None;
+        }
+        let pc = pc as usize & !1;
+        let handles = handles().lock().unwrap_or_else(|e| e.into_inner());
+        for handle in handles.values() {
+            for obj in &handle.session.objects {
+                if !matches!(obj.kind, Kind::Memory)
+                    || !pc
+                        .checked_sub(obj.mapping as usize)
+                        .is_some_and(|off| off < obj.span)
+                {
+                    continue;
+                }
+                *count = 0;
+                if let Some(p) = obj.phdr.iter().find(|p| p.p_type == abi::PT_ARM_EXIDX) {
+                    if let Ok(table) = obj.table::<[u32; 2]>(p.p_vaddr as usize, p.p_memsz as usize)
+                    {
+                        *count = (p.p_memsz / 8) as c_int;
+                        return Some(table.cast());
+                    }
+                }
+                return Some(ptr::null_mut());
+            }
+        }
+        None
+    }
+
+    type PhdrCallback = unsafe extern "C" fn(
+        info: *mut libc::dl_phdr_info,
+        size: usize,
+        data: *mut c_void,
+    ) -> c_int;
+
+    /// Include anonymous modules in the host loader's program-header walk.
+    /// C++ personality routines and libunwind locate `.eh_frame` through this
+    /// iterator, so omitting these modules prevents the DSO's own catch blocks
+    /// from running during unwinding.
+    pub unsafe extern "C" fn dl_iterate_phdr(
+        callback: Option<PhdrCallback>,
+        data: *mut c_void,
+    ) -> c_int {
+        let Some(callback) = callback else {
+            return 0;
+        };
+        // Pin the mapped segments as well as their headers while arbitrary
+        // callbacks run, without blocking reentrant dlclose/dlsym calls.
+        let modules: Vec<_> = handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let size = size_of::<libc::dl_phdr_info>();
+        for handle in modules {
+            for obj in &handle.session.objects {
+                if !matches!(obj.kind, Kind::Memory) {
+                    continue;
+                }
+                let mut info: libc::dl_phdr_info = std::mem::zeroed();
+                info.dlpi_addr = obj.bias as _;
+                info.dlpi_name = obj.file_name.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
+                info.dlpi_phdr = obj.phdr.as_ptr();
+                info.dlpi_phnum = obj.phdr.len() as _;
+                info.dlpi_tls_modid = obj.tls_module.unwrap_or(0);
+                let stop = callback(&mut info, size, data);
+                if stop != 0 {
+                    return stop;
+                }
+            }
+        }
+        // Check anonymous modules first. Their callers are typically C++
+        // unwinders; stopping on a match avoids taking the host loader lock in
+        // dl_iterate_phdr while another thread is inside dlopen.
+        libc::dl_iterate_phdr(Some(callback), data)
+    }
+
     pub unsafe fn dlopen_fallback(filename: *const c_char, flags: c_int) -> *mut c_void {
         if filename.is_null() || flags & libc::RTLD_NOLOAD != 0 || !super::enabled() {
             return ptr::null_mut();
@@ -726,12 +948,25 @@ mod imp {
             flags & libc::RTLD_LAZY != 0 && flags & libc::RTLD_NOW == 0,
         ) {
             Ok(session) => {
-                let mut handle = Box::new(Handle { session });
-                let pointer = (&mut *handle) as *mut Handle as *mut c_void;
+                let handle = Arc::new(Handle { session });
+                let pointer = Arc::as_ptr(&handle).cast_mut().cast::<c_void>();
                 handles()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(pointer as usize, handle);
+                    .insert(pointer as usize, Arc::clone(&handle));
+                // Constructors may throw/catch or query dladdr. Publish the
+                // unwind tables first and hold no loader locks across calls.
+                let initialized = crate::during_dlopen(|| {
+                    for index in (0..handle.session.objects.len()).rev() {
+                        handle.session.initialize(index)?;
+                    }
+                    Ok::<(), String>(())
+                });
+                if let Err(error) = initialized {
+                    close(pointer);
+                    set_error(&error);
+                    return ptr::null_mut();
+                }
                 trace(format_args!(
                     "loaded {} into anonymous memory",
                     path.display()
@@ -808,28 +1043,45 @@ mod imp {
 
     fn parse_dynamic(obj: &mut Object) -> Result<()> {
         let mut textrel = false;
+        let mut hash = None;
+        let mut gnu_hash = None;
+        let mut symtab = None;
+        let mut strtab = None;
         for index in 0..obj.dynamic_entries {
             let d = unsafe { &*obj.dynamic.add(index) };
             let value = d.d_val;
             match d.d_tag {
-                DT_STRTAB => obj.strtab = unsafe { obj.ptr(value)? },
-                DT_STRSZ => obj.strsz = value as usize,
-                DT_SYMTAB => obj.symtab = unsafe { obj.ptr(value)? },
+                0 => break,
+                DT_STRTAB => strtab = Some(value),
+                DT_STRSZ => obj.strsz = value,
+                DT_SYMTAB => symtab = Some(value),
                 DT_SYMENT => {
-                    if value as usize != std::mem::size_of::<libc::Elf64_Sym>() {
+                    if value != size_of::<Sym>() {
                         return Err(format!("{}: invalid DT_SYMENT", obj.name));
                     }
                 }
-                DT_HASH => obj.sysv_hash = unsafe { obj.ptr(value)? },
-                DT_GNU_HASH => obj.gnu_hash = unsafe { obj.ptr(value)? },
-                DT_SONAME => obj.soname = Some(value as usize),
-                DT_RPATH => obj.rpath = Some(value as usize),
-                DT_RUNPATH => obj.runpath = Some(value as usize),
+                DT_HASH => hash = Some(value),
+                DT_GNU_HASH => gnu_hash = Some(value),
+                DT_SONAME => obj.soname = Some(value),
+                DT_RPATH => obj.rpath = Some(value),
+                DT_RUNPATH => obj.runpath = Some(value),
                 DT_FLAGS => obj.flags = value,
                 DT_FLAGS_1 => obj.flags_1 = value,
-                DT_RELA => obj.rela = value,
-                DT_RELASZ => obj.relasz = value,
-                DT_RELAENT => obj.relaent = value,
+                35 | 0x6fff_e001 => obj.relrsz = value,
+                36 | 0x6fff_e000 => obj.relr = value,
+                37 | 0x6fff_e003 if value != size_of::<usize>() => {
+                    return Err(format!("{}: invalid DT_RELRENT", obj.name));
+                }
+                abi::DT_RELOC => obj.reloc = value,
+                abi::DT_RELOCSZ => obj.relocsz = value,
+                abi::DT_RELOCENT => obj.relocent = value,
+                tag if matches!(tag, 7 | 17) => {
+                    return Err(format!(
+                        "{}: wrong relocation format for {}",
+                        obj.name,
+                        abi::NAME
+                    ))
+                }
                 DT_JMPREL => obj.jmprel = value,
                 DT_PLTRELSZ => obj.pltrelsz = value,
                 DT_PLTREL => obj.pltrel = value,
@@ -844,40 +1096,86 @@ mod imp {
                     if obj.needed.len() >= MAX_NEEDED {
                         return Err(format!("{}: too many dependencies", obj.name));
                     }
-                    obj.needed.push(value as usize);
+                    obj.needed.push(value);
                 }
                 _ => {}
             }
         }
-        if obj.strtab.is_null() || obj.strsz == 0 {
+        let Some(strtab) = strtab.filter(|_| obj.strsz != 0) else {
             return Err(format!("{}: dynamic strings are missing", obj.name));
+        };
+        obj.strtab = obj.table(strtab, obj.strsz)?;
+        // Index exported symbols once. Do not follow unbounded guest hash
+        // chains during dlsym/dladdr. GNU bloom words have native ELF width.
+        if let Some(address) = symtab {
+            obj.symbol_count = if let Some(hash) = hash {
+                let header = obj.table::<u32>(hash, 8)?;
+                unsafe { *header.add(1) as usize }
+            } else if let Some(hash) = gnu_hash {
+                let len = obj
+                    .phdr
+                    .iter()
+                    .find_map(|p| {
+                        let offset = hash.checked_sub(p.p_vaddr as usize)?;
+                        (p.p_type == PT_LOAD && offset < p.p_filesz as usize)
+                            .then(|| p.p_filesz as usize - offset)
+                    })
+                    .ok_or_else(|| format!("{}: invalid GNU hash address", obj.name))?;
+                let data = unsafe { std::slice::from_raw_parts(obj.table::<u8>(hash, len)?, len) };
+                let count = pengudroid_elf::gnu_hash_symbol_count(data, abi::CLASS == 2)
+                    .map_err(|e| format!("{}: {e}", obj.name))?;
+                usize::try_from(count).map_err(|_| "symbol count overflow".to_string())?
+            } else {
+                return Err(format!("{}: no dynamic symbol hash", obj.name));
+            };
+            let bytes = obj
+                .symbol_count
+                .checked_mul(size_of::<Sym>())
+                .ok_or_else(|| "symbol table size overflow".to_string())?;
+            obj.symtab = obj.table(address, bytes)?;
+            for index in 1..obj.symbol_count {
+                let sym = unsafe { &*obj.symtab.add(index) };
+                if sym.st_shndx != SHN_UNDEF
+                    && sym.st_info >> 4 != STB_LOCAL
+                    && matches!(sym.st_other & 3, 0 | STV_PROTECTED)
+                {
+                    let name = unsafe { obj.string(sym.st_name as usize)? }.to_owned();
+                    obj.exports.entry(name).or_insert(index);
+                }
+            }
         }
         if textrel {
             return Err(format!("{}: TEXTREL is unsupported", obj.name));
         }
-        if obj.pltrelsz != 0 && obj.pltrel != 7 {
+        if obj.pltrelsz != 0 && obj.pltrel != abi::DT_RELOC as usize {
             return Err(format!(
-                "{}: only RELA PLT relocations are supported",
-                obj.name
+                "{}: invalid PLT relocation format for {}",
+                obj.name,
+                abi::NAME
             ));
         }
         Ok(())
     }
 
     impl Session {
-        fn open(path: &Path, lazy: bool) -> Result<Box<Session>> {
+        fn open(path: &Path, _lazy: bool) -> Result<Box<Session>> {
+            #[cfg(target_arch = "aarch64")]
             let id = next_session_id();
             let mut session = Box::new(Session {
+                #[cfg(target_arch = "aarch64")]
                 id,
                 objects: Vec::new(),
                 copy_overrides: Mutex::new(HashMap::new()),
                 copy_allocations: RefCell::new(Vec::new()),
                 ifunc_cache: Mutex::new(HashMap::new()),
-                lazy,
+                #[cfg(target_arch = "aarch64")]
+                lazy: _lazy,
+                #[cfg(target_arch = "aarch64")]
                 lazy_keys: RefCell::new(Vec::new()),
-                tls_modules: RefCell::new(Vec::new()),
+                #[cfg(target_arch = "aarch64")]
                 tls_descs: RefCell::new(Vec::new()),
             });
+            #[cfg(target_arch = "aarch64")]
             active_sessions()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -895,22 +1193,17 @@ mod imp {
                     continue;
                 }
                 session.relocate(index, &mut deferred_ifuncs)?;
+                session.objects[index].register_tls()?;
                 trace(format_args!("relocated {}", session.objects[index].name));
             }
-            // IFUNC resolvers run only after all ordinary relocations are
-            // available, but before the segments become read-only/executable.
-            crate::during_dlopen(|| session.resolve_ifuncs(&deferred_ifuncs))?;
+            // Make resolver code executable before invoking it. Deferred
+            // relocations may only write to writable data segments.
             for index in (0..session.objects.len()).rev() {
                 if matches!(session.objects[index].kind, Kind::Memory) {
                     session.protect(index)?;
                 }
             }
-            crate::during_dlopen(|| {
-                for index in (0..session.objects.len()).rev() {
-                    session.initialize(index)?;
-                }
-                Ok::<(), String>(())
-            })?;
+            crate::during_dlopen(|| session.resolve_ifuncs(&deferred_ifuncs))?;
             Ok(session)
         }
 
@@ -931,23 +1224,23 @@ mod imp {
             let original = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let image = pengudroid_elf::strip_android_versions(&original)
                 .map_err(|e| format!("{}: ELF preparation failed: {e}", path.display()))?;
-            if image.len() < std::mem::size_of::<libc::Elf64_Ehdr>() {
+            if image.len() < size_of::<Ehdr>() {
                 return Err(format!("{}: truncated ELF", path.display()));
             }
-            let eh = unsafe { &*(image.as_ptr() as *const libc::Elf64_Ehdr) };
+            let eh = unsafe { image.as_ptr().cast::<Ehdr>().read_unaligned() };
             if &eh.e_ident[..4] != b"\x7fELF"
-                || eh.e_ident[4] != 2
+                || eh.e_ident[4] != abi::CLASS
                 || eh.e_ident[5] != 1
                 || eh.e_type != ET_DYN
-                || eh.e_machine != EM_AARCH64
-                || eh.e_phentsize as usize != std::mem::size_of::<libc::Elf64_Phdr>()
+                || eh.e_machine != abi::MACHINE
+                || eh.e_phentsize as usize != size_of::<Phdr>()
             {
-                return Err(format!("{}: expected AArch64 ET_DYN", path.display()));
+                return Err(format!("{}: expected {} ET_DYN", path.display(), abi::NAME));
             }
             let phoff = eh.e_phoff as usize;
             let phnum = eh.e_phnum as usize;
             let phbytes = phnum
-                .checked_mul(std::mem::size_of::<libc::Elf64_Phdr>())
+                .checked_mul(size_of::<Phdr>())
                 .ok_or_else(|| "ELF program header overflow".to_string())?;
             if phoff
                 .checked_add(phbytes)
@@ -955,21 +1248,21 @@ mod imp {
             {
                 return Err(format!("{}: truncated program headers", path.display()));
             }
-            let mut phdr = vec![unsafe { std::mem::zeroed::<libc::Elf64_Phdr>() }; phnum];
+            let mut phdr = vec![unsafe { std::mem::zeroed::<Phdr>() }; phnum];
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    image.as_ptr().add(phoff).cast::<libc::Elf64_Phdr>(),
-                    phdr.as_mut_ptr(),
-                    phnum,
+                    image.as_ptr().add(phoff),
+                    phdr.as_mut_ptr().cast::<u8>(),
+                    phbytes,
                 );
             }
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
             let mut low = u64::MAX;
             let mut high = 0u64;
-            let mut tls = None;
+            let mut tls_module = None;
             for p in &phdr {
                 if p.p_type == PT_TLS && p.p_memsz != 0 {
-                    if tls.is_some()
+                    if tls_module.is_some()
                         || p.p_filesz > p.p_memsz
                         || (p.p_offset as usize)
                             .checked_add(p.p_filesz as usize)
@@ -978,14 +1271,7 @@ mod imp {
                     {
                         return Err(format!("{}: invalid PT_TLS", path.display()));
                     }
-                    tls = Some(TlsTemplate {
-                        module_id: 0,
-                        size: p.p_memsz as usize,
-                        align: p.p_align as usize,
-                        image: image
-                            [p.p_offset as usize..p.p_offset as usize + p.p_filesz as usize]
-                            .to_vec(),
-                    });
+                    tls_module = Some(next_tls_module());
                 }
                 if p.p_type != PT_LOAD || p.p_memsz == 0 {
                     continue;
@@ -997,8 +1283,11 @@ mod imp {
                 {
                     return Err(format!("{}: invalid PT_LOAD", path.display()));
                 }
-                low = low.min(align_down(p.p_vaddr, page)? as u64);
-                high = high.max(align_up(p.p_vaddr + p.p_memsz, page)? as u64);
+                let end = u64::from(p.p_vaddr)
+                    .checked_add(u64::from(p.p_memsz))
+                    .ok_or_else(|| "PT_LOAD address overflow".to_string())?;
+                low = low.min(align_down(p.p_vaddr.into(), page)? as u64);
+                high = high.max(align_up(end, page)? as u64);
             }
             if high <= low {
                 return Err(format!("{}: no loadable segments", path.display()));
@@ -1021,7 +1310,10 @@ mod imp {
                     std::io::Error::last_os_error()
                 ));
             }
-            let bias = mapping as usize - low as usize;
+            let Some(bias) = (mapping as usize).checked_sub(low as usize) else {
+                unsafe { libc::munmap(mapping, span) };
+                return Err("unsupported ELF load bias".into());
+            };
             let mut obj = Box::new(Object {
                 kind: Kind::Memory,
                 name: name.to_string(),
@@ -1040,18 +1332,20 @@ mod imp {
                 symtab: ptr::null_mut(),
                 strtab: ptr::null_mut(),
                 strsz: 0,
-                sysv_hash: ptr::null_mut(),
-                gnu_hash: ptr::null_mut(),
+                symbol_count: 0,
+                exports: HashMap::new(),
                 soname: None,
                 rpath: None,
                 runpath: None,
                 flags: 0,
                 flags_1: 0,
-                tls,
+                tls_module,
                 needed: Vec::new(),
-                rela: 0,
-                relasz: 0,
-                relaent: 0,
+                relr: 0,
+                relrsz: 0,
+                reloc: 0,
+                relocsz: 0,
+                relocent: 0,
                 jmprel: 0,
                 pltrelsz: 0,
                 pltrel: 0,
@@ -1061,7 +1355,7 @@ mod imp {
                 fini: 0,
                 fini_array: 0,
                 fini_array_size: 0,
-                initialized: false,
+                initialized: AtomicBool::new(false),
             });
             for index in 0..obj.phdr.len() {
                 let p = obj.phdr[index];
@@ -1079,8 +1373,8 @@ mod imp {
             for index in 0..obj.phdr.len() {
                 let p = obj.phdr[index];
                 if p.p_type == PT_DYNAMIC {
-                    obj.dynamic = unsafe { obj.ptr(p.p_vaddr)? };
-                    obj.dynamic_entries = p.p_memsz as usize / std::mem::size_of::<Elf64_Dyn>();
+                    obj.dynamic = obj.table(p.p_vaddr as usize, p.p_memsz as usize)?;
+                    obj.dynamic_entries = p.p_memsz as usize / size_of::<Dyn>();
                 }
             }
             if obj.dynamic.is_null() {
@@ -1089,20 +1383,6 @@ mod imp {
             parse_dynamic(&mut obj)?;
             let index = self.objects.len();
             self.objects.push(obj);
-            if self.objects[index].tls.is_some() {
-                let module = next_tls_module();
-                let template = {
-                    let object = &mut self.objects[index];
-                    let template = object.tls.as_mut().expect("TLS template");
-                    template.module_id = module;
-                    template.clone()
-                };
-                tls_modules()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(module, template);
-                self.tls_modules.borrow_mut().push(module);
-            }
             trace(format_args!("mapped {} at {mapping:p}", path.display()));
             self.load_dependencies(index)?;
             Ok(index)
@@ -1152,18 +1432,20 @@ mod imp {
                     symtab: ptr::null_mut(),
                     strtab: ptr::null_mut(),
                     strsz: 0,
-                    sysv_hash: ptr::null_mut(),
-                    gnu_hash: ptr::null_mut(),
+                    symbol_count: 0,
+                    exports: HashMap::new(),
                     soname: None,
                     rpath: None,
                     runpath: None,
                     flags: 0,
                     flags_1: 0,
-                    tls: None,
+                    tls_module: None,
                     needed: Vec::new(),
-                    rela: 0,
-                    relasz: 0,
-                    relaent: 0,
+                    relr: 0,
+                    relrsz: 0,
+                    reloc: 0,
+                    relocsz: 0,
+                    relocent: 0,
                     jmprel: 0,
                     pltrelsz: 0,
                     pltrel: 0,
@@ -1173,96 +1455,16 @@ mod imp {
                     fini: 0,
                     fini_array: 0,
                     fini_array_size: 0,
-                    initialized: false,
+                    initialized: AtomicBool::new(false),
                 }));
             }
             Ok(())
         }
 
-        fn lookup_mem_one(&self, index: usize, name: &str) -> Option<*mut libc::Elf64_Sym> {
+        fn lookup_mem_one(&self, index: usize, name: &str) -> Option<*const Sym> {
             let obj = &self.objects[index];
-            if obj.symtab.is_null() {
-                return None;
-            }
-            unsafe {
-                if !obj.sysv_hash.is_null() {
-                    let nbucket = *obj.sysv_hash;
-                    if nbucket == 0 {
-                        return None;
-                    }
-                    let buckets = obj.sysv_hash.add(2);
-                    let chains = buckets.add(nbucket as usize);
-                    let mut hash = 0u32;
-                    for byte in name.bytes() {
-                        hash = (hash << 4).wrapping_add(byte as u32);
-                        let high = hash & 0xf000_0000;
-                        if high != 0 {
-                            hash ^= high >> 24;
-                        }
-                        hash &= !high;
-                    }
-                    let mut index = *buckets.add((hash % nbucket) as usize);
-                    while index != 0 {
-                        let sym = &mut *obj.symtab.add(index as usize);
-                        if obj
-                            .string(sym.st_name as usize)
-                            .is_ok_and(|candidate| candidate == name)
-                            && sym.st_shndx != SHN_UNDEF
-                            && (sym.st_other & 3) <= STV_PROTECTED
-                        {
-                            return Some(sym);
-                        }
-                        index = *chains.add(index as usize);
-                    }
-                    return None;
-                }
-                if obj.gnu_hash.is_null() {
-                    return None;
-                }
-                let h = obj.gnu_hash;
-                let nbuckets = *h;
-                let symoffset = *h.add(1);
-                let bloom_size = *h.add(2);
-                let shift = *h.add(3);
-                if nbuckets == 0 || bloom_size == 0 {
-                    return None;
-                }
-                let bloom = h.add(4).cast::<u64>();
-                let buckets = bloom.add(bloom_size as usize).cast::<u32>();
-                let chains = buckets.add(nbuckets as usize);
-                let mut hash = 5381u32;
-                for byte in name.bytes() {
-                    hash = hash.wrapping_mul(33).wrapping_add(byte as u32);
-                }
-                let word = *bloom.add(((hash / 64) % bloom_size) as usize);
-                if word & (1u64 << (hash % 64)) == 0 || word & (1u64 << ((hash >> shift) % 64)) == 0
-                {
-                    return None;
-                }
-                let mut index = *buckets.add((hash % nbuckets) as usize);
-                if index < symoffset {
-                    return None;
-                }
-                loop {
-                    let current = *chains.add((index - symoffset) as usize);
-                    if current | 1 == hash | 1 {
-                        let sym = &mut *obj.symtab.add(index as usize);
-                        if obj
-                            .string(sym.st_name as usize)
-                            .is_ok_and(|candidate| candidate == name)
-                            && sym.st_shndx != SHN_UNDEF
-                            && (sym.st_other & 3) <= STV_PROTECTED
-                        {
-                            return Some(sym);
-                        }
-                    }
-                    if current & 1 != 0 {
-                        break;
-                    }
-                    index = index.checked_add(1)?;
-                }
-            }
-            None
+            let entry = *obj.exports.get(name)?;
+            Some(unsafe { obj.symtab.add(entry) })
         }
 
         fn system_lookup(&self, name: &str) -> *mut c_void {
@@ -1280,22 +1482,19 @@ mod imp {
             unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
         }
 
-        fn resolve(&self, requester: usize, sym: *mut libc::Elf64_Sym) -> Result<Resolved> {
+        fn resolve(&self, requester: usize, sym: *mut Sym) -> Result<Resolved> {
             self.resolve_impl(requester, sym, true)
         }
 
-        fn resolve_original(
-            &self,
-            requester: usize,
-            sym: *mut libc::Elf64_Sym,
-        ) -> Result<Resolved> {
+        #[cfg(target_arch = "aarch64")]
+        fn resolve_original(&self, requester: usize, sym: *mut Sym) -> Result<Resolved> {
             self.resolve_impl(requester, sym, false)
         }
 
         fn resolve_impl(
             &self,
             requester: usize,
-            sym: *mut libc::Elf64_Sym,
+            sym: *mut Sym,
             use_copies: bool,
         ) -> Result<Resolved> {
             if sym.is_null() {
@@ -1343,6 +1542,19 @@ mod imp {
             if name == "__tls_get_addr" {
                 return Ok(Resolved {
                     address: __pengudroid_memdl_tls_get_addr as *const () as usize,
+                    ifunc: false,
+                });
+            }
+            #[cfg(target_arch = "arm")]
+            if matches!(name, "dl_unwind_find_exidx" | "__gnu_Unwind_Find_exidx") {
+                return Ok(Resolved {
+                    address: crate::dl_unwind_find_exidx as *const () as usize,
+                    ifunc: false,
+                });
+            }
+            if name == "dl_iterate_phdr" {
+                return Ok(Resolved {
+                    address: dl_iterate_phdr as *const () as usize,
                     ifunc: false,
                 });
             }
@@ -1396,16 +1608,12 @@ mod imp {
         fn resolve_ifuncs(&self, deferred: &[DeferredIfunc]) -> Result<()> {
             for entry in deferred {
                 let address = self.call_ifunc(entry.resolver)?;
-                unsafe { *entry.destination = address as u64 };
+                unsafe { *entry.destination = address.wrapping_add(entry.addend) };
             }
             Ok(())
         }
 
-        fn tls_definition(
-            &self,
-            requester: usize,
-            sym: *mut libc::Elf64_Sym,
-        ) -> Result<(usize, u64)> {
+        fn tls_definition(&self, requester: usize, sym: *mut Sym) -> Result<(usize, usize)> {
             let symbol = unsafe { sym.as_ref() }
                 .ok_or_else(|| "TLS relocation without symbol".to_string())?;
             let visibility = symbol.st_other & 3;
@@ -1415,7 +1623,7 @@ mod imp {
                     || visibility == 1
                     || visibility == 2)
             {
-                return Ok((requester, symbol.st_value));
+                return Ok((requester, symbol.st_value as usize));
             }
             let name = unsafe { self.objects[requester].string(symbol.st_name as usize)? };
             for index in 0..self.objects.len() {
@@ -1423,7 +1631,7 @@ mod imp {
                     continue;
                 }
                 if let Some(found) = self.lookup_mem_one(index, name) {
-                    return Ok((index, unsafe { &*found }.st_value));
+                    return Ok((index, unsafe { &*found }.st_value as usize));
                 }
             }
             Err(format!(
@@ -1435,98 +1643,110 @@ mod imp {
         fn relocate_table(
             &self,
             index: usize,
-            table: u64,
-            bytes: u64,
-            entry_size: u64,
+            table: usize,
+            bytes: usize,
             deferred_ifuncs: &mut Vec<DeferredIfunc>,
         ) -> Result<()> {
-            if table == 0 || bytes == 0 {
+            if bytes == 0 {
                 return Ok(());
             }
-            if entry_size as usize != std::mem::size_of::<libc::Elf64_Rela>()
-                || bytes % std::mem::size_of::<libc::Elf64_Rela>() as u64 != 0
-            {
-                return Err(format!("{}: invalid RELA table", self.objects[index].name));
-            }
             let obj = &self.objects[index];
-            let relas = unsafe { obj.ptr::<libc::Elf64_Rela>(table)? };
-            for offset in (0..bytes).step_by(std::mem::size_of::<libc::Elf64_Rela>()) {
-                let r = unsafe {
-                    &*relas.add((offset as usize) / std::mem::size_of::<libc::Elf64_Rela>())
-                };
-                let kind = r.r_info as u32;
-                if kind == R_NONE {
-                    continue;
+            if table == 0 {
+                return Err(format!("{}: missing relocation table", obj.name));
+            }
+            let records = obj.table::<Rel>(table, bytes)?;
+            for i in 0..bytes / size_of::<Rel>() {
+                let r = unsafe { records.add(i).read() };
+                let (kind, symbol_index) = abi::decode(&r);
+                match kind {
+                    Reloc::None => continue,
+                    Reloc::Unsupported(number) => {
+                        return Err(format!(
+                            "{}: unsupported {} relocation {number}",
+                            obj.name,
+                            abi::NAME
+                        ))
+                    }
+                    Reloc::TlsStatic => {
+                        return Err(format!(
+                            "{}: initial-exec/local-exec TLS requires static TP offsets",
+                            obj.name
+                        ))
+                    }
+                    _ => {}
                 }
-                if kind == R_TLS_TPREL {
+                let offset = r.r_offset as usize;
+                let where_ptr = obj.relocation_slot(offset)?;
+                let addend = abi::addend(&r, kind, unsafe { *where_ptr });
+                if symbol_index != 0 && symbol_index >= obj.symbol_count {
                     return Err(format!(
-                        "{}: initial-exec/local-exec TLS requires static TP offsets",
+                        "{}: invalid relocation symbol {symbol_index}",
                         obj.name
                     ));
                 }
-                let where_ptr = unsafe { obj.ptr::<u64>(r.r_offset)? };
-                if kind == R_TLS_DTPMOD || kind == R_TLS_DTPREL || kind == R_TLSDESC {
-                    let symbol_index = (r.r_info >> 32) as usize;
-                    if obj.symtab.is_null() || symbol_index == 0 {
-                        return Err(format!("{}: TLS relocation without symbol", obj.name));
-                    }
-                    let sym = unsafe { obj.symtab.add(symbol_index) };
-                    let (definition, value) = self.tls_definition(index, sym)?;
-                    let template = self.objects[definition]
-                        .tls
-                        .as_ref()
-                        .ok_or_else(|| format!("{}: TLS symbol outside PT_TLS", obj.name))?
-                        .clone();
+                let sym = if symbol_index == 0 {
+                    ptr::null_mut()
+                } else {
+                    unsafe { obj.symtab.add(symbol_index) }
+                };
+                if matches!(kind, Reloc::TlsModule | Reloc::TlsOffset) || kind.is_tls_descriptor() {
+                    // A linker can resolve a local TLS symbol to an offset
+                    // in this DSO's PT_TLS (e.g. libsupc++ exception state).
+                    // In that case the addend carries the entire offset.
+                    let (definition, value) = if symbol_index == 0 {
+                        (index, 0)
+                    } else {
+                        self.tls_definition(index, sym)?
+                    };
+                    let module_id = self.objects[definition]
+                        .tls_module
+                        .ok_or_else(|| format!("{}: TLS symbol outside PT_TLS", obj.name))?;
                     // TLS symbol st_value is already relative to the start
                     // of PT_TLS, unlike ordinary section virtual addresses.
-                    let offset = value.wrapping_add(r.r_addend as u64);
+                    let tls_offset = value.wrapping_add(addend);
                     match kind {
-                        R_TLS_DTPMOD => unsafe { *where_ptr = template.module_id as u64 },
-                        R_TLS_DTPREL => unsafe { *where_ptr = offset },
-                        R_TLSDESC => {
+                        Reloc::TlsModule => unsafe { *where_ptr = module_id },
+                        Reloc::TlsOffset => unsafe { *where_ptr = tls_offset },
+                        #[cfg(target_arch = "aarch64")]
+                        Reloc::TlsDesc => {
+                            let arg = obj.relocation_slot(
+                                offset
+                                    .checked_add(size_of::<usize>())
+                                    .ok_or_else(|| "TLS descriptor overflow".to_string())?,
+                            )?;
                             let mut descriptor = Box::new(TlsDesc {
-                                module_id: template.module_id,
-                                offset: offset as usize,
+                                module_id,
+                                offset: tls_offset,
                             });
                             let descriptor_pointer = (&mut *descriptor) as *mut TlsDesc;
                             self.tls_descs.borrow_mut().push(descriptor);
                             unsafe {
-                                *where_ptr = __pengudroid_memdl_tlsdesc_trampoline as *const ()
-                                    as usize as u64;
-                                *where_ptr.add(1) = descriptor_pointer as usize as u64;
+                                *where_ptr =
+                                    __pengudroid_memdl_tlsdesc_trampoline as *const () as usize;
+                                *arg = descriptor_pointer as usize;
                             }
                         }
                         _ => unreachable!(),
                     }
                     continue;
                 }
-                if kind == R_RELATIVE {
-                    if (r.r_info >> 32) != 0 {
+                if kind == Reloc::Relative {
+                    if symbol_index != 0 {
                         return Err(format!("{}: RELATIVE has a symbol", obj.name));
                     }
-                    unsafe { *where_ptr = (obj.bias as u64).wrapping_add(r.r_addend as u64) };
+                    unsafe { *where_ptr = obj.bias.wrapping_add(addend) };
                     continue;
                 }
-                if kind == R_IRELATIVE {
+                if kind == Reloc::IRelative {
                     deferred_ifuncs.push(DeferredIfunc {
                         destination: where_ptr,
-                        resolver: obj.bias.wrapping_add(r.r_addend as usize),
+                        resolver: obj.bias.wrapping_add(addend),
+                        addend: 0,
                     });
                     continue;
                 }
-                if kind != R_ABS64 && kind != R_GLOB_DAT && kind != R_JUMP_SLOT && kind != R_COPY {
-                    return Err(format!("{}: unsupported relocation {kind}", obj.name));
-                }
-                let symbol_index = (r.r_info >> 32) as usize;
-                let sym = if symbol_index == 0 {
-                    ptr::null_mut()
-                } else {
-                    if obj.symtab.is_null() {
-                        return Err(format!("{}: missing dynamic symbols", obj.name));
-                    }
-                    unsafe { obj.symtab.add(symbol_index) }
-                };
-                if kind == R_COPY {
+                #[cfg(target_arch = "aarch64")]
+                if kind == Reloc::Copy {
                     let symbol =
                         unsafe { sym.as_ref() }.ok_or_else(|| "COPY without symbol".to_string())?;
                     let name = unsafe { obj.string(symbol.st_name as usize)? }.to_owned();
@@ -1561,7 +1781,7 @@ mod imp {
                             destination.cast::<u8>(),
                             size,
                         );
-                        *where_ptr = destination as u64;
+                        *where_ptr = destination as usize;
                     }
                     self.copy_allocations.borrow_mut().push(destination);
                     self.copy_overrides
@@ -1570,8 +1790,15 @@ mod imp {
                         .insert(name, destination as usize);
                     continue;
                 }
-                let bind_now = obj.flags & 0x8 != 0 || obj.flags_1 & 0x1 != 0;
-                if kind == R_JUMP_SLOT && self.lazy && !bind_now {
+                // ARM PLT stubs use a different calling convention. Bind
+                // eagerly there, as the Android linker does for RTLD_LAZY.
+                #[cfg(target_arch = "aarch64")]
+                if kind == Reloc::JumpSlot
+                    && self.lazy
+                    && obj.flags & 8 == 0
+                    && obj.flags_1 & 1 == 0
+                    && addend == 0
+                {
                     let target = if sym.is_null() {
                         LazyTarget::Direct(0)
                     } else {
@@ -1588,37 +1815,38 @@ mod imp {
                         .insert(key, target);
                     self.lazy_keys.borrow_mut().push(key);
                     unsafe {
-                        *where_ptr = __pengudroid_memdl_lazy_trampoline as *const () as usize as u64
+                        *where_ptr = __pengudroid_memdl_lazy_trampoline as *const () as usize
                     };
                     continue;
                 }
+                #[cfg(target_arch = "arm")]
+                let addend = if kind == Reloc::PcRelative {
+                    addend.wrapping_sub(where_ptr as usize)
+                } else {
+                    addend
+                };
                 let resolved = self.resolve(index, sym)?;
                 if resolved.ifunc {
                     deferred_ifuncs.push(DeferredIfunc {
                         destination: where_ptr,
                         resolver: resolved.address,
+                        addend,
                     });
                     continue;
                 }
-                let mut value = resolved.address as u64;
-                if kind == R_ABS64 {
-                    value = value.wrapping_add(r.r_addend as u64);
-                }
-                unsafe { *where_ptr = value };
+                unsafe { *where_ptr = resolved.address.wrapping_add(addend) };
             }
             Ok(())
         }
 
         fn relocate(&self, index: usize, deferred_ifuncs: &mut Vec<DeferredIfunc>) -> Result<()> {
             let obj = &self.objects[index];
-            self.relocate_table(
-                index,
-                obj.rela,
-                obj.relasz,
-                if obj.relaent == 0 { 24 } else { obj.relaent },
-                deferred_ifuncs,
-            )?;
-            self.relocate_table(index, obj.jmprel, obj.pltrelsz, 24, deferred_ifuncs)
+            if obj.relocent != 0 && obj.relocent != size_of::<Rel>() {
+                return Err(format!("{}: invalid relocation entry size", obj.name));
+            }
+            obj.relocate_relr()?;
+            self.relocate_table(index, obj.reloc, obj.relocsz, deferred_ifuncs)?;
+            self.relocate_table(index, obj.jmprel, obj.pltrelsz, deferred_ifuncs)
         }
 
         fn protect(&self, index: usize) -> Result<()> {
@@ -1628,8 +1856,11 @@ mod imp {
                 if p.p_type != PT_LOAD || p.p_memsz == 0 {
                     continue;
                 }
-                let start = align_down(obj.bias as u64 + p.p_vaddr, page)?;
-                let end = align_up(obj.bias as u64 + p.p_vaddr + p.p_memsz, page)?;
+                let start = align_down(obj.bias as u64 + u64::from(p.p_vaddr), page)?;
+                let end = align_up(
+                    obj.bias as u64 + u64::from(p.p_vaddr) + u64::from(p.p_memsz),
+                    page,
+                )?;
                 let mut prot = 0;
                 if p.p_flags & PF_R != 0 {
                     prot |= libc::PROT_READ;
@@ -1655,75 +1886,36 @@ mod imp {
             Ok(())
         }
 
-        fn initialize(&mut self, index: usize) -> Result<()> {
-            let obj = &mut self.objects[index];
-            if !matches!(obj.kind, Kind::Memory) || obj.initialized {
+        fn initialize(&self, index: usize) -> Result<()> {
+            let obj = &self.objects[index];
+            if !matches!(obj.kind, Kind::Memory) {
                 return Ok(());
             }
-            obj.initialized = true;
             unsafe {
                 if obj.init != 0 {
-                    let function: extern "C" fn() = std::mem::transmute(obj.ptr::<()>(obj.init)?);
+                    let function: extern "C" fn() =
+                        std::mem::transmute(obj.mapped::<u8>(obj.init, 1, PF_X)?);
                     function();
                 }
                 if obj.init_array != 0 {
-                    let count = obj.init_array_size as usize / 8;
-                    let array = obj.ptr::<u64>(obj.init_array)?;
+                    let count = obj.init_array_size / size_of::<usize>();
+                    let array = obj.table::<usize>(obj.init_array, obj.init_array_size)?;
                     for entry in 0..count {
                         let function = *array.add(entry);
-                        if function != 0 {
-                            let function: extern "C" fn() = std::mem::transmute(function as usize);
+                        if function != 0 && function != usize::MAX {
+                            let function: extern "C" fn() = std::mem::transmute(function);
                             function();
                         }
                     }
                 }
             }
+            obj.initialized.store(true, Ordering::Release);
             trace(format_args!("initialized {}", obj.name));
             Ok(())
         }
 
-        fn symbol_count(&self, index: usize) -> usize {
-            let obj = &self.objects[index];
-            unsafe {
-                if !obj.sysv_hash.is_null() {
-                    return *obj.sysv_hash.add(1) as usize;
-                }
-                if obj.gnu_hash.is_null() {
-                    return 0;
-                }
-                let h = obj.gnu_hash;
-                let nbuckets = *h;
-                let first = *h.add(1);
-                let bloom_size = *h.add(2);
-                if nbuckets == 0 || bloom_size == 0 {
-                    return 0;
-                }
-                let buckets = h
-                    .add(4)
-                    .cast::<u64>()
-                    .add(bloom_size as usize)
-                    .cast::<u32>();
-                let chains = buckets.add(nbuckets as usize);
-                let mut last = first;
-                for bucket in 0..nbuckets {
-                    last = last.max(*buckets.add(bucket as usize));
-                }
-                if last < first {
-                    return first as usize;
-                }
-                let mut count = last;
-                loop {
-                    let end = *chains.add((count - first) as usize) & 1 != 0;
-                    count += 1;
-                    if end {
-                        return count as usize;
-                    }
-                }
-            }
-        }
-
         unsafe fn fill_dladdr(&self, address: usize, info: *mut libc::Dl_info) -> bool {
-            let Some((index, obj)) = self.objects.iter().enumerate().find(|(_, obj)| {
+            let Some(obj) = self.objects.iter().find(|obj| {
                 matches!(obj.kind, Kind::Memory)
                     && address >= obj.mapping as usize
                     && address < obj.mapping as usize + obj.span
@@ -1736,13 +1928,12 @@ mod imp {
                 .file_name
                 .as_ref()
                 .map_or(c"".as_ptr(), |name| name.as_ptr());
-            let mut nearest: Option<(u64, &libc::Elf64_Sym)> = None;
-            for symbol_index in 0..self.symbol_count(index) {
-                if obj.symtab.is_null() {
-                    break;
-                }
+            let mut nearest: Option<(usize, &Sym)> = None;
+            for symbol_index in 0..obj.symbol_count {
                 let sym = &*obj.symtab.add(symbol_index);
                 if sym.st_shndx == SHN_UNDEF
+                    || sym.st_name as usize >= obj.strsz
+                    || sym.st_info & 0xf == STT_TLS
                     || sym.st_value == 0
                     || sym.st_value as usize > address.saturating_sub(obj.bias)
                 {
@@ -1750,14 +1941,14 @@ mod imp {
                 }
                 if nearest
                     .as_ref()
-                    .is_none_or(|(value, _)| sym.st_value >= *value)
+                    .is_none_or(|(value, _)| sym.st_value as usize >= *value)
                 {
-                    nearest = Some((sym.st_value, sym));
+                    nearest = Some((sym.st_value as usize, sym));
                 }
             }
             if let Some((value, sym)) = nearest {
                 (*info).dli_sname = obj.strtab.add(sym.st_name as usize);
-                (*info).dli_saddr = (obj.bias + value as usize) as *mut c_void;
+                (*info).dli_saddr = (obj.bias + value) as *mut c_void;
             }
             true
         }
@@ -1777,6 +1968,12 @@ mod imp {
                 }
                 if let Some(sym) = self.lookup_mem_one(index, name) {
                     let sym = unsafe { &*sym };
+                    if sym.st_info & 0xf == STT_TLS {
+                        let module_id = self.objects[index]
+                            .tls_module
+                            .ok_or_else(|| "TLS export without PT_TLS".to_string())?;
+                        return Ok(tls_address(module_id, sym.st_value as usize)?.cast());
+                    }
                     if sym.st_info & 0xf == STT_GNU_IFUNC {
                         let resolver = self.objects[index].bias + sym.st_value as usize;
                         return Ok(self.call_ifunc(resolver)? as *mut c_void);

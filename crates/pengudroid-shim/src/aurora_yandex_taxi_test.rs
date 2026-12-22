@@ -1,5 +1,6 @@
 //! Opt-in compatibility experiment for the locally signed Yandex Go 5.98.6 RPM.
-//! Only the digest-pinned, package-owned library is ever handed to dlopen.
+//! With memdl, verify the cache DSO but leave its path unchanged. Only the
+//! legacy control redirects it to a digest-pinned, package-owned library.
 
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -72,7 +73,7 @@ fn check_digest(path: &Path, size: u64, expected: &str) -> io::Result<()> {
     ))
 }
 
-fn resolve(cache: &Path) -> Result<PathBuf, &'static str> {
+fn resolve(cache: &Path) -> Result<Option<PathBuf>, &'static str> {
     // Use the path provided by the Qt host, not a hardcoded Aurora install or
     // home directory. Only accept the matching installed package layout.
     let canonical_env =
@@ -100,24 +101,29 @@ fn resolve(cache: &Path) -> Result<PathBuf, &'static str> {
         return Err("unexpected APK or native library directory");
     }
     let library = libs.join(LIBRARY);
-    // glibc opens this pathname after validation. Every path component must
-    // be root-owned and non-writable to the guest, ruling out path swaps.
-    if !library.ancestors().all(|path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| {
-            !meta.file_type().is_symlink() && meta.uid() == 0 && meta.mode() & 0o022 == 0
-        })
-    }) {
-        return Err("packaged library path is not protected");
+    let use_memdl = crate::memdl::enabled();
+    if !use_memdl {
+        // glibc opens this pathname after validation. Every path component must
+        // be root-owned and non-writable to the guest, ruling out path swaps.
+        if !library.ancestors().all(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                !meta.file_type().is_symlink() && meta.uid() == 0 && meta.mode() & 0o022 == 0
+            })
+        }) {
+            return Err("packaged library path is not protected");
+        }
     }
     check_digest(&apk, 159_888_171, APK_SHA).map_err(|_| "unexpected APK digest")?;
     check_digest(cache, 673_480, CACHE_SHA).map_err(|_| "unexpected cache library digest")?;
-    check_digest(&library, 673_480, LIBRARY_SHA)
-        .map_err(|_| "unexpected packaged library digest")?;
+    if !use_memdl {
+        check_digest(&library, 673_480, LIBRARY_SHA)
+            .map_err(|_| "unexpected packaged library digest")?;
+    }
     #[cfg(target_arch = "aarch64")]
     psdk::expect_library(&libs)?;
     mapkit::expect_library(&libs);
     VERIFIED.store(true, std::sync::atomic::Ordering::Release);
-    Ok(library)
+    Ok((!use_memdl).then_some(library))
 }
 
 // No match leaves normal dlopen semantics alone. A recognized but invalid
@@ -128,7 +134,11 @@ pub(super) fn replacement(path: &[u8]) -> Option<Result<PathBuf, &'static str>> 
     if !is_cache_library_name(path) || path.parent()? != cache_dir()? {
         return None;
     }
-    Some(resolve(path))
+    match resolve(path) {
+        Ok(Some(library)) => Some(Ok(library)),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    }
 }
 
 #[cfg(test)]

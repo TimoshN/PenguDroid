@@ -111,10 +111,13 @@ def main():
         assert mixed_analysis['androidPackage'] == mixed_case, mixed_analysis
         assert mixed_analysis['suggestedPackage'] == 'io.github.denizomer10.org_PenguDroid_simpleactivity', mixed_analysis
 
+        def file_digests(result):
+            rpm = subprocess.check_output(['rpm', '-qp', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]',
+                                           result['rpmPath']], text=True)
+            return dict(line.split('\t', 1) for line in rpm.splitlines())
+
         result = build(valid)
-        rpm = subprocess.check_output(['rpm', '-qp', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]',
-                                       result['rpmPath']], text=True)
-        files = {path: digest for path, digest in (line.split('\t', 1) for line in rpm.splitlines())}
+        files = file_digests(result)
         installed = f'/usr/share/{default_id}/apps/org_pengudroid_simpleactivity'
         assert Path(result['rpmPath']).name.startswith(default_id + '-'), result
         assert files[installed + '.apk'] == hashlib.sha256(base).hexdigest()
@@ -126,9 +129,7 @@ def main():
         override = f'io.github.denizomer10.{PACKAGE}'
         custom = build(valid, '--package', override)
         assert Path(custom['rpmPath']).name.startswith(override + '-'), custom
-        data = subprocess.check_output(['rpm', '-qp', '--qf', '[%{FILENAMES}\t%{FILEDIGESTS}\n]',
-                                        custom['rpmPath']], text=True)
-        files = dict(line.split('\t', 1) for line in data.splitlines())
+        files = file_digests(custom)
         assert f'/usr/bin/{override}' in files and f'/usr/share/applications/{override}.desktop' in files
         stem = f'/usr/share/{override}/apps/{override.rsplit(".", 1)[-1]}'
         assert files[stem + '.apk'] == hashlib.sha256(base).hexdigest()
@@ -142,6 +143,41 @@ def main():
         analysis = tool('analyze', '--apk', wrong_abi, event='analysis')
         assert analysis['abis'] == ['x86'] and not analysis['hostAbiPresent'], analysis
         assert 'requires x86' in str(build(wrong_abi, fail=True))
+
+        def apk_with_entries(filename, entries):
+            apk = root / filename
+            apk.write_bytes(base)
+            with zipfile.ZipFile(apk, 'a', compression=zipfile.ZIP_DEFLATED) as archive:
+                for name, payload in entries.items():
+                    archive.writestr(name, payload)
+            return apk
+
+        wrong_apk = apk_with_entries('wrong-abi.apk', {'lib/x86/libwrong.so': b'data'})
+        analysis = tool('analyze', '--apk', wrong_apk, event='analysis')
+        assert analysis['abis'] == ['x86'] and not analysis['hostAbiPresent'], analysis
+        assert f'APK requires x86; this Packager targets {analysis["hostAbi"]}' in str(build(wrong_apk, fail=True))
+
+        # A .so-suffixed data file must not reach de-bionic, but an ELF entry
+        # must still go through it and propagate any error. Stub only the helper.
+        helper = template / 'template/pengudroid'
+        helper.write_text('#!/bin/sh\n'
+                          '[ "$1" = de-bionic ] && [ -f "$2" ] || exit 1\n'
+                          'case "$3" in */libbroken.so) exit 3;; esac\n'
+                          'printf "prepared ELF" > "$3"\n')
+        helper.chmod(0o755)
+        prefix = f'lib/{analysis["hostAbi"]}/'
+        opaque = b'opaque native-directory data\0\xff'
+        mixed_apk = apk_with_entries('native-data.apk', {prefix + 'libpayload.so': opaque,
+                                                       prefix + 'libprepared.so': b'\x7fELF test fixture'})
+        for path in (mixed_apk, xapk('native-data.xapk', ('base.apk', mixed_apk.read_bytes()), ('assets.apk', assets))):
+            files = file_digests(build(path))
+            installed_lib = f'/usr/share/{default_id}/lib/{PACKAGE}/'
+            assert files[installed + '.apk'] == hashlib.sha256(mixed_apk.read_bytes()).hexdigest()
+            assert files[installed_lib + 'libpayload.so'] == hashlib.sha256(opaque).hexdigest()
+            assert files[installed_lib + 'libprepared.so'] == hashlib.sha256(b'prepared ELF').hexdigest()
+        broken = apk_with_entries('broken-elf.apk', {prefix + 'libbroken.so': b'\x7fELF'})
+        assert 'cannot prepare libbroken.so' in str(build(broken, fail=True))
+
         ambig = xapk('multiple-bases.xapk', ('wrong.apk', base), ('also.apk', base))
         assert 'more than one base' in str(tool('analyze', '--apk', ambig, event='error', fail=True))
         obb = xapk('with-obb.xapk', ('base.apk', base), (f'Android/obb/{PACKAGE}/main.obb', b'data'))

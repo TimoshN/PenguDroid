@@ -60,7 +60,7 @@ override in `pengudroid.env` and restart the app to change one setting.
 | `PENGUDROID_GRALLOC_RING` | Requested on Qt/Hybris with default gralloc transport | Requires asynchronous EGL presentation, three buffers and at most two frames in flight. Set `0` to retain the copy. |
 | `PENGUDROID_STREAMCAMERA` | Automatic for ARMv7 Qt players with the host runtime and C ABI; ARM64 opt-in | H.264 playback only. The daemon checks decoder support on open. Set `0` for software decoding. |
 | `PENGUDROID_VIDEO_ZERO_COPY` | Qt/Hybris gralloc: `1` with the ARM32 Codec2 store; `window` otherwise. Off on other transports. | `window`: direct YV12 EGLImage import for Qt CPU window producers. `1`: also import gralloc-backed Codec2 output. `0`: use memfd. This controls presentation, not hardware decode. |
-| `PENGUDROID_MEMDL` | Off | AArch64 experimental fallback after the normal `dlopen()` fails. `1` enables anonymous loading only outside `/usr/share/<package>/lib/`, in the app's private `code_cache`, per-package XDG cache and explicitly allowed directories. |
+| `PENGUDROID_MEMDL` | Off | Experimental fallback after the normal `dlopen()` fails, for native ARMv7 ELF32 and AArch64 ELF64 only. No cross-ABI translation. `1` enables anonymous loading only outside `/usr/share/<package>/lib/`, in the app's private `code_cache`, per-package XDG cache and explicitly allowed directories. |
 | `PENGUDROID_MEMDL_DIRS` | Empty | Colon-separated additional directories allowed by the anonymous loader. Paths and dependencies are canonicalized; use only trusted, app-owned libraries. |
 
 The anonymous loader handles private `DT_NEEDED` dependencies, system dependencies,

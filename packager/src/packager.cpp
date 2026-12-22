@@ -1119,7 +1119,7 @@ struct StagedLibrary {
     QString path;
 };
 
-/** Extracts and de-bionic's the selected APKs' native libraries for the host ABI. */
+/** Stages the selected ABI's .so entries, adapting only ELF libraries. */
 bool stageNativeLibs(const QList<AppApk *> &apks, const Template &tpl, const QString &workDir,
                      const QString &prefix, const LogCallback &log, QList<StagedLibrary> *out, QString *error)
 {
@@ -1140,23 +1140,31 @@ bool stageNativeLibs(const QList<AppApk *> &apks, const Template &tpl, const QSt
             seen.insert(name);
             QString innerError;
             const QByteArray bytes = apk->zip.readEntry(entry, kMaxNativeLibrary, &innerError);
-            if (bytes.isEmpty()) {
+            if (!innerError.isEmpty()) {
                 *error = QStringLiteral("cannot read %1: %2").arg(entry.name, innerError);
                 return false;
             }
-            const QString input = stageDir + QStringLiteral("/native-input.so");
             const QString output = stageDir + QStringLiteral("/lib/") + name;
-            if (!writeFile(input, bytes, error))
-                return false;
-            QByteArray commandOutput;
-            if (!runProcess(tpl.pengudroidBinary, {QStringLiteral("de-bionic"), input, output}, stageDir,
-                            &commandOutput, error)) {
-                *error = QStringLiteral("cannot prepare %1: %2").arg(name, *error);
-                return false;
+            const bool elf = bytes.startsWith("\x7f" "ELF");
+            if (elf) {
+                const QString input = stageDir + QStringLiteral("/native-input.so");
+                if (!writeFile(input, bytes, error))
+                    return false;
+                if (!runProcess(tpl.pengudroidBinary, {QStringLiteral("de-bionic"), input, output}, stageDir,
+                                nullptr, error)) {
+                    *error = QStringLiteral("cannot prepare %1: %2").arg(name, *error);
+                    return false;
+                }
+                QFile::remove(input);
+            } else {
+                // Android extracts .so entries by path, not by ELF magic. Some
+                // are app data read from nativeLibraryDir; keep them byte-for-byte.
+                if (!writeFile(output, bytes, error))
+                    return false;
             }
-            QFile::remove(input);
             out->append({name, output});
-            log(QStringLiteral("prepared %1 (%2 bytes)").arg(name, QString::number(bytes.size())));
+            log((elf ? QStringLiteral("prepared %1 (%2 bytes)") : QStringLiteral("copied non-ELF %1 (%2 bytes)"))
+                    .arg(name, QString::number(bytes.size())));
         }
     }
     return true;
@@ -1285,8 +1293,10 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     const Manifest &manifest = input.base->manifest;
     const QString abi = hostAbi();
     const QList<AppApk *> apks = input.selectedApks(abi);
-    if (input.bundle && !input.abis.isEmpty() && !input.abis.contains(abi)) {
-        *error = QStringLiteral("XAPK requires %1; this Packager targets %2").arg(input.abis.join(QLatin1Char('/')), abi);
+    if (!input.abis.isEmpty() && !input.abis.contains(abi)) {
+        *error = QStringLiteral("%1 requires %2; this Packager targets %3")
+                     .arg(input.bundle ? QStringLiteral("XAPK") : QStringLiteral("APK"),
+                          input.abis.join(QLatin1Char('/')), abi);
         return false;
     }
     // CLI builds should use the same manifest orientation as the GUI when

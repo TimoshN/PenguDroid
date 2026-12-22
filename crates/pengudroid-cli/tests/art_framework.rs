@@ -219,6 +219,7 @@ fn android17_process_identity_under_checkjni() {
     for expected in [
         "process-identity: API-37 Linux nativeGetuid/nativeGeteuid/nativeGetgid/nativeGetegid registered (CriticalNative), uid=10000 gid=10000",
         "process-identity: Java Linux/Os uid=10000 euid=10000 gid=10000 egid=10000; Process.myUid=10000",
+        "process-identity: VMRuntime target SDK = 34",
         "process-identity: host libc getuid/geteuid/getgid/getegid unchanged",
         "process-identity: stable guest uid/gid=10000 passed",
     ] { assert!(text.contains(expected), "missing {expected}:\n{text}"); }
