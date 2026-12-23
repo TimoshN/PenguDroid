@@ -23,7 +23,9 @@
 # PathClassLoader opens element N with the preceding elements as its class
 # loader context, whose element names are the locations recorded in the DEX
 # files' own odex files (verified with -verbose:oat on the device), so every
-# DEX is compiled with the preceding ones as its context.
+# DEX is compiled with the preceding ones as its context. For hosted APKs
+# install_class_loader_on uses ApkLoaderParent::System: the application's
+# PCL has an empty system PCL parent, not the boot loader directly.
 #
 # usage: tools/aot-compile-apk.sh [--arch arm64|arm] APK OUTDIR
 #   -> OUTDIR/000-classes.odex .vdex, OUTDIR/000-classes2.odex .vdex, ...
@@ -228,16 +230,19 @@ started=$(date +%s)
 while read -r dex; do
     [ -n "$dex" ] || continue
     base=${dex%.dex}
+    loader_context="PCL[$context];PCL[]"
     command=("${QEMU[@]}" "$LINKER" "$DEX2OAT"
         # No feature list: the generic variant's baseline (ARMv8.0, ARMv7-A
         # with the generic features) is what every device accepts;
         # `--instruction-set-features=none` is rejected.
         "--instruction-set=$ANDROID_ISA" --instruction-set-variant=generic
+        # Do not publish host paths or scratch directories in dex2oat-cmdline.
         "--compiler-filter=$FILTER" --copy-dex-files=false "-j$JOBS" --no-generate-build-id
+        --avoid-storing-invocation
         "--dex-file=$WORK/$dex" "--dex-location=$DEX_DIR/$dex"
         "--boot-image=$BOOT_IMAGE" \
         "--oat-file=$OUT/$base.odex" "--output-vdex=$OUT/$base.vdex"
-        "--class-loader-context=PCL[$context]" "--classpath-dir=$WORK"
+        "--class-loader-context=$loader_context" "--classpath-dir=$WORK"
         "--android-root=$RUNTIME/system"
         --runtime-arg "-Xbootclasspath:$BOOTCP" --runtime-arg "-Xbootclasspath-locations:$BOOTLOC"
         # ART's default concurrent-copying heap reserves twice the capacity
@@ -251,7 +256,7 @@ while read -r dex; do
     fi
     printf '%q ' "${command[@]}" > "$WORK/command.sh"
     echo >> "$WORK/command.sh"
-    echo "aot: compiling $dex ($FILTER, context PCL[$context])"
+    echo "aot: compiling $dex ($FILTER, context $loader_context)"
     # ART picks ASLR-dependent start addresses for its low-4GiB heap
     # reservations and gives up when one does not fit; such a run is retried.
     attempt=1

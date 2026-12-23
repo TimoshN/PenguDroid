@@ -1317,10 +1317,15 @@ What it took to get there, in the order the device rejected the output:
   twice `-Xmx` below 4 GiB, hence `-Xmx1024m`. The read-barrier configuration
   must be the device runtime's default one; `-Xgc:CMC` produces
   "Read barrier state mismatch".
-* Every DEX file is compiled with the preceding ones as its class loader
-  context, spelled with the relative location recorded for the DEX file
-  (`PCL[code_cache/pengudroid-dex-v2/000-classes.dex*186693476]` for the
-  second one); a mismatch is `kOatContextOutOfDate`.
+* For hosted apps the APK's `PathClassLoader` has the empty system
+  `PathClassLoader` as its parent. The first DEX uses `PCL[];PCL[]`.
+  Each subsequent DEX lists its predecessors in ZIP order, using the
+  locations recorded by dex2oat, e.g.
+  `PCL[code_cache/pengudroid-dex-v2/000-classes.dex*186693476];PCL[]`.
+  Omitting the parent produces `ClassLoaderContext parent mismatch`.
+  The launcher's `aot=N` counts installed pairs, **not** accepted code:
+  check for executable mappings of the package's `.odex` files in the
+  guest's `/proc/<pid>/maps`. Mapped `.vdex` files alone are insufficient.
 * ART maps the odex text executable, which `/home` forbids ("Failed to map ELF
   file segment 2 ... Permission denied"); the launcher therefore *symlinks* the
   package's copies under `/opt/app`, which are mapped executable like the
