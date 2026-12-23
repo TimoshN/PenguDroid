@@ -138,7 +138,7 @@ mod guest_libc;
 mod gralloc_buffer;
 mod host_surface;
 mod mediasession;
-#[cfg(any(target_arch = "aarch64", target_arch = "arm", test))]
+#[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm", test)))]
 mod memdl;
 mod netdb;
 mod pathshim;
@@ -2660,7 +2660,7 @@ unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
         return std::ptr::null_mut();
     };
     let handle = during_dlopen(|| libc::dlopen(path.as_ptr(), flags));
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if handle.is_null() {
         let loaded = memdl::dlopen_fallback(path.as_ptr(), flags);
         if !loaded.is_null() {
@@ -2818,7 +2818,7 @@ fn resolve_app_library_path(name: String) -> String {
 /// `__loader_dlsym(handle, symbol)` — see `dlsym(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if memdl::is_handle(handle) {
         return memdl::dlsym(handle, symbol);
     }
@@ -2833,7 +2833,7 @@ pub unsafe extern "C" fn __loader_dlvsym(
     symbol: *const c_char,
     _version: *const c_char,
 ) -> *mut c_void {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if memdl::is_handle(handle) {
         return memdl::dlsym(handle, symbol);
     }
@@ -2943,7 +2943,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         };
         eprintln!("[pengudroid:dlopen] {name} flags={flags:#x}: {error}");
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if handle.is_null() {
         let loaded = memdl::dlopen_fallback(filename, host_flags);
         if !loaded.is_null() {
@@ -2982,6 +2982,7 @@ const HOST_DL_VERSION: &CStr = c"GLIBC_2.4";
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    #[cfg(feature = "memdl")]
     if memdl::is_handle(handle) {
         return memdl::dlsym(handle, symbol);
     }
@@ -3003,6 +3004,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn dladdr(addr: *const c_void, info: *mut libc::Dl_info) -> c_int {
+    #[cfg(feature = "memdl")]
     if memdl::dladdr(addr, info) != 0 {
         return 1;
     }
@@ -3028,9 +3030,9 @@ unsafe fn guest_dlerror() -> *mut c_char {
     static NEXT: OnceLock<Option<Real>> = OnceLock::new();
     let host_error = (*NEXT.get_or_init(|| dlsym_next(b"dlerror\0")))
         .map_or(std::ptr::null_mut(), |real| real());
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     let memory_error = memdl::take_error();
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if !memory_error.is_null() {
         return memory_error;
     }
@@ -3051,7 +3053,7 @@ unsafe fn guest_dlclose(handle: *mut c_void) -> c_int {
         NULL_DLCLOSE_ERROR.with(|error| error.set(true));
         return -1;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if memdl::is_handle(handle) {
         return memdl::close(handle);
     }
@@ -3110,7 +3112,7 @@ fn android_dlclose_rejects_null_without_closing_a_valid_handle() {
 /// `__loader_dladdr(addr, info)` — see `dladdr(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dladdr(addr: *const c_void, info: *mut libc::Dl_info) -> c_int {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if memdl::dladdr(addr, info) != 0 {
         return 1;
     }
@@ -3129,11 +3131,11 @@ pub unsafe extern "C" fn __loader_dl_iterate_phdr(
     >,
     data: *mut c_void,
 ) -> c_int {
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     {
         memdl::dl_iterate_phdr(callback, data)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    #[cfg(not(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm"))))]
     {
         libc::dl_iterate_phdr(callback, data)
     }
@@ -6745,6 +6747,7 @@ pub unsafe extern "C" fn pthread_getattr_np(
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn dl_unwind_find_exidx(pc: *mut c_void, count: *mut c_int) -> *mut c_void {
+    #[cfg(feature = "memdl")]
     if let Some(table) = memdl::find_exidx(pc, count) {
         return table;
     }

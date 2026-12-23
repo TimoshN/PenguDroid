@@ -175,7 +175,12 @@ fn reads_geoclue_client_positions_over_a_private_dbus() {
     );
     assert!((fix.speed - 9.26).abs() < 0.0001);
     assert_eq!(fix.bearing, 90.);
-    source.close();
+    // Finishing the last activity can end the Looper before Java stops
+    // requesting updates. Release the live client even in that case.
+    *SOURCE.lock().unwrap() = (Some(source), Some(Instant::now()));
+    shutdown();
     assert!(!state.referenced.load(Ordering::Acquire));
     assert!(!state.started.load(Ordering::Acquire));
+    let source = SOURCE.lock().unwrap();
+    assert!(source.0.is_none() && source.1.is_none());
 }

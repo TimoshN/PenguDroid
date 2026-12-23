@@ -1277,14 +1277,12 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         env.exception_check();
         eprintln!("apphost: cannot install Android all-files access checks");
     }
+    if location::install_permissions(env, spec).is_none() {
+        env.describe_exception();
+        eprintln!("apphost: permission checks or location bridge unavailable");
+    }
     if std::env::var_os("PENGUDROID_QT_HOST").is_some() {
         install_popup_frame_resolver();
-        if (spec.declares_precise_location || spec.declares_coarse_location)
-            && location::install(env, spec).is_none()
-        {
-            env.describe_exception();
-            eprintln!("apphost: Aurora location bridge unavailable");
-        }
         if power::install(env, spec.package, spec.declares_wake_lock).is_none() {
             eprintln!("apphost: Aurora power bridge unavailable");
         }
@@ -1508,6 +1506,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     // (the app uid is in user 0, so the cache is not skipped).
     let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
     let mut attachments_installed = false;
+    let mut accounts_installed = false;
     if let Some(compat) = compat {
         if let Some(get_info) = env.method_id(
             thread_class,
@@ -1538,6 +1537,8 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
                     ) {
                         return false;
                     }
+                    accounts_installed =
+                        authenticator_types::install(env, thread, Some(apk), spec).is_some();
                     if qt_host {
                         // Apps can prefetch and cache MediaStore results from
                         // Application.onCreate, before the first activity.
@@ -1601,7 +1602,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             "apphost: handleBindApplication returned normally in {} ms",
             bind_started.elapsed().as_millis()
         );
-        let _ = authenticator_types::install(env, spec);
+        if !accounts_installed && authenticator_types::install(env, thread, None, spec).is_none() {
+            eprintln!("apphost: local AccountManager unavailable");
+        }
         #[cfg(any(target_arch = "aarch64", test))]
         yandex_taxi_test::after_bind(env, spec.package, spec.app_class);
         if qt_host && !attachments_installed {
@@ -4184,6 +4187,24 @@ fn report_display_metrics(env: &JniEnv) {
     }
 }
 
+/// Use the prepared LoadedApk before bind, or the real Application afterwards.
+fn app_context(env: &JniEnv, thread: JObject, loaded_apk: Option<JObject>) -> Option<JObject> {
+    let context = if let Some(apk) = loaded_apk {
+        let class = env.find_class("android/app/ContextImpl")?;
+        let create = env.static_method_id(
+            class,
+            "createAppContext",
+            "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;",
+        )?;
+        env.call_static_object(class, create, &[JValue { l: thread }, JValue { l: apk }])?
+    } else {
+        let class = env.find_class("android/app/ActivityThread")?;
+        let field = env.field_id(class, "mInitialApplication", "Landroid/app/Application;")?;
+        env.object_field(thread, field)
+    };
+    (!context.is_null()).then_some(context)
+}
+
 /// Print the `Application` the bind created.
 ///
 /// `handleBindApplication` instantiates it through `Instrumentation`; if that
@@ -4514,7 +4535,7 @@ fn parse_cpu_list(spec: &str) -> Vec<usize> {
     cpus
 }
 
-/// Enter the main `Looper`. Never returns for a GUI app.
+/// Drive the main Looper until it stops or the supervised Qt task finishes.
 pub fn loop_forever(env: &JniEnv) {
     pin_to_big_cores();
     spawn_draw_monitor(env);
@@ -4587,10 +4608,17 @@ pub fn loop_forever(env: &JniEnv) {
     let mut membership = window_scene::Membership::observe(env);
     let status_bar = window_status_bar::Observer::new(env);
     let mut rotation = rotation::Rotation::default();
+    let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
     loop {
         theme::sync(env);
         open_uri::dispatch(env);
-        drain_activity_requests(env, &mut scratch);
+        if drain_activity_requests(env, &mut scratch) && qt_host {
+            // The Qt supervisor closes its window on a normal helper exit.
+            // Polling an empty task instead leaves the last frame on screen.
+            location::shutdown();
+            crate::nfc::set_host_active(false);
+            break;
+        }
         show_webview_stub_toast(env);
         if MEMORY_GC_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
             request_art_gc_and_heap_trim(env, "memory threshold");
@@ -4617,6 +4645,7 @@ pub fn loop_forever(env: &JniEnv) {
         }
         apply_deferred_window_updates(env);
         drain_ime_text_events(env);
+        drain_back_key(env);
         text_menu::drain(env);
         power::sync_windows(env);
         match env.call_static_boolean(
@@ -4724,6 +4753,7 @@ impl ActivityHostWaker {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_empty()
+                        || !BACK_KEYS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                         || STATUSBAR_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || theme::pending()
                         || rotation::pending()
@@ -4786,8 +4816,8 @@ const ACTIVITY_REQUEST_SCRATCH: usize = 512 * 1024 + 2080;
 
 struct ActivityRequestRecord {
     op: u8,
-    #[allow(dead_code)]
     result: i32,
+    result_who: Option<String>,
     token: u64,
     package: String,
     class: String,
@@ -4813,22 +4843,62 @@ fn parse_activity_request(bytes: &[u8]) -> Option<ActivityRequestRecord> {
     let cls_start = pkg_start.checked_add(pkg_len)?;
     let parcel_start = cls_start.checked_add(cls_len)?;
     let end = parcel_start.checked_add(parcel_len)?;
-    if end != bytes.len()
-        || op > 1
-        || (op == 0 && (intent_offset == 0 || intent_offset >= parcel_len))
-        || (op == 1 && (token == 0 || parcel_len != 0 || pkg_len != 0 || cls_len != 0))
-    {
+    let result_who = if op == 0 && token != 0 && end < bytes.len() {
+        let len = word(end)? as usize;
+        let who = bytes.get(end + 4..)?;
+        if who.len() != len {
+            return None;
+        }
+        Some(String::from_utf8(who.to_vec()).ok()?)
+    } else if end == bytes.len() {
+        None
+    } else {
         return None;
+    };
+    let has_intent = intent_offset > 0 && intent_offset < parcel_len;
+    match op {
+        0 if has_intent && (token == 0 || result >= 0) => {}
+        1 if token != 0 && pkg_len == 0 && cls_len == 0
+            && (has_intent || (intent_offset == 0 && parcel_len == 0)) => {}
+        _ => return None,
     }
     Some(ActivityRequestRecord {
         op,
         result,
+        result_who,
         token,
         package: String::from_utf8(bytes[pkg_start..cls_start].to_vec()).ok()?,
         class: String::from_utf8(bytes[cls_start..parcel_start].to_vec()).ok()?,
         intent_offset,
         parcel: bytes[parcel_start..end].to_vec(),
     })
+}
+
+#[test]
+fn activity_result_records_preserve_caller_and_reject_invalid_lengths() {
+    let mut start = Vec::new();
+    start.extend(0u32.to_ne_bytes());
+    start.extend(42i32.to_ne_bytes());
+    start.extend(7u64.to_ne_bytes());
+    for word in [0u32, 0, 4, 8] {
+        start.extend(word.to_ne_bytes());
+    }
+    start.extend([0u8; 8]);
+    let mut finish = start.clone();
+    finish[..4].copy_from_slice(&1u32.to_ne_bytes());
+    finish[4..8].copy_from_slice(&(-1i32).to_ne_bytes());
+    let result = parse_activity_request(&finish).unwrap();
+    assert_eq!((result.token, result.result, result.intent_offset), (7, -1, 4));
+    start.extend(8u32.to_ne_bytes());
+    start.extend(b"fragment");
+    let request = parse_activity_request(&start).unwrap();
+    assert_eq!((request.token, request.result), (7, 42));
+    assert_eq!(request.result_who.as_deref(), Some("fragment"));
+    assert_eq!(request.parcel.len(), 8);
+    start.pop();
+    assert!(parse_activity_request(&start).is_none());
+    finish[24..28].copy_from_slice(&8u32.to_ne_bytes());
+    assert!(parse_activity_request(&finish).is_none());
 }
 
 /// Unmarshall the framework `Intent` from the broker's transaction bytes.
@@ -5024,6 +5094,13 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
         }
         return false;
     };
+    if request.token != 0 && state.stack.iter().any(|r| r.token == request.token) {
+        state.result_callers.insert(record.token, ActivityResultCaller {
+            token: request.token,
+            request_code: request.result,
+            who: request.result_who.clone(),
+        });
+    }
     if record.finished_in_create {
         // Keep its token until the matching finish transaction is drained.
         // Its caller is paused (not stopped) and may receive a new intent first.
@@ -5042,7 +5119,45 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
     true
 }
 
-fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
+/// ActivityThread drains pendingResults on resume, before calling onResume.
+/// Do not deliver directly to a stopped activity or guess the recipient from
+/// the stack position: another activity may have launched in the meantime.
+fn queue_activity_result(
+    env: &JniEnv,
+    record: JObject,
+    caller: &ActivityResultCaller,
+    request: &ActivityRequestRecord,
+) -> Option<()> {
+    let class = env.find_class("android/app/ActivityThread$ActivityClientRecord")?;
+    let field = env.field_id(class, "pendingResults", "Ljava/util/List;")?;
+    let intent = if request.intent_offset == 0 {
+        std::ptr::null_mut()
+    } else {
+        unmarshall_activity_intent(env, &request.parcel, request.intent_offset)?
+    };
+    let who = caller.who.as_deref().map_or(std::ptr::null_mut(), |s| env.new_string(s));
+    let info = env.find_class("android/app/ResultInfo")?;
+    let ctor = env.method_id(info, "<init>", "(Ljava/lang/String;IILandroid/content/Intent;)V")?;
+    let result = env.new_object(info, ctor, &[
+        JValue { l: who },
+        JValue { i: caller.request_code },
+        JValue { i: request.result },
+        JValue { l: intent },
+    ])?;
+    let mut list = env.object_field(record, field);
+    if list.is_null() {
+        list = new_instance(env, "java/util/ArrayList")?.1;
+        env.set_object_field(record, field, list);
+        if !env.exception_check() {
+            return None;
+        }
+    }
+    let add = env.method_id(env.find_class("java/util/List")?, "add", "(Ljava/lang/Object;)Z")?;
+    env.call_boolean(list, add, &[JValue { l: result }])?.then_some(())
+}
+
+fn handle_activity_finish(env: &JniEnv, request: &ActivityRequestRecord) -> bool {
+    let token = request.token;
     let Some(_frame) = env.local_frame(32) else {
         return false;
     };
@@ -5066,6 +5181,16 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
     destroy_activity(env, thread, thread_class, record.record as JObject);
     forget_activity_token(record.token);
     env.delete_global_ref(record.record as JObject);
+    if let Some(caller) = state.result_callers.remove(&token) {
+        if let Some(parent) = state.stack.iter().find(|r| r.token == caller.token) {
+            if queue_activity_result(env, parent.record as JObject, &caller, request).is_some() {
+                println!("apphost: queued activity result for token {}", caller.token);
+            } else {
+                env.describe_exception();
+                eprintln!("apphost: cannot queue activity result");
+            }
+        }
+    }
     if was_top {
         if let Some(previous) = state.stack.last().copied() {
             if previous.finished_in_create {
@@ -5073,8 +5198,6 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
             }
             resume_existing_activity(env, thread, thread_class, previous.record as JObject);
             println!("apphost: activity finished; the previous one is resumed");
-        } else {
-            println!("apphost: last activity finished");
         }
     }
     true
@@ -5086,11 +5209,14 @@ fn handle_activity_finish(env: &JniEnv, token: u64) -> bool {
 /// This runs on the main thread between `Looper.loopOnce` calls. It must not run
 /// inside a dispatch: `handleLaunchActivity` creates a `Handler` and drives
 /// `Activity` callbacks, and the framework expects those to happen from the
-/// thread that owns the main `Looper`.
-fn drain_activity_requests(env: &JniEnv, scratch: &mut [u8]) {
+/// thread that owns the main `Looper`. Return true only if a successful
+/// finish left no activity after processing the entire batch. An activity
+/// can enqueue a replacement launch while it is being destroyed.
+fn drain_activity_requests(env: &JniEnv, scratch: &mut [u8]) -> bool {
     let Some(take) = shim_symbol("__pengudroid_binder_take_activity_request") else {
-        return;
+        return false;
     };
+    let mut finished = false;
     // SAFETY: the shim exports this exact signature.
     let take: unsafe extern "C" fn(*mut u8, usize, *mut usize) -> i32 =
         unsafe { std::mem::transmute(take) };
@@ -5112,16 +5238,24 @@ fn drain_activity_requests(env: &JniEnv, scratch: &mut [u8]) {
                 handle_activity_start(env, &request);
             }
             1 => {
-                handle_activity_finish(env, request.token);
+                finished |= handle_activity_finish(env, &request);
             }
             other => eprintln!("apphost: unknown activity operation {other}"),
         }
     }
+    if finished {
+        let host = HOSTED_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+        if host.as_ref().is_some_and(|state| state.stack.is_empty()) {
+            println!("apphost: last activity finished");
+            return true;
+        }
+    }
     drain_file_picks(env, scratch);
+    false
 }
 
 /// Android result recipient captured from the startActivity transaction.
-struct FilePickCaller {
+struct ActivityResultCaller {
     token: u64,
     request_code: i32,
     who: Option<String>,
@@ -5130,14 +5264,14 @@ struct FilePickCaller {
 /// A file selection in progress, waiting for the Qt host's reply.
 struct FilePickState {
     client: crate::client::Client,
-    caller: FilePickCaller,
+    caller: ActivityResultCaller,
 }
 
 static FILE_PICK: std::sync::Mutex<Option<FilePickState>> = std::sync::Mutex::new(None);
 
 /// Dispatch the result to the original caller (which may be a fragment),
 /// not whichever activity happens to be resumed when the picker closes.
-fn deliver_file_pick_result(env: &JniEnv, caller: &FilePickCaller, path: Option<&str>) -> bool {
+fn deliver_file_pick_result(env: &JniEnv, caller: &ActivityResultCaller, path: Option<&str>) -> bool {
     let _frame = env.local_frame(32);
     let record_class = env.find_class("android/app/ActivityThread$ActivityClientRecord");
     let Some(record_class) = record_class else {
@@ -5237,7 +5371,7 @@ fn deliver_file_pick_result(env: &JniEnv, caller: &FilePickCaller, path: Option<
 
 /// Take a recorded file-selection request from the binder shim, if any.
 /// The record includes the original destination and request code.
-fn take_file_pick_request() -> Option<(FilePickCaller, String, String)> {
+fn take_file_pick_request() -> Option<(ActivityResultCaller, String, String)> {
     let take = shim_symbol("__pengudroid_binder_take_file_pick_request")?;
     // SAFETY: the shim exports this exact signature.
     let take: unsafe extern "C" fn(*mut u8, usize, *mut usize) -> i32 =
@@ -5265,7 +5399,7 @@ fn take_file_pick_request() -> Option<(FilePickCaller, String, String)> {
         Some(String::from_utf8_lossy(bytes.get(mime_end..who_end)?).into_owned())
     };
     Some((
-        FilePickCaller { token, request_code, who },
+        ActivityResultCaller { token, request_code, who },
         String::from_utf8_lossy(bytes.get(24..action_end)?).into_owned(),
         String::from_utf8_lossy(bytes.get(action_end..mime_end)?).into_owned(),
     ))
@@ -5444,7 +5578,7 @@ fn probe_file_pick_once(env: &JniEnv) {
 /// Read the pending `FilePickResult` without blocking.
 /// `Some(Ok(path))` on a selection, `Some(Err(()))` on cancellation, `None`
 /// while the picker is still open.
-fn poll_file_pick_result() -> Option<(FilePickCaller, Result<String, ()>)> {
+fn poll_file_pick_result() -> Option<(ActivityResultCaller, Result<String, ()>)> {
     let mut guard = FILE_PICK.lock().unwrap_or_else(|e| e.into_inner());
     let result = poll_host_file_pick(&guard.as_ref()?.client)?;
     Some((guard.take()?.caller, result))
@@ -7146,6 +7280,12 @@ fn spawn_input_pump(env: &JniEnv) {
             std::collections::HashMap::new();
         let mut sdl_joystick_registered = false;
 
+        #[cfg(any(target_arch = "aarch64", test))]
+        let inspect_back = std::env::var_os("PENGUDROID_QT_HOST").is_some()
+            && std::env::var_os("PENGUDROID_INTENT_DATA").is_none()
+            && yandex_taxi_test::needs_back_dispatch();
+        #[cfg(not(any(target_arch = "aarch64", test)))]
+        let inspect_back = false;
         let dispatch_android_key =
             |kb: &mut crate::keyboard::Keyboard, linux_code: u16, is_down: bool| {
                 let now = env.call_static_long(clock_class, uptime, &[]).unwrap_or(0);
@@ -7159,10 +7299,10 @@ fn spawn_input_pump(env: &JniEnv) {
                 if roots.is_null() {
                     return;
                 }
-                println!(
-                    "input: key code={} pressed={} android={} meta={:#x}",
-                    linux_code, is_down, key.code, key.meta
-                );
+                // Printable key codes may disclose credentials even without text events.
+                if key.code == 4 && trace_input {
+                    println!("input: Back pressed={is_down}");
+                }
                 let Some(root) = keyboard_root(&env, roots, root_class, size_m, get_m) else {
                     return;
                 };
@@ -7185,7 +7325,11 @@ fn spawn_input_pump(env: &JniEnv) {
                     ],
                 ) {
                     if !event.is_null() {
-                        env.call_void(root, dispatch, &[JValue { l: event }]);
+                        if inspect_back && key.code == 4 {
+                            queue_back_key(&env, root, event);
+                        } else {
+                            env.call_void(root, dispatch, &[JValue { l: event }]);
+                        }
                     }
                 }
                 if std::env::var_os("PENGUDROID_TRACE_INPUT").is_some() {
@@ -9559,6 +9703,61 @@ fn handle_clipboard_action(env: &JniEnv, root: JObject, action: u8) -> Option<()
     Some(())
 }
 
+// JNI global references, transferred from the input pump to the main Looper.
+// A compatibility check of the tracked key target must run on the window
+// thread, after ACTION_DOWN and before ACTION_UP.
+static BACK_KEYS: std::sync::Mutex<std::collections::VecDeque<(usize, usize)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn queue_back_key(env: &JniEnv, root: JObject, event: JObject) {
+    let mut keys = BACK_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.len() >= 32 {
+        return;
+    }
+    let Some(root) = env.new_global_ref(root) else { return };
+    let Some(event) = env.new_global_ref(event) else {
+        env.delete_global_ref(root);
+        return;
+    };
+    keys.push_back((root as usize, event as usize));
+}
+
+fn drain_back_key(env: &JniEnv) {
+    let Some((root, event)) = BACK_KEYS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+        return;
+    };
+    let root = root as JObject;
+    let event = event as JObject;
+    let _frame = env.local_frame(96);
+    if current_keyboard_root(env).is_some_and(|current| env.is_same_object(root, current)) {
+        if let Some(class) = env.find_class("android/view/ViewRootImpl") {
+            // Keep the normal input stages (including the IME and WebView).
+            // processImmediately is only legal on the ViewRoot's thread.
+            let enqueue = env.method_id_quiet(
+                class,
+                "enqueueInputEvent",
+                "(Landroid/view/InputEvent;Landroid/view/InputEventReceiver;IZ)Landroid/view/ViewRootImpl$QueuedInputEvent;",
+            );
+            if let Some(enqueue) = enqueue {
+                #[cfg(any(target_arch = "aarch64", test))]
+                yandex_taxi_test::before_back_dispatch(env, root, event);
+                env.call_object(root, enqueue, &[
+                    JValue { l: event },
+                    JValue { l: std::ptr::null_mut() },
+                    JValue { i: 0 },
+                    JValue { z: 1 },
+                ]);
+            } else if let Some(dispatch) =
+                env.method_id(class, "dispatchInputEvent", "(Landroid/view/InputEvent;)V")
+            {
+                env.call_void(root, dispatch, &[JValue { l: event }]);
+            }
+        }
+    }
+    env.delete_global_ref(root);
+    env.delete_global_ref(event);
+}
+
 /// Text events are written by the input pump but applied only by the main
 /// Looper thread. Calling InputConnection from the pump races DynamicLayout.
 static IME_TEXT_EVENTS: std::sync::Mutex<std::collections::VecDeque<(String, i32)>> =
@@ -9859,12 +10058,7 @@ fn drain_ime_text_events(env: &JniEnv) {
             let _ = handle_clipboard_action(env, root, (mode - 3) as u8);
             continue;
         }
-        if deliver_input_connection_text(env, root, &text, mode).is_some() && mode == 0 {
-            println!(
-                "apphost: committed IME text on main thread ({} bytes)",
-                text.len()
-            );
-        }
+        let _ = deliver_input_connection_text(env, root, &text, mode);
     }
 }
 
@@ -11559,6 +11753,7 @@ struct HostedActivityState {
     activities: Vec<ActivityEntry>,
     /// Owned records, oldest first; the last one is resumed.
     stack: Vec<HostedActivityRecord>,
+    result_callers: std::collections::HashMap<u64, ActivityResultCaller>,
 }
 
 #[derive(Clone, Copy)]
@@ -11901,6 +12096,16 @@ fn launch_activity(
             meta: component.meta.clone(),
         })
         .collect();
+    // Preserve the launcher root on unhandled Back. Do not filter key
+    // events: the activity may still have its own menus or navigation stack.
+    if initial_launch && std::env::var_os("PENGUDROID_QT_HOST").is_some()
+        && std::env::var_os("PENGUDROID_INTENT_DATA").is_none()
+    {
+        if let Some(setter) = shim_symbol("__pengudroid_binder_keep_launcher_on_back") {
+            let keep: unsafe extern "C" fn(u64) = unsafe { std::mem::transmute(setter) };
+            unsafe { keep(record.token) };
+        }
+    }
     let declared = activities.len();
     *HOSTED_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostedActivityState {
         thread: thread as usize,
@@ -11910,6 +12115,7 @@ fn launch_activity(
         package: spec.package.to_string(),
         activities,
         stack: vec![record],
+        result_callers: std::collections::HashMap::new(),
     });
     println!("apphost: activity host ready ({declared} declared activities)");
     // Diagnostic: exercise the real `Activity.startActivity` -> binder broker ->
@@ -12972,6 +13178,14 @@ fn force_visible(env: &JniEnv, record: JObject) {
     let Some(activity_class) = env.find_class("android/app/Activity") else {
         return;
     };
+    // A result callback can finish a routing activity during handleResumeActivity.
+    // Android deliberately leaves it without a window; do not reattach its decor.
+    if env.method_id(activity_class, "isFinishing", "()Z")
+        .and_then(|method| env.call_boolean(activity, method, &[]))
+        == Some(true)
+    {
+        return;
+    }
     let Some(decor_field) = env.field_id(activity_class, "mDecor", "Landroid/view/View;") else {
         return;
     };
@@ -14604,6 +14818,18 @@ fn install_application_transactions(env: &JniEnv) -> Option<()> {
         unsafe { std::mem::transmute(setter) };
     if !unsafe { setter(lifecycle[0], lifecycle[1], lifecycle[2], lifecycle[3]) } {
         return None;
+    }
+    if let Some(setter) = shim_symbol("__pengudroid_binder_set_activity_back_transactions") {
+        let code = |class, field| {
+            let stub = env.find_class(class)?;
+            u32::try_from(env.static_int_field(stub, env.static_field_id(stub, field, "I")?)).ok()
+        };
+        let on_back = code("android/app/IActivityClientController$Stub", "TRANSACTION_onBackPressed")?;
+        let finish = code("android/app/IRequestFinishCallback$Stub", "TRANSACTION_requestFinish")?;
+        let setter: unsafe extern "C" fn(u32, u32) -> bool = unsafe { std::mem::transmute(setter) };
+        if !unsafe { setter(on_back, finish) } {
+            return None;
+        }
     }
     let activity_manager = env.find_class("android/app/ActivityManager")?;
     let mut results = [0i32; 4];

@@ -32,7 +32,7 @@ pub(super) fn install(
     let Some(_frame) = env.local_frame(64) else {
         return false;
     };
-    if context(env, thread, loaded_apk)
+    if super::app_context(env, thread, loaded_apk)
         .and_then(|context| install_local(env, thread, context, app_info, package, data_dir))
         .is_some()
     {
@@ -45,23 +45,6 @@ pub(super) fn install(
         eprintln!("apphost: local attachment provider unavailable");
         false
     }
-}
-
-fn context(env: &JniEnv, thread: JObject, loaded_apk: Option<JObject>) -> Option<JObject> {
-    let context = if let Some(apk) = loaded_apk {
-        let class = env.find_class("android/app/ContextImpl")?;
-        let create = env.static_method_id(
-            class,
-            "createAppContext",
-            "(Landroid/app/ActivityThread;Landroid/app/LoadedApk;)Landroid/app/ContextImpl;",
-        )?;
-        env.call_static_object(class, create, &[JValue { l: thread }, JValue { l: apk }])?
-    } else {
-        let class = env.find_class("android/app/ActivityThread")?;
-        let field = env.field_id(class, "mInitialApplication", "Landroid/app/Application;")?;
-        env.object_field(thread, field)
-    };
-    (!context.is_null()).then_some(context)
 }
 
 fn install_local(

@@ -101,7 +101,10 @@ fn resolve(cache: &Path) -> Result<Option<PathBuf>, &'static str> {
         return Err("unexpected APK or native library directory");
     }
     let library = libs.join(LIBRARY);
+    #[cfg(feature = "memdl")]
     let use_memdl = crate::memdl::enabled();
+    #[cfg(not(feature = "memdl"))]
+    let use_memdl = false;
     if !use_memdl {
         // glibc opens this pathname after validation. Every path component must
         // be root-owned and non-writable to the guest, ruling out path swaps.

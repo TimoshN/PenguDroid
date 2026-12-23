@@ -1012,6 +1012,20 @@ fn provider_for_authority(data: &[u8]) -> Option<String> {
 /// activity manager/client controller. Installed from the loaded API-37 Stubs.
 static ACTIVITY_LIFECYCLE_CODES: Mutex<[u32; 4]> = Mutex::new([u32::MAX; 4]);
 static ACTIVITY_START_RESULTS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+static ACTIVITY_BACK_CODES: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// Resolve both halves of the Back handshake from the guest framework.
+#[no_mangle]
+pub extern "C" fn __pengudroid_binder_set_activity_back_transactions(
+    on_back: u32,
+    request_finish: u32,
+) -> bool {
+    if [on_back, request_finish].iter().any(|&code| code == 0 || code >= 0x00ff_fffe) {
+        return false;
+    }
+    *ACTIVITY_BACK_CODES.lock().unwrap_or_else(|e| e.into_inner()) = Some((on_back, request_finish));
+    true
+}
 
 /// The four `ActivityManager.START_*` constants: success, unresolved intent,
 /// class not found, and canceled. Never choose framework result codes by guess.
@@ -1121,6 +1135,15 @@ fn activity_token_at(data: &[u8], at: usize) -> Option<ActivityToken> {
 
 static ACTIVITY_TOKENS: Mutex<std::collections::BTreeMap<ActivityToken, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
+// Only the Qt shell's initial launcher activity has this policy. A child
+// or a later replacement must not inherit it merely by being the last token.
+static KEEP_ON_BACK: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_binder_keep_launcher_on_back(id: u64) {
+    KEEP_ON_BACK.store(id, Ordering::Release);
+}
+
 static ACTIVITY_WAKEUP: AtomicBool = AtomicBool::new(false);
 
 #[no_mangle]
@@ -1130,6 +1153,7 @@ pub extern "C" fn __pengudroid_binder_take_activity_wakeup() -> bool {
 
 #[no_mangle]
 pub extern "C" fn __pengudroid_binder_forget_activity_token(id: u64) {
+    let _ = KEEP_ON_BACK.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
     ACTIVITY_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2068,6 +2092,18 @@ struct WebViewReplies {
 }
 static WEBVIEW_REPLIES: std::sync::LazyLock<Mutex<WebViewReplies>> =
     std::sync::LazyLock::new(|| Mutex::new(WebViewReplies::default()));
+
+// Keep package and permission queries consistent while the WebView
+// provider is being prepared lazily.
+fn published_webview(
+    name: Option<&str>,
+) -> Option<std::sync::MutexGuard<'static, WebViewReplies>> {
+    if name != Some("com.android.webview") {
+        return None;
+    }
+    let provider = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
+    (!provider.package.is_empty()).then_some(provider)
+}
 
 /// Marshalled `ProviderInfo`s, keyed by class name, plus `auth:`-prefixed
 /// entries keyed by authority for `resolveContentProvider` (code 41).
@@ -3964,16 +4000,62 @@ fn web_view_intent(data: &[u8], at: usize) -> Option<&str> {
     (u32_at(data, at)? == 0).then_some(url) // no selector
 }
 
-/// Decode only finishes for a registered token, without result Intent or
-/// task-wide removal. Unsupported finishes return false instead of closing an
-/// unrelated top activity.
-fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32)> {
+/// The view tree and activity have already declined Back. Only call the
+/// local callback at the second AIDL object offset for a registered token.
+fn back_callback(data: &[u8], offsets: &[u64], code: u32) -> Option<PendingAppTransaction> {
+    let args = after_interface_token(data, "android.app.IActivityClientController")?;
+    let at = data.len() - args.len();
+    let callback = at + BINDER_OBJECT_WITH_STABILITY_SIZE;
+    if offsets != [at as u64, callback as u64] || args.len() != 2 * BINDER_OBJECT_WITH_STABILITY_SIZE {
+        return None;
+    }
+    let identity = activity_token_at(data, at)?;
+    let token = *ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).get(&identity)?;
+    if token == KEEP_ON_BACK.load(Ordering::Acquire) {
+        // This is the system fallback, after the app has had the opportunity
+        // to close its drawer or navigate. Do not send requestFinish.
+        return None;
+    }
+    let ActivityToken::Local(weak, cookie) = activity_token_at(data, callback)? else {
+        return None;
+    };
+    (weak != 0 && cookie != 0).then(|| PendingAppTransaction {
+        weak,
+        cookie,
+        code,
+        flags: TF_ONE_WAY,
+        parcel: aidl_interface_token("android.app.IRequestFinishCallback"),
+    })
+}
+
+unsafe fn activity_back_callback(tr: &TransactionData) -> Option<PendingAppTransaction> {
+    let (on_back, finish) = (*ACTIVITY_BACK_CODES.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if tr.code != on_back || tr.target_handle != handle_for("activity_client_controller")
+        || tr.data_ptr == 0 || tr.data_size > 512 || tr.offsets_ptr == 0 || tr.offsets_size != 16
+    {
+        return None;
+    }
+    let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
+    let offsets = std::ptr::read_unaligned(tr.offsets_ptr as *const [u64; 2]);
+    back_callback(data, &offsets, finish)
+}
+
+/// Only a registered token can finish an activity. The final AIDL argument
+/// is finishTask, after the optional typed result Intent.
+fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32, usize)> {
     if first_string16(data).as_deref() != Some(descriptor) {
         return None;
     }
     let (_, at) = read_string16(data, 12)?;
     let identity = activity_token_at(data, at)?;
-    if u32_at(data, at + 32)? != 0 || u32_at(data, at + 36)? != 0 {
+    let intent = match u32_at(data, at + 32)? {
+        0 if data.len() == at + 40 => 0,
+        // Even a blank API-37 Intent starts with eight 32-bit words:
+        // action, URI, type, identifier, two flags, package and component.
+        1 if data.len() >= at + 36 + 32 + 4 && data.len() <= ACTIVITY_REQUEST_CAP => at + 36,
+        _ => return None,
+    };
+    if u32_at(data, data.len() - 4)? != 0 {
         return None;
     }
     let result = u32_at(data, at + 28)? as i32;
@@ -3981,7 +4063,7 @@ fn activity_finish_token(data: &[u8], descriptor: &str) -> Option<(u64, i32)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&identity)?;
-    Some((token, result))
+    Some((token, result, intent))
 }
 
 /// Decode the AIDL interface token of a request parcel.
@@ -4959,11 +5041,16 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         } else {
             &[][..]
         };
+        let offsets = if tr.offsets_ptr == 0 || tr.offsets_size == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(tr.offsets_ptr as *const u64, (tr.offsets_size / 8) as usize)
+        };
         let intent = start_activity_intent_at(data);
         let web_url = intent.and_then(|at| web_view_intent(data, at));
         match (activity_intent(data), web_url) {
             (Some((intent_offset, pkg, cls)), _)
-                if note_activity_start(&pkg, &cls, data, intent_offset) =>
+                if note_activity_start(&pkg, &cls, data, intent_offset, offsets) =>
             {
                 // `ActivityManager.START_SUCCESS`. The request is now owned by
                 // the main-thread host, which is the only place an Activity can
@@ -4987,14 +5074,6 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
                 parcel.extend_from_slice(&result.to_ne_bytes());
             }
             _ if intent.is_some_and(|at| {
-                let offsets = if tr.offsets_ptr == 0 || tr.offsets_size == 0 {
-                    &[][..]
-                } else {
-                    std::slice::from_raw_parts(
-                        tr.offsets_ptr as *const u64,
-                        (tr.offsets_size / 8) as usize,
-                    )
-                };
                 file_pick_intent(data, at, offsets).is_some_and(note_file_pick)
             }) => {
                 // An implicit file-selection intent. The Qt host opens the
@@ -5061,8 +5140,16 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         } else {
             &[]
         };
-        let admitted = activity_finish_token(data, descriptor)
-            .is_some_and(|(token, result)| note_activity_finish(token, result));
+        let admitted = activity_finish_token(data, descriptor).is_some_and(|(token, result, at)| {
+            if at == 0 {
+                note_activity_finish(token, result, &[], 0)
+            } else if tr.offsets_size <= 8 && ACTIVITY_BACK_CODES.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                // A raw Parcel copy cannot carry additional Binder objects or fds.
+                note_activity_finish(token, result, &data[..data.len() - 4], at)
+            } else {
+                false
+            }
+        });
         parcel.extend_from_slice(&i32::from(admitted).to_ne_bytes());
     }
     if tr.target_handle == handle_for("activity")
@@ -5485,8 +5572,8 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         let info = if is_hosted {
             hosted_info = PACKAGE_INFO.lock().unwrap_or_else(|e| e.into_inner());
             hosted_info.as_slice()
-        } else if package.as_deref() == Some("com.android.webview") {
-            webview_info = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
+        } else if let Some(provider) = published_webview(package.as_deref()) {
+            webview_info = provider;
             webview_info.package.as_slice()
         } else {
             &[]
@@ -6341,6 +6428,7 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     // but never for a `BR_REPLY`; emitting nothing leaves the caller spinning in
     // `talkWithDriver` forever.
     let mut pending: Vec<Option<Reply>> = Vec::new();
+    let mut back_callbacks = Vec::new();
     // Set when the app replied to a transaction we delivered; `sendReply` waits
     // for a completion even though nobody reads the reply's contents.
     let mut answered_transaction = false;
@@ -6372,7 +6460,11 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
                 // A oneway call still has to run: `requestNextVsync` is oneway
                 // and its whole point is the side effect (delivering a pulse).
                 // The caller never reads a reply, so the parcel is discarded.
-                let _ = make_reply(&tr, pid);
+                if let Some(callback) = activity_back_callback(&tr) {
+                    back_callbacks.push(callback);
+                } else {
+                    let _ = make_reply(&tr, pid);
+                }
                 pending.push(None);
             }
         }
@@ -6424,11 +6516,23 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
     let transaction_size = 4 + std::mem::size_of::<TransactionData>() as u64;
     let replies_size = pending.len() as u64 * 4
         + pending.iter().flatten().count() as u64 * transaction_size;
-    if out.len() as u64 + replies_size > wr.read_size {
+    let back_size = back_callbacks.len() as u64 * transaction_size;
+    if out.len() as u64 + replies_size + back_size > wr.read_size {
         *libc::__errno_location() = libc::ENOSPC;
         return -1;
     }
     let callback_limit = wr.read_size - replies_size;
+
+    // Activity.RequestFinishCallback is owned by this outbound Parcel.
+    // Dispatch before completion, not via a global queue after the reference
+    // may have been released. requestFinish only posts to the UI Handler.
+    for tx in back_callbacks {
+        let Some(bytes) = incoming_transaction(tx.weak, tx.cookie, tx.code, tx.flags, &tx.parcel) else {
+            diag("[binder] no transfer space for Back callback\n");
+            continue;
+        };
+        out.extend_from_slice(&bytes);
+    }
 
     // Deliver a queued transaction to the app's own binder node *before* the
     // reply that this call is waiting for.
@@ -7043,9 +7147,11 @@ pub unsafe extern "C" fn __pengudroid_binder_take_service_request_v2(
 pub struct ActivityRequest {
     /// `0` = start, `1` = finish.
     pub op: u8,
-    /// `finishActivity`'s result code (start requests use 0).
+    /// Result code on finish, request code on start for result.
     pub result: i32,
+    /// Finishing token, or original result recipient (zero for ordinary starts).
     pub token: u64,
+    pub result_who: Option<String>,
     pub package: String,
     pub class: String,
     /// The transaction buffer, verbatim.
@@ -7091,7 +7197,7 @@ const FILE_PICK_ACTIONS: [&str; 4] = [
 
 /// Find the registered resultTo binder after the Intent. Using the Parcel's
 /// object offsets avoids guessing the length of the Intent's extras.
-fn file_pick_caller(data: &[u8], at: usize, offsets: &[u64]) -> Option<(u64, i32, Option<String>)> {
+fn activity_result_caller(data: &[u8], at: usize, offsets: &[u64]) -> Option<(u64, i32, Option<String>)> {
     let tokens = ACTIVITY_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
     for &offset in offsets.iter().rev() {
         let offset = usize::try_from(offset).ok()?;
@@ -7127,7 +7233,7 @@ fn file_pick_intent(data: &[u8], at: usize, offsets: &[u64]) -> Option<FilePickR
             String::new()
         }
     });
-    let (activity_token, request_code, result_who) = file_pick_caller(data, at, offsets)?;
+    let (activity_token, request_code, result_who) = activity_result_caller(data, at, offsets)?;
     Some(FilePickRequest {
         action,
         mime,
@@ -7206,7 +7312,7 @@ pub unsafe extern "C" fn __pengudroid_binder_take_file_pick_request(
 /// Record an activity start. Returns `false` when the request cannot be hosted
 /// (unknown package, oversized buffer, or a full queue); the caller must not
 /// report success in that case.
-fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: usize) -> bool {
+fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: usize, offsets: &[u64]) -> bool {
     if data.len() > ACTIVITY_REQUEST_CAP
         || package.len() > 1024
         || class.len() > 1024
@@ -7248,10 +7354,22 @@ fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: u
         }
         return false;
     }
+    // Only the paired host that registered the Back handshake knows the
+    // extended request format. Legacy consumers require the original size.
+    let results_supported = ACTIVITY_BACK_CODES.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let (token, result, result_who) = if results_supported {
+        activity_result_caller(data, intent_offset, offsets).unwrap_or_default()
+    } else {
+        (0, 0, None)
+    };
+    if data.len() + result_who.as_ref().map_or(0, |who| who.len() + 4) > ACTIVITY_REQUEST_CAP {
+        return false;
+    }
     queue.push(ActivityRequest {
         op: 0,
-        result: 0,
-        token: 0,
+        result,
+        token,
+        result_who,
         package: package.to_string(),
         class: class.to_string(),
         parcel: data.to_vec(),
@@ -7266,7 +7384,7 @@ fn note_activity_start(package: &str, class: &str, data: &[u8], intent_offset: u
     true
 }
 
-fn note_activity_finish(token: u64, result: i32) -> bool {
+fn note_activity_finish(token: u64, result: i32, data: &[u8], intent_offset: usize) -> bool {
     let mut queue = ACTIVITY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     if queue.len() >= ACTIVITY_REQUEST_QUEUE_CAP {
         unsafe {
@@ -7278,10 +7396,11 @@ fn note_activity_finish(token: u64, result: i32) -> bool {
         op: 1,
         result,
         token,
+        result_who: None,
         package: String::new(),
         class: String::new(),
-        parcel: Vec::new(),
-        intent_offset: 0,
+        parcel: data.to_vec(),
+        intent_offset,
     });
     ACTIVITY_WAKEUP.store(true, Ordering::Release);
     unsafe {
@@ -7297,7 +7416,7 @@ fn note_activity_finish(token: u64, result: i32) -> bool {
 /// Record layout (all integers little-endian):
 /// ```text
 /// [u32 op][i32 result][u64 token][u32 pkg_len][u32 cls_len][u32 intent_offset][u32 parcel_len]
-/// [pkg bytes][class bytes][parcel bytes]
+/// [pkg bytes][class bytes][parcel bytes][optional resultWho: u32 length + UTF-8]
 /// ```
 /// Returns `0` on success and `-1` when the queue is empty or the record does
 /// not fit `cap`.
@@ -7319,7 +7438,8 @@ pub unsafe extern "C" fn __pengudroid_binder_take_activity_request(
         let Some(first) = queue.first() else {
             return -1;
         };
-        let total = 32 + first.package.len() + first.class.len() + first.parcel.len();
+        let total = 32 + first.package.len() + first.class.len() + first.parcel.len()
+            + first.result_who.as_ref().map_or(0, |who| 4 + who.len());
         if total > cap {
             return -1;
         }
@@ -7339,6 +7459,10 @@ pub unsafe extern "C" fn __pengudroid_binder_take_activity_request(
     record.extend_from_slice(pkg);
     record.extend_from_slice(cls);
     record.extend_from_slice(&request.parcel);
+    if let Some(who) = request.result_who {
+        record.extend_from_slice(&(who.len() as u32).to_ne_bytes());
+        record.extend_from_slice(who.as_bytes());
+    }
     std::ptr::copy_nonoverlapping(record.as_ptr(), out, record.len());
     *out_len = record.len();
     0
@@ -8552,7 +8676,8 @@ mod tests {
                 "org.schabi.newpipe",
                 "org.schabi.newpipe.PlayerActivity",
                 &accepted,
-                4
+                4,
+                &[],
             ));
         }
         let reply = unsafe { make_reply(&transaction(target, 1, &accepted), 1) };
@@ -8620,14 +8745,121 @@ mod tests {
         let mut finish = aidl_interface_token(descriptor);
         finish.extend_from_slice(&a.parcel[4..]);
         finish.extend([0; 12]); // result code, no result Intent, ordinary finish
-        assert_eq!(activity_finish_token(&finish, descriptor), Some((11, 0)));
+        assert_eq!(activity_finish_token(&finish, descriptor), Some((11, 0, 0)));
         let mut picker = b.parcel;
         write_string16(&mut picker, None);
         picker.extend(42i32.to_ne_bytes());
-        assert_eq!(file_pick_caller(&picker, 0, &[4]), Some((12, 42, None)));
+        assert_eq!(activity_result_caller(&picker, 0, &[4]), Some((12, 42, None)));
         __pengudroid_binder_forget_activity_token(11);
         assert_eq!(activity_finish_token(&finish, descriptor), None);
-        assert_eq!(file_pick_caller(&picker, 0, &[4]), Some((12, 42, None)));
+        assert_eq!(activity_result_caller(&picker, 0, &[4]), Some((12, 42, None)));
+    }
+
+    #[test]
+    fn activity_finish_with_result_intent_preserves_code_and_rejects_task_removal() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _tokens = reset_table(&ACTIVITY_TOKENS, [(ActivityToken::Remote(42), 7)].into());
+        let descriptor = "android.app.IActivityClientController";
+        let mut data = aidl_interface_token(descriptor);
+        push_flat_handle(&mut data, &mut Vec::new(), 42);
+        data.extend((-1i32).to_ne_bytes()); // RESULT_OK
+        data.extend(1u32.to_ne_bytes());
+        let at = data.len();
+        data.extend(api37_intent(None, "test.app", "test.app.Result"));
+        data.extend(0u32.to_ne_bytes());
+        assert_eq!(activity_finish_token(&data, descriptor), Some((7, -1, at)));
+        let task = data.len() - 4;
+        data[task..].copy_from_slice(&1u32.to_ne_bytes());
+        assert!(activity_finish_token(&data, descriptor).is_none());
+    }
+
+    #[test]
+    fn back_keeps_only_the_launcher_root_and_allows_explicit_finish() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _tokens = reset_table(
+            &ACTIVITY_TOKENS,
+            [(ActivityToken::Remote(42), 7), (ActivityToken::Remote(43), 9)].into(),
+        );
+        let descriptor = "android.app.IActivityClientController";
+        let back = |handle| {
+            let mut data = aidl_interface_token(descriptor);
+            let mut offsets = Vec::new();
+            push_flat_handle(&mut data, &mut offsets, handle);
+            offsets.push(data.len() as u64);
+            data.extend(BINDER_TYPE_BINDER.to_ne_bytes());
+            data.extend(0x7fu32.to_ne_bytes());
+            data.extend(71u64.to_ne_bytes());
+            data.extend(91u64.to_ne_bytes());
+            data.extend(BINDER_STABILITY_SYSTEM.to_ne_bytes());
+            back_callback(&data, &offsets, 19)
+        };
+        assert!(back(42).is_some());
+        __pengudroid_binder_keep_launcher_on_back(7);
+        assert!(back(42).is_none());
+        assert!(back(43).is_some());
+        let mut finish = aidl_interface_token(descriptor);
+        push_flat_handle(&mut finish, &mut Vec::new(), 42);
+        finish.extend([0; 12]);
+        assert_eq!(activity_finish_token(&finish, descriptor), Some((7, 0, 0)));
+        __pengudroid_binder_forget_activity_token(7);
+        assert_eq!(KEEP_ON_BACK.load(Ordering::Acquire), 0);
+        assert!(back(43).is_some());
+    }
+
+    #[test]
+    fn back_calls_only_the_registered_activity_callback_before_completion() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _codes = reset_table(&ACTIVITY_BACK_CODES, Some((81, 19)));
+        let _tokens = reset_table(&ACTIVITY_TOKENS, [(ActivityToken::Remote(42), 7)].into());
+        let mut mapping = [0u64; 64];
+        let _restore = reset_table(
+            &TRANSFER,
+            TransferArea::new(mapping.as_mut_ptr() as usize, std::mem::size_of_val(&mapping)),
+        );
+        let mut data = aidl_interface_token("android.app.IActivityClientController");
+        let mut offsets = Vec::new();
+        push_flat_handle(&mut data, &mut offsets, 42);
+        offsets.push(data.len() as u64);
+        data.extend(BINDER_TYPE_BINDER.to_ne_bytes());
+        data.extend(0x7fu32.to_ne_bytes());
+        data.extend(71u64.to_ne_bytes());
+        data.extend(91u64.to_ne_bytes());
+        data.extend(BINDER_STABILITY_SYSTEM.to_ne_bytes());
+        assert!(back_callback(&data, &offsets[..1], 19).is_none());
+        assert!(back_callback(&data, &[offsets[0], offsets[1] + 4], 19).is_none());
+        let mut tr = transaction(handle_for("activity_client_controller"), 81, &data);
+        tr.flags = TF_ONE_WAY;
+        tr.offsets_ptr = offsets.as_ptr() as u64;
+        tr.offsets_size = 16;
+        let mut write = BC_TRANSACTION.to_ne_bytes().to_vec();
+        push_transaction(&mut write, &tr);
+        let mut read = [0u8; 128];
+        let mut wr = WriteRead {
+            write_size: write.len() as u64,
+            write_buffer: write.as_ptr() as u64,
+            read_size: read.len() as u64,
+            read_buffer: read.as_mut_ptr() as u64,
+            ..WriteRead::default()
+        };
+        wr.read_size = 4; // Room for completion alone must not drop the callback.
+        assert_eq!(unsafe { handle_write_read(&mut wr) }, -1);
+        assert!(TRANSFER.lock().unwrap().live.is_empty());
+        wr.write_consumed = 0;
+        wr.read_size = read.len() as u64;
+        assert_eq!(unsafe { handle_write_read(&mut wr) }, 0);
+        let end = 4 + std::mem::size_of::<TransactionData>();
+        assert_eq!(wr.read_consumed as usize, end + 4);
+        assert_eq!(u32_at(&read, 0), Some(BR_TRANSACTION));
+        assert_eq!(u32_at(&read, end), Some(BR_TRANSACTION_COMPLETE));
+        let callback = unsafe { transaction_at(wr.read_buffer, 4) };
+        assert_eq!((callback.target_handle, callback.cookie), (71, 91));
+        assert_eq!((callback.code, callback.flags), (19, TF_ONE_WAY));
+        let body = unsafe {
+            std::slice::from_raw_parts(callback.data_ptr as *const u8, callback.data_size as usize)
+        };
+        assert_eq!(body, aidl_interface_token("android.app.IRequestFinishCallback"));
+        __pengudroid_binder_forget_activity_token(7);
+        assert!(back_callback(&data, &offsets, 19).is_none());
     }
 
     #[test]
@@ -8656,11 +8888,11 @@ mod tests {
         };
         assert_eq!(
             activity_finish_token(&data(0x1234, 0x5678), descriptor),
-            Some((1, 0))
+            Some((1, 0, 0))
         );
         assert_eq!(
             activity_finish_token(&data(0x2345, 0x6789), descriptor),
-            Some((2, 0))
+            Some((2, 0, 0))
         );
         assert_eq!(
             activity_finish_token(&data(0x1234, 0x6789), descriptor),

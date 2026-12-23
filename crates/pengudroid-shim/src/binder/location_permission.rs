@@ -1,5 +1,5 @@
-//! Report hosted Location permission checks consistently with the local
-//! LocationManager. Other permissions stay with the ordinary Binder broker.
+//! Package visibility and foreground location checks for the hosted user.
+//! Other permissions of installed packages stay with the ordinary broker.
 
 use super::*;
 
@@ -41,6 +41,35 @@ impl Policy {
         };
         Some(if own_app && allowed { 0 } else { -1 })
     }
+
+    // IPermissionManager.checkPermission(package, permission, persistentDeviceId, userId).
+    // An empty successful Binder reply decodes as zero (PERMISSION_GRANTED).
+    // A package missing from the hosted user's package registry cannot hold
+    // any permission, even one unrelated to the location bridge.
+    fn package_status(&self, args: &[u8], hosted: Option<&str>) -> Option<i32> {
+        let (package, at) = read_string16(args, 0)?;
+        let (permission, at) = read_string16(args, at)?;
+        let (device, at) = read_string16(args, at)?;
+        let user = u32_at(args, at)?;
+        let own = package.is_some() && package.as_deref() == hosted;
+        if user != 0 || (!own && published_webview(package.as_deref()).is_none()) {
+            return Some(-1);
+        }
+        self.status(
+            permission.as_deref()?,
+            own && device.as_deref() == Some("default:0"),
+        )
+    }
+}
+
+fn permission_reply(result: i32) -> Reply {
+    let mut parcel = 0i32.to_ne_bytes().to_vec();
+    parcel.extend_from_slice(&result.to_ne_bytes());
+    Reply {
+        parcel,
+        objects: Vec::new(),
+        flags: 0,
+    }
 }
 
 pub(super) unsafe fn reply(tr: &TransactionData) -> Option<Reply> {
@@ -61,19 +90,10 @@ pub(super) unsafe fn reply(tr: &TransactionData) -> Option<Reply> {
         } else if tr.target_handle == handle_for("permissionmgr") {
             let args = after_interface_token(parcel, "android.permission.IPermissionManager")?;
             if tr.code == policy.package {
-                let (package, at) = read_string16(args, 0)?;
-                let (permission, at) = read_string16(args, at)?;
-                let (device, at) = read_string16(args, at)?;
-                let own = package.is_some()
-                    && package.as_deref()
-                        == HOSTED_PACKAGE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_deref();
-                (
-                    permission,
-                    own && device.as_deref() == Some("default:0") && u32_at(args, at)? == 0,
-                )
+                let hosted = HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner());
+                return policy
+                    .package_status(args, hosted.as_deref())
+                    .map(permission_reply);
             } else if tr.code == policy.uid {
                 let (permission, at) = read_string16(args, 4)?;
                 (
@@ -86,19 +106,41 @@ pub(super) unsafe fn reply(tr: &TransactionData) -> Option<Reply> {
         } else {
             return None;
         };
-    let result = policy.status(permission.as_deref()?, own_app)?;
-    let mut parcel = 0i32.to_ne_bytes().to_vec();
-    parcel.extend_from_slice(&result.to_ne_bytes());
-    Some(Reply {
-        parcel,
-        objects: Vec::new(),
-        flags: 0,
-    })
+    policy
+        .status(permission.as_deref()?, own_app)
+        .map(permission_reply)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_checks_deny_unknown_packages_without_granting_other_permissions() {
+        let policy = Policy {
+            activity: [1, 2],
+            package: 3,
+            uid: 4,
+            fine: true,
+            coarse: false,
+        };
+        let check = |package, permission, user: i32| {
+            let mut args = string16(package);
+            args.extend(string16(permission));
+            args.extend(string16("default:0"));
+            args.extend(user.to_ne_bytes());
+            policy.package_status(&args, Some("org.example.host"))
+        };
+        let custom = "org.example.permission.REGISTER";
+        let denied = check("org.example.absent", custom, 0).unwrap();
+        let reply = permission_reply(denied);
+        assert_eq!(reply.parcel, [0, 0, 0, 0, 255, 255, 255, 255]);
+        assert_eq!(check("org.example.host", custom, 0), None);
+        assert_eq!(check("org.example.host", custom, 1), Some(-1));
+        let fine = "android.permission.ACCESS_FINE_LOCATION";
+        assert_eq!(check("org.example.host", fine, 0), Some(0));
+        assert_eq!(check("org.example.absent", fine, 0), Some(-1));
+    }
 
     #[test]
     fn allow_only_declared_foreground_location_permissions_for_hosted_app() {

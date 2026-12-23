@@ -11,6 +11,10 @@ name = "pengudroid_shim"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+# Compile the optional loader out of packaged-library-only builds. Normal
+# builds still require a runtime opt-in before using it.
+default = ["memdl"]
+memdl = []
 aurora-yandex-taxi-test = ["dep:sha2"]
 
 [dependencies]

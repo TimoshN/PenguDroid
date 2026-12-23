@@ -153,17 +153,80 @@ skips local recreation for a plain in-process `Binder` (embedded activity).
 The matching CLI and shim must be installed together. After initial resource
 lookup the host supplies an empty configuration delta for `Activity.recreate()`.
 
+## Back and activity results
+
+The Qt edge gesture sends an ordinary Back key. The focused view (including
+a WebView) and activity can consume it. If the framework falls back to
+`IActivityClientController.onBackPressed`, the broker validates the activity
+token. An unhandled Back at the original Qt launcher root leaves the app
+open. This does not veto an explicit `finish()`: an activity may already
+have dismantled its UI. For a non-root fallback the broker calls the
+supplied local `IRequestFinishCallback` before the one-way transaction completes.
+Android posts the finish on the activity's handler. The host does not
+force a WebView history change or pop a window based on its position.
+
+For a new hosted activity started for result, the host keeps the original
+caller token, request code and optional fragment identifier. On finish,
+Android delivers pending results to the caller before its next `onResume`.
+This covers cancellation and ordinary result Intents, not returning file
+descriptors or other Binder objects, or removing an entire task.
+
+When the last activity finishes, the Qt host must not keep displaying its
+retired frame. The main Looper drains all queued transitions first (a finish
+may launch a replacement). If the stack is still empty, the guest releases
+GPS and leaves the Looper. The launcher then reports a normal exit to Qt.
+A Back consumed by the application, a hidden window or a temporary loss of
+surfaces does not trigger shutdown.
+
 ## Authenticator metadata and hosted startup
 
-After application binding, `IAccountManager.getAuthenticatorTypes` can
-report the hosted app's own enabled `android.accounts.AccountAuthenticator`
-services. The host resolves each service's XML through the app's Resources
-and marshals the framework `AuthenticatorDescription`. This is a startup
-snapshot of declarations only. It does not import system accounts, provide
-account storage or implement sign-in. Float manifest values retain their
-Android `Bundle` type.
+`PackageManager.checkPermission` returns `PERMISSION_DENIED` for packages
+absent from the hosted user, even if the caller requests no location
+permissions. The broker registers the framework's
+`IPermissionManager.checkPermission` transaction independently of GPS.
+An empty success reply would decode as a grant and could cause clients to
+wait for a registration reply from a service that is not installed.
+
+Float manifest values retain their Android `Bundle` type.
+
+### Local Android accounts
+
+Before application binding the CLI installs an in-process `IAccountManager`
+for the hosted package (user 0). The framework's `AccountManager` remains
+responsible for its public API, callbacks and futures. The bridge resolves
+only enabled `android.accounts.AccountAuthenticator` services from the
+hosted APK, using its Resources and the framework `AuthenticatorDescription`.
+It does not import Aurora accounts or share credentials across applications.
+
+The local store supports explicit add/remove, rename, listing by type,
+passwords, string user data, token caching and invalidation, and account
+visibility within the hosted scope. Password changes drop cached tokens.
+Interactive requests bind to the declared local authenticator, not an
+external account provider. The app still has to implement authentication.
+Unsupported operations such as cross-profile copying, session transfer and
+multi-account feature filtering do not synthesize successful responses.
+
+A single guest process owns the store. A write replaces an encrypted file
+in the app's no-backup directory before returning success. AES-GCM uses
+AndroidKeyStore with a package/user-specific alias; this is PenguDroid's
+**software** keystore, not hardware-backed protection from the guest itself.
+A lost key or failed integrity check does not reset the store. Never include
+account storage or the keystore directory in diagnostic bundles.
+
+Rebuild `runtime/accounts/classes.dex` with `runtime/accounts/build.sh`
+using `ANDROID_JAR`, `R8_JAR`, and optionally `JAVA` and `JAVAC`. For an
+isolated ART test, pass `--fixture /absolute/path/test.dex` instead. Load
+that DEX with the system class loader as parent and invoke
+`org.pengudroid.runtime.AccountFixture.run(Context)` after binding. It uses
+its own random package scope, temporary directory and key, not the current
+app's accounts. The fixture is not in the production DEX.
+
+### Optional native library loading
 
 The opt-in `PENGUDROID_MEMDL` fallback is shared between ARMv7 and AArch64.
+The default `memdl` Cargo feature includes the loader but does not enable
+it at runtime. Build `pengudroid-shim` with `--no-default-features` to
+exclude it entirely, even if a launch profile requests it.
 It loads only the process's own ELF class: an armv7hl package still needs
 `armeabi-v7a` native libraries, even on a 64-bit kernel. ARMv7 uses REL,
 eager PLT binding, dynamic TLS via `__tls_get_addr`, and ARM EHABI unwind
@@ -181,14 +244,22 @@ with a regular release-1 RPM. In the app's `pengudroid.env`, set
 `PENGUDROID_MEMDL=1` and set `PENGUDROID_MEMDL_DIRS` to the absolute path of
 the guest's private `data/ru.yandex.taxi/cache` directory. The original APK
 creates its library at runtime; ELF preparation is in memory only. Supplying
-`ORIGINAL_SO` before `OUTPUT_DIR` still builds the legacy control for use
-with memdl disabled.
+`ORIGINAL_SO` before `OUTPUT_DIR` builds the packaged-library variant
+with the loader compiled out of the shim.
 
 Go normally runs its `:passport` startup delegate in another process. The
 test host calls that delegate once after application binding, after the
 app's own provider starts and before Chromium creates the WebView profile.
 This is a single-process compatibility experiment: it does not provide a
 separate Android process or separate simultaneous WebView profiles.
+
+The same opt-in adapter handles a Back quirk specific to this verified
+build: Go removes its last route before calling `finish()`. Keeping that
+activity alive afterwards leaves a blank window. On the main Looper, the
+adapter checks the tracked key target, active and saved navigation stacks,
+top Back handler and side-page state. Only at the last SuperApp route it
+offers Back to the feed and cancels the key-up before it can pop that route.
+The framework still receives the release to clear key tracking.
 
 The same test shim also recognizes the worker pool of the packaged
 `libmaps-mobile.so` by its path, SHA-256 and exact AArch64 thread entry.

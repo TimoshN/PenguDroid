@@ -1,6 +1,6 @@
-//! Advertise only the hosted APK's declared authenticator metadata. No host
-//! accounts, credentials or other AccountManager operations are involved.
-use super::{marshal_object, shim_symbol, AppSpec, JObject, JValue, JniEnv};
+//! Publish an in-process IAccountManager before the app can cache a proxy.
+//! Only enabled authenticator services from this APK own account types.
+use super::{app_context, AppSpec, JObject, JValue, JniEnv};
 use crate::apk::{Component, MetaValue};
 
 const ACTION: &str = "android.accounts.AccountAuthenticator";
@@ -16,61 +16,67 @@ fn descriptor_resource(service: &Component) -> Option<i32> {
     (*id != 0).then_some(*id as i32)
 }
 
-pub(super) fn install(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
-    let mut descriptors = spec
+const DEX: &[u8] = include_bytes!("../../../runtime/accounts/classes.dex");
+
+pub(super) fn install(
+    env: &JniEnv,
+    thread: JObject,
+    loaded_apk: Option<JObject>,
+    spec: &AppSpec<'_>,
+) -> Option<()> {
+    let _frame = env.local_frame(32)?;
+    let context = app_context(env, thread, loaded_apk)?;
+    let ctx = env.find_class("android/content/Context")?;
+    let get = env.method_id(ctx, "getResources", "()Landroid/content/res/Resources;")?;
+    let res = env
+        .call_object(context, get, &[])
+        .filter(|v| !v.is_null())?;
+    let services: Vec<_> = spec
         .services
         .iter()
-        .filter_map(descriptor_resource)
-        .peekable();
-    descriptors.peek()?;
-    let _frame = env.local_frame(24)?;
-    let thread = env.find_class("android/app/ActivityThread")?;
-    let current =
-        env.static_method_id(thread, "currentApplication", "()Landroid/app/Application;")?;
-    let app = env
-        .call_static_object(thread, current, &[])
-        .filter(|v| !v.is_null())?;
-    let context = env.find_class("android/content/Context")?;
-    let get = env.method_id(context, "getResources", "()Landroid/content/res/Resources;")?;
-    let res = env.call_object(app, get, &[]).filter(|v| !v.is_null())?;
-    let mut body = vec![0; 4]; // AIDL typed array length
-    let mut count = 0i32;
-    for id in descriptors {
+        .filter_map(|s| descriptor_resource(s).map(|id| (s.name.clone(), id)))
+        .collect();
+    let descriptions = env.new_object_array(
+        services.len().try_into().ok()?,
+        env.find_class(DESCRIPTION)?,
+        std::ptr::null_mut(),
+    )?;
+    for (i, (_, id)) in services.iter().enumerate() {
         let _entry = env.local_frame(48)?;
-        let Some(bytes) = description(env, res, spec.package, id) else {
+        let Some(obj) = description(env, res, spec.package, *id) else {
             eprintln!("apphost: invalid authenticator metadata resource {id:#x}");
             continue;
         };
-        body.extend(1i32.to_ne_bytes()); // non-null Parcelable
-        body.extend(bytes);
-        count += 1;
+        env.set_object_array_element(descriptions, i as i32, obj);
+        env.exception_check().then_some(())?;
     }
-    if count == 0 {
-        return None;
-    }
-    body[..4].copy_from_slice(&count.to_ne_bytes());
-    let stub = env.find_class("android/accounts/IAccountManager$Stub")?;
-    let field = env.static_field_id(stub, "TRANSACTION_getAuthenticatorTypes", "I")?;
-    let code = u32::try_from(env.static_int_field(stub, field)).ok()?;
-    let setter: unsafe extern "C" fn(*const u8, usize, u32, *const u8, usize) -> bool =
-        unsafe { std::mem::transmute(shim_symbol("__pengudroid_binder_set_reply")?) };
-    let service = b"account";
-    if !unsafe {
-        setter(
-            service.as_ptr(),
-            service.len(),
-            code,
-            body.as_ptr(),
-            body.len(),
-        )
-    } {
-        return None;
-    }
-    println!("apphost: published {count} local authenticator descriptions (transaction {code})");
+    let names = env.string_array(
+        &services
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+    )?;
+    let bridge = env.load_embedded_class(DEX, "org.pengudroid.runtime.AccountBridge")?;
+    let install = env.static_method_id(
+        bridge,
+        "install",
+        "(Landroid/content/Context;[Landroid/accounts/AuthenticatorDescription;[Ljava/lang/String;)V",
+    )?;
+    env.call_static_void(
+        bridge,
+        install,
+        &[
+            JValue { l: context },
+            JValue { l: descriptions },
+            JValue { l: names },
+        ],
+    )
+    .then_some(())?;
+    println!("apphost: local AccountManager installed");
     Some(())
 }
 
-fn description(env: &JniEnv, res: JObject, package: &str, id: i32) -> Option<Vec<u8>> {
+fn description(env: &JniEnv, res: JObject, package: &str, id: i32) -> Option<JObject> {
     let resources = env.find_class("android/content/res/Resources")?;
     let xml = env.find_class("android/content/res/XmlResourceParser")?;
     let get = env.method_id(
@@ -113,7 +119,7 @@ fn description(env: &JniEnv, res: JObject, package: &str, id: i32) -> Option<Vec
         let a = env
             .call_object(res, obtain, &[JValue { l: parser }, JValue { l: attrs }])
             .filter(|a| !a.is_null())?;
-        let bytes = (|| {
+        let descriptor = (|| {
             let index = |name: &str| {
                 let field =
                     env.static_field_id(style, &format!("AccountAuthenticator_{name}"), "I")?;
@@ -141,7 +147,7 @@ fn description(env: &JniEnv, res: JObject, package: &str, id: i32) -> Option<Vec
                 "<init>",
                 "(Ljava/lang/String;Ljava/lang/String;IIIIZ)V",
             )?;
-            let obj = env.new_object(
+            env.new_object(
                 class,
                 ctor,
                 &[
@@ -155,11 +161,10 @@ fn description(env: &JniEnv, res: JObject, package: &str, id: i32) -> Option<Vec
                     value("accountPreferences")?,
                     JValue { z: custom as u8 },
                 ],
-            )?;
-            marshal_object(env, obj, DESCRIPTION)
+            )
         })();
         env.call_void(a, recycle, &[]);
-        bytes
+        descriptor
     })();
     env.call_void(parser, close, &[]);
     result

@@ -217,10 +217,18 @@ extern "C" fn host_active(_: *mut c_void, _: JObject) -> u8 {
     HOST_ACTIVE.load(Ordering::Acquire).into()
 }
 
-pub(super) fn install(env: &JniEnv, spec: &super::AppSpec<'_>) -> Option<()> {
+/// Register IPermissionManager for every hosted app, including those that
+/// only check permissions of other packages. Only start the location bridge
+/// for Qt hosts with a location declaration.
+pub(super) fn install_permissions(env: &JniEnv, spec: &super::AppSpec<'_>) -> Option<()> {
     let _frame = env.local_frame(24)?;
     let publish_permissions = permission_setter(env)?;
     publish_permissions(false, false);
+    if std::env::var_os("PENGUDROID_QT_HOST").is_none()
+        || !(spec.declares_precise_location || spec.declares_coarse_location)
+    {
+        return Some(());
+    }
     let class = env.load_embedded_class(DEX, BRIDGE)?;
     if !env.register_natives(
         class,
@@ -317,10 +325,10 @@ extern "C" fn read_fix(raw_env: *mut c_void, class: JObject) -> JObject {
 }
 
 fn next_fix() -> Option<Fix> {
+    let mut state = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
     if !AUTHORIZED.load(Ordering::Acquire) || !HOST_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    let mut state = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
     if state.0.is_none() {
         if state.1.is_some_and(|last| last.elapsed() < RETRY_DELAY) {
             return None;
@@ -352,7 +360,18 @@ fn next_fix() -> Option<Fix> {
     }
 }
 
+/// The main Looper will no longer process location callbacks. Prevent a
+/// racing worker from acquiring another GeoClue client after the last release.
+pub(super) fn shutdown() {
+    AUTHORIZED.store(false, Ordering::Release);
+    release_source();
+}
+
 extern "C" fn stop_source(_: *mut c_void, _: JObject) {
+    release_source();
+}
+
+fn release_source() {
     let mut state = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(source) = state.0.take() {
         source.close();

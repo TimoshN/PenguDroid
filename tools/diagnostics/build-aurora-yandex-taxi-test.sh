@@ -12,8 +12,10 @@ ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 BASE=$(realpath "$1")
 RELEASE=$2
 MODE=memdl
+SHIM_ARGS=()
 if [[ $# == 4 ]]; then
     MODE=compat
+    SHIM_ARGS+=(--no-default-features)
     ORIGINAL=$(realpath "$3")
 fi
 mkdir -p "${!#}"
@@ -54,7 +56,7 @@ LLD="$(rustc "+$TOOLCHAIN" --print sysroot)/lib/rustlib/$(rustc "+$TOOLCHAIN" -v
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$CC"
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-B$LLD -C link-arg=-fuse-ld=lld -C link-arg=--sysroot=$SYSROOT"
     cargo "+$TOOLCHAIN" build --release --offline --locked --target aarch64-unknown-linux-gnu \
-        -p pengudroid-shim --features aurora-yandex-taxi-test
+        -p pengudroid-shim "${SHIM_ARGS[@]}" --features aurora-yandex-taxi-test
 )
 SHIM="$CARGO_DIR/aarch64-unknown-linux-gnu/release/libpengudroid_shim.so"
 TEMP=$(mktemp -d "$OUT/.build.XXXXXXXX")
