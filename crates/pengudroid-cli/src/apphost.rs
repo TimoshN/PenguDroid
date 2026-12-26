@@ -1582,8 +1582,18 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         spec.app_class.unwrap_or("android.app.Application"),
         spec.providers.len()
     );
-    let wants_webview = std::env::var_os("PENGUDROID_WEBVIEW").is_some_and(|value| value != "0");
-    let lazy_webview = wants_webview && webview::arm_lazy(env, thread, spec);
+    let system_webview = crate::qt_transport::ART_WEBVIEW.lock().unwrap().take();
+    let wants_webview = system_webview.is_none()
+        && std::env::var_os("PENGUDROID_WEBVIEW").is_some_and(|value| value != "0");
+    if let Some(fd) = system_webview {
+        if webview::install_aurora(env, fd).is_none() {
+            eprintln!("webview: Aurora provider installation failed");
+            return false;
+        }
+        WEBVIEW_PROVIDER_READY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let navigation_probe = webview::take_navigation_probe();
+    let lazy_webview = wants_webview && navigation_probe.is_none() && webview::arm_lazy(env, thread, spec);
     let mut webview_job = (wants_webview && !lazy_webview)
         .then(|| webview::ArchiveJob::start(env, thread))
         .flatten();
@@ -1615,6 +1625,11 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             WEBVIEW_PROVIDER_READY.store(ready, std::sync::atomic::Ordering::Release);
             if !ready {
                 eprintln!("webview: experimental provider setup failed");
+            }
+        }
+        if let Some(nonce) = navigation_probe {
+            if webview::observe_navigation(env, &nonce).is_none() {
+                eprintln!("web-compare: unavailable");
             }
         }
         if let Some(compat) = compat {

@@ -91,6 +91,12 @@ static void readsOnlyCurrentLaunchProfile()
     COMPARE(values.value("graphics").toString(), QStringLiteral("ring"));
     COMPARE(values.value("webview").toString(), QStringLiteral("software"));
 
+    VERIFY(put(log, QByteArray(profile).replace("webview=software", "webview=aurora")));
+    HostDiagnostics browser({}, {}, root.path(), {});
+    browser.addLog(QStringLiteral("Guest"), log, 0, true);
+    browser.firstFrame();
+    COMPARE(browser.launchProfile().value("webview").toString(), QStringLiteral("aurora"));
+
     VERIFY(put(log, stale + QByteArray(150 * 1024, 'x') + '\n' + profile));
     HostDiagnostics burst({}, {}, root.path(), {});
     burst.addLog(QStringLiteral("Guest"), log, 0, true);

@@ -78,6 +78,7 @@ rebuilding the launcher if you change the Java sources.
 /usr/share/<packager>/LICENSE
 /usr/share/<packager>/template/qt-host                    Qt launcher for generated apps
 /usr/share/<packager>/template/qt-host.open-uri           optional RuntimeManager capability marker
+/usr/share/<packager>/template/qt-host-aurora             optional launcher linked to Aurora WebView
 /usr/share/<packager>/template/pengudroid                 generic PenguDroid multi-call binary
 /usr/share/<packager>/template/LICENSE
 /usr/share/<packager>/template.tar                       libraries, minimized runtime, WebView platform helpers
@@ -121,6 +122,33 @@ APK is not edited. When binding the app, PenguDroid sets `VMRuntime` to the
 same target SDK as `ApplicationInfo`, so ART uses the APK's compatibility
 rules rather than the defaults for an unconfigured process.
 
+### Experimental Aurora WebView (no Android Chromium in the app RPM)
+
+Build Packager with `tools/build-aurora-packager.sh --arch armv7hl --aurora-webview`
+or the equivalent `--arch aarch64` command. This adds an **alternate** Qt host,
+not a new default. The SDK needs libaurorawebview, /usr/lib/cef/libcef.so,
+and chrpath on the build host. On SDK targets without the devel metadata set
+`PENGUDROID_WEBVIEW_HEADERS` to an Aurora SDK directory containing
+`webenginecontext.h` and `ieglcontextdelegate.h`. The two architecture-independent
+declarations from 5.1.3.85 were used for the device tests. Link to the target's
+own libraries. The embedded Android adapter can be rebuilt with
+`ANDROID_JAR=… R8_JAR=… runtime/aurora-webview/build.sh` before rebuilding Rust.
+
+Select **WebView Авроры (экспериментальный)** in Packager, pass
+`--aurora-webview` to `--tool build`, or specify
+`"webView":true,"auroraWebView":true` in the build JSON. The app RPM uses
+`qt-host-aurora` as its sole launcher and omits the WebView provider APK and
+`lib/webview-provider/`. Framework support libraries in the flat directory
+are not the browser engine. The device must provide `ru.auroraos.WebView 1.0`.
+Do not combine with `--standalone` or `--no-webview`. Ordinary Android WebView
+builds still use the verified package path; this is never an automatic fallback
+on a signature or initialization failure.
+
+This is an experimental subset for controlled content, not a fully compatible
+browser or an AndroidX WebKit implementation. See
+[the bridge and device checks](../runtime/aurora-webview/README.md) before
+selecting it for production applications or sign-in flows.
+
 ### Opt-in compact templates and split WebView
 
 The layout above is the default. To build the smaller template for a known app:
@@ -153,6 +181,46 @@ the phone for WebView.
   in other applications may need more files. For an app-specific audit, pass
   `--trace` and `--extra` (APK and prepared DSOs) to `tools/aurora-runtime-exclusions.py`
   and compare its output with the template exclusions before deployment.
+* `--lean-runtime` replaces `--compact-runtime` for an experimental smaller
+  template on either architecture. It applies the compact filters and removes
+  Android init scripts, selected daemons, shell command JARs, system-server
+  configuration, GSI overlays, precompiled system_ext code and per-APEX build
+  inputs. It does not change Aurora policies. It replaces both Android CA
+  directories, the font files and their two XML configurations with a view
+  generated on launch. The 53 hyphenation dictionaries stay; their notices are
+  combined verbatim into `system/usr/hyphen-data/NOTICE.txt`. The launcher reads
+  compatibility policy itself, so all 22 Android compatibility XML files are
+  merged into `system/etc/compatconfig/pengudroid.xml`, not discarded. An audit
+  keeps the original files unless their merged content matches. The archive omits
+  newly empty directories except required paths such as the WebView target.
+  Use `--profile lean` for an audit on the staged template. Without the combined
+  notice the audit keeps the individual licenses. The original GSI and APK
+  are unchanged.
+
+Filtering the pinned Android 17 file lists produced 251 regular runtime files
+on each architecture (156.57 MiB AArch64, 156.33 MiB ARMv7, uncompressed).
+These figures exclude native libraries, the optional WebView provider and
+application files. All 52 boot JARs retained their order.
+
+On Dialog-S (.110, Aurora 5.2.1.200, AArch64), the first SimpleActivity probe
+without compatibility metadata failed in WindowExtensionsHelper.initEmbedding:
+the normally disabled OVERRIDE_ENABLE_VIRTUAL_GAMEPAD change was active.
+With the merged policy, LeanProbe 0.1.0-2 disabled 88 changes at target SDK 37,
+rendered all three text updates using system Liberation Sans and restarted
+successfully. This offline probe did not exercise HTTPS, WebView or app AOT.
+The merged and original policies gave identical disabled change lists for target
+SDKs 1–37 on both architectures. ARMv7 still needs a device run.
+
+The lean runtime requires a matching launcher and shim. At launch it links
+installed Aurora Liberation or DejaVu faces and available fallback fonts from
+`/usr/share/fonts` into a private directory. Glyph coverage, emoji and metrics
+depend on the device. It reads `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`
+and uses host OpenSSL to name one file per root for Conscrypt. Both Android
+trust paths share this directory. The private view is rebuilt, not trusted
+across launches. If Sailjail hides the bundle (e.g. no Internet permission),
+the system CA directory is empty. Android certificate checks remain enabled.
+A malformed bundle or missing base font fails startup with a diagnostic.
+Rebuild with `--compact-runtime` to restore bundled Android fonts and CAs.
 
 In the Telegram 13.4.6-35 test, the resource APK shrank from 215.98 to 14.68 MiB.
 The template excluded another 111.52 MiB on AArch64 and 38.00 MiB on ARMv7.
@@ -171,6 +239,7 @@ tools/build-aurora-packager.sh --arch aarch64
 # --skip-cargo          reuse the cross-compiled PenguDroid template
 # --skip-qt             reuse the qmake builds of Packager and the Qt host
 # --skip-runtime        reuse the minimized runtime tree
+# --boot-image          add an experimental boot image for the selected ABI
 # --no-embed-key        do not bundle the regular test key and certificate
 # --no-sign             leave the application RPM unsigned
 # PENGUDROID_AURORA_SDK=/path/to/AuroraPlatformSDK-X
@@ -179,6 +248,34 @@ tools/build-aurora-packager.sh --arch aarch64
 #                       version of the device, e.g. 5.1.3.85 for a 5.1.x phone:
 PENGUDROID_AURORA_SDK=~/AuroraPlatformSDK-5.1.3.85 tools/build-aurora-packager.sh --arch armv7hl
 ```
+
+### Optional ART boot image
+
+Add `--boot-image` to the Packager build, or build the three files alone:
+
+```sh
+export PENGUDROID_GSI_ROOT="$HOME/.cache/pengudroid/runtime/android17-arm64"
+export PENGUDROID_AURORA_SDK="$HOME/AuroraPlatformSDK-5.1.3.85"
+tools/aot-compile-boot.sh --arch arm target/boot-image/arm
+# For AArch64: --arch arm64 target/boot-image/arm64
+```
+
+This needs the host CLI, an already prepared runtime (override with
+`PENGUDROID_AOT_RUNTIME`), a matching multilib GSI and static cross GCC
+support. The destination must not exist. The builder uses the matching
+dex2oat and both ART and framework boot profiles, not an app APK. It checks
+anonymous page discard under QEMU: version 6.2 returns success without zeroing
+pages and can crash dex2oat after GC. The SDK's QEMU 8.1.1 worked on the build
+host. Use `PENGUDROID_BOOT_QEMU` to select an emulator explicitly.
+
+The packaged files live under `system/framework/pengudroid-boot/<isa>/`.
+Enable them in the generated app's `pengudroid.env` with
+`PENGUDROID_ART_BOOT_IMAGE=1` and restart the app. Remove the setting or set
+it to 0 for the normal launch path. Check for an executable `boot.oat`
+mapping, not just `JNI_OK`: ART can reject the image and fall back. The
+launch profile's `aot` count refers only to the APK. Rebuild any app AOT
+against the selected boot image; the linked measurements are for app JIT only.
+See [ARMv7 startup measurements](AURORA_MAXNEXT_STARTUP.md#boot-image-art-arm32).
 
 ### ARMv7 multimedia
 
@@ -387,9 +484,22 @@ PENGUDROID_AOT_TOOLCHAIN="$HOME/.cache/pengudroid/runtime/android17-arm64/system
 This runs [dex2oat](../tools/aot-compile-apk.sh) under QEMU against the RPM's
 own boot class path. It replaces only `apps/oat/<isa>/<APK stem>/` in the
 payload, preserving the original signed APK, Qt launcher and flags. No boot
-image is built. The launcher can run the packaged ODEX and use JIT for other
-code unless explicitly overridden. The extra code increases package size;
-compare repeated launches after the update, not just the first cache fill.
+image is built. For an RPM already carrying the optional single boot image,
+select that exact image rather than the default imageless compilation:
+
+```sh
+export PENGUDROID_AURORA_SDK="$HOME/AuroraPlatformSDK-5.1.3.85"
+export PENGUDROID_AOT_TOOLCHAIN="$HOME/.cache/pengudroid/runtime/android17-arm64/system"
+PENGUDROID_AOT_BOOT_IMAGE=packaged \
+    tools/build-aurora-apk-qt-host.sh --aot-only app-1.0-2.armv7hl.rpm 3
+```
+
+The packaged mode requires the complete ART v119 image for the RPM's ISA
+and checks every ODEX for the image checksum, including the number of boot
+JARs. Enable `PENGUDROID_ART_BOOT_IMAGE=1` in the app prefix on the device.
+Check executable mappings for both `boot.oat` and the app's `.odex` files:
+`aot=N` alone only counts installed pairs. JIT remains available for other
+code. Compare repeated launches after the update, not just the first cache fill.
 
 ## Notes and limitations
 

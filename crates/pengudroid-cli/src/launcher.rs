@@ -338,6 +338,7 @@ fn offer_runtime_install() -> Option<PathBuf> {
 /// `pengudroid launch <app.apk> [options]`
 pub fn launch(args: &[String]) -> i32 {
     let preview_grant = crate::camera_discovery::take_inherited_grant();
+    let webview_fd = crate::qt_transport::take(crate::qt_transport::WEBVIEW);
     let mut apk_path: Option<String> = None;
     let mut prefix_arg: Option<String> = None;
     let mut sysroot_arg: Option<String> = None;
@@ -908,8 +909,9 @@ pub fn launch(args: &[String]) -> i32 {
             }
             inherit_launch_timings(&mut cmd);
             crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
+            crate::qt_transport::forward(&mut cmd, crate::qt_transport::WEBVIEW, webview_fd.as_ref());
             report_startup_detail("Starting the ART helper and waiting for Android framework initialization");
-            let status = crate::broker::supervise(cmd, preview_grant);
+            let status = crate::broker::supervise(cmd, (preview_grant, webview_fd));
             finish_art_application(status, &_loading_surface);
             // Join the broker thread so the process cannot exit while the
             // compositor still holds buffers published by it.

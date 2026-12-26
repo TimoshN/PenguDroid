@@ -18,8 +18,12 @@
 #   tools/build-aurora-packager.sh [--arch aarch64|armv7hl] [--release N]
 #                                  [--codec2-armv7-runtime DIR]
 #                                  [--target NAME] [--skip-cargo] [--skip-qt]
+#                                  [--aurora-webview]
 #                                  [--skip-runtime] [--no-embed-key] [--no-sign]
-#                                  [--compact-runtime] [--split-webview]
+#                                  [--compact-runtime | --lean-runtime] [--split-webview]
+#                                  [--boot-image]
+# --boot-image ships an optional ART image (activate with PENGUDROID_ART_BOOT_IMAGE=1).
+# --lean-runtime uses Aurora fonts and CA roots; also omit image-only metadata and daemons.
 # --split-webview requires apksigner and a dedicated Android signing identity:
 # PENGUDROID_WEBVIEW_KEY (PKCS#8 DER) and PENGUDROID_WEBVIEW_CERT (PEM).
 #
@@ -49,8 +53,10 @@ RELEASE=1
 SKIP_CARGO=0
 SKIP_QT=0
 SKIP_RUNTIME=0
-COMPACT_RUNTIME=0
+BOOT_IMAGE=0
+RUNTIME_PROFILE=default
 SPLIT_WEBVIEW=0
+AURORA_WEBVIEW=0
 CODEC2_ARMV7_RUNTIME=${PENGUDROID_CODEC2_ARMV7_RUNTIME:-}
 EMBED_KEY=1
 SIGN=1
@@ -67,8 +73,11 @@ while [ $# -gt 0 ]; do
         --skip-cargo) SKIP_CARGO=1 ;;
         --skip-qt) SKIP_QT=1 ;;
         --skip-runtime) SKIP_RUNTIME=1 ;;
-        --compact-runtime) COMPACT_RUNTIME=1 ;;
+        --boot-image) BOOT_IMAGE=1 ;;
+        --compact-runtime) RUNTIME_PROFILE=compact ;;
+        --lean-runtime) RUNTIME_PROFILE=lean ;;
         --split-webview) SPLIT_WEBVIEW=1 ;;
+        --aurora-webview) AURORA_WEBVIEW=1 ;;
         --codec2-armv7-runtime) shift; CODEC2_ARMV7_RUNTIME=${1:?--codec2-armv7-runtime needs a directory} ;;
         --no-embed-key) EMBED_KEY=0 ;;
         --no-sign) SIGN=0 ;;
@@ -243,6 +252,23 @@ build_qt() {
             break
         done
     fi
+    if [ "$output" = "$QT_HOST_BUILD-webview" ]; then
+        # Some SDKs only ship these public C++ declarations in a sibling
+        # target. Never copy or link the sibling's CEF or WebView binaries.
+        headers=${PENGUDROID_WEBVIEW_HEADERS:-"$SYSROOT/usr/include/aurorawebview"}
+        if [ ! -f "$headers/webenginecontext.h" ] && [ -z "${PENGUDROID_WEBVIEW_HEADERS:-}" ]; then
+            for candidate in "$SYSROOT.default"/usr/include/aurorawebview "$PSDK_ROOT"/targets/*/usr/include/aurorawebview; do
+                if [ -f "$candidate/webenginecontext.h" ]; then headers=$candidate; break; fi
+            done
+        fi
+        if [ ! -f "$headers/webenginecontext.h" ]; then
+            echo "error: set PENGUDROID_WEBVIEW_HEADERS to the Aurora WebView include directory" >&2
+            exit 1
+        fi
+        mkdir -p "$output/webview-include"
+        cp "$headers/webenginecontext.h" "$headers/ieglcontextdelegate.h" "$output/webview-include/"
+        runtime_args="$runtime_args WEBVIEW_HEADERS=webview-include"
+    fi
     REL_BUILD=$(realpath --relative-to="$HOME" "$output")
     REL_PRO=$(realpath --relative-to="$HOME" "$project")
     if ! "$SDK_CHROOT" bash -c "cd \"\$HOME/$REL_BUILD\" && sb2 -t $TARGET -m sdk-build bash -c 'qmake \"\$HOME/$REL_PRO\" $runtime_args && make -j\$(nproc)'" \
@@ -257,6 +283,9 @@ echo "=== $ARCH: Packager and Qt host (qmake in $TARGET) ==="
 if [ "$SKIP_QT" -eq 0 ]; then
     build_qt "$ROOT/packager/$PKG.pro" "$QT_BUILD" "$WORK_ROOT/qt-build-$ARCH.log"
     build_qt "$ROOT/qt-host/pengudroid-qthost.pro" "$QT_HOST_BUILD" "$WORK_ROOT/qt-host-build-$ARCH.log"
+    if [ "$AURORA_WEBVIEW" -eq 1 ]; then
+        build_qt "$ROOT/qt-host/pengudroid-qthost.pro" "$QT_HOST_BUILD-webview" "$WORK_ROOT/qt-webview-build-$ARCH.log"
+    fi
 fi
 APP_BIN="$QT_BUILD/bin/$PKG"
 QT_HOST_BIN="$QT_HOST_BUILD/bin/pengudroid-qthost"
@@ -286,6 +315,20 @@ install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/template/LICENSE"
 install -m 0644 "$QT_HOST_BIN" "$PAYLOAD/template/qt-host"
 if readelf -d "$QT_HOST_BIN" | grep -Fq '[libruntime-manager-qt5.so.1]'; then
     printf '1\n' > "$PAYLOAD/template/qt-host.open-uri"
+fi
+if [ "$AURORA_WEBVIEW" -eq 1 ]; then
+    browser="$PAYLOAD/template/qt-host-aurora"
+    install -m 0644 "$QT_HOST_BUILD-webview/bin/pengudroid-qthost" "$browser"
+    # auroraapp.prf injects a directory named after the build target, not
+    # the generated app. Retain only the system CEF loader path.
+    chrpath -r /usr/lib/cef "$browser"
+    if readelf -d "$browser" | grep -Fq '[libruntime-manager-qt5.so.1]'; then
+        printf '1\n' > "$browser.open-uri"
+    fi
+    if ! grep -aqF 'PENGUDROID_AURORA_WEBVIEW_FD' "$ARTIFACTS/pengudroid-gui"; then
+        echo "error: runtime lacks the Aurora WebView bridge; rebuild without --skip-cargo" >&2
+        exit 1
+    fi
 fi
 install -m 0644 "$ARTIFACTS/pengudroid-gui" "$PAYLOAD/template/pengudroid"
 
@@ -344,6 +387,13 @@ echo "prepared libraries: $(find "$PAYLOAD/template/lib" -maxdepth 1 -type f | w
 rm -rf "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 cp -a "$MIN_RUNTIME" "$PAYLOAD/template/runtime/$RUNTIME_NAME"
 chmod -R u+rwX,go+rX "$PAYLOAD/template/runtime"
+if [ "$BOOT_IMAGE" -eq 1 ]; then
+    runtime="$PAYLOAD/template/runtime/$RUNTIME_NAME"
+    PENGUDROID_HOST_BIN="$HOST_BIN" PENGUDROID_AOT_RUNTIME="$runtime" \
+        PENGUDROID_AOT_TOOLCHAIN="$GSI_ROOT/system" PENGUDROID_AURORA_SDK="$PSDK_ROOT" \
+        "$ROOT/tools/aot-compile-boot.sh" --arch "$RUNTIME_PREP" \
+        "$runtime/system/framework/pengudroid-boot/$RUNTIME_PREP"
+fi
 
 # Both profiles ship a verifiable provider. In split mode the two Chromium
 # libraries go into the template archive, not into the resource APK.
@@ -394,9 +444,19 @@ readelf -d "$STAGE/usr/bin/$PKG" | grep -q 'libauroraapp.so.2'
 EXCLUSIONS="$WORK/runtime-exclusions.txt"
 mkdir -p "$WORK"
 : > "$EXCLUSIONS"
-if [ "$COMPACT_RUNTIME" -eq 1 ]; then
+if [ "$RUNTIME_PROFILE" = lean ]; then
+    # Reject old --skip-cargo artifacts rather than silently losing text or TLS.
+    for binary in "$PAYLOAD/template/pengudroid" "$SHIM_PATH"; do
+        LC_ALL=C grep -aFq PENGUDROID_SYSTEM_ASSETS "$binary" || {
+            echo "error: $binary lacks Aurora system asset support; rebuild without --skip-cargo" >&2
+            exit 1
+        }
+    done
+    python3 "$ROOT/tools/aurora_lean_metadata.py" "$PAYLOAD/template/runtime/$RUNTIME_NAME"
+fi
+if [ "$RUNTIME_PROFILE" != default ]; then
     python3 "$ROOT/tools/aurora-runtime-exclusions.py" "$PAYLOAD/template" \
-        --host-bin "$HOST_BIN" --runtime "$RUNTIME_NAME" > "$EXCLUSIONS"
+        --host-bin "$HOST_BIN" --runtime "$RUNTIME_NAME" --profile "$RUNTIME_PROFILE" > "$EXCLUSIONS"
 fi
 tar --format=ustar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
     --hard-dereference --anchored --no-wildcards --exclude=webview/webview.apk \

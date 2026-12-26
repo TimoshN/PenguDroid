@@ -4,8 +4,8 @@
 # Aurora 5 only executes files the package manager installed (IMA appraisal),
 # so dex2oat cannot run on the device. The build host runs the Android 17
 # dex2oat of the runtime (build CP2A.260605.012) through Android's own
-# linker and compiles for the guest ISA. Aurora's runtime has no boot image,
-# so the compile is imageless, exactly like the runtime that loads it.
+# linker and compiles for the guest ISA. The default Aurora runtime is
+# imageless; boot image experiments must use matching ART artifacts.
 #
 # ART's x86_64 libart carries no arm64 or arm code generator ("Unknown
 # InstructionSet: Arm64" in JniCallingConvention::Create), so the native
@@ -36,7 +36,10 @@
 # PENGUDROID_AOT_JOBS     dex2oat threads, default: nproc (arm64) or 1 (arm)
 # PENGUDROID_AOT_RUNTIME  runtime tree supplying the boot class path,
 #                         default: the packaged minimal runtime of the arch
-# PENGUDROID_AOT_XMX      dex2oat heap, default 1024m (arm64) / 768m (arm)
+# PENGUDROID_AOT_BOOT_IMAGE  'packaged' for the runtime's single CC image, or
+#                         a dex2oat image location (default: imageless)
+# PENGUDROID_AOT_XMX      dex2oat heap, default 768m (arm or packaged image),
+#                         1024m (imageless arm64)
 # PENGUDROID_AOT_DEX_DIR  location recorded for the DEX files (diagnostics only;
 #                         ART matches odex files by checksum, not by location)
 set -eu
@@ -59,6 +62,12 @@ case "$ARCH" in
         # inside a reserved range, so ART's "low 4 GiB" heap reservations land
         # there instead of depending on the host's mmap layout.
         QEMU_VA=${PENGUDROID_AOT_QEMU_VA-0x400000000}
+        if [[ ${PENGUDROID_AOT_BOOT_IMAGE:-} == packaged ]]; then
+            # The fixed-address boot image fragments the low 4 GiB. Keep
+            # the CC heap below 2 GiB and leave address space for Scudo.
+            XMX_DEFAULT=768m
+            QEMU_VA=${PENGUDROID_AOT_QEMU_VA-0x1000000000}
+        fi
         LIBDIR=lib64 ;;
     arm)
         RUNTIME=${PENGUDROID_AOT_RUNTIME:-$ROOT/target/aurora/android17-armv7-minimal/android17-armv7}
@@ -82,6 +91,15 @@ case "$FILTER" in
         # Machine code needs the guest's code generator: the dex2oat of the
         # runtime tree, under the user-mode emulator.
         TOOLCHAIN=${PENGUDROID_AOT_TOOLCHAIN:-$ROOT/target/aurora/android17-arm64-full/android17-arm64/system}
+        if [[ ${PENGUDROID_AOT_BOOT_IMAGE:-} == packaged ]]; then
+            # Prefer the same user emulator as the boot-image builder without
+            # putting the SDK's other host binaries on PATH.
+            sdk_qemu=${PENGUDROID_AURORA_SDK:-}/sdks/aurora_psdk/usr/bin/$QEMU_BIN
+            if [[ -n ${PENGUDROID_AURORA_SDK:-} && -x $sdk_qemu ]]; then
+                QEMU_BIN=$sdk_qemu
+            fi
+            QEMU_BIN=${PENGUDROID_BOOT_QEMU:-$QEMU_BIN}
+        fi
         QEMU=("$QEMU_BIN")
         [ -z "$QEMU_VA" ] || QEMU+=(-R "$QEMU_VA")
         [ "${PENGUDROID_AOT_QEMU:-1}" != 0 ] || { echo "error: --compiler-filter=$FILTER needs $QEMU_BIN (PENGUDROID_AOT_QEMU=0)" >&2; exit 1; } ;;
@@ -103,6 +121,17 @@ if [ "$ARCH" = arm64 ]; then
     DEX2OAT=$TOOLCHAIN/apex/com.android.art/bin/dex2oat64
 fi
 BOOT_IMAGE=${PENGUDROID_AOT_BOOT_IMAGE:-/apex/com.android.art/javalib/$ANDROID_ISA/boot.art}
+if [[ $BOOT_IMAGE == packaged ]]; then
+    # dex2oat inserts the ISA into this location, just like ART's -Ximage.
+    image_dir="$RUNTIME/system/framework/pengudroid-boot"
+    for component in boot.art boot.oat boot.vdex; do
+        [[ -s "$image_dir/$ANDROID_ISA/$component" ]] || {
+            echo "error: packaged boot image missing $ANDROID_ISA/$component" >&2
+            exit 1
+        }
+    done
+    BOOT_IMAGE="$image_dir/boot.art"
+fi
 
 [ -f "${1:-}" ] || { echo "usage: $0 [--arch arm64|arm] APK OUTDIR" >&2; exit 2; }
 APK=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
@@ -163,62 +192,7 @@ print("aot: " + str(len(names)) + " dex files: " + ", ".join(names))
 PY
 chmod a-w "$WORK"/000-*.dex
 
-LIBS=$(find "$TOOLCHAIN" -type d -name "$LIBDIR" -not -path "*/bootstrap/*" -not -path "*/hwasan/*" | tr '\n' ':')
-export ANDROID_ROOT="$TOOLCHAIN"
-export ANDROID_DATA="$WORK/data"
-export ANDROID_RUNTIME_ROOT="$TOOLCHAIN/apex/com.android.runtime"
-export ANDROID_ART_ROOT="$TOOLCHAIN/apex/com.android.art"
-export ANDROID_I18N_ROOT="$TOOLCHAIN/apex/com.android.i18n"
-export ANDROID_TZDATA_ROOT="$TOOLCHAIN/apex/com.android.tzdata"
-mkdir -p "$ANDROID_DATA"
-
-# liblog only writes to logd. In a private user+mount namespace /dev gets a
-# tmpfs with a fake logdw socket whose datagrams aot-fake-logd.py prints, so
-# dex2oat's diagnostics (and its usage errors) are not lost. Without user
-# namespaces the compile still runs, only silently.
-# Bionic's 32-bit pthread_mutex_t keeps the owning pid in 16 bits, and the
-# host numbers its processes far above 65535: the ARM32 dex2oat aborts at its
-# first lock ("32-bit pthread_mutex_t only supports pids <= 65535"). A private
-# PID namespace numbers the compile from 1.
-PIDNS=""
-if unshare -r -m -f -p --mount-proc true 2>/dev/null; then
-    PIDNS="-f -p --mount-proc"
-fi
-if [ "$ARCH" = arm ] && [ -z "$PIDNS" ]; then
-    echo "error: --arch arm needs user, mount and pid namespaces (unshare -r -m -f -p --mount-proc)" >&2
-    exit 1
-fi
-LOGD=""
-if [ "${PENGUDROID_AOT_LOGD:-1}" != 0 ] && unshare -r -m true 2>/dev/null && command -v python3 >/dev/null; then
-    LOGD=$WORK/logd
-    mkdir -p "$LOGD"
-fi
-run_command_file() {
-    if [ -n "$LOGD" ]; then
-        # shellcheck disable=SC2086
-        unshare -r -m $PIDNS bash -c '
-            set -eu
-            mount -t tmpfs tmpfs "$1"
-            mkdir -p "$1/socket"
-            for node in null zero random urandom; do
-                : > "$1/$node"
-                mount --bind "/dev/$node" "$1/$node"
-            done
-            mount --bind "$1" /dev
-            python3 "$2" /dev/socket/logdw >> "$3" 2>&1 &
-            logd=$!
-            trap "kill \$logd 2>/dev/null" EXIT
-            sleep 0.3
-            LD_LIBRARY_PATH="$4" bash "$5"
-            rc=$?
-            exit $rc' bash "$LOGD" "$ROOT/tools/aot-fake-logd.py" "$WORK/dex2oat.log" "$LIBS" "$1"
-    elif [ -n "$PIDNS" ]; then
-        # shellcheck disable=SC2086
-        unshare -r -m $PIDNS bash -c 'LD_LIBRARY_PATH="$1" bash "$2"' bash "$LIBS" "$1"
-    else
-        LD_LIBRARY_PATH="$LIBS" bash "$1"
-    fi
-}
+source "$ROOT/tools/art/dex2oat-env.sh"
 
 context=${PENGUDROID_AOT_CONTEXT-}
 # The context's relative element names resolve inside the scratch directory.
@@ -283,6 +257,34 @@ while read -r dex; do
     [ -z "$context" ] || context="$context:"
     context="$context$DEX_DIR/$dex"
 done < "$WORK/dex-list.txt"
+
+if [[ ${PENGUDROID_AOT_BOOT_IMAGE:-} == packaged ]]; then
+    # dex2oat can succeed by falling back to an imageless compile. Require
+    # the exact single-image dependency instead of packaging unusable ODEX.
+    python3 - "$image_dir/$ANDROID_ISA/boot.art" "$WORK/boot.txt" "$WORK/dex-list.txt" "$OUT" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+image, jars, dex_list, out = map(Path, sys.argv[1:])
+with image.open('rb') as stream:
+    header = stream.read(28)
+# Android 17 ImageHeader v119, little-endian on both ARM targets.
+if len(header) != 28 or header[:8] != b'art\n119\0':
+    sys.exit('error: unsupported packaged ART image header')
+count, checksum = struct.unpack_from('<I8xI', header, 12)
+if count != len(jars.read_text().splitlines()):
+    sys.exit('error: boot image does not cover the complete boot class path')
+dependency = f'i;{count}/{checksum:08x}'
+for dex in dex_list.read_text().splitlines():
+    odex = out / Path(dex).with_suffix('.odex')
+    with odex.open('rb') as stream:
+        metadata = stream.read(65536)
+    if b'\0bootclasspath-checksums\0' + dependency.encode() + b'\0' not in metadata:
+        sys.exit(f'error: {odex.name} not compiled against packaged boot image {dependency}')
+print(f'aot: confirmed packaged boot image {dependency} for all DEX files')
+PY
+fi
 
 if [ -n "$LOGD" ]; then
     grep -E "dex2oat took|^[WEF]/|class loader context|Setup compiler" "$WORK/dex2oat.log" > "$OUT/dex2oat.log" || true

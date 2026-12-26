@@ -13,6 +13,7 @@
 mod android_id;
 mod apk;
 mod apphost;
+mod aurora_assets;
 mod aurora_dbus;
 mod aurora_settings;
 mod battery;
@@ -23,6 +24,7 @@ mod broker;
 mod bundle;
 mod camera_discovery;
 mod camera_pixels;
+mod qt_transport;
 mod client;
 mod compat;
 mod deps;

@@ -8,6 +8,14 @@ pub(crate) fn report(xmx: &str, extra: &[String], aot_pairs: Option<usize>, enab
         Some(count) => count.to_string(),
     };
     let profile = describe(crate::nativelib::host_abi(), xmx, extra, &aot, |key| {
+        if key == crate::qt_transport::WEBVIEW {
+            // The FD number has already been removed from the environment.
+            return crate::qt_transport::ART_WEBVIEW
+                .lock()
+                .unwrap()
+                .is_some()
+                .then(|| "1".into());
+        }
         std::env::var(key).ok()
     });
     eprintln!("pengudroid launch profile: {profile}");
@@ -81,7 +89,9 @@ fn describe(
     } else {
         "gralloc"
     };
-    let webview = if !env("PENGUDROID_WEBVIEW").is_some_and(|s| s != "0") {
+    let webview = if enabled(crate::qt_transport::WEBVIEW) {
+        "aurora"
+    } else if !env("PENGUDROID_WEBVIEW").is_some_and(|s| s != "0") {
         "off"
     } else if env("PENGUDROID_WEBVIEW_SOFTWARE").is_some_and(|s| s != "0") {
         "software"
@@ -105,6 +115,16 @@ mod tests {
         assert!(profile.contains("xint=true jit=false aot=0 heap=256m"));
         assert!(profile.contains("codec2=off"));
         assert!(!profile.contains("secret"));
+    }
+
+    #[test]
+    fn aurora_provider_is_not_reported_as_disabled_chromium() {
+        for abi in ["armeabi-v7a", "arm64-v8a"] {
+            let profile = describe(abi, "512m", &[], "0", |key| {
+                (key == crate::qt_transport::WEBVIEW).then(|| "1".into())
+            });
+            assert!(profile.ends_with("webview=aurora"));
+        }
     }
 
     #[test]

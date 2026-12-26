@@ -149,6 +149,7 @@ int build(const QCommandLineParser &parser)
             config.gzipLevel = parser.value(QStringLiteral("level")).toInt();
         config.standalone = parser.isSet(QStringLiteral("standalone"));
         config.webView = !parser.isSet(QStringLiteral("no-webview"));
+        config.auroraWebView = parser.isSet(QStringLiteral("aurora-webview"));
         config.sign = !parser.isSet(QStringLiteral("no-sign"));
         config.verify = !parser.isSet(QStringLiteral("no-verify"));
     }
@@ -436,6 +437,7 @@ int run(int argc, char *argv[])
                        outputOption, templateOption, keyOption, certOption, permissionOption, categoryOption,
                        levelOption, entryOption, idOption, rpmOption, noVerifyOption,
                        QCommandLineOption(QStringLiteral("standalone"), QStringLiteral("use the legacy launcher without Qt host or WebView")),
+                       QCommandLineOption(QStringLiteral("aurora-webview"), QStringLiteral("use experimental Aurora WebView instead of bundling Android Chromium")),
                        QCommandLineOption(QStringLiteral("no-webview"), QStringLiteral("omit the system WebView provider")),
                        QCommandLineOption(QStringLiteral("no-sign"), QStringLiteral("leave the RPM unsigned"))});
     parser.addPositionalArgument(QStringLiteral("command"),

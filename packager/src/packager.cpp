@@ -520,6 +520,7 @@ QJsonObject Template::toJson() const
     out.insert(QStringLiteral("pengudroidBinaryPresent"), QFileInfo::exists(pengudroidBinary));
     out.insert(QStringLiteral("qtHostPresent"), hasFile(qtHostBinary));
     out.insert(QStringLiteral("webViewPresent"), webViewPresent());
+    out.insert(QStringLiteral("auroraWebViewPresent"), hasFile(qtHostBinary + QStringLiteral("-aurora")));
     const Codec2Profile profile = codec2Profile();
     out.insert(QStringLiteral("codec2Available"), profile != Codec2Profile::Disabled);
     out.insert(QStringLiteral("recordingAvailable"), profile == Codec2Profile::Recording);
@@ -830,6 +831,7 @@ BuildConfig BuildConfig::fromJson(const QJsonObject &json)
     c.gzipLevel = json.value(QStringLiteral("gzipLevel")).toInt(c.gzipLevel);
     c.standalone = json.value(QStringLiteral("standalone")).toBool(false);
     c.webView = json.value(QStringLiteral("webView")).toBool(true);
+    c.auroraWebView = json.value(QStringLiteral("auroraWebView")).toBool(false);
     c.sign = json.value(QStringLiteral("sign")).toBool(true);
     c.verify = json.value(QStringLiteral("verify")).toBool(true);
     c.keyFile = s("keyFile");
@@ -1266,8 +1268,17 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         return false;
     }
     const bool qtHost = !config.standalone;
-    const bool includeWebView = qtHost && config.webView;
-    if (qtHost && (!hasFile(tpl.qtHostBinary) || tpl.member(QStringLiteral("lib/libEGL.so")).size <= 0)) {
+    if (config.auroraWebView && (!qtHost || !config.webView)) {
+        *error = QStringLiteral("Aurora WebView requires Qt host and enabled WebView");
+        return false;
+    }
+    const QString host = config.auroraWebView ? tpl.qtHostBinary + QStringLiteral("-aurora") : tpl.qtHostBinary;
+    const bool includeWebView = qtHost && config.webView && !config.auroraWebView;
+    if (config.auroraWebView && !hasFile(host)) {
+        *error = QStringLiteral("Missing Aurora WebView host in template");
+        return false;
+    }
+    if (qtHost && (!hasFile(host) || tpl.member(QStringLiteral("lib/libEGL.so")).size <= 0)) {
         *error = QStringLiteral("Qt host template is incomplete; reinstall this Packager or use --standalone");
         return false;
     }
@@ -1363,6 +1374,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
                                       : QStringList();
     if (qtHost)
         log(QStringLiteral("Qt host: %1; WebView: %2").arg(qtArgs.join(QLatin1Char(' ')),
+                                                           config.auroraWebView ? QStringLiteral("aurora") :
                                                            includeWebView ? QStringLiteral("on") : QStringLiteral("off")));
     if (includeWebView && arch == QLatin1String("armv7hl"))
         r.warnings.append(QStringLiteral("ARMv7 WebView may render some pages without system font text"));
@@ -1486,7 +1498,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     for (AppApk *apk : apks)
         total += QFileInfo(apk->zip.path()).size();
     if (qtHost)
-        total += QFileInfo(tpl.qtHostBinary).size();
+        total += QFileInfo(host).size();
     if (includeWebView) {
         total += QFileInfo(tpl.webViewApk).size();
         for (const FileSource &source : webViewLibraries)
@@ -1520,12 +1532,12 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     const quint32 fileMode = 0000644;
 
     // Older and reduced SDK templates have no RuntimeDispatcher receiver.
-    const bool openUri = qtHost && hasFile(tpl.qtHostBinary + QStringLiteral(".open-uri"));
+    const bool openUri = qtHost && hasFile(host + QStringLiteral(".open-uri"));
     const QStringList targets = openUri ? manifest.openUriTargets : QStringList();
     const QByteArray desktop = desktopFile(cfg, qtArgs, targets).toUtf8();
     bool ok = true;
     ok = ok && addFile(QStringLiteral("usr/bin/") + cfg.package, 0000755,
-                       qtHost ? tpl.qtHostBinary : tpl.pengudroidBinary);
+                       qtHost ? host : tpl.pengudroidBinary);
     ok = ok && addBytes(desktopPath, fileMode, desktop);
     for (int size : kIconSizes) {
         const QString target = QStringLiteral("usr/share/icons/hicolor/%1x%2/apps/%3.png")

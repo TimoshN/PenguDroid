@@ -120,6 +120,7 @@ struct BuildConfig {
     int gzipLevel = 6;
     bool standalone = false;
     bool webView = true;
+    bool auroraWebView = false;
     bool sign = true;
     bool verify = true;
     QString keyFile;

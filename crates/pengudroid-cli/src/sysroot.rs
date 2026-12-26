@@ -422,6 +422,20 @@ impl Layout {
         data_only_arch(&self.root) == Some(self.arch)
     }
 
+    // ART adds the ISA directory itself. A boot image must remain optional:
+    // keep the normal location for other targets and incomplete packages.
+    fn staged_boot_image(&self) -> Option<PathBuf> {
+        if !matches!(self.arch, RuntimeArch::Arm | RuntimeArch::Arm64) {
+            return None;
+        }
+        let root = self.framework.join("pengudroid-boot");
+        let isa = root.join(self.arch.boot_dir());
+        ["boot.art", "boot.oat", "boot.vdex"]
+            .iter()
+            .all(|file| isa.join(file).is_file())
+            .then(|| root.join("boot.art"))
+    }
+
     /// Files ART needs, with a description. Data-only runtimes inspect the
     /// exec-capable prepared library directory instead of missing source ELF
     /// files in the noexec data partition.
@@ -1138,6 +1152,7 @@ fn resolve_launch_geometry(
 /// `pengudroid art-test --sysroot <dir>`
 pub fn art_test(args: &[String]) -> i32 {
     let preview_grant = crate::camera_discovery::take_inherited_grant();
+    let webview_fd = crate::qt_transport::take(crate::qt_transport::WEBVIEW);
     let mut root: Option<PathBuf> = None;
     let mut passthrough: Vec<String> = Vec::new();
     let mut native_bridge: Option<String> = None;
@@ -1502,6 +1517,23 @@ pub fn art_test(args: &[String]) -> i32 {
     // back into the guest. Pass the canonical backing directory to it.
     let android_data = android_data_dir(&layout);
     let android_data = std::fs::canonicalize(&android_data).unwrap_or(android_data);
+    cmd.env_remove("PENGUDROID_SYSTEM_ASSETS");
+    // Keep the private directory alive while waiting for the child. In Qt
+    // mode exec replaces us, and the next launch cleans up stale directories.
+    let system_assets = if layout.data_only() {
+        match crate::aurora_assets::prepare(&layout.root, &android_data) {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("pengudroid: cannot prepare Aurora fonts and CA roots: {error}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(dir) = &system_assets {
+        cmd.env("PENGUDROID_SYSTEM_ASSETS", dir.path());
+    }
     if crate::psb_compat::runtime_environment_enabled() {
         // The native shim is already loaded when __art starts, so this must be
         // present in the helper's initial environment rather than set later
@@ -1580,6 +1612,7 @@ pub fn art_test(args: &[String]) -> i32 {
     // a user-supplied diagnostic wrapper or retaining it while waiting.
     if std::env::var_os("PENGUDROID_DEBUG_WRAP").is_none() {
         crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
+        crate::qt_transport::forward(&mut cmd, crate::qt_transport::WEBVIEW, webview_fd.as_ref());
         if preview_grant.is_some() {
             // Camera2 paints a CPU-written BufferQueue. Without the hosted
             // TextureView import, EGL creates a texture with no pixel data.
@@ -1597,7 +1630,7 @@ pub fn art_test(args: &[String]) -> i32 {
         return 1;
     }
     let child = cmd.spawn();
-    drop(preview_grant);
+    drop((preview_grant, webview_fd));
     let helper_status = child.and_then(|mut child| child.wait());
     eprintln!("art: helper status result = {helper_status:?}");
     match helper_status {
@@ -1708,6 +1741,8 @@ fn java_library_path(
 /// `pengudroid __art --sysroot <dir>` — load libart and try to start a VM.
 pub fn art_main(args: &[String]) -> i32 {
     crate::camera_discovery::init_art_grant();
+    *crate::qt_transport::ART_WEBVIEW.lock().unwrap() =
+        crate::qt_transport::take(crate::qt_transport::WEBVIEW);
     let mut root: Option<PathBuf> = None;
     let mut libs: Option<PathBuf> = None;
     let mut main_class: Option<String> = None;
@@ -1897,15 +1932,16 @@ pub fn art_main(args: &[String]) -> i32 {
     };
     crate::boot_dex_paging::configure(layout.framework.join("framework.jar"));
     let mut image_location = layout.framework.join("boot.art");
-    if cfg!(target_arch = "arm")
-        && std::env::var_os("PENGUDROID_ART_BOOT_IMAGE").as_deref() == Some(std::ffi::OsStr::new("1"))
-    {
-        let staged = layout.framework.join("pengudroid-boot");
-        if staged.join("arm/boot.art").is_file() {
-            image_location = staged.join("boot.art");
-            println!("art: experimental ARM32 boot image requested: {} (ART validates compatibility)", image_location.display());
+    if std::env::var_os("PENGUDROID_ART_BOOT_IMAGE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if let Some(staged) = layout.staged_boot_image() {
+            image_location = staged;
+            println!(
+                "art: experimental {} boot image requested: {} (ART validates compatibility)",
+                layout.arch.label(),
+                image_location.display()
+            );
         } else {
-            eprintln!("art: experimental ARM32 boot image not packaged; keeping the default image location");
+            eprintln!("art: no complete boot image for this ISA; keeping the default image location");
         }
     }
     // AndroidRuntime normally passes the system language tag when it starts
@@ -3985,6 +4021,27 @@ mod tests {
             android.boot_images,
             android.android_root.join("framework/arm64")
         );
+    }
+
+    #[test]
+    fn staged_boot_image_requires_matching_isa_and_all_three_files() {
+        for arch in [RuntimeArch::Arm, RuntimeArch::Arm64] {
+            let fixture = Fixture::android17_arch(arch);
+            let layout = Layout::detect(&fixture.0).unwrap();
+            let root = "system/framework/pengudroid-boot";
+            let other = if arch == RuntimeArch::Arm { "arm64" } else { "arm" };
+            for ext in ["art", "oat", "vdex"] {
+                fixture.write(&format!("{root}/{other}/boot.{ext}"), b"foreign");
+            }
+            for ext in ["art", "oat", "vdex"] {
+                assert!(layout.staged_boot_image().is_none());
+                fixture.write(&format!("{root}/{}/boot.{ext}", arch.boot_dir()), b"image");
+            }
+            assert_eq!(
+                layout.staged_boot_image().unwrap(),
+                layout.framework.join("pengudroid-boot/boot.art")
+            );
+        }
     }
 
     #[test]

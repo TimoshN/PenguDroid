@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+#[cfg(test)]
+use crate::qt_transport::is_stream as is_preview_transport;
 use std::sync::{Mutex, OnceLock};
 
 const PREVIEW_FD: &str = "PENGUDROID_CAMERA2_PREVIEW_FD";
@@ -23,92 +24,34 @@ static ART_GRANT: Mutex<Option<Grant>> = Mutex::new(None);
 
 /// Called at entry to launch/art-test, before they can start other threads.
 pub(super) fn take_inherited_grant() -> Option<Grant> {
-    let value = std::env::var_os(PREVIEW_FD);
+    let fd = crate::qt_transport::take(PREVIEW_FD);
     let photo = std::env::var(PHOTO).as_deref() == Ok("1");
     let video =
         photo && cfg!(any(target_arch = "aarch64", target_arch = "arm"))
             && std::env::var(VIDEO).as_deref() == Ok("1");
     // SAFETY: the command handlers call this before creating any threads.
     unsafe {
-        for key in [PREVIEW_FD, PHOTO, VIDEO] {
+        for key in [PHOTO, VIDEO] {
             if std::env::var_os(key).is_some() {
                 std::env::remove_var(key);
             }
         }
     }
-    let value = value?.into_string().ok()?;
-    if std::env::var("PENGUDROID_QT_HOST").as_deref() != Ok("1")
-        || std::env::var_os("PENGUDROID_CAMERA2_DISCOVERY_MODES").is_none()
-    {
+    if std::env::var_os("PENGUDROID_CAMERA2_DISCOVERY_MODES").is_none() {
         return None;
     }
-    let raw = value.parse::<i32>().ok().filter(|fd| *fd >= 3)?;
-    is_preview_transport(raw).then(|| {
-        // SAFETY: verified live, inherited socket with CLOEXEC set; this
-        // process owns the handle and has not passed it elsewhere.
-        Grant {
-            fd: unsafe { OwnedFd::from_raw_fd(raw) },
-            photo,
-            video,
-        }
-    })
-}
-
-fn is_preview_transport(fd: i32) -> bool {
-    unsafe {
-        // Trust only an unnamed Unix stream on both ends; a numeric env var
-        // alone cannot create a grant or substitute a listening/path socket.
-        let mut ty = 0i32;
-        let mut len = std::mem::size_of_val(&ty) as libc::socklen_t;
-        if libc::fcntl(fd, libc::F_GETFD) != 0
-            || libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_TYPE,
-                (&raw mut ty).cast(),
-                &mut len,
-            ) != 0
-            || ty != libc::SOCK_STREAM
-        {
-            return false;
-        }
-        let mut addr: libc::sockaddr_un = std::mem::zeroed();
-        let size = std::mem::size_of_val(&addr) as libc::socklen_t;
-        let unnamed = std::mem::offset_of!(libc::sockaddr_un, sun_path) as libc::socklen_t;
-        len = size;
-        if libc::getsockname(fd, (&raw mut addr).cast(), &mut len) != 0
-            || addr.sun_family != libc::AF_UNIX as libc::sa_family_t
-            || len != unnamed
-        {
-            return false;
-        }
-        len = size;
-        libc::getpeername(fd, (&raw mut addr).cast(), &mut len) == 0
-            && addr.sun_family == libc::AF_UNIX as libc::sa_family_t
-            && len == unnamed
-            && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
-    }
+    Some(Grant { fd: fd?, photo, video })
 }
 
 pub(super) fn forward_grant(cmd: &mut std::process::Command, grant: Option<&Grant>) {
-    cmd.env_remove(PREVIEW_FD).env_remove(PHOTO).env_remove(VIDEO);
+    crate::qt_transport::forward(cmd, PREVIEW_FD, grant.map(|g| &g.fd));
+    cmd.env_remove(PHOTO).env_remove(VIDEO);
     if let Some(grant) = grant {
-        let raw = grant.fd.as_raw_fd();
-        cmd.env(PREVIEW_FD, raw.to_string());
         if grant.photo {
             cmd.env(PHOTO, "1");
         }
         if grant.video {
             cmd.env(VIDEO, "1");
-        }
-        // SAFETY: just fcntl in the child. Caller owns fd until cmd.spawn().
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(raw, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
         }
     }
 }

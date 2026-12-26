@@ -740,6 +740,71 @@ fn publish_provider(
     Some(loaded)
 }
 
+/// An explicitly selected, in-process framework provider, not a replacement
+/// APK. Never use this path as a fallback for failed Chromium verification.
+pub(super) fn install_aurora(env: &JniEnv, socket: std::os::fd::OwnedFd) -> Option<()> {
+    use std::os::fd::AsRawFd;
+    let _frame = env.local_frame(32)?;
+    let factory = env.find_class("android/webkit/WebViewFactory")?;
+    let instance = env.static_field_id(factory, "sProviderInstance", "Landroid/webkit/WebViewFactoryProvider;")?;
+    if !env.static_object_field(factory, instance).is_null() {
+        return None;
+    }
+    let class = env.load_embedded_class(
+        include_bytes!("../../../runtime/aurora-webview/classes.dex"),
+        "org.pengudroid.runtime.AuroraWebView",
+    )?;
+    let create = env.static_method_id(class, "create", "(I)Ljava/lang/Object;")?;
+    let provider = env.call_static_object(class, create, &[JValue { i: socket.as_raw_fd() }])?;
+    if provider.is_null() || !env.set_static_object_field(factory, instance, provider) {
+        return None;
+    }
+    set_feature(env, true)?;
+    println!("webview: Aurora system provider installed");
+    Some(())
+}
+
+// Compare only explicit diagnostic launches. A fresh random value shared
+// between the two runs makes the opaque route tags comparable only in that pair.
+pub(super) fn take_navigation_probe() -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let marker = crate::runtime::cache_root()?.join("webview-compare-once");
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&marker)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    std::fs::remove_file(marker).ok()?;
+    let mut nonce = String::new();
+    file.take(65).read_to_string(&mut nonce).ok()?;
+    (nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit())).then_some(nonce)
+}
+
+pub(super) fn observe_navigation(env: &JniEnv, nonce: &str) -> Option<()> {
+    let _frame = env.local_frame(32)?;
+    let factory = env.find_class("android/webkit/WebViewFactory")?;
+    let instance = env.static_field_id(factory, "sProviderInstance", "Landroid/webkit/WebViewFactoryProvider;")?;
+    let provider = env.static_object_field(factory, instance);
+    if provider.is_null() {
+        return None;
+    }
+    let class = env.load_embedded_class(
+        include_bytes!("../../../runtime/aurora-webview/classes.dex"),
+        "org.pengudroid.runtime.NavigationProbe",
+    )?;
+    let wrap = env.static_method_id(class, "wrap", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;")?;
+    let wrapped = env.call_static_object(class, wrap, &[JValue { l: provider }, JValue { l: env.new_string(nonce) }])?;
+    if wrapped.is_null() || !env.set_static_object_field(factory, instance, wrapped) {
+        return None;
+    }
+    println!("web-compare: armed");
+    Some(())
+}
+
 fn set_feature(env: &JniEnv, available: bool) -> Option<()> {
     // API 37 answers SDK feature queries from the shared cache before IPC.
     let _frame = env.local_frame(16)?;

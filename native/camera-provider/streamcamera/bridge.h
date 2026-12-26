@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -62,9 +63,24 @@ public:
     virtual void stop() = 0;
 };
 
+// Only the host UI can change eligibility. Each foreground interval has
+// a distinct odd generation, so even a brief focus loss ends an old stream.
+class Foreground {
+public:
+    Foreground();
+    ~Foreground();
+    bool valid() const { return wake_ >= 0; }
+    bool set(bool enabled);
+
+private:
+    friend bool serve(int, Backend&, Foreground*);
+    const int wake_;
+    std::atomic<unsigned> generation_{1};
+};
+
 // One authorized transport, at most one running camera. EOF, bad framing,
 // failed writes and inactivity always stop physical acquisition.
-bool serve(int fd, Backend& camera);
+bool serve(int fd, Backend& camera, Foreground* foreground = nullptr);
 
 // Optional aggregate counters. No pixels or vendor camera IDs cross this
 // boundary. The sink runs on the broker thread, never the driver callback.

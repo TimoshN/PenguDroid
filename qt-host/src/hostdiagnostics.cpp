@@ -141,7 +141,7 @@ void HostDiagnostics::handleLine(const QString &line)
             "aot=(?<aot>[0-9]+|error|off) heap=(?<heap>[0-9]+[kKmMgG]?|unknown) "
             "warmup=(?<warmup>[0-9]+|default) threshold=(?<threshold>[0-9]+|default) "
             "codec2=(?<codec2>off|default|software|streamcamera) "
-            "graphics=(?<graphics>dmabuf|shm|auto|ring|gralloc) webview=(?<webview>off|software|auto)$"));
+            "graphics=(?<graphics>dmabuf|shm|auto|ring|gralloc) webview=(?<webview>off|software|auto|aurora)$"));
         const auto match = profile.match(line.mid(sizeof(kProfilePrefix) - 1));
         if (match.hasMatch()) {
             for (const auto &name : profile.namedCaptureGroups().mid(1))

@@ -20,6 +20,7 @@ pengudroid-hostgpu.workspace = true
 pengudroid-nativebridge.workspace = true
 pengudroid-daemon.workspace = true
 libc.workspace = true
+libloading = "0.8"
 wayland-client = { workspace = true, optional = true }
 wayland-scanner = { version = "0.31.7", optional = true }
 wayland-backend = { version = "0.3", optional = true }

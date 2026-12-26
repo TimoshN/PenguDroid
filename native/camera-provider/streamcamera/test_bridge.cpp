@@ -126,6 +126,48 @@ int main() {
     close(guestDup);
 
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+    // Match the Java guest: foreground loss before the very first START,
+    // a denied background request, and another loss with a live sensor.
+    Foreground foreground;
+    assert(foreground.valid());
+    std::thread resumable([&] { clean = serve(sockets[0], *backend, &foreground); });
+    {
+        Client client(sockets[1]);
+        const auto modes = client.list();
+        assert(modes && modes->size() == 2);
+        const auto check = [&] {
+            // PhotoOutput checks the active grant again after JPEG encoding.
+            const uint32_t request[] = {0x31434450, 12, 0};
+            uint32_t response[3];
+            assert(write(sockets[1], request, sizeof(request)) == sizeof(request));
+            assert(recv(sockets[1], response, sizeof(response), MSG_WAITALL) == sizeof(response));
+            assert(response[0] == request[0] && response[2] == 0);
+            return response[1];
+        };
+        const Mode front = modes->at(1), rear = modes->at(0);
+        assert(foreground.set(false) && foreground.set(true));
+        assert(client.start(front) && client.nextFrame(front, 500ms));
+        assert(check() == 6);
+        assert(foreground.set(false));
+        // No guest command should be needed to release the sensor.
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (resources() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        assert(resources() == 0 && check() == 11);
+        assert(!client.nextFrame(front, 500ms));
+        assert(!client.start(rear) && resources() == 0);
+        assert(foreground.set(true) && resources() == 0);
+        assert(client.start(rear) && client.nextFrame(rear, 500ms));
+        // Rapid background/foreground must not revive the previous capture.
+        assert(foreground.set(false) && foreground.set(true));
+        assert(!client.nextFrame(rear, 500ms) && resources() == 0);
+        assert(client.start(front) && client.nextFrame(front, 500ms));
+        client.stop(front);
+    }
+    resumable.join();
+    assert(clean && resources() == 0);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
     std::thread malformed([&] { clean = serve(sockets[0], *backend); });
     // Wrong magic; a public or malformed peer cannot start a camera.
     const char garbage[12] = {};
@@ -134,5 +176,5 @@ int main() {
     malformed.join();
     assert(!clean && resources() == 0);
     dlclose(driver);
-    std::puts("StreamCamera bridge: discovery, I420 bytes, teardown (stop/idle/EOF/revoke), malformed packet passed");
+    std::puts("StreamCamera bridge: discovery, I420 bytes, suspend/resume, teardown (stop/idle/EOF/revoke), malformed packet passed");
 }

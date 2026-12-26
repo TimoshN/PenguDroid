@@ -14,6 +14,15 @@
 #include "guestnotifications.h"
 #include "auroracalls.h"
 #include "runtime-version.h"
+#ifdef PENGUDROID_AURORA_WEBVIEW
+#include "aurorawebview.h"
+#include "webenginehost.h"
+#include "aurorawebcontext.h"
+#include <webenginecontext.h>
+// Stable CEF C API. The Aurora WebView development package supplies the
+// library but not the CEF headers. Entries 4..7 are the Chromium version.
+extern "C" int cef_version_info(int entry);
+#endif
 #ifndef Q_MOC_RUN // Qt 5.6 moc cannot parse C++17 nested namespaces.
 #include "../../native/camera-provider/streamcamera/bridge.h"
 #endif
@@ -144,6 +153,9 @@ void logMessage(QtMsgType type, const QMessageLogContext &, const QString &messa
 struct Options
 {
     bool selfTest = false;
+#ifdef PENGUDROID_AURORA_WEBVIEW
+    WebEngineHost *browser = nullptr;
+#endif
     bool cameraDiscovery = false;
     bool cameraPreview = false;
     bool cameraPhoto = false;
@@ -426,8 +438,8 @@ void cameraStats(const bridge::Mode &mode, const bridge::CameraWindow &w, bool l
           w.reads ? w.waitNs / 1e6 / w.reads : 0, int(last));
 }
 
-// The Qt process retains the power to shut down the peer socket, even if the
-// guest is stuck in a graphics call or has duplicated its end of the socket.
+// Focus loss stops physical acquisition without spending the one-launch
+// socket. Guest exit, link loss and host shutdown revoke it permanently.
 class CameraGrant final : public QObject {
 public:
     ~CameraGrant() { revoke(); if (worker.joinable()) worker.join(); }
@@ -437,7 +449,7 @@ public:
     int open() {
         auto backend = bridge::createStreamCameraBackend(sink);
         int pair[2];
-        if (!backend || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+        if (!backend || !foreground.valid() || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
             return -1;
         control = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
         if (control < 0) {
@@ -445,14 +457,25 @@ public:
             close(pair[1]);
             return -1;
         }
-        worker = std::thread([fd = pair[0], camera = std::move(backend)] {
-            bridge::serve(fd, *camera);
+        worker = std::thread([this, fd = pair[0], camera = std::move(backend)] {
+            bridge::serve(fd, *camera, &foreground);
         });
         return pair[1];
     }
 
+    void setForeground(bool active) {
+        if (control < 0 || eligible == active) return;
+        if (!foreground.set(active)) {
+            revoke();
+            return;
+        }
+        eligible = active;
+        qInfo("camera2-preview: foreground %s", active ? "restored" : "suspended");
+    }
+
     void revoke() {
         if (control < 0) return;
+        foreground.set(false);
         shutdown(control, SHUT_RDWR);
         close(control);
         control = -1;
@@ -460,6 +483,8 @@ public:
     }
 private:
     int control = -1;
+    bool eligible = true;
+    bridge::Foreground foreground;
     std::thread worker;
 };
 
@@ -552,17 +577,18 @@ private:
     bool pending = false, busy = false;
 };
 
-// Qt 5 closes its own child plumbing before exec, but our camera fd must be
-// inherited only by this child, not by any concurrent host subprocess.
-class CameraGuest final : public QProcess {
+// Only this child inherits the private sockets, not the daemon or a
+// concurrent browser subprocess. All descriptors stay CLOEXEC in Qt.
+class RuntimeGuest final : public QProcess {
 public:
-    explicit CameraGuest(int fd) : QProcess(qApp), fd(fd) {}
+    RuntimeGuest(int camera, int web) : QProcess(qApp), camera(camera), web(web) {}
 protected:
     void setupChildProcess() override {
-        if (fcntl(fd, F_SETFD, 0) < 0) _exit(126);
+        for (int fd : {camera, web})
+            if (fd >= 0 && fcntl(fd, F_SETFD, 0) < 0) _exit(126);
     }
 private:
-    int fd;
+    int camera, web;
 };
 
 void monitorGuest(QProcess *process, HostDiagnostics &diagnostics, HostStorage &storage, CameraGrant *grant = nullptr)
@@ -608,47 +634,51 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStora
     const QStringList command = commandLine(options.binary, arguments);
     qWarning("qthost: launching guest: %s",
              qPrintable(command.join(QLatin1Char(' '))));
+    int camera = -1, web = -1;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove(QStringLiteral("PENGUDROID_AURORA_WEBVIEW_FD"));
+#ifdef PENGUDROID_AURORA_WEBVIEW
+    if (!options.browser || (web = options.browser->guestFd()) < 0) {
+        diagnostics.fail(QObject::tr("Не удалось создать канал Aurora WebView."));
+        return;
+    }
+    env.insert(QStringLiteral("PENGUDROID_AURORA_WEBVIEW_FD"), QString::number(web));
+    QStringList version;
+    for (int i = 4; i <= 7; ++i)
+        version << QString::number(cef_version_info(i));
+    env.insert(QStringLiteral("PENGUDROID_AURORA_CHROME_VERSION"), version.join(QLatin1Char('.')));
+#endif
     if (grant && qGuiApp->applicationState() == Qt::ApplicationActive
             && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty()) {
-        const int fd = grant->open();
-        if (fd >= 0) {
-            auto *guest = new CameraGuest(fd);
-            auto env = QProcessEnvironment::systemEnvironment();
-            env.insert(QStringLiteral("PENGUDROID_CAMERA2_PREVIEW_FD"), QString::number(fd));
+        camera = grant->open();
+        if (camera >= 0) {
+            env.insert(QStringLiteral("PENGUDROID_CAMERA2_PREVIEW_FD"), QString::number(camera));
             env.remove(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"));
             env.remove(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"));
             if (options.cameraPhoto)
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"), QStringLiteral("1"));
             if (options.cameraVideo && options.microphone)
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"), QStringLiteral("1"));
-            guest->setProcessEnvironment(env);
-            guest->setProcessChannelMode(QProcess::MergedChannels);
-            guest->setStandardOutputFile(bootstrapLog);
-            links.attach(guest);
-            guest->start(command.first(), command.mid(1));
-            const bool started = guest->waitForStarted(3000);
-            close(fd);
-            if (started) {
-                monitorGuest(guest, diagnostics, storage, grant);
-                if (guest->state() == QProcess::NotRunning) {
-                    grant->revoke();
-                    diagnostics.fail(QObject::tr("Android-загрузчик завершился сразу после запуска."));
-                    guest->deleteLater();
-                }
-                qInfo("camera2-preview: passed foreground preview grant to runtime launcher");
-                return;
-            }
-            grant->revoke();
-            guest->deleteLater();
-        }
-        qWarning("camera2-preview: preview unavailable; falling back to discovery");
+        } else qWarning("camera2-preview: preview unavailable; falling back to discovery");
     }
-    auto *guest = new QProcess(qApp);
+    auto *guest = new RuntimeGuest(camera, web);
+    guest->setProcessEnvironment(env);
     guest->setProcessChannelMode(QProcess::MergedChannels);
     guest->setStandardOutputFile(bootstrapLog);
-    monitorGuest(guest, diagnostics, storage);
+    monitorGuest(guest, diagnostics, storage, camera >= 0 ? grant : nullptr);
     links.attach(guest);
     guest->start(command.first(), command.mid(1));
+    if (camera >= 0 || web >= 0) {
+        const bool started = guest->waitForStarted(3000);
+        if (camera >= 0) {
+            close(camera);
+            if (!started) grant->revoke();
+            else qInfo("camera2-preview: passed foreground preview grant to runtime launcher");
+        }
+#ifdef PENGUDROID_AURORA_WEBVIEW
+        options.browser->closePeer();
+#endif
+    }
 }
 
 /** Wire the link's signals into the surface item (called once both exist). */
@@ -745,6 +775,36 @@ void connectHost(HostLink &link, HostDiagnostics &diagnostics, const QString &pa
 
 Q_DECL_EXPORT int main(int argc, char *argv[])
 {
+#ifdef PENGUDROID_AURORA_WEBVIEW
+    const bool worker = argc == 2 && QByteArray(argv[1]) == "--pengudroid-web-engine";
+    bool subprocess = false;
+    for (int i = 1; i < argc; ++i)
+        if (QByteArray(argv[i]).startsWith("--type=")) subprocess = true;
+    if (worker || subprocess) {
+        if (worker) {
+            struct ucred owner{};
+            socklen_t len = sizeof(owner);
+            if (getsockopt(STDIN_FILENO, SOL_SOCKET, SO_PEERCRED, &owner, &len) != 0 ||
+                    owner.uid != getuid() || owner.pid != getppid() ||
+                    fcntl(STDIN_FILENO, F_SETFD, FD_CLOEXEC) != 0) return 1;
+        }
+        if (!prepareWebViewStorage(organizationName(), applicationName())) return 1;
+        Aurora::WebView::WebEngineContext::StartProcess(argc, argv);
+        if (!worker) return 1;
+        QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+        qInstallMessageHandler(logMessage);
+        QGuiApplication app(argc, argv);
+        app.setOrganizationName(organizationName());
+        app.setApplicationName(applicationName());
+        app.setQuitOnLastWindowClosed(false);
+        AuroraWebView engine;
+        if (!engine.start(STDIN_FILENO)) {
+            qWarning("aurora-webview: offscreen engine initialization failed");
+            return 1;
+        }
+        return app.exec();
+    }
+#endif
     QElapsedTimer startup;
     startup.start();
     const QString uiLog = hostCachePath() + QStringLiteral("/ui.log");
@@ -759,7 +819,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     application->setApplicationName(applicationName());
     application->setApplicationDisplayName(applicationLabel());
     application->setApplicationVersion(QStringLiteral(PENGUDROID_VERSION));
-    const Options options = parseOptions(rawArguments, argc > 0 ? argv[0] : "");
+    Options options = parseOptions(rawArguments, argc > 0 ? argv[0] : "");
     const QString data = QDir(packagedDataPath()).exists() ? packagedDataPath()
                          : QStringLiteral("/usr/share/") + packageName();
     HostDiagnostics diagnostics(packageName(), application->applicationVersion(), data,
@@ -808,15 +868,14 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
         // Aurora's Pulse default is source.null when no recording is routed.
         qputenv("PENGUDROID_MICROPHONE_SOURCE", "source.droid");
     }
-    QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, &link,
-                     [&grant](Qt::ApplicationState state) {
-                         if (state != Qt::ApplicationActive) grant.revoke();
-                     });
     QObject::connect(&link, &HostLink::linkBroken, &link, [&grant] { grant.revoke(); });
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &link, [&grant] { grant.revoke(); });
 
     CameraProbe probe;
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
+#ifdef PENGUDROID_AURORA_WEBVIEW
+    options.browser = new WebEngineHost(view.data());
+#endif
     HostOpenUri links(data, options.launchGuest && !options.selfTest ? view.data() : nullptr);
     view->rootContext()->setContextProperty(QStringLiteral("cameraProbe"), &probe);
     view->rootContext()->setContextProperty(QStringLiteral("hostLink"), &link);
@@ -908,9 +967,13 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 return;
             }
 
-            QObject::connect(surface, &QQuickItem::visibleChanged, &link, [surface, &grant] {
-                if (!surface->isVisible()) grant.revoke();
-            });
+            const auto updateCamera = [surface, &grant]() {
+                grant.setForeground(surface->isVisible()
+                                    && qGuiApp->applicationState() == Qt::ApplicationActive);
+            };
+            QObject::connect(surface, &QQuickItem::visibleChanged, surface, updateCamera);
+            QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, surface, updateCamera);
+            QObject::connect(surface, &QObject::destroyed, &grant, [&grant] { grant.revoke(); });
             const auto launch = [&options, &grant, &diagnostics, &storage, &links, surface]() {
                 launchGuest(options, diagnostics, storage, links, surface->isVisible() ? &grant : nullptr);
             };

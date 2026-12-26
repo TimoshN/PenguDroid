@@ -239,7 +239,8 @@ Page {
                 }
                 DetailItem {
                     label: "WebView"
-                    value: profileSection.profile.webview === "off" ? qsTr("Отключён")
+                    value: profileSection.profile.webview === "aurora" ? qsTr("Системный WebView Авроры")
+                           : profileSection.profile.webview === "off" ? qsTr("Отключён")
                            : profileSection.profile.webview === "software" ? qsTr("Программный рендеринг")
                            : qsTr("Авто")
                 }

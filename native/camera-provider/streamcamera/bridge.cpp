@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -30,7 +31,7 @@ constexpr auto kIdleTimeout = 2s;
 
 enum class Op : uint32_t {
     List = 1, Start, Next, Stop,
-    Modes, Ok, Pixels, NoFrame, Lost, Rejected,
+    Modes, Ok, Pixels, NoFrame, Lost, Rejected, Suspended, Check,
 };
 
 struct Packet {
@@ -52,16 +53,23 @@ bool isAnonymousUnixStream(int fd) {
             localSize == unnamed && peerSize == unnamed && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
 }
 
-int waitIo(int fd, short events, Clock::time_point deadline) {
+int waitIo(int fd, short events, Clock::time_point deadline, int wake = -1) {
     while (true) {
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
         if (remaining <= 0ms) return 0;
-        pollfd entry{fd, events, 0};
-        const int ret = poll(&entry, 1, static_cast<int>(std::min<int64_t>(remaining.count(), INT_MAX)));
+        pollfd entries[] = {{fd, events, 0}, {wake, POLLIN, 0}};
+        const int ret = poll(entries, wake < 0 ? 1 : 2,
+                             static_cast<int>(std::min<int64_t>(remaining.count(), INT_MAX)));
         if (ret < 0 && errno == EINTR) continue;
         if (ret <= 0) return ret;
+        if (entries[1].revents) {
+            uint64_t count;
+            if (read(wake, &count, sizeof(count)) == sizeof(count)) return 2;
+            if (errno == EINTR) continue;
+            return -1;
+        }
         // A read must see EOF even when poll reports only POLLHUP.
-        if (entry.revents & (events | POLLHUP)) return 1;
+        if (entries[0].revents & (events | POLLHUP)) return 1;
         return -1;
     }
 }
@@ -204,7 +212,7 @@ bool Client::start(const Mode& mode) {
         active_ = mode;
         return true;
     }
-    if (!reply || reply->op != Op::Rejected) disconnect();
+    if (!reply || (reply->op != Op::Rejected && reply->op != Op::Suspended)) disconnect();
     return false;
 }
 
@@ -228,7 +236,7 @@ std::optional<Frame> Client::nextFrame(const Mode& mode, std::chrono::millisecon
     }
     if (reply && reply->second == 0) {
         if (reply->first == Op::NoFrame) return std::nullopt;
-        if (reply->first == Op::Lost) {
+        if (reply->first == Op::Lost || reply->first == Op::Suspended) {
             active_.reset();
             return std::nullopt;
         }
@@ -247,7 +255,26 @@ void Client::stop(const Mode& mode) {
     active_.reset();
 }
 
-bool serve(int fd, Backend& camera) {
+Foreground::Foreground() : wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+
+Foreground::~Foreground() {
+    if (valid()) close(wake_);
+}
+
+bool Foreground::set(bool enabled) {
+    if (!valid()) return false;
+    if (bool(generation_.load() & 1) == enabled) return true;
+    ++generation_;  // Single writer: the UI thread.
+    if (enabled) return true;
+    const uint64_t one = 1;
+    ssize_t result;
+    do {
+        result = write(wake_, &one, sizeof(one));
+    } while (result < 0 && errno == EINTR);
+    return result == sizeof(one) || (result < 0 && errno == EAGAIN);
+}
+
+bool serve(int fd, Backend& camera, Foreground* foreground) {
     struct Guard {
         int fd;
         Backend& camera;
@@ -256,7 +283,7 @@ bool serve(int fd, Backend& camera) {
             camera.stop();
         }
     } guard{fd, camera};
-    if (!isAnonymousUnixStream(fd)) return false;
+    if (!isAnonymousUnixStream(fd) || (foreground && !foreground->valid())) return false;
 
     const auto modes = camera.modes();
     if (!uniqueFacings(modes) || !std::all_of(modes.begin(), modes.end(), validMode)) return false;
@@ -267,12 +294,28 @@ bool serve(int fd, Backend& camera) {
     }
 
     std::optional<Mode> active;
+    const auto generation = [&] { return foreground ? foreground->generation_.load() : 1u; };
+    unsigned started = 0;
+    // Keep an interrupted session distinguishable from a driver failure
+    // until the client explicitly starts a new capture.
+    const auto interrupted = [&] {
+        if (!started || generation() == started) return false;
+        if (active) {
+            camera.stop();
+            active.reset();
+        }
+        return true;
+    };
     Clock::time_point captureDeadline;
     while (true) {
         // No camera is open in the indefinitely idle state. While running,
         // lack of capture requests revokes physical acquisition after 2 s.
         if (active) {
-            const int ready = waitIo(fd, POLLIN, captureDeadline);
+            const int ready = waitIo(fd, POLLIN, captureDeadline, foreground ? foreground->wake_ : -1);
+            if (ready == 2) {
+                interrupted();
+                continue;
+            }
             if (ready == 0) {
                 camera.stop();
                 active.reset();
@@ -293,6 +336,7 @@ bool serve(int fd, Backend& camera) {
         const auto peek = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
         if (peek == 0) return true;
         if (peek < 0 && errno == EINTR) continue;
+        const unsigned beforeRequest = generation();
         const auto request = readPacket(fd, kModeBytes, Clock::now() + kCommandTimeout);
         if (!request) return false;
         const auto reply = [&](Op op) { return writePacket(fd, op, Clock::now() + kCommandTimeout); };
@@ -305,22 +349,29 @@ bool serve(int fd, Backend& camera) {
             case Op::Start: {
                 if (request->bytes.size() != kModeBytes) return false;
                 const auto mode = decode(request->bytes.data());
-                if (active || std::find(modes.begin(), modes.end(), mode) == modes.end() ||
-                    !camera.start(mode)) {
-                    if (!reply(Op::Rejected)) return false;
-                } else {
-                    active = mode;
-                    captureDeadline = Clock::now() + kIdleTimeout;
-                    if (!reply(Op::Ok)) return false;
+                interrupted();
+                if (!(beforeRequest & 1) || beforeRequest != generation()) {
+                    if (!reply(Op::Suspended)) return false;
+                    break;
                 }
+                if (active || std::find(modes.begin(), modes.end(), mode) == modes.end()) {
+                    if (!reply(Op::Rejected)) return false;
+                    break;
+                }
+                started = beforeRequest;
+                if (camera.start(mode)) active = mode;
+                captureDeadline = Clock::now() + kIdleTimeout;
+                if (!reply(interrupted() ? Op::Suspended : active ? Op::Ok : Op::Rejected)) return false;
                 break;
             }
             case Op::Next: {
                 if (!request->bytes.empty()) return false;
                 Frame frame;
                 if (active) captureDeadline = Clock::now() + kIdleTimeout;
-                const auto state = active ? camera.read(frame, kFrameWait) : Read::Error;
-                if (state == Read::Timeout) {
+                const auto state = !interrupted() && active ? camera.read(frame, kFrameWait) : Read::Error;
+                if (interrupted()) {
+                    if (!reply(Op::Suspended)) return false;
+                } else if (state == Read::Timeout) {
                     if (!reply(Op::NoFrame)) return false;
                 } else if (state != Read::Ready || !active || frame.timestampNs <= 0 ||
                            frame.i420.size() != frameBytes(*active)) {
@@ -338,8 +389,13 @@ bool serve(int fd, Backend& camera) {
                 }
                 break;
             }
+            case Op::Check:
+                if (!request->bytes.empty() ||
+                    !reply(interrupted() ? Op::Suspended : active ? Op::Ok : Op::Lost)) return false;
+                break;
             case Op::Stop:
                 if (!request->bytes.empty()) return false;
+                started = 0;
                 camera.stop();
                 active.reset();
                 if (!reply(Op::Ok)) return false;

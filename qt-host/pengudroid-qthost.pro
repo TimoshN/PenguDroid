@@ -75,4 +75,17 @@ HEADERS += \
 
 RESOURCES += qml/qml.qrc
 
+# Only this alternate Qt host depends on CEF. Android and no-WebView
+# packages keep the original binary and have no browser startup cost.
+!isEmpty(WEBVIEW_HEADERS) {
+    DEFINES += PENGUDROID_AURORA_WEBVIEW
+    INCLUDEPATH += $$WEBVIEW_HEADERS
+    QT += network
+    LIBS += -laurorawebview -Wl,--no-as-needed /usr/lib/cef/libcef.so -Wl,--as-needed
+    QMAKE_LFLAGS += -Wl,-rpath,/usr/lib/cef
+    SOURCES += src/aurorawebview.cpp src/webenginehost.cpp
+    HEADERS += src/aurorawebview.h src/webenginehost.h
+    RESOURCES += qml/browser.qrc
+}
+
 DESTDIR = $$OUT_PWD/bin

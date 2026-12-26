@@ -18,6 +18,14 @@ final class PreviewTransport {
     private static final int MAGIC = 0x31434450;
     private static final int START = 2, NEXT = 3, STOP = 4;
     private static final int OK = 6, PIXELS = 7, NO_FRAME = 8, LOST = 9, REJECTED = 10;
+    private static final int SUSPENDED = 11, CHECK = 12;
+
+    // A complete, framed response: the sensor has stopped, but a new
+    // foreground session may use this same authenticated socket.
+    static final class Suspended extends IOException {
+        Suspended() { super("Camera left foreground"); }
+    }
+
     private static final long CONTROL_TIMEOUT_MS = 3200, FRAME_TIMEOUT_MS = 500;
     private final ParcelFileDescriptor socket;
     private final ByteBuffer request = bytes(32);
@@ -43,10 +51,16 @@ final class PreviewTransport {
 
     void checkAvailable() throws IOException, ErrnoException {
         if (closed) throw new EOFException("Host camera grant ended");
-        entry.events = 0;
-        if (Os.poll(poll, 0) > 0) {
+        // A live socket no longer proves the capture survived JPEG encoding.
+        long deadline = SystemClock.elapsedRealtime() + CONTROL_TIMEOUT_MS;
+        try {
+            send(CHECK, null, deadline);
+            if (receive(0, deadline) != OK) throw new IOException("Invalid camera CHECK reply");
+        } catch (Suspended paused) {
+            throw paused;
+        } catch (IOException | ErrnoException failure) {
             close();
-            throw new EOFException("Host camera grant ended");
+            throw failure;
         }
     }
 
@@ -111,7 +125,9 @@ final class PreviewTransport {
         if (header.getInt(0) != MAGIC || size < 0 || size > maxBytes) {
             throw new IOException("Invalid camera reply header");
         }
-        return header.getInt(4);
+        int op = header.getInt(4);
+        if (op == SUSPENDED && size == 0) throw new Suspended();
+        return op;
     }
 
     private void transfer(ByteBuffer data, boolean write, long deadline) throws IOException, ErrnoException {

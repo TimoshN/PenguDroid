@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+X-Nemo-Application-Type=silica-qt5
+Name=Pengu Web Probe
+Exec=io.github.denizomer10.PenguWebProbe
+Icon=io.github.denizomer10.PenguWebProbe
+Terminal=false
+X-Nemo-Single-Instance=yes
+
+[X-Application]
+Permissions=Internet
+OrganizationName=io.github.denizomer10
+ApplicationName=PenguWebProbe

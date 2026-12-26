@@ -2701,8 +2701,13 @@ On Dialog-S `.110`, signed release 137 recorded twice in Favorites without
 sending. The first 12.5-second clip decoded to 104 distinct H.264 frames at
 352×352, with a mono AAC track at 44.1 kHz. The preview was dark and the
 sample averaged about 8 fps; smoothness and rear-camera switching have not
-been verified. If the foreground camera grant is revoked after switching
-apps, close and reopen MaxNext to obtain a new grant.
+been verified. Older builds permanently revoked the camera socket on focus
+loss: even switching apps before the first capture could cause EPIPE on START
+and subsequent CAMERA_DISCONNECTED errors. The Qt broker now stops physical
+capture on focus or visibility loss but keeps the private control socket.
+A new START requires a visible guest surface and an active application.
+The old stream cannot resume across a foreground change. See
+[Camera2 probes](../runtime/camera/README.md) for the lifecycle and tests.
 
 Release 137 could crash the Android `RenderThread` when the recording sheet
 closed and the chat's video resumed. Dialog-S register and mapping dumps
@@ -2739,6 +2744,128 @@ photo-only mode, and the Camera2-only open policy are unchanged. On `.110`,
 successive live screenshots showed hand movement inside the circle. Pausing
 finalized a 352×352 H.264/AAC clip; discarding closed the camera and returned
 to the chat without restarting the guest. The test clip was not sent.
+
+## Aurora WebView in an Android Activity
+
+The opt-in [Aurora backend](../runtime/aurora-webview/README.md) is distinct
+from the Android Chromium provider below. On R570E (.50, Aurora 5.1.5,
+ARMv7) we updated only MaxLeanTest 26.41.0, retaining the APK, Boot image,
+three ODEX/VDEX pairs, media libraries and permissions.
+
+* r7: Digital ID reproducibly aborted the Qt host (signal 6). A separate
+  Qt HTTPS test reproduced the failure while CSP was creating its private
+  state under an inaccessible public directory. Setting CPRO_VAR_PATH in
+  the app's own data directory before CEF startup fixed this. No extra
+  storage permission, certificate exception or TLS provider change.
+* r8–r10: the load finished with HTTP 200. One-shot diagnostics showed a
+  non-uniform browser frame, then a visual callback and a page commit, but
+  no Android onDraw. The visible page area was still a uniform colour.
+* r11: enable drawing explicitly in WebViewProvider.init and run scripts
+  directly with the system browser API. On a fresh launch, observed HTTP
+  200, a 614×1024 frame, JS calls in both directions, a visual callback
+  and a commit, then hardware Canvas draws at 720×1199. The page area
+  contained graphics and text-like edges instead of a uniform background.
+  Switching to Chats and back displayed it again. No ID transfer, personal
+  data inspection, login test or verification of all mini-apps. The AArch64
+  comparison uses an independent test APK, not an update to MAX.
+
+* r12 (Android Chromium) vs r13 (Aurora): 701 identical files, including
+  the APK and the runtime with the same one-shot navigation probe. Only the
+  Qt host and the five files of the bundled provider differed. In each run
+  MAX issued one loadUrl; request, original and sampled URLs matched across
+  both providers by HTTPS origin and path. Both had a fragment but no query.
+  No fragment values were compared. Both Navigation Timing reports gave
+  zero redirects; two Aurora load-start events are not evidence of a redirect.
+  Both reported a 384×639 CSS viewport, DPR 1.875, dark mode, two scripts
+  and one stylesheet. The Android UA had the wv token; the Aurora UA had
+  Aurora instead. The visible layout differed substantially in the same
+  screen regions. This does not isolate a cause: UA, browser profile and
+  bridge capabilities were not varied independently. No page text or session
+  data was collected. See target/max-lean-50/verify-web-r{12,13}/{id,pixels}.log.
+* Paired r13 control vs r14 (both Aurora): switched the default UA to the
+  Android WebView mobile format with the real CEF Chromium version
+  126.0.6478.183. Both runs requested the same origin and path. In the page
+  `wv` changed from absent to present and `Aurora` from present to absent.
+  The other sampled metrics were unchanged. The distribution of edges on
+  screen still resembled the old Aurora layout, not r12. Changing the UA
+  format alone did not reproduce the Android rendering. This did not test
+  a different Chromium version, client hints, session state or JS bridge.
+  See target/max-lean-50/verify-web-r{13-control,14}/{id,pixels}.log.
+* Paired r15 Android vs r16 Aurora, .50 only: temporary, one-launch
+  diagnostic build, not a feature of the regular provider. Both exposed
+  three annotated methods on two objects. Six postEvent calls completed
+  without Java exceptions and MAX submitted five WebApp.sendEvent scripts
+  without result callbacks in each run. This does not verify their payloads
+  or receipt. Aurora additionally reported one trackFcp call; the number
+  of app evaluations with callbacks returning null was one vs three.
+  At both samples (~3 and ~11 seconds), both allowed first-party cookies,
+  reported no cookies via hasCookies or document.cookie, and had nonempty
+  localStorage and sessionStorage. No storage values were compared.
+  The JS predicate navigator.userAgentData?.platform === 'Android' was
+  true only in Android Chromium. This is not a measurement of HTTP headers.
+  Resource Timing showed 17→18 vs 16→16 successful fetch/XHR entries,
+  no visible HTTP errors. Neither observation establishes the cause of the
+  layout difference. Local report: target/webview-aurora/bridgecheck/report.log.
+* r17 Android vs r19 Aurora, .50 only: compared Fetch/XHR Resource Timing
+  entries using per-experiment salted tags of origin and pathname, excluding
+  query and fragment. All runs showed the same seven paths on three origins,
+  all visible statuses 2xx. Android had 18 entries vs 16 in Aurora: 12 vs 10
+  calls to a single cross-origin path. Request and response data were not
+  compared. Counts describe browser entries, not necessarily wire traffic.
+  On the same r19 RPM tested JS UAData platform=Android, then
+  platform=Android with mobile=true, then a control with no overrides.
+  The initial r18 instance-only override did not persist and is excluded.
+  In r19 the main-frame start probe saw no body, scripts or Fetch/XHR yet.
+  Subsequent property, toJSON and getHighEntropyValues checks confirmed the
+  platform override. The request counts and layout stayed like Aurora. This
+  does not test HTTP Sec-CH-UA headers. These were one-shot diagnostic builds;
+  the overrides are not enabled in the regular provider. Local report:
+  target/webview-aurora/hints/report.log.
+* r20 Android vs r21 Aurora, .50 only: temporary one-shot instrumentation
+  recorded method names, field types, per-run request correlation and
+  synchronous completion (a trailing JS sentinel, not a second invocation).
+  On opening Digital ID, the public bridge received WebAppNfcGetInfo,
+  WebAppSetupBackButton, WebAppSetupScreenCaptureBehavior,
+  WebAppBiometryGetInfo, WebAppGetLaunchContext and WebAppSecureStorageGetKey
+  in that order. No private events observed. The back-button command had no
+  requestId and no reply. All five other requests matched their replies;
+  all six Java calls and five JS dispatches returned normally. The storage
+  reply had an error.code string in both engines, not a successful lookup.
+  The value was not recorded. Biometry and launch-context replies switched
+  order on the first Aurora run; on repeat they matched Android's order but
+  the layout still differed. Comparing shapes does not compare field values,
+  error codes or asynchronous handling. See target/webview-aurora/callcheck/report.log.
+* r24 Android vs r25 Aurora, .50 only: MAX reported the same flags in both
+  runs. NFC unavailable and disabled, launch entryPoint=tabbar, capture
+  disabled. Biometry reported available=true, type=unknown, with accessRequested,
+  accessGranted and tokenSaved all false. The secure storage error code was
+  outside the allowed enum list; its per-pair tag matched. This does not
+  identify the error or prove that storage requires biometrics.
+  The hosted PackageManager declared no NFC, fingerprint, face or iris feature,
+  yet BiometricManager.canAuthenticate returned BIOMETRIC_SUCCESS (0) for
+  both BIOMETRIC_WEAK and BIOMETRIC_STRONG twice per run. No authentication
+  was attempted. This points to an Android service emulation issue common to
+  both providers. Check the unhandled Binder reply path (a zero status padded
+  to two words can look like a zero integer result). This alone does not
+  explain the different page layouts. See target/webview-aurora/capcodes/report.log.
+* r27 (.50 ARMv7): the host now starts a separate CEF helper on demand.
+  The first network navigation in a fresh helper waits for a valid browser
+  ID; issuing setUrl too early lost the first navigation in r26. In two
+  consecutive Digital ID → Chats cycles, both loads returned HTTP 200 and
+  produced nonuniform Android frames. MAX detached the View without calling
+  destroy. On each return to Chats the adapter released the cached session,
+  the JS bridge thread exited and the helper exited with status 0. The Qt
+  host and ART retained the same PIDs. On the second cycle the isolated
+  browser group went from seven processes (189.3 MiB summed PSS) to no
+  processes; this is not a measurement of total system memory freed.
+  Local evidence: target/max-lean-50/verify-web-r27/{open1,close1,open2,
+  close2,mem-open2,mem-close2}.log and target/webview-aurora/watchmax27.log.
+  See the [provider lifecycle](../runtime/aurora-webview/README.md#browser-lifetime)
+  for state and reload limitations.
+
+Local evidence: target/max-lean-50/verify-web-r11/{startup,id1,id2,pixels1,pixels2}.log.
+The launch profile reads webview=aurora; this is the selected backend,
+not a guarantee that a given remote site rendered successfully.
 
 ## Experimental Android System WebView
 

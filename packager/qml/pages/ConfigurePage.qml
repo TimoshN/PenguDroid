@@ -66,7 +66,8 @@ Page {
             "categories": [categoryValues[categoryCombo.currentIndex]],
             "permissions": permissions,
             "customIconPath": page.customIcon,
-            "webView": webViewSwitch.checked,
+            "webView": webViewSwitch.checked || auroraWebViewSwitch.checked,
+            "auroraWebView": auroraWebViewSwitch.checked,
             "sign": packager.signingAvailable
         }
     }
@@ -280,11 +281,18 @@ Page {
                 text: qsTr("Среда Android")
             }
             TextSwitch {
+                id: auroraWebViewSwitch
+                width: parent.width
+                visible: packager.templateInfo.auroraWebViewPresent === true
+                text: qsTr("WebView Авроры (экспериментальный)")
+                description: qsTr("Вместо Android Chromium. Не все функции Android WebView поддерживаются.")
+            }
+            TextSwitch {
                 id: webViewSwitch
                 width: parent.width
-                text: qsTr("Системный WebView")
+                text: qsTr("Android WebView")
                 checked: packager.templateInfo.webViewPresent === true
-                enabled: packager.templateInfo.webViewPresent === true
+                enabled: !auroraWebViewSwitch.checked && packager.templateInfo.webViewPresent === true
                 description: packager.templateInfo.arch === "armv7hl"
                              ? qsTr("Web-страницы внутри приложения. На ARMv7 некоторые страницы могут отображаться без текста.")
                              : qsTr("Web-страницы внутри приложения. Увеличивает размер RPM.")

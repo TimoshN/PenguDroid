@@ -90,6 +90,27 @@ def main():
         assert inspect(OTHER)['suggestedRelease'] == '1'
         print('APK-derived identity, package-ID folder, and automatic and manual releases verified.')
 
+        # Selecting the system engine must not silently fall back to a
+        # differently configured Qt binary, or require the Android APK.
+        gui.update(auroraWebView=True, webView=True, release='27')
+        missing = tool('build', '--config', json.dumps(gui), event='error', fail=True)
+        assert 'Missing Aurora WebView host' in missing['message'], missing
+        (template / 'template/qt-host-aurora').write_bytes(b'Aurora engine fixture')
+        info = tool('info', '--template', template, event='info')['template']
+        assert info['auroraWebViewPresent'] and not info['webViewPresent'], info
+        provider = template / f'template/runtime/{runtime}/system/product/app/webview/webview.apk'
+        provider.parent.mkdir(parents=True)
+        provider.write_bytes(b'Not for the Aurora backend')
+        built = tool('build', '--config', json.dumps(gui), event='result')
+        paths = subprocess.check_output(['rpm', '-qpl', built['rpmPath']], text=True)
+        assert 'webview.apk' not in paths and 'webview-provider' not in paths, paths
+        payload = subprocess.check_output(['rpm2cpio', built['rpmPath']])
+        entry = subprocess.check_output(['cpio', '--quiet', '-i', '--to-stdout', './usr/bin/' + aurora],
+                                        input=payload)
+        assert entry == b'Aurora engine fixture', entry
+        build(SIMPLE, aurora, 'Test', '1.0', '--aurora-webview', fail=True)
+        print('Aurora WebView selects the alternate launcher and omits the Chromium provider.')
+
 
 if __name__ == '__main__':
     main()

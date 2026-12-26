@@ -284,7 +284,7 @@ impl Broker {
 fn supervised_art_preserves_signal_exit_status() {
     let mut guest = std::process::Command::new("/bin/sh");
     guest.args(["-c", "kill -TERM $$"]);
-    assert_eq!(supervise(guest, None), 128 + libc::SIGTERM);
+    assert_eq!(supervise(guest, (None, None)), 128 + libc::SIGTERM);
 }
 
 /// Spawn the ART launcher command and supervise it for the launch path.
@@ -292,10 +292,13 @@ fn supervised_art_preserves_signal_exit_status() {
 /// Identical exit semantics to `run_child`, plus: when a stop signal arrives,
 /// the handler has already stopped the broker (which kills the registered
 /// `__art` guest); the direct child is escalated only if it survives that.
-pub fn supervise(mut cmd: std::process::Command, inherited_grant: Option<crate::camera_discovery::Grant>) -> i32 {
+pub fn supervise(
+    mut cmd: std::process::Command,
+    inherited_grants: (Option<crate::camera_discovery::Grant>, Option<std::os::fd::OwnedFd>),
+) -> i32 {
     let started = cmd.spawn();
     // The launcher must not keep the transport alive after the ART child exits.
-    drop(inherited_grant);
+    drop(inherited_grants);
     let mut child = match started {
         Ok(child) => child,
         Err(e) => {

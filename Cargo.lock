@@ -3046,6 +3046,7 @@ dependencies = [
  "async-trait",
  "getrandom 0.3.4",
  "libc",
+ "libloading",
  "miniz_oxide 0.8.9",
  "pengudroid-audio",
  "pengudroid-daemon",

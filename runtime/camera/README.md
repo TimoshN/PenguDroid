@@ -84,9 +84,13 @@ period with exhausted producer credits.
 Direct Camera2 encoder outputs, image analysis, torch, capture bursts and
 shared camera sessions are not implemented.
 
-The inherited socket is a one-launch grant; the host shuts it down on leaving
-the foreground, hiding the guest surface, losing the runtime connection, or
-exiting. Relaunch to grant again. No public socket listens for camera clients.
+The inherited socket is a one-launch grant. Leaving the foreground or hiding
+the guest surface stops acquisition and invalidates the current capture, even
+if the guest never requests another frame. While suspended the host rejects
+START. Returning to a visible, active window permits a fresh START; it never
+restarts the sensor by itself. Only a framed SUSPENDED response is recoverable:
+losing the runtime connection, exiting, or a broken transport still requires
+a relaunch. No public socket listens for camera clients.
 The APK shares the guest process: the grant is to the whole hosted app, not a
 security boundary against its in-process code. The service does not save or log image contents. In the logs, `first physical
 frame queued to Android Surface` confirms preview production; `queued JPEG to

@@ -196,6 +196,34 @@ fn psb_hidden_artifact(path: &[u8]) -> bool {
     psb_hidden_artifact_with_enabled(enabled, path)
 }
 
+// Java uses both guest names and absolute paths derived from ANDROID_ROOT /
+// ANDROID_CONSCRYPT_ROOT. Always expose one trust store through both aliases.
+fn map_system_asset(root: &[u8], assets: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    let path = path.strip_prefix(root).unwrap_or(path);
+    let rel = if matches!(
+        path,
+        b"/system/etc/fonts.xml" | b"/system/etc/font_fallback.xml"
+    ) {
+        b"/fonts.xml".as_slice()
+    } else if under(path, b"/system/fonts") {
+        path.strip_prefix(b"/system")?
+    } else {
+        let prefix = [
+            b"/apex/com.android.conscrypt".as_slice(),
+            b"/system/apex/com.android.conscrypt",
+            b"/system/etc/security",
+        ];
+        prefix.iter().find_map(|p| {
+            path.strip_prefix(*p)
+                .filter(|tail| under(tail, b"/cacerts"))
+        })?
+    };
+    if rel.split(|b| *b == b'/').any(|part| part == b"..") {
+        return None;
+    }
+    Some([assets, rel].concat())
+}
+
 /// Map `path` into the selected runtime root, or leave host paths untouched.
 pub fn map_bytes(path: &[u8]) -> Option<Vec<u8>> {
     if psb_hidden_artifact(path) {
@@ -203,6 +231,16 @@ pub fn map_bytes(path: &[u8]) -> Option<Vec<u8>> {
     }
     if let Some(mapped) = data_root().and_then(|data| map_data_with_root(data, path)) {
         return Some(mapped);
+    }
+    static ASSETS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    if let Some(assets) = ASSETS.get_or_init(|| {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::var_os("PENGUDROID_SYSTEM_ASSETS")?.into_vec();
+        (dir.starts_with(b"/") && dir != b"/").then_some(dir)
+    }) {
+        if let Some(mapped) = map_system_asset(root()?, assets, path) {
+            return Some(mapped);
+        }
     }
     map_with_roots(root(), arm64_root(), path)
 }
@@ -1024,6 +1062,41 @@ mod tests {
     use super::*;
 
     const ROOT: &[u8] = b"/opt/android";
+
+    #[test]
+    fn overlays_only_android_system_fonts_and_ca_roots() {
+        let map = |p: &[u8]| map_system_asset(b"/pkg/runtime", b"/private/view", p);
+        for path in [
+            b"/apex/com.android.conscrypt/cacerts/abcd.1".as_slice(),
+            b"/system/etc/security/cacerts/abcd.1",
+            b"/pkg/runtime/system/apex/com.android.conscrypt/cacerts/abcd.1",
+        ] {
+            assert_eq!(map(path).unwrap(), b"/private/view/cacerts/abcd.1");
+        }
+        assert_eq!(
+            map(b"/system/etc/security/cacerts").unwrap(),
+            b"/private/view/cacerts"
+        );
+        assert_eq!(
+            map(b"/system/fonts/A.ttf").unwrap(),
+            b"/private/view/fonts/A.ttf"
+        );
+        for path in [
+            b"/system/etc/fonts.xml".as_slice(),
+            b"/pkg/runtime/system/etc/font_fallback.xml",
+        ] {
+            assert_eq!(map(path).unwrap(), b"/private/view/fonts.xml");
+        }
+        for path in [
+            b"/system/etc/security/cacerts-removed".as_slice(),
+            b"/data/misc/user/0/cacerts-added",
+            b"/system/fonts/../etc/build.prop",
+            b"/system/fonts2/A.ttf",
+            b"/other/system/fonts/A.ttf",
+        ] {
+            assert_eq!(map(path), None);
+        }
+    }
 
     #[test]
     fn maps_guest_mount_points() {

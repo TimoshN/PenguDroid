@@ -44,6 +44,8 @@ public:
      * stays owned by this importer until releaseSelfTestBuffer().
      */
     bool allocateSelfTestBuffer(quint32 width, quint32 height);
+    // GPU-only users need the stride without mapping the buffer on the CPU.
+    quint32 selfTestStride() const { return m_selfTestStride; }
     bool lockSelfTestBuffer(void **out, quint32 *outStride);
     void unlockSelfTestBuffer();
     /** The handle's fds and int words, for submitting frames. */

@@ -50,7 +50,7 @@ final class CameraPreview {
     private final Method metadataInfo, requestSet, resultSet, requestTargets;
     private final Method surfaceSize, surfaceFormat, surfaceUsage, mirrorMode;
     private final Object emptyPhysicalResults;
-    private final int disconnected, cameraInUse, deviceFailure, requestFailure;
+    private final int disconnected, cameraInUse, deviceFailure, deviceDisconnected, requestFailure;
     private Session current;
     // Worker-only owner of physical acquisition. Both STOP and START are
     // ordered on this thread, even when the app switches cameras rapidly.
@@ -89,6 +89,7 @@ final class CameraPreview {
         deviceError = callbacks.getMethod("onDeviceError", int.class, extra);
         deviceIdle = callbacks.getMethod("onDeviceIdle");
         deviceFailure = callbacks.getField("ERROR_CAMERA_DEVICE").getInt(null);
+        deviceDisconnected = callbacks.getField("ERROR_CAMERA_DISCONNECTED").getInt(null);
         requestFailure = callbacks.getField("ERROR_CAMERA_REQUEST").getInt(null);
         Class<?> surfaces = Class.forName("android.hardware.camera2.utils.SurfaceUtils");
         surfaceSize = surfaces.getMethod("getSurfaceSize", Surface.class);
@@ -567,7 +568,7 @@ final class CameraPreview {
             if (preview != null) preview.write(session.i420, timestamp);
             sendResult(session, details, timestamp, shot);
         } catch (Exception failure) {
-            if (transport.isClosed()) {
+            if (transport.isClosed() || failure instanceof PreviewTransport.Suspended) {
                 fail(session, failure);
                 return;
             }
@@ -639,9 +640,10 @@ final class CameraPreview {
         Throwable cause = error.getCause() == null ? error : error.getCause();
         System.err.println("camera2-preview: session stopped: " + cause);
         acquiring = null;
-        // Treat unexplained I/O/render failures as a spent grant. Shutdown
-        // wakes the broker and prevents automatic CameraX reconnect loops.
-        transport.close();
+        // Only a positively acknowledged foreground suspension is recoverable.
+        // Never reuse a stream after an I/O, framing or rendering failure.
+        boolean suspended = error instanceof PreviewTransport.Suspended;
+        if (!suspended) transport.close();
         Collection<Output> outputs;
         synchronized (session) {
             if (session.closed || session.failed) return;
@@ -651,7 +653,8 @@ final class CameraPreview {
             outputs = new ArrayList<>(session.streams.values());
         }
         outputs.forEach(Output::close);
-        try { deviceError.invoke(session.callbacks, deviceFailure, extra(NO_REQUEST, NO_REQUEST)); }
+        try { deviceError.invoke(session.callbacks, suspended ? deviceDisconnected : deviceFailure,
+                extra(NO_REQUEST, NO_REQUEST)); }
         catch (ReflectiveOperationException ignored) { }
     }
 
