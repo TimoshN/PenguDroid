@@ -91,13 +91,34 @@ ART consumes exactly the startup record, restores blocking I/O and hands the
 same socket to Camera2 only if granted. Other profiles close it after startup.
 The original serial launch path still passes a separate preview descriptor.
 
-The granted socket is good for one launch. Leaving the foreground or hiding
-the guest surface stops acquisition and invalidates the current capture, even
-if the guest never requests another frame. While suspended the host rejects
-START. Returning to a visible, active window permits a fresh START; it never
-restarts the sensor by itself. Only a framed SUSPENDED response is recoverable:
-losing the runtime connection, exiting, or a broken transport still requires
-a relaunch. No public socket listens for camera clients.
+The granted socket is good for one launch. Losing focus stops physical
+acquisition even if the guest never requests another frame. If the window
+remains visible, the host may answer START or NEXT with FOCUS_PAUSED (13).
+The Camera2 worker keeps the same repeating request and checks RESUME (14)
+every 100 ms for up to 10 seconds. Only the broker can reopen the same mode,
+and only after focus returns with no intervening hide. Focus alone never
+opens a camera. Cancellation, STOP, an expired retry or hiding the guest
+invalidates the retry. A hidden window cannot start capture. After SUSPENDED
+(11) the app must explicitly start a new session. Still shots are not retried.
+A broken transport still requires a relaunch. No public socket listens for
+camera clients. Update the host and guest together.
+
+For underexposed sources set `PENGUDROID_CAMERA_SHADOWS` in the app prefix's
+`pengudroid.env` and restart the app. The setting affects the preview luma
+before RGBA conversion, both for local display and for video sinks using
+that preview. It is a software curve, not a sensor exposure setting.
+
+- `auto` meters the 60th percentile of a sparse grid in the central two
+  thirds of each frame. Dark scenes can receive a stronger lift than the
+  fixed mode. Gain changes are smoothed, with faster recovery in brighter
+  light. Levels at or below 16 and at or above 208 are unchanged. Only the
+  gain and time of the previous frame are retained for metering.
+- `1..100` selects a fixed strength, as in r36.
+- `0`, unset or invalid values disable correction (default).
+
+Neither mode changes chroma or the original I420 data used for stills.
+Correction can make sensor noise more visible; it cannot recover clipped data.
+
 The APK shares the guest process: the grant is to the whole hosted app, not a
 security boundary against its in-process code. The service does not save or log image contents. In the logs, `first physical
 frame queued to Android Surface` confirms preview production; `queued JPEG to

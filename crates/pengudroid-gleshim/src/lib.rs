@@ -2245,7 +2245,8 @@ fn resolve_window_layer(st: &mut State, rec: &mut SurfaceRec) -> Result<(), Stri
                 let window = rec.native_window as *mut c_void;
                 if unsafe { video_texture::is_native_window(window) } {
                     if let Some((w,h)) = unsafe { video_texture::window_dimensions(window) } {
-                        if w > 1 && h > 1 && (w,h) != (rec.w, rec.h) {
+                        let sampled = unsafe { video_texture::is_sampled_window(window) };
+                        if w > 1 && h > 1 && (sampled || (w, h) != (rec.w, rec.h)) {
                             rec.texture_window = true;
                             rec.w = w;
                             rec.h = h;

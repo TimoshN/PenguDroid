@@ -28,10 +28,11 @@ constexpr auto kCommandTimeout = 500ms;
 constexpr auto kStartTimeout = 3s;
 constexpr auto kFrameWait = 150ms;
 constexpr auto kIdleTimeout = 2s;
+constexpr auto kFocusGrace = 10s;
 
 enum class Op : uint32_t {
     List = 1, Start, Next, Stop,
-    Modes, Ok, Pixels, NoFrame, Lost, Rejected, Suspended, Check,
+    Modes, Ok, Pixels, NoFrame, Lost, Rejected, Suspended, Check, FocusPaused, Resume,
 };
 
 struct Packet {
@@ -261,11 +262,16 @@ Foreground::~Foreground() {
     if (valid()) close(wake_);
 }
 
-bool Foreground::set(bool enabled) {
+bool Foreground::set(bool active, bool visible) {
     if (!valid()) return false;
-    if (bool(generation_.load() & 1) == enabled) return true;
-    ++generation_;  // Single writer: the UI thread.
-    if (enabled) return true;
+    const auto previous = generation_.load();
+    const unsigned state = !visible ? 0u : active ? 1u : 2u;
+    if ((previous & 3u) == state) return true;
+    // The UI thread is the sole writer. Even a hide/show that happens
+    // entirely inside a driver call must not restore an old preview.
+    const auto epoch = (previous >> 32) + (visible ? 0u : 1u);
+    generation_.store((epoch << 32) | (uint32_t(previous + 4) & ~3u) | state);
+    if (state == 1) return true;
     const uint64_t one = 1;
     ssize_t result;
     do {
@@ -295,12 +301,27 @@ bool serve(int fd, Backend& camera, Foreground* foreground) {
 
     std::optional<Mode> active;
     const auto generation = [&] { return foreground ? foreground->generation_.load() : 1u; };
-    unsigned started = 0;
-    // Keep an interrupted session distinguishable from a driver failure
-    // until the client explicitly starts a new capture.
+    uint64_t started = 0;
+    std::optional<Mode> paused;
+    Clock::time_point retryUntil;
+    // A retry is tied to one stream and one continuously visible page.
+    // Grant changes alone never open the sensor: only the worker consuming
+    // an outstanding repeating request may issue RESUME.
+    const auto pause = [&](const Mode& mode) {
+        paused = mode;
+        retryUntil = Clock::now() + kFocusGrace;
+    };
+    const auto interruption = [&] {
+        const auto now = generation();
+        if (paused && (now & 3u) && (now >> 32) == (started >> 32) && Clock::now() < retryUntil)
+            return Op::FocusPaused;
+        paused.reset();
+        return Op::Suspended;
+    };
     const auto interrupted = [&] {
         if (!started || generation() == started) return false;
         if (active) {
+            pause(*active);
             camera.stop();
             active.reset();
         }
@@ -336,7 +357,7 @@ bool serve(int fd, Backend& camera, Foreground* foreground) {
         const auto peek = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
         if (peek == 0) return true;
         if (peek < 0 && errno == EINTR) continue;
-        const unsigned beforeRequest = generation();
+        const auto beforeRequest = generation();
         const auto request = readPacket(fd, kModeBytes, Clock::now() + kCommandTimeout);
         if (!request) return false;
         const auto reply = [&](Op op) { return writePacket(fd, op, Clock::now() + kCommandTimeout); };
@@ -346,22 +367,34 @@ bool serve(int fd, Backend& camera, Foreground* foreground) {
                     !writePacket(fd, Op::Modes, Clock::now() + kCommandTimeout,
                                  inventory.data(), inventory.size())) return false;
                 break;
-            case Op::Start: {
-                if (request->bytes.size() != kModeBytes) return false;
-                const auto mode = decode(request->bytes.data());
+            case Op::Start:
+            case Op::Resume: {
+                const bool retry = request->op == Op::Resume;
+                if (request->bytes.size() != (retry ? 0 : kModeBytes)) return false;
                 interrupted();
-                if (!(beforeRequest & 1) || beforeRequest != generation()) {
+                if (retry && interruption() != Op::FocusPaused) {
                     if (!reply(Op::Suspended)) return false;
                     break;
                 }
+                const auto mode = retry ? *paused : decode(request->bytes.data());
                 if (active || std::find(modes.begin(), modes.end(), mode) == modes.end()) {
                     if (!reply(Op::Rejected)) return false;
                     break;
                 }
+                if (!retry) {
+                    paused.reset();
+                    started = beforeRequest;
+                }
+                if (!(beforeRequest & 1) || beforeRequest != generation()) {
+                    if (!retry && (beforeRequest & 3u)) pause(mode);
+                    if (!reply(interruption())) return false;
+                    break;
+                }
+                paused.reset();
                 started = beforeRequest;
                 if (camera.start(mode)) active = mode;
                 captureDeadline = Clock::now() + kIdleTimeout;
-                if (!reply(interrupted() ? Op::Suspended : active ? Op::Ok : Op::Rejected)) return false;
+                if (!reply(interrupted() ? interruption() : active ? Op::Ok : Op::Rejected)) return false;
                 break;
             }
             case Op::Next: {
@@ -370,7 +403,7 @@ bool serve(int fd, Backend& camera, Foreground* foreground) {
                 if (active) captureDeadline = Clock::now() + kIdleTimeout;
                 const auto state = !interrupted() && active ? camera.read(frame, kFrameWait) : Read::Error;
                 if (interrupted()) {
-                    if (!reply(Op::Suspended)) return false;
+                    if (!reply(interruption())) return false;
                 } else if (state == Read::Timeout) {
                     if (!reply(Op::NoFrame)) return false;
                 } else if (state != Read::Ready || !active || frame.timestampNs <= 0 ||
@@ -396,6 +429,7 @@ bool serve(int fd, Backend& camera, Foreground* foreground) {
             case Op::Stop:
                 if (!request->bytes.empty()) return false;
                 started = 0;
+                paused.reset();
                 camera.stop();
                 active.reset();
                 if (!reply(Op::Ok)) return false;

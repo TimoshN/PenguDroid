@@ -63,12 +63,126 @@ extern "C" fn write_rgba(
     // checked, and the camera worker has exclusive ownership while converting.
     let src = unsafe { std::slice::from_raw_parts(src, src_len) };
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, dst_len) };
+    let (luma, chroma) = src.split_at(width * height);
+    let corrected = shadow_curve(luma, width).map(|curve| {
+        luma.iter().map(|&y| curve[y as usize]).collect::<Vec<_>>()
+    });
+    let y = corrected.as_deref().unwrap_or(luma);
     // Both planes and destination were checked above. libyuv dispatches
     // to NEON on the phone; the scalar path also supports older RPMs.
-    if !unsafe { fast_convert(src, dst, width, height, stride) } {
-        convert(src, dst, width, height, stride);
+    if !unsafe { fast_convert(y, chroma, dst, width, height, stride) } {
+        convert(y, chroma, dst, width, height, stride);
     }
     1
+}
+
+// StreamCamera has no portable exposure control. An opt-in preview curve
+// lifts shadows before both the local preview and video encoder sample them.
+// Keep the original I420 input (including still photos) and chroma untouched.
+fn shadow_curve(luma: &[u8], width: usize) -> Option<[u8; 256]> {
+    enum Mode {
+        Fixed(Option<[u8; 256]>),
+        Auto,
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| {
+        let value = std::env::var("PENGUDROID_CAMERA_SHADOWS").unwrap_or_default();
+        if value == "auto" {
+            eprintln!("camera2-preview: adaptive shadow correction");
+            return Mode::Auto;
+        }
+        let curve = value.parse().ok().and_then(preview_curve);
+        if curve.is_some() {
+            eprintln!("camera2-preview: shadow correction {value}%");
+        }
+        Mode::Fixed(curve)
+    });
+    if let Mode::Fixed(curve) = mode {
+        return *curve;
+    }
+
+    // One Camera2 worker per preview service. Keep only the smoothed gain,
+    // never a frame or histogram. A gap resets it instead of fading in from
+    // the previous session's lighting.
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(Instant, u32)>> = const { std::cell::Cell::new(None) };
+    }
+    let target = metered_gain(luma, width);
+    let gain = LAST.with(|last| {
+        let now = Instant::now();
+        let gain = match last.get() {
+            Some((time, previous)) if now.duration_since(time) < Duration::from_secs(1) => {
+                smooth_gain(previous, target)
+            }
+            _ => target,
+        };
+        last.set(Some((now, gain)));
+        gain
+    });
+    (gain > 0).then(|| adaptive_curve(gain))
+}
+
+// Meter the central two thirds of the image. A bright window at the edge
+// or a small patch of black should not determine the exposure of the scene.
+fn metered_gain(y: &[u8], width: usize) -> u32 {
+    let height = y.len() / width;
+    let mut hist = [0u32; 256];
+    let mut count = 0u32;
+    for row in (height / 6..height - height / 6).step_by(8) {
+        for col in (width / 6..width - width / 6).step_by(8) {
+            hist[y[row * width + col] as usize] += 1;
+            count += 1;
+        }
+    }
+    let mut rank = (count * 3 + 4) / 5; // 60th percentile
+    let level = hist.iter().position(|&n| {
+        rank = rank.saturating_sub(n);
+        rank == 0
+    }).unwrap_or(0) as u32;
+    // Solve the curve for a target of 2/3 of the 16..208 range. Cap the
+    // boost near black, where the sensor may be delivering mostly noise.
+    let x = level.saturating_sub(16).max(1);
+    (2 * 192 * 100 / x).saturating_sub(300).min(600)
+}
+
+fn smooth_gain(previous: u32, target: u32) -> u32 {
+    // Back off faster than we brighten so a change to daylight settles quickly.
+    if target < previous {
+        (2 * previous + target) / 3
+    } else {
+        (7 * previous + target + 7) / 8
+    }
+}
+
+fn adaptive_curve(gain: u32) -> [u8; 256] {
+    std::array::from_fn(|index| {
+        if !(17..208).contains(&index) {
+            return index as u8;
+        }
+        let x = index as u32 - 16;
+        // Blend 80% of the lift with the original signal to retain contrast.
+        let denominator = 5 * (100 * 192 + gain * x);
+        let lift = (4 * gain * x * (192 - x) + denominator / 2) / denominator;
+        index as u8 + lift as u8
+    })
+}
+
+fn preview_curve(amount: u8) -> Option<[u8; 256]> {
+    if !(1..=100).contains(&amount) {
+        return None;
+    }
+    let gain = u32::from(amount);
+    Some(std::array::from_fn(|index| {
+        // Limited-range BT.601. For normalized luma x, use
+        // x * (1 + gain) / (1 + gain * x), preserving black and white.
+        if !(17..235).contains(&index) {
+            return index as u8;
+        }
+        let x = index as u32 - 16;
+        let denominator = 100 * 219 + gain * x;
+        (16 + (x * (100 + gain) * 219 + denominator / 2) / denominator) as u8
+    }))
 }
 
 type I420ToAbgr = unsafe extern "C" fn(
@@ -106,22 +220,21 @@ fn libyuv() -> Option<I420ToAbgr> {
 
 // Caller checks even dimensions, stride, capacities and non-overlap.
 // libyuv names channels by packed word: ABGR is R,G,B,A in memory on ARM.
-unsafe fn fast_convert(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) -> bool {
+unsafe fn fast_convert(y: &[u8], uv: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) -> bool {
     let Some(run) = libyuv() else { return false };
     let area = width * height;
     let pitch = width as i32;
     unsafe {
         run(
-            src.as_ptr(), pitch,
-            src.as_ptr().add(area), pitch / 2,
-            src.as_ptr().add(area + area / 4), pitch / 2,
+            y.as_ptr(), pitch,
+            uv.as_ptr(), pitch / 2,
+            uv.as_ptr().add(area / 4), pitch / 2,
             dst.as_mut_ptr(), stride as i32, pitch, height as i32,
         ) == 0
     }
 }
 
-fn convert(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
-    let (y, uv) = src.split_at(width * height);
+fn convert(y: &[u8], uv: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
     let (u, v) = uv.split_at(uv.len() / 2);
     for row in (0..height).step_by(2) {
         let luma = &y[row * width..][..width * 2];
@@ -154,6 +267,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_lifts_shadows_only_when_requested() {
+        assert!(preview_curve(0).is_none());
+        assert!(preview_curve(101).is_none());
+        for amount in 1..=100 {
+            let curve = preview_curve(amount).unwrap();
+            assert!(curve.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert_eq!((curve[0], curve[16], curve[235], curve[255]), (0, 16, 235, 255));
+            assert!(curve.iter().enumerate().all(|(i, &v)| v as usize >= i));
+        }
+        let curve = preview_curve(100).unwrap();
+        assert_eq!((curve[48], curve[96], curve[192]), (72, 133, 211));
+        let mut pixels = [0; 16];
+        convert(&[curve[48]; 4], &[128, 128], &mut pixels, 2, 2, 8);
+        assert_eq!(&pixels[..4], &[65, 65, 65, 255]);
+    }
+
+    #[test]
+    fn adaptive_preview_brightens_dim_frames_without_clipping_highlights() {
+        let mut frame = vec![48; 640 * 480];
+        for row in frame.chunks_exact_mut(640) {
+            row[..96].fill(235);
+            row[544..].fill(16);
+        }
+        let gain = metered_gain(&frame, 640);
+        assert_eq!(gain, 600);
+        let curve = adaptive_curve(gain);
+        assert_eq!(curve[48], 112);
+        assert!(curve[48] > preview_curve(100).unwrap()[48]);
+        assert_eq!(metered_gain(&[160; 16], 4), 0);
+        assert_eq!(metered_gain(&[0; 4], 2), 600);
+        for gain in 0..=600 {
+            let curve = adaptive_curve(gain);
+            assert!(curve.windows(2).all(|pair| pair[0] <= pair[1]));
+            for (input, &output) in curve.iter().enumerate() {
+                assert!(output as usize >= input);
+                if gain == 0 || input <= 16 || input >= 208 {
+                    assert_eq!(output as usize, input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_preview_smooths_light_changes_and_returns_to_neutral() {
+        assert_eq!(smooth_gain(0, 600), 75);
+        assert_eq!(smooth_gain(600, 0), 400);
+        let mut gain = 600;
+        for _ in 0..20 {
+            gain = smooth_gain(gain, 0);
+        }
+        assert_eq!(gain, 0);
+    }
+
+    #[test]
     fn platform_conversion_preserves_rgba_order_and_padding() {
         // The guest runtime is optional on build hosts. The ARM QEMU test
         // supplies a provisioned ART directory and exercises the real DSO.
@@ -165,7 +332,7 @@ mod tests {
         i420[w * h..w * h * 5 / 4].fill(90);
         i420[w * h * 5 / 4..].fill(240);
         let mut pixels = vec![99; h * stride];
-        assert!(unsafe { fast_convert(&i420, &mut pixels, w, h, stride) });
+        assert!(unsafe { fast_convert(&i420[..w * h], &i420[w * h..], &mut pixels, w, h, stride) });
         for row in pixels.chunks_exact(stride) {
             for p in row[..w * 4].chunks_exact(4) {
                 assert!(p[0] >= 250 && p[1] < 4 && p[2] < 4 && p[3] == 255, "{p:?}");
@@ -178,7 +345,7 @@ mod tests {
     fn rgba_preserves_top_left_scan_order_and_padding() {
         let i420 = [16, 235, 81, 81, 128, 128];
         let mut out = [99; 20];
-        convert(&i420, &mut out, 2, 2, 12);
+        convert(&i420[..4], &i420[4..], &mut out, 2, 2, 12);
         assert_eq!(
             out,
             [

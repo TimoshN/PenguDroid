@@ -54,7 +54,7 @@ final class CameraPreview {
     private Session current;
     // Worker-only owner of physical acquisition. Both STOP and START are
     // ordered on this thread, even when the app switches cameras rapidly.
-    private Session acquiring;
+    private Session acquiring, pausedPreview;
 
     CameraPreview(CameraDiscovery service, int fd, boolean photoAllowed) throws Exception {
         this.service = service;
@@ -452,6 +452,7 @@ final class CameraPreview {
         long periodStart = System.nanoTime(), inputNs, outputNs;
         long waitingSince, waitingNs;
         int emptyFrames, frames, backpressure;
+        boolean waitingForFocus;
         Repeating(int id, Output target) { this.id = id; this.target = target; }
 
         void report(long inputTime, long outputTime) {
@@ -474,6 +475,7 @@ final class CameraPreview {
 
     private void startPhysical(Session session) throws Exception {
         if (acquiring == session) return;
+        if (pausedPreview == session) stopPhysical(session);
         if (!transport.start(session.mode)) throw new IllegalStateException("StreamCamera rejected capture mode");
         acquiring = session;
         System.err.println("camera2-preview: StreamCamera started for " + session.mode.id);
@@ -492,7 +494,17 @@ final class CameraPreview {
                 });
                 return;
             }
-            startPhysical(session);
+            if (run.waitingForFocus) {
+                if (!transport.resumePreview()) throw new IllegalStateException("StreamCamera rejected resume");
+                pausedPreview = null;
+                acquiring = session;
+                run.waitingForFocus = false;
+                run.emptyFrames = 0;
+                System.err.println("camera2-preview: repeating request resumed after focus return");
+                if (!session.isActive(run)) return;
+            } else {
+                startPhysical(session);
+            }
             long pullStarted = System.nanoTime();
             long timestamp = transport.next(session.i420);
             long pulled = System.nanoTime();
@@ -527,6 +539,20 @@ final class CameraPreview {
             // paces this worker. Don't sleep a whole extra frame interval
             // after receiving and posting it.
             worker.post(() -> drawNext(session, run));
+        } catch (PreviewTransport.FocusPaused paused) {
+            acquiring = null;
+            pausedPreview = session;
+            if (!session.isActive(run)) {
+                becomeIdle(session);
+                return;
+            }
+            if (!run.waitingForFocus) {
+                System.err.println("camera2-preview: repeating request waiting for window focus");
+                run.waitingForFocus = true;
+            }
+            // Never block disconnect/flush or ImageWriter release callbacks.
+            // drawNext checks the same Session and Repeating object again.
+            worker.postDelayed(() -> drawNext(session, run), 100);
         } catch (Exception error) {
             if (session.isActive(run)) fail(session, error);
             else becomeIdle(session);
@@ -640,6 +666,7 @@ final class CameraPreview {
         Throwable cause = error.getCause() == null ? error : error.getCause();
         System.err.println("camera2-preview: session stopped: " + cause);
         acquiring = null;
+        pausedPreview = null;
         // Only a positively acknowledged foreground suspension is recoverable.
         // Never reuse a stream after an I/O, framing or rendering failure.
         boolean suspended = error instanceof PreviewTransport.Suspended;
@@ -665,8 +692,9 @@ final class CameraPreview {
     }
 
     private void stopPhysical(Session session) {
-        if (acquiring != session) return;
+        if (acquiring != session && pausedPreview != session) return;
         acquiring = null;
+        pausedPreview = null;
         try {
             transport.stop();
             System.err.println("camera2-preview: physical stream stopped");

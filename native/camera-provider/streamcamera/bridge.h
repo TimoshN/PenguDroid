@@ -63,19 +63,22 @@ public:
     virtual void stop() = 0;
 };
 
-// Only the host UI can change eligibility. Each foreground interval has
-// a distinct odd generation, so even a brief focus loss ends an old stream.
+// Only the host UI can change eligibility. Every focus loss stops the
+// physical stream; hiding the page also invalidates logical preview retries.
 class Foreground {
 public:
     Foreground();
     ~Foreground();
     bool valid() const { return wake_ >= 0; }
-    bool set(bool enabled);
+    bool set(bool enabled) { return set(enabled, enabled); }
+    bool set(bool active, bool visible);
 
 private:
     friend bool serve(int, Backend&, Foreground*);
     const int wake_;
-    std::atomic<unsigned> generation_{1};
+    // High word: visibility epoch. Low word: transition counter and
+    // state (0 hidden, 1 active, 2 visible without focus).
+    std::atomic<uint64_t> generation_{1};
 };
 
 // One authorized transport, at most one running camera. EOF, bad framing,

@@ -336,17 +336,44 @@ fn window_api() -> Option<&'static WindowApi> {
     .as_ref()
 }
 
-pub(super) unsafe fn is_encoder_window(window: *mut c_void) -> bool {
-    // The local GraphicBufferSource's producer may have an empty consumer
-    // name until connected. Check its actual allocator usage instead.
-    const VIDEO_ENCODER: u64 = 1 << 16;
+const VIDEO_ENCODER: u64 = 1 << 16;
+
+unsafe fn consumer_usage(window: *mut c_void) -> Option<u64> {
     if !cfg!(any(target_arch = "aarch64", target_arch = "arm")) || !is_native_window(window) {
-        return false;
+        return None;
     }
-    let Some(usage) = window_api().and_then(|api| api.consumer_usage) else { return false };
+    let usage = window_api()?.consumer_usage?;
     let surface = window.cast::<u8>().sub(2 * std::mem::size_of::<usize>()).cast();
     let mut bits = 0;
-    usage(surface, &mut bits) == 0 && bits & VIDEO_ENCODER != 0
+    (usage(surface, &mut bits) == 0).then_some(bits)
+}
+
+pub(super) unsafe fn is_encoder_window(window: *mut c_void) -> bool {
+    consumer_usage(window).is_some_and(|bits| bits & VIDEO_ENCODER != 0)
+}
+
+// Surface::getConsumerName can be empty until the producer connects. An
+// offscreen GPU consumer need not be smaller than the activity. Do not copy
+// protected buffers or divert composer/encoder targets into a TextureView.
+fn sampled_consumer(bits: u64) -> bool {
+    const GPU_SAMPLED_IMAGE: u64 = 0x100;
+    const COMPOSER_OVERLAY: u64 = 0x800;
+    const PROTECTED_CONTENT: u64 = 0x4000;
+    bits & GPU_SAMPLED_IMAGE != 0
+        && bits & (COMPOSER_OVERLAY | VIDEO_ENCODER | PROTECTED_CONTENT) == 0
+}
+
+pub(super) unsafe fn is_sampled_window(window: *mut c_void) -> bool {
+    consumer_usage(window).is_some_and(sampled_consumer)
+}
+
+#[test]
+fn sampled_consumer_excludes_display_encoder_and_protected_queues() {
+    assert!(sampled_consumer(0x100));
+    assert!(sampled_consumer(0x133));
+    for bits in [0, 0x900, 0x4100, 0x10100] {
+        assert!(!sampled_consumer(bits));
+    }
 }
 
 pub(super) unsafe fn window_dimensions(window: *mut c_void) -> Option<(u32, u32)> {

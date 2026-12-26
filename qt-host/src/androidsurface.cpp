@@ -392,6 +392,7 @@ void AndroidSurfaceItem::sendWindowVisibility(bool visible)
             && window()->visibility() != QWindow::Minimized
             && state != Qt::ApplicationHidden && state != Qt::ApplicationSuspended;
     const bool active = visible && state == Qt::ApplicationActive;
+    emit guestExposureChanged(active, visible);
     if (!active) {
         interruptBackSwipe();
         dismissTextMenu();

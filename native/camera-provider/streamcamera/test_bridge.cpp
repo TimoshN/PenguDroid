@@ -168,6 +168,41 @@ int main() {
     assert(clean && resources() == 0);
 
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
+    // A transient overlay must release the sensor without disconnecting a
+    // repeating Camera2 request. Exercise the Java wire protocol directly.
+    std::thread focus([&] { clean = serve(sockets[0], *backend, &foreground); });
+    const auto command = [&](uint32_t op) {
+        const uint32_t request[] = {0x31434450, op, op == 2 ? 20u : 0u, 320, 240, 24, 1, 270};
+        const auto length = 12 + request[2];
+        assert(write(sockets[1], request, length) == ssize_t(length));
+        uint32_t response[3];
+        assert(recv(sockets[1], response, sizeof(response), MSG_WAITALL) == sizeof(response));
+        assert(response[0] == request[0] && response[2] == 0);
+        return response[1];
+    };
+    assert(command(2) == 6 && resources() > 0);
+    assert(foreground.set(false, true));
+    const auto until = std::chrono::steady_clock::now() + 1s;
+    while (resources() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(5ms);
+    assert(resources() == 0 && command(3) == 13); // NEXT -> FOCUS_PAUSED
+    assert(command(14) == 13 && resources() == 0);
+    assert(foreground.set(true) && resources() == 0);
+    assert(command(14) == 6 && resources() > 0); // RESUME after restoring focus
+    assert(command(4) == 6 && resources() == 0);
+    assert(foreground.set(false, true) && command(2) == 13); // raced START
+    assert(foreground.set(true) && command(14) == 6);
+    assert(foreground.set(false, true) && command(3) == 13);
+    assert(foreground.set(false) && foreground.set(true)); // hidden, then visible
+    assert(command(14) == 11 && resources() == 0);
+    assert(command(2) == 6 && foreground.set(false, true));
+    assert(command(3) == 13 && command(4) == 6); // cancelled while paused
+    assert(foreground.set(true) && command(14) == 11 && resources() == 0);
+    close(sockets[1]);
+    focus.join();
+    assert(clean && resources() == 0);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
     std::thread malformed([&] { clean = serve(sockets[0], *backend); });
     // Wrong magic; a public or malformed peer cannot start a camera.
     const char garbage[12] = {};

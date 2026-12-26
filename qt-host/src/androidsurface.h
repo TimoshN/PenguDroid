@@ -91,6 +91,7 @@ public slots:
     void invokeTextMenuAction(int action);
 
 signals:
+    void guestExposureChanged(bool active, bool visible);
     void statusChanged();
     void hasFrameChanged();
     void flipYChanged();

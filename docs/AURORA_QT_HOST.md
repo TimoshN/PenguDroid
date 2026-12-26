@@ -2038,6 +2038,37 @@ phones at hang-up. `.108` still exited during ART teardown after hang-up
 (`108-final-hangup-detail.log`); this was after successful call setup and is
 not evidence of a failed microphone or transport.
 
+##### Full-size EGL video sinks and camera interruption
+
+A remote video renderer can use a `TextureView` whose buffer is exactly the
+size of the guest display. `Surface::getConsumerName()` can still be empty
+before the first connection. A size mismatch alone therefore identifies the
+small preview but misses the full-size sink. For unregistered, retained
+Android windows without a BLAST layer, the EGL shim now also checks the
+consumer usage for GPU sampling. The new path excludes composer, protected
+and encoder usage. A successful `eglSwapBuffers` does not prove that the
+`TextureView` received the frame.
+
+[The synthetic fixture](../fixtures/texture-window/MainActivity.java) posts
+alternating red and green buffers to small and display-size `TextureView`s.
+It uses neither camera nor network. Build with `fixtures/texture-window/build.sh`
+using the Android SDK and `R8_JAR`, package for Qt with hosted video textures,
+and check one launch with `python3 fixtures/texture-window/check.py LOG`.
+On `.108`, the old full-size sink received **zero** updates for 12 successful
+swaps; the fixed one received 12 updates with both colors. On `.50` the
+fixed full-size sink received 11 updates with both colors. A consumer can
+coalesce adjacent frames. This tests local presentation, not WebRTC
+signalling, transport or decoding.
+
+On focus loss, a Camera2 `NEXT` can race physical camera shutdown. The broker
+drains the sensor before returning `SUSPENDED`. The guest waits for the header
+with the same bounded deadline as `STOP`, then uses a separate 500 ms deadline
+for the timestamp and pixels. A hidden window requires a later, explicit
+foreground start; a timeout or partial frame still invalidates the channel.
+For transient overlays the r36 broker distinguishes FOCUS_PAUSED from
+SUSPENDED, preserving the logical repeating request without running the
+sensor while inactive.
+
 ##### MaxNext voice messages on AArch64
 
 On Dialog-S (`.110`, release 127), two local Ogg/Opus voice recordings
@@ -2806,8 +2837,11 @@ been verified. Older builds permanently revoked the camera socket on focus
 loss: even switching apps before the first capture could cause EPIPE on START
 and subsequent CAMERA_DISCONNECTED errors. The Qt broker now stops physical
 capture on focus or visibility loss but keeps the private control socket.
-A new START requires a visible guest surface and an active application.
-The old stream cannot resume across a foreground change. See
+A temporary focus loss while still visible can preserve a repeating
+Camera2 request for up to ten seconds. The sensor is released immediately;
+a worker retry requires the same continuously visible window to regain
+focus. Hiding or minimizing the page invalidates the retry, even across a
+rapid return. See
 [Camera2 probes](../runtime/camera/README.md) for the lifecycle and tests.
 
 Release 137 could crash the Android `RenderThread` when the recording sheet

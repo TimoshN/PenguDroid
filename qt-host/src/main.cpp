@@ -507,14 +507,15 @@ public:
         return true;
     }
 
-    void setForeground(bool active) {
-        if (control < 0 || eligible == active) return;
-        if (!foreground.set(active)) {
+    void setForeground(bool active, bool visible) {
+        if (control < 0 || (eligible == active && exposed == visible)) return;
+        if (!foreground.set(active, visible)) {
             revoke();
             return;
         }
         eligible = active;
-        qInfo("camera2-preview: foreground %s", active ? "restored" : "suspended");
+        exposed = visible;
+        qInfo("camera2-preview: foreground %s", active ? "restored" : visible ? "paused" : "suspended");
     }
 
     void revoke() {
@@ -528,6 +529,7 @@ public:
 private:
     int control = -1;
     bool eligible = true;
+    bool exposed = true;
     bridge::Foreground foreground;
     std::thread worker;
 };
@@ -1130,18 +1132,18 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 } else {
                     launchGuest(options, diagnostics, storage, links, camera);
                 }
+                if (camera) surface->sendWindowVisibility(surface->isVisible());
             };
             if (!previewConfigured) {
                 launch();
                 return;
             }
 
-            const auto updateCamera = [surface, &grant]() {
-                grant.setForeground(surface->isVisible()
-                                    && qGuiApp->applicationState() == Qt::ApplicationActive);
-            };
-            QObject::connect(surface, &QQuickItem::visibleChanged, surface, updateCamera);
-            QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, surface, updateCamera);
+            QObject::connect(surface, &AndroidSurfaceItem::guestExposureChanged,
+                             &grant, &CameraGrant::setForeground);
+            QObject::connect(surface, &QQuickItem::visibleChanged, surface, [surface]() {
+                surface->sendWindowVisibility(surface->isVisible());
+            });
             QObject::connect(surface, &QObject::destroyed, &grant, [&grant] { grant.revoke(); });
             if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
                 grant.sink = cameraStats<false>;
