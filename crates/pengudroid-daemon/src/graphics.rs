@@ -2337,19 +2337,20 @@ mod imp {
                 }
                 HostEvent::Visibility {
                     surface_id,
+                    active,
                     visible,
                 } => {
                     if !self.state.surfaces.contains_key(&surface_id) {
                         return false;
                     }
-                    if !visible {
+                    if !active {
                         self.state.touch(surface_id, 0, TouchPhase::Cancel, 0., 0.);
                     }
                     self.state.input.push((
                         surface_id,
-                        InputKind::WindowVisibility { visible },
+                        InputKind::WindowVisibility { visible, active },
                     ));
-                    if !visible {
+                    if !active {
                         self.state.hide_ime_surface(surface_id, "Qt host invisibility");
                     }
                     true
@@ -4057,6 +4058,7 @@ mod imp {
                         id.0,
                         pengudroid_proto::InputKind::WindowVisibility {
                             visible: visible != 0,
+                            active: visible != 0,
                         },
                     ));
                     if visible != 0 {

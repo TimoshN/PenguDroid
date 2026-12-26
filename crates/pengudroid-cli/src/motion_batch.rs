@@ -46,6 +46,10 @@ impl MotionBatch {
         &self.samples
     }
 
+    pub fn pending(&self) -> bool {
+        !self.samples.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.samples.clear();
     }
@@ -74,8 +78,10 @@ mod tests {
         batch.push(1, point(10));
         assert_eq!(batch.poll(10, None), &[point(10)]);
         batch.clear();
+        assert!(!batch.pending());
         batch.push(1, point(20));
         assert!(batch.poll(30, Some((1, 3))).is_empty());
+        assert!(batch.pending());
         batch.push(1, point(30));
         assert!(batch.poll(49, None).is_empty());
         assert_eq!(batch.poll(50, None), &[point(20), point(30)]);

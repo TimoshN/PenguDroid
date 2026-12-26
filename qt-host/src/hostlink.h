@@ -53,7 +53,7 @@ public:
     void sendImeGeometry(quint32 surface, quint32 covered, quint32 viewport);
     void sendVsync();
     void sendCloseRequest(quint32 surface);
-    void sendVisibility(quint32 surface, bool visible);
+    void sendVisibility(quint32 surface, bool visible, bool active);
     /** Report the picker's outcome; an empty path means it was cancelled. */
     void sendFilePicked(quint32 surface, const QString &path);
     bool sendTextMenuAction(quint32 surface, quint32 request, int action);

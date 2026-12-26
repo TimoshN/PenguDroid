@@ -42,6 +42,59 @@ guest HWUI ──gralloc──▶ daemon (PENGUDROID_QT_HOST=1) ──native han
 | The surface item + node + input translation | `qt-host/src/androidsurface.cpp` |
 | Build + RPM | `tools/build-aurora-qt-host.sh`, `rpm/aurora/qthost.spec`, `rpm/aurora/qthost-maxnext.desktop`, `rpm/aurora/qthost.desktop` |
 
+## Guest visibility and Activity lifecycle
+
+The Qt guest page, main window exposure/minimization and application state
+jointly determine whether the Android UI is visible. A transient focus loss
+alone must not stop a still-visible Activity. Qt protocol `0x88` and guest
+input tag `12` retain the old foreground byte; only an inactive but exposed
+window appends `1`. The daemon cancels touches and hides the IME on foreground
+loss. NFC and location still use the foreground bit, not mere visibility.
+Rebuild the Qt host, daemon/CLI and the GLES shim (`libEGL.so`) together.
+
+The input pump publishes the latest state. An asynchronous Handler wakeup
+allows the main Looper to consume it even with no frames pending. On hiding,
+`ActivityThread.handlePauseActivity` and `handleStopActivity` stop the top
+Activity. Android 17 `Activity.performStop` stops the windows for that token,
+including the renderer. On return, `performRestartActivity(record, false)`
+precedes `handleStartActivity` and `handleResumeActivity`; the host repairs
+the decor surface and requests traversal. Repeated visibility events don't
+repeat callbacks. A finish in the background does not resume a covered parent.
+The VM and message loop keep running; app-owned workers, network traffic or
+custom render loops are not forcibly suspended.
+
+The main-queue waker and the Looper use the same readiness check for work
+that needs the focused Android root. Hiding the keyboard still records a
+zero inset. While focus is absent this pending update must not wake the
+Looper every 20 ms: no root could consume it. Focus restoration independently
+wakes the Looper, which can then apply the most recent insets. Activity
+requests, configuration changes and memory-pressure checks remain independent.
+
+While hidden, the input pump waits on the GLES shim's input condition variable
+for up to 500 ms. A queued event (including window visibility) wakes it without
+waiting for that timeout. The short 2 ms poll remains for visible windows,
+raw evdev readers, gamepad motion, pending MOVE batches, scripted input and
+older shims without an event wait.
+
+To verify, build [the independent fixture](../fixtures/activity-visibility/build.sh)
+with `ANDROID_JAR`, `R8_JAR`, SDK build tools and a debug keystore. Package its
+APK for the Qt host. Start it, leave it visible for a few seconds, switch to
+another app for at least five seconds and return for a few seconds. Run
+`python3 fixtures/activity-visibility/check.py LOG` on that launch's log.
+Its Handler keeps calling `invalidate()` every 100 ms through `onStop`:
+`ticks` must advance while `draws` stays flat, then drawing must resume on
+the same Activity after `onRestart`. No camera, microphone or network needed.
+
+ARMv7 check on `.50` (MaxLeanTest 26.41.0, fixture in front, same APK,
+boot image and ODEX): only `runtime-bin/pengudroid` changed from r32 to r33.
+In three consecutive 15 s windows the guest process used 38.47/30.08/31.24%
+of one core on r32 and 22.90/7.65/4.21% on r33. A repeat on r33 gave
+10.69/5.58/3.83%. Whole-process usage includes varying app work. In separate
+20 s samples the input thread's voluntary switches fell from 8571 to 40 and
+the waker's writes from 979 to zero. The waker itself still polls for work.
+Three switches back to MAX on r33 preserved both PIDs and resumed drawing;
+the independent fixture also passed three cycles.
+
 ## Early ART startup on phones
 
 For the automatically discovered single-APK layout the Qt host can start the

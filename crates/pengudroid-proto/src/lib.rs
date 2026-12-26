@@ -467,6 +467,7 @@ pub enum InputKind {
     /// Actual compositor visibility for a mapped Android window.
     WindowVisibility {
         visible: bool,
+        active: bool,
     },
     /// One compositor frame callback: the guest's display clock is paced by
     /// this, not by a free-running timer. `vsync_time_ns` is CLOCK_MONOTONIC,
@@ -1766,7 +1767,13 @@ impl Message {
                         e.u32(*request);
                         e.u8(*action);
                     }
-                    InputKind::WindowVisibility { visible } => e.u8(u8::from(*visible)),
+                    InputKind::WindowVisibility { active, visible } => {
+                        // Legacy receivers only read foreground eligibility.
+                        e.u8(u8::from(*active && *visible));
+                        if *visible && !*active {
+                            e.u8(1);
+                        }
+                    }
                     InputKind::Vsync {
                         vsync_time_ns,
                         interval_ns,
@@ -2259,9 +2266,11 @@ impl Message {
                     16 => InputKind::PointerScroll {
                         x: d.f32()?, y: d.f32()?, horizontal: d.f32()?, vertical: d.f32()?,
                     },
-                    12 => InputKind::WindowVisibility {
-                        visible: d.u8()? != 0,
-                    },
+                    12 => {
+                        let active = d.u8()? != 0;
+                        let visible = active || (d.pos < d.buf.len() && d.u8()? != 0);
+                        InputKind::WindowVisibility { visible, active }
+                    }
                     13 => InputKind::Vsync {
                         vsync_time_ns: d.u64()? as i64,
                         interval_ns: d.u64()? as i64,
@@ -2779,7 +2788,9 @@ mod tests {
             InputKind::FinishComposing,
             InputKind::ImeGeometry { covered: 0, viewport: 1200 },
             InputKind::ImeGeometry { covered: 385, viewport: 1200 },
-            InputKind::WindowVisibility { visible: true },
+            InputKind::WindowVisibility { visible: true, active: true },
+            InputKind::WindowVisibility { visible: true, active: false },
+            InputKind::WindowVisibility { visible: false, active: false },
         ] {
             roundtrip(Message::InputEvent {
                 surface_id: 7,

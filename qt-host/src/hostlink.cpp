@@ -656,12 +656,15 @@ void HostLink::sendCloseRequest(quint32 surface)
     sendFrame(body, QList<int>());
 }
 
-void HostLink::sendVisibility(quint32 surface, bool visible)
+void HostLink::sendVisibility(quint32 surface, bool visible, bool active)
 {
     QByteArray body;
     body.append(char(Protocol::TagVisibility));
     append<quint32>(&body, surface);
-    body.append(char(visible ? 1 : 0));
+    // Old daemons only read the foreground bit. Never grant input on focus loss.
+    body.append(char(active ? 1 : 0));
+    if (visible && !active)
+        body.append(char(1));
     sendFrame(body, QList<int>());
 }
 

@@ -230,6 +230,9 @@ private:
     qint64 m_startupImportNs = 0;
     bool m_startupSwapLogged = false;
     QMetaObject::Connection m_startupSwapConnection;
+    quint32 m_visibilitySurface = 0;
+    int m_visibilityState = -1;
+    quint64 m_receivedFrames = 0;
     bool m_profileFrames = false;
     struct FrameProfile
     {

@@ -234,6 +234,7 @@ void AndroidSurfaceItem::startFrameProfile()
 
 void AndroidSurfaceItem::applyFrame(const GuestFrame &frame)
 {
+    ++m_receivedFrames;
     Layer &layer = m_layers[frame.surface];
     if (layer.closing) {
         // Never replace a held frame with late work from a retired producer.
@@ -385,13 +386,28 @@ void AndroidSurfaceItem::requestClose()
 
 void AndroidSurfaceItem::sendWindowVisibility(bool visible)
 {
-    visible = visible && QGuiApplication::applicationState() == Qt::ApplicationActive;
-    if (!visible) {
+    // An exposed page behind a transient dialog loses input but may still draw.
+    const auto state = QGuiApplication::applicationState();
+    visible = visible && window() && window()->isVisible() && window()->isExposed()
+            && window()->visibility() != QWindow::Minimized
+            && state != Qt::ApplicationHidden && state != Qt::ApplicationSuspended;
+    const bool active = visible && state == Qt::ApplicationActive;
+    if (!active) {
         interruptBackSwipe();
         dismissTextMenu();
     }
-    if (m_link && m_surface != 0)
-        m_link->sendVisibility(m_surface, visible);
+    if (!m_link || !m_surface)
+        return;
+    const int next = active ? 2 : visible ? 1 : 0;
+    if (m_visibilitySurface != m_surface || m_visibilityState != next) {
+        qInfo("guest visibility: active=%d visible=%d exposed=%d state=%d frames=%llu",
+              active, visible, window() && window()->isExposed(), int(state),
+              static_cast<unsigned long long>(m_receivedFrames));
+        m_visibilitySurface = m_surface;
+        m_visibilityState = next;
+    }
+    // Repeat on the first frame: the STATUS can predate the input subscriber.
+    m_link->sendVisibility(m_surface, visible, active);
 }
 
 void AndroidSurfaceItem::requestFilePick(quint32 surface, const QString &action, const QString &mime)
@@ -797,6 +813,12 @@ void AndroidSurfaceItem::mouseReleaseEvent(QMouseEvent *event)
 
 bool AndroidSurfaceItem::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == window() && (event->type() == QEvent::Expose
+            || event->type() == QEvent::WindowStateChange
+            || event->type() == QEvent::Show || event->type() == QEvent::Hide)) {
+        // Wait until QWindow has applied the new exposure/visibility.
+        QTimer::singleShot(0, this, [this]() { sendWindowVisibility(isVisible()); });
+    }
     // Qt Quick 5.6 drops pixel-only wheels before item hit testing. Supply
     // a nominal 48 px per step and let Quick map the position through Silica
     // and pick the usual target. A nonzero angle also prevents re-entry.

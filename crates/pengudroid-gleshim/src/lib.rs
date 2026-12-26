@@ -3230,11 +3230,11 @@ unsafe fn poll_input(out: *mut u8, extended: bool) -> i32 {
         pengudroid_proto::InputKind::TextMenu { request, action } => {
             (14, f32::from_bits(request), f32::from(action))
         }
-        pengudroid_proto::InputKind::WindowVisibility { visible } => {
+        pengudroid_proto::InputKind::WindowVisibility { active, visible } => {
             if visible {
                 notify_input_wakeup_vsync();
             }
-            (12, if visible { 1.0 } else { 0.0 }, 0.0)
+            (12, if active { 1.0 } else { 0.0 }, if visible { 1.0 } else { 0.0 })
         }
         // Compositor frame pulses are consumed by the input subscription
         // thread itself; one that survives to here is simply not input.

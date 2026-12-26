@@ -53,7 +53,7 @@
 //!     0x85 GEOMETRY { u32 surface, u32 width, u32 height }
 //!     0x86 VSYNC    { }
 //!     0x87 CLOSE_REQUEST { u32 surface }
-//!     0x88 VISIBILITY    { u32 surface, u8 visible }
+//!     0x88 VISIBILITY    { u32 surface, u8 active, [u8 still_visible] }
 //!     0x8a TEXT_MENU_ACTION { u32 surface, u32 request, u8 action }
 //!     0x8b CLIPBOARD_REPLY { u32 request, u8 ok, utf8 text to end of frame }
 //!
@@ -198,6 +198,7 @@ pub enum HostEvent {
     },
     Visibility {
         surface_id: u32,
+        active: bool,
         visible: bool,
     },
     TextMenuAction {
@@ -1095,10 +1096,15 @@ fn parse_event(body: &[u8]) -> Result<HostEvent, String> {
         TAG_CLOSE_REQUEST => Ok(HostEvent::CloseRequest {
             surface_id: take_u32(0)?,
         }),
-        TAG_VISIBILITY => Ok(HostEvent::Visibility {
-            surface_id: take_u32(0)?,
-            visible: take_u8(4)? != 0,
-        }),
+        TAG_VISIBILITY => {
+            let (active, visible) = match rest.get(4..) {
+                Some([0]) => (false, false),
+                Some([1]) => (true, true),
+                Some([0, 1]) => (false, true),
+                _ => return Err("invalid window visibility".into()),
+            };
+            Ok(HostEvent::Visibility { surface_id: take_u32(0)?, active, visible })
+        }
         TAG_TEXT_MENU_ACTION if rest.len() == 9 => {
             let action = take_u8(8)?;
             if action > pengudroid_proto::TEXT_MENU_SELECT_ALL {
@@ -1348,6 +1354,19 @@ mod tests {
                 if phase == phases[i] && x == i as f32));
         }
         assert!(link.drain().is_empty());
+    }
+
+    #[test]
+    fn qt_visibility_distinguishes_focus_and_exposure() {
+        for (flags, expected) in [(&[0][..], (false, false)), (&[1], (true, true)), (&[0, 1], (false, true))] {
+            let mut packet = vec![TAG_VISIBILITY, 1, 0, 0, 0];
+            packet.extend_from_slice(flags);
+            let HostEvent::Visibility { active, visible, .. } = parse_event(&packet).unwrap() else {
+                panic!("unexpected event")
+            };
+            assert_eq!((active, visible), expected);
+        }
+        assert!(parse_event(&[TAG_VISIBILITY, 1, 0, 0, 0, 1, 0]).is_err());
     }
 
     #[test]

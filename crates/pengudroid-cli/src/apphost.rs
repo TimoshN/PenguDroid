@@ -25,6 +25,8 @@ mod attachment_provider;
 #[path = "authenticator_types.rs"]
 mod authenticator_types;
 use crate::camera_discovery;
+#[path = "host_visibility.rs"]
+mod host_visibility;
 #[path = "location.rs"]
 mod location;
 #[path = "max_camera.rs"]
@@ -4637,6 +4639,9 @@ pub fn loop_forever(env: &JniEnv) {
             crate::nfc::set_host_active(false);
             break;
         }
+        if qt_host {
+            host_visibility::sync(env);
+        }
         show_webview_stub_toast(env);
         if MEMORY_GC_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
             request_art_gc_and_heap_trim(env, "memory threshold");
@@ -4644,10 +4649,12 @@ pub fn loop_forever(env: &JniEnv) {
         if let Some(thread) = webview_probe_thread {
             webview::probe_tick(env, thread);
         }
-        attach_new_windows(env);
+        if !host_visibility::hidden() {
+            attach_new_windows(env);
+        }
         rotation.sync(env);
         let now = std::time::Instant::now();
-        if webview_software && now >= next_webview_scan {
+        if webview_software && !host_visibility::hidden() && now >= next_webview_scan {
             next_webview_scan = now + std::time::Duration::from_millis(500);
             let _ = webview::software_window_tick(env);
         }
@@ -4767,26 +4774,17 @@ impl ActivityHostWaker {
                         }
                     }
                     let activity = unsafe { pending() };
-                    let ime = !IME_TEXT_EVENTS
+                    let work = !IME_TEXT_EVENTS
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_empty()
                         || !BACK_KEYS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-                        || STATUSBAR_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
+                        || deferred_window_updates_pending()
                         || theme::pending()
                         || rotation::pending()
-                        || IME_INSET_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || STATUSBAR_LAYOUT_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || CLIPBOARD_SMOKE_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || NETWORK_SMOKE_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || WEBVIEW_STUB_TOAST_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || MEMORY_GC_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || OUTSIDE_FOCUS_PENDING.load(std::sync::atomic::Ordering::Acquire)
-                        || !EDITOR_FOCUS_REQUEST
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_none();
-                    if (activity || ime || open_uri::pending())
+                        || MEMORY_GC_PENDING.load(std::sync::atomic::Ordering::Acquire);
+                    if (activity || work || open_uri::pending() || host_visibility::pending())
                         && env.call_boolean(handler, send, &[JValue { i: 0 }]) != Some(true)
                     {
                         eprintln!("apphost: main Handler rejected activity/IME wakeup");
@@ -5063,7 +5061,8 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
     };
     let thread = state.thread as JObject;
     let thread_class = state.thread_class as JClass;
-    let (previous, already_paused) = launch_predecessor(&state.stack);
+    let (previous, forwarding) = launch_predecessor(&state.stack);
+    let already_paused = forwarding || host_visibility::hidden();
     if let Some(previous) = previous {
         if entry.reuse_top || single_top {
             match deliver_top_intent(
@@ -5125,13 +5124,17 @@ fn handle_activity_start(env: &JniEnv, request: &ActivityRequestRecord) -> bool 
         state.stack.push(record);
         return true;
     }
-    if let Some(previous) = previous {
+    if host_visibility::hidden() {
+        // A service may launch an activity while the task is off screen.
+        // Leave the previous record stopped and stop the replacement too.
+        host_visibility::stop(env, thread, thread_class, record.record as JObject);
+    } else if let Some(previous) = previous {
         stop_activity(env, thread, thread_class, previous.record as JObject);
     }
     state.stack.push(record);
     let depth = state.stack.len();
     println!(
-        "apphost: activity stack now {depth} deep; {} is resumed",
+        "apphost: activity stack now {depth} deep; top={}",
         request.class
     );
     true
@@ -5191,7 +5194,7 @@ fn handle_activity_finish(env: &JniEnv, request: &ActivityRequestRecord) -> bool
     let record = state.stack.remove(index);
     let thread = state.thread as JObject;
     let thread_class = state.thread_class as JClass;
-    if was_top && !record.finished_in_create
+    if was_top && !record.finished_in_create && !host_visibility::hidden()
         && !pause_activity(env, thread, thread_class, record.record as JObject, true)
     {
         eprintln!("apphost: cannot pause the finishing activity");
@@ -5209,7 +5212,7 @@ fn handle_activity_finish(env: &JniEnv, request: &ActivityRequestRecord) -> bool
             }
         }
     }
-    if was_top {
+    if was_top && !host_visibility::hidden() {
         if let Some(previous) = state.stack.last().copied() {
             if previous.finished_in_create {
                 return true; // its queued finish will resume the caller
@@ -7202,6 +7205,7 @@ fn spawn_input_pump(env: &JniEnv) {
         let trace_moves = std::env::var_os("PENGUDROID_TRACE_INPUT_TIMING").is_some();
         let mut contacts = crate::keymap_gesture::CompositorContacts::default();
         let mut kernel_pointer_ids = crate::keymap_gesture::KernelPointerIds::default();
+        let poll_touch = !kernel_touch_readers.is_empty();
         let mut drain_kernel_touches = || {
             let (sw, sh) = (surface_w().max(1) as f32, surface_h().max(1) as f32);
             for (reader_index, (reader, _is_virtual)) in kernel_touch_readers.iter_mut().enumerate()
@@ -7468,33 +7472,35 @@ fn spawn_input_pump(env: &JniEnv) {
         let mut last_roots = std::time::Instant::now();
         let mut input_heartbeat = std::time::Instant::now();
         let mut last_geometry = std::time::Instant::now();
-        let battery_enabled = std::env::var_os("PENGUDROID_QT_HOST").is_some();
+        let qt_host = std::env::var_os("PENGUDROID_QT_HOST").is_some();
         let mut last_battery = std::time::Instant::now();
         let mut root_sizes = None;
         loop {
-            if battery_enabled && last_battery.elapsed() >= std::time::Duration::from_secs(2) {
+            if qt_host && last_battery.elapsed() >= std::time::Duration::from_secs(2) {
                 last_battery = std::time::Instant::now();
                 crate::battery::refresh(&env);
             }
             if last_geometry.elapsed() >= std::time::Duration::from_millis(500) {
                 last_geometry = std::time::Instant::now();
-                if let Some(_frame) = env.local_frame(64) {
-                    refresh_surface_views_after_resize(&env, &mut root_sizes);
-                    // The window manager gives the top window focus as soon as
-                    // it is shown, not on the first input event. Engines wait
-                    // for it: Unity's UnityMain stays idle in its Looper until
-                    // onWindowFocusChanged(true), so Genshin Impact never
-                    // started rendering when nobody touched the window.
-                    // `keyboard_root` only notifies roots whose focus changes.
-                    if let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) {
-                        let roots = env.object_field(wmg, roots_field);
-                        if !roots.is_null() {
-                            let _ = keyboard_root(&env, roots, root_class, size_m, get_m);
+                if !host_visibility::hidden() {
+                    if let Some(_frame) = env.local_frame(64) {
+                        refresh_surface_views_after_resize(&env, &mut root_sizes);
+                        // The window manager gives the top window focus as soon as
+                        // it is shown, not on the first input event. Engines wait
+                        // for it: Unity's UnityMain stays idle in its Looper until
+                        // onWindowFocusChanged(true), so Genshin Impact never
+                        // started rendering when nobody touched the window.
+                        // `keyboard_root` only notifies roots whose focus changes.
+                        if let Some(wmg) = env.call_static_object(wmg_class, get_instance, &[]) {
+                            let roots = env.object_field(wmg, roots_field);
+                            if !roots.is_null() {
+                                let _ = keyboard_root(&env, roots, root_class, size_m, get_m);
+                            }
                         }
+                        update_ime_focus();
                     }
-                    update_ime_focus();
+                    apply_framework_ime_state();
                 }
-                apply_framework_ime_state();
             }
             if trace_input && input_heartbeat.elapsed() >= std::time::Duration::from_secs(2) {
                 input_heartbeat = std::time::Instant::now();
@@ -7606,7 +7612,13 @@ fn spawn_input_pump(env: &JniEnv) {
                     }
                 }
                 if let Some(wait) = wait {
-                    unsafe { wait(2) };
+                    // Qt input and visibility share the shim's condition variable.
+                    // evdev, outstanding MOVE batches and synthetic input do not.
+                    let polling = poll_touch || !physical_gamepads.is_empty()
+                        || gamepad_state.look_nonzero() || probe.is_some()
+                        || moves.as_ref().is_some_and(MotionBatch::pending);
+                    let timeout = host_visibility::input_wait_ms(host_visibility::hidden(), polling);
+                    unsafe { wait(timeout) };
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
@@ -7624,6 +7636,9 @@ fn spawn_input_pump(env: &JniEnv) {
                 println!("input: received surface={surface} tag={tag} a={a} b={b}");
             }
             if tag == 12 {
+                if qt_host {
+                    host_visibility::request(a != 0.0, b != 0.0);
+                }
                 crate::nfc::set_host_active(a != 0.0);
                 location::set_host_active(a != 0.0);
                 if a == 0.0 {
@@ -10139,20 +10154,25 @@ fn warm_on_main_thread_once(env: &JniEnv) {
     );
 }
 
+/// The waker and the main Looper must agree on what can actually run.
+/// A hidden window has no keyboard root. Keep its latest insets pending;
+/// the visibility event wakes the Looper independently on focus restoration.
+fn deferred_window_updates_pending() -> bool {
+    OUTSIDE_FOCUS_PENDING.load(std::sync::atomic::Ordering::Acquire)
+        || EDITOR_FOCUS_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || host_visibility::root_updates_ready(host_visibility::focused(), &[
+            &STATUSBAR_INSET_PENDING,
+            &IME_INSET_PENDING,
+            &STATUSBAR_LAYOUT_PENDING,
+            &CLIPBOARD_SMOKE_PENDING,
+            &NETWORK_SMOKE_PENDING,
+        ])
+}
+
 fn apply_deferred_window_updates(env: &JniEnv) {
     use std::sync::atomic::Ordering;
     warm_on_main_thread_once(env);
-    if !STATUSBAR_INSET_PENDING.load(Ordering::Acquire)
-        && !IME_INSET_PENDING.load(Ordering::Acquire)
-        && !STATUSBAR_LAYOUT_PENDING.load(Ordering::Acquire)
-        && !CLIPBOARD_SMOKE_PENDING.load(Ordering::Acquire)
-        && !NETWORK_SMOKE_PENDING.load(Ordering::Acquire)
-        && !OUTSIDE_FOCUS_PENDING.load(Ordering::Acquire)
-        && EDITOR_FOCUS_REQUEST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-    {
+    if !deferred_window_updates_pending() {
         return;
     }
     request_editor_focus_on_main(env);
@@ -10255,17 +10275,20 @@ fn keyboard_root_for_input(
             target = Some((rank, root, kind));
         }
     }
+    if !host_visibility::focused() {
+        target = None;
+    }
+    for (root, view) in windows {
+        let focused = target.is_some_and(|(_, selected, _)| env.is_same_object(root, selected));
+        if env.call_boolean(view, has_focus, &[]) != Some(focused) {
+            env.call_void(root, change_focus, &[JValue { z: focused as u8 }]);
+        }
+    }
     let (rank, target, kind) = target?;
     println!(
         "input: keyboard_root selected {target:p} type={kind} index={} among {count}",
         rank.1
     );
-    for (root, view) in windows {
-        let focused = env.is_same_object(root, target);
-        if env.call_boolean(view, has_focus, &[]) != Some(focused) {
-            env.call_void(root, change_focus, &[JValue { z: focused as u8 }]);
-        }
-    }
     Some((target, rank))
 }
 
@@ -12738,42 +12761,56 @@ fn pause_activity(
 }
 
 /// Start and resume a record that was previously paused and stopped.
-fn resume_existing_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JObject) {
+fn resume_existing_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JObject) -> bool {
     let Some(record_class) = env.find_class("android/app/ActivityThread$ActivityClientRecord")
     else {
-        return;
+        return false;
     };
     let Some(stopped) = env.field_id(record_class, "stopped", "Z") else {
-        return;
+        return false;
     };
     // A failed launch rolls back from PAUSED, whereas finishing the next
     // activity returns to a STOPPED record. Only the latter needs onRestart /
     // onStart; API 37 deliberately throws when asked to start a paused record.
     if env.boolean_field(record, stopped) {
-        if !start_activity(env, thread_class, thread, record) {
-            return;
+        // TransactionExecutor's ON_RESTART precedes ON_START. performRestart
+        // also releases the window stop for this token and its subwindows.
+        let Some(restart) = env.method_id(
+            thread_class,
+            "performRestartActivity",
+            "(Landroid/app/ActivityThread$ActivityClientRecord;Z)V",
+        ) else {
+            return false;
+        };
+        if !env.call_void(thread, restart, &[JValue { l: record }, JValue { z: 0 }])
+            || !start_activity(env, thread_class, thread, record)
+        {
+            return false;
         }
     }
-    resume_activity(env, thread_class, thread, record);
+    if !resume_activity(env, thread_class, thread, record) {
+        return false;
+    }
     force_visible(env, record);
+    true
 }
 
 /// Stop a paused record and hide its decor view, as a device does once the next
 /// activity has been resumed.
-fn stop_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JObject) {
+fn stop_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JObject) -> bool {
     let Some(handle) = env.method_id(
         thread_class,
         "handleStopActivity",
         "(Landroid/app/ActivityThread$ActivityClientRecord;Landroid/app/servertransaction/PendingTransactionActions;ZLjava/lang/String;)V",
     ) else {
         eprintln!("apphost: Android 17 ActivityThread.handleStopActivity contract missing");
-        return;
+        return false;
     };
     let Some((_, pending)) = new_instance(
         env,
         "android/app/servertransaction/PendingTransactionActions",
     ) else {
-        return;
+        return false;
     };
     let reason = env.new_string("pengudroid");
     if !env.call_void(
@@ -12787,7 +12824,9 @@ fn stop_activity(env: &JniEnv, thread: JObject, thread_class: JClass, record: JO
         ],
     ) {
         eprintln!("apphost: handleStopActivity threw");
+        return false;
     }
+    true
 }
 
 /// Destroy a record after it finished.
