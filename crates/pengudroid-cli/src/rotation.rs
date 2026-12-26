@@ -1,4 +1,4 @@
-//! Silica tablet viewport changes. Polling only publishes the latest size;
+//! Silica guest viewport changes. Polling only publishes the latest size;
 //! ViewRoot, configuration and SurfaceView callbacks belong to the main Looper.
 use super::{
     build_window_insets_state, build_window_relayout_result, current_activity_thread, geometry,
@@ -6,10 +6,74 @@ use super::{
     install_resized_payload, install_window_relayout_result, poke_relayout, surface_view,
     window_roots, JObject, JValue, JniEnv,
 };
+use crate::geometry::Geometry;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+/// The preload shim owns the shared size; the launch environment is immutable.
+pub(super) fn current(launch: Geometry) -> Geometry {
+    type Get = extern "C" fn() -> u64;
+    static GET: OnceLock<Option<Get>> = OnceLock::new();
+    let get = GET.get_or_init(|| {
+        if std::env::var_os("PENGUDROID_QT_ROTATE").is_none() {
+            return None;
+        }
+        let symbol = super::shim_symbol("__pengudroid_qt_viewport")?;
+        // SAFETY: the preloaded shim exports this ABI for the process lifetime.
+        Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Get>(symbol) })
+    });
+    let packed = get.map_or(0, |read| read());
+    if packed == 0 {
+        launch
+    } else {
+        launch.for_resize((packed >> 32) as u32, packed as u32)
+    }
+}
+
+fn resized(current: Geometry, width: u32, height: u32) -> Option<Geometry> {
+    let next = current.for_resize(width, height);
+    (next != current && (next.width as u32, next.height as u32) == (width, height))
+        .then_some(next)
+}
+
+fn publish(g: Geometry) -> bool {
+    let Some(symbol) = super::shim_symbol("__pengudroid_set_qt_viewport") else {
+        return false;
+    };
+    // SAFETY: both ISAs use the shim's extern C (u32, u32) setter.
+    let set: extern "C" fn(u32, u32) = unsafe { std::mem::transmute(symbol) };
+    set(g.width as u32, g.height as u32);
+    current(crate::geometry::Geometry::from_env()) == g
+}
+
+/// The early VM handoff may precede Silica's first safe-zone update. Read
+/// the actual item again before creating DisplayInfo and the app resources.
+/// The regular resize follower handles later changes or a not-yet-wired item.
+pub(super) fn initial_viewport() {
+    if std::env::var_os("PENGUDROID_QT_ROTATE").is_none() {
+        return;
+    }
+    let Some(id) = std::env::var("PENGUDROID_SURFACE_ID").ok().and_then(|v| v.parse().ok()) else {
+        return;
+    };
+    let query = || {
+        let client = crate::client::Client::connect()?;
+        client.set_request_timeout(Some(Duration::from_millis(150)))?;
+        client.handshake(pengudroid_proto::Role::Cli)?;
+        client.surface_geometry(id)
+    };
+    if let Ok(Some((_, _, w, h))) = query() {
+        let launch = geometry();
+        if let Some(g) = resized(launch, w, h) {
+            if publish(g) {
+                println!("apphost: initial Qt viewport {w}x{h} dpi={}", g.density_dpi);
+            }
+        }
+    }
+}
 
 pub(super) fn request(width: u32, height: u32) {
     REQUESTED.store((u64::from(width) << 32) | u64::from(height), Ordering::Release);
@@ -29,13 +93,11 @@ impl Rotation {
         if pending() {
             let size = REQUESTED.swap(0, Ordering::AcqRel);
             let (width, height) = ((size >> 32) as u32, size as u32);
-            let current = geometry();
-            let g = current.for_resize(width, height);
-            // Ignore the initial echo and unsupported (clamped) dimensions.
-            if g != current && (g.width as u32, g.height as u32) == (width, height) {
+            if let Some(g) = resized(geometry(), width, height) {
                 let Some(_frame) = env.local_frame(128) else { return };
-                for (key, value) in g.export() {
-                    std::env::set_var(key, value);
+                if !publish(g) {
+                    eprintln!("apphost: could not publish Qt viewport {width}x{height}");
+                    return;
                 }
                 // Binder replies are marshalled snapshots. Replace them
                 // before notifying ViewRoot, including the new insets.
@@ -62,7 +124,7 @@ impl Rotation {
                     invalidate_view_tree(env, root);
                 }
                 println!(
-                    "apphost: tablet resized to {width}x{height} ({}x{} dp), {} roots",
+                    "apphost: Qt viewport resized to {width}x{height} ({}x{} dp), {} roots",
                     g.width_dp(), g.height_dp(), roots.len(),
                 );
                 self.awaiting_layout = Some((g.width, g.height, Instant::now() + Duration::from_secs(2)));
@@ -100,6 +162,17 @@ impl Viewport {
         self.published = Some(size);
         true
     }
+}
+
+#[test]
+fn phone_panel_resizes_the_display_not_the_density() {
+    let screen = Geometry::for_window(720, 1600, Some(300));
+    let usable = resized(screen, 720, 1480).unwrap();
+    assert_eq!((usable.width_dp(), usable.height_dp(), usable.density_dpi), (384, 789, 300));
+    assert_eq!(resized(usable, 720, 1480), None);
+    assert_eq!(resized(usable, 720, 1600), Some(screen));
+    assert_eq!(resized(screen, 0, 0), None);
+    assert_eq!(resized(screen, 720, u32::MAX), None);
 }
 
 #[test]

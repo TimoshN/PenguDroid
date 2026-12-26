@@ -113,7 +113,10 @@ before registering Android runtime natives, the guest waits for the host to
 wire the actual surface. The host writes one `PDW1` record: three little-endian
 u16 values (item width, height and theme bar height), a u8 grant kind (0 none,
 1 preview, 2 photo, 3 video), a u8 length and at most 80 ASCII bytes of camera
-modes. Item pixels may exclude insets and do not replace the physical display.
+modes. The handoff can precede the final Silica safe zone. Before binding the
+application, an automatically sized guest queries the daemon for the current
+Android item size. This is the guest viewport, not a change to the physical
+Wayland output. See [guest geometry](#guest-geometry-and-rotation).
 The reader checks the theme hint, bounds the read timeout and fails closed on
 EOF or malformed framing. Only a configured, visible, foreground camera
 profile starts a camera broker. In that case the same socket carries Camera2
@@ -2487,7 +2490,21 @@ Aurora setting is written; removing the request restores the user's prior
 preference. The guest loses only the status bar inset and retains hardware
 cutout and IME insets. The viewport and touch coordinates do not change.
 
-### Tablet geometry and rotation
+### Guest geometry and rotation
+
+Phones can also have a persistent bottom control panel. Do not stretch the
+physical output into the smaller Qt item, or subtract the panel again from
+its reported height. For example, on `.108` the initial Wayland output and
+`PDW1` record were 720×1600; the settled item was 720×1480. Android should
+lay out and render at 720×1480 with the original 300 dpi. The status bar
+remains an Android inset, and keyboard overlap is measured separately.
+
+The preload shim publishes the Qt viewport as one atomic width/height pair
+for the framework host, native windows, BLAST dialogs and EGL fallbacks.
+This avoids rewriting the environment while ART threads are running. The
+resize follower tracks the activity surface, not a popup, and does not poll
+the daemon while the guest is stopped. Touch coordinates switch to the new
+pixel space when the first matching root frame arrives.
 
 On Silica tablets (`Screen.sizeCategory >= Screen.Large`) the host page
 honors `X-Aurora-Application/Orientation` from the packaged desktop entry.
@@ -2512,8 +2529,8 @@ to that item. This is system UI, not an IME inset. On KVADRA_T the bottom
 margin was zero on the 2000×1200 tablet and 96 px on a 2560×1440 external
 display, leaving a 2560×1344 guest viewport.
 
-For `Orientation=All`, the resize follower watches the activity, not the
-last EGL producer. Two consecutive 250 ms polls of the same new item size
+For automatic phone sizing and tablets with `Orientation=All`, two
+consecutive 250 ms polls of the same new item size
 schedule Android configuration, insets and ViewRoot relayout on the main
 Looper. This filters short-lived intermediate sizes while allowing output
 changes without an axis swap. The keyboard overlays the item without

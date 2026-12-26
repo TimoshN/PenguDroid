@@ -677,21 +677,26 @@ pub fn launch(args: &[String]) -> i32 {
             // for: a landscape-only game must not be laid out on a portrait
             // panel. `PENGUDROID_DISPLAY=WxH` picks an exact size, and an
             // explicit `PENGUDROID_SURFACE_W`/`_H` pair is left alone.
-            let tablet = qt_tablet_viewport(
-                std::env::var("PENGUDROID_QT_TABLET_SIZE").ok().as_deref(),
-                width.is_some() || height.is_some(),
-                |name| std::env::var_os(name).is_some() || env.iter().any(|(k, _)| k == name),
-            );
-            if tablet.is_none() {
+            let automatic = automatic_viewport(width.is_some() || height.is_some(), |name| {
+                std::env::var_os(name).is_some() || env.iter().any(|(k, _)| k == name)
+            });
+            let tablet_size = std::env::var("PENGUDROID_QT_TABLET_SIZE").ok();
+            let tablet = tablet_size.as_deref().filter(|_| automatic)
+                .and_then(|size| crate::display::parse_size(size).ok());
+            // On a phone the bottom system panel can settle *after* the
+            // early VM handoff. Follow the actual Qt item, as for rotating
+            // tablets, without enabling screen rotation in the phone UI.
+            let phone = tablet_size.is_none() && std::env::var_os("PENGUDROID_QT_HOST").is_some();
+            if automatic && (phone || (tablet.is_some() && std::env::var_os("PENGUDROID_QT_ROTATE").is_some())) {
+                cmd.env("PENGUDROID_QT_ROTATE", "1");
+                cmd.env("PENGUDROID_FOLLOW_RESIZE", "1");
+            } else {
                 cmd.env_remove("PENGUDROID_QT_ROTATE");
             }
             if let Some(size) = tablet {
                 surface_size = (size.width as u32, size.height as u32);
                 cmd.env(crate::display::SURFACE_W_ENV, size.width.to_string());
                 cmd.env(crate::display::SURFACE_H_ENV, size.height.to_string());
-                if std::env::var_os("PENGUDROID_QT_ROTATE").is_some() {
-                    cmd.env("PENGUDROID_FOLLOW_RESIZE", "1");
-                }
                 println!("  display : {}x{} (Qt tablet)", size.width, size.height);
             } else if std::env::var_os(crate::display::SURFACE_W_ENV).is_none()
                 && std::env::var_os(crate::display::SURFACE_H_ENV).is_none()
@@ -732,9 +737,7 @@ pub fn launch(args: &[String]) -> i32 {
             // instead of inventing a fixed phone resolution.
             let use_wayland_output = tablet.is_none()
                 && aurora_hybris_host()
-                && width.is_none()
-                && height.is_none()
-                && std::env::var_os(crate::display::DISPLAY_ENV).is_none();
+                && automatic;
             let requested_size = if use_wayland_output {
                 (0, 0)
             } else {
@@ -1124,18 +1127,10 @@ fn aurora_user_dirs() -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
-/// Silica has already resolved the desktop orientation and safe area. Do not
-/// replace an explicitly sized render target or follow resizes for that target.
-fn qt_tablet_viewport(
-    size: Option<&str>,
-    explicit_dimensions: bool,
-    configured: impl Fn(&str) -> bool,
-) -> Option<crate::display::Geometry> {
-    use crate::display::{parse_size, DISPLAY_ENV, SURFACE_H_ENV, SURFACE_W_ENV};
-    if explicit_dimensions || [DISPLAY_ENV, SURFACE_W_ENV, SURFACE_H_ENV].into_iter().any(configured) {
-        return None;
-    }
-    parse_size(size?).ok()
+/// Never replace explicit dimensions with a Wayland output or a Qt viewport.
+fn automatic_viewport(explicit_dimensions: bool, configured: impl Fn(&str) -> bool) -> bool {
+    use crate::display::{DISPLAY_ENV, SURFACE_H_ENV, SURFACE_W_ENV};
+    !explicit_dimensions && ![DISPLAY_ENV, SURFACE_W_ENV, SURFACE_H_ENV].into_iter().any(configured)
 }
 
 fn theme_scaled_density_dpi(ratio: f64) -> Option<i32> {
@@ -3062,20 +3057,19 @@ mod tests {
 
     #[test]
     fn qt_tablet_uses_oriented_pixels_without_overriding_explicit_sizes() {
-        let size = Some("2000x1200");
         for (text, dp) in [("2000x1200", (1333, 800)), ("1200x2000", (800, 1333))] {
-            let px = qt_tablet_viewport(Some(text), false, |_| false).unwrap();
+            let px = crate::display::parse_size(text).unwrap();
             let g = crate::geometry::Geometry::for_window(
                 px.width as u32, px.height as u32, theme_scaled_density_dpi(1.0),
             );
             assert_eq!((g.width_dp(), g.height_dp()), dp);
             assert!(g.is_tablet());
         }
-        assert_eq!(qt_tablet_viewport(None, false, |_| false), None);
-        assert_eq!(qt_tablet_viewport(Some("0x1200"), false, |_| false), None);
-        assert_eq!(qt_tablet_viewport(size, true, |_| false), None);
+        assert!(crate::display::parse_size("0x1200").is_err());
+        assert!(automatic_viewport(false, |_| false));
+        assert!(!automatic_viewport(true, |_| false));
         for key in ["PENGUDROID_DISPLAY", "PENGUDROID_SURFACE_W", "PENGUDROID_SURFACE_H"] {
-            assert_eq!(qt_tablet_viewport(size, false, |name| name == key), None);
+            assert!(!automatic_viewport(false, |name| name == key));
         }
     }
 

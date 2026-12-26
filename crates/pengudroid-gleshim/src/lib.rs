@@ -1623,6 +1623,20 @@ fn resolve_display(dpy: EGLDisplay) -> EGLDisplay {
     }
 }
 
+fn guest_viewport() -> (u32, u32) {
+    type Lookup = extern "C" fn() -> u64;
+    static LOOKUP: OnceLock<Option<Lookup>> = OnceLock::new();
+    if let Some(get) = LOOKUP.get_or_init(|| {
+        sym_ptr(libc::RTLD_DEFAULT, "__pengudroid_qt_viewport").and_then(cast_fn)
+    }) {
+        let size = get();
+        if size != 0 {
+            return ((size >> 32) as u32, size as u32);
+        }
+    }
+    (env_dim("PENGUDROID_SURFACE_W", 720), env_dim("PENGUDROID_SURFACE_H", 1280))
+}
+
 fn env_dim(name: &str, default: u32) -> u32 {
     std::env::var(name)
         .ok()
@@ -5050,8 +5064,7 @@ pub unsafe extern "C" fn eglCreateWindowSurface(
         window_size(native_window)
     };
     if w == 0 || h == 0 {
-        w = env_dim("PENGUDROID_SURFACE_W", 720);
-        h = env_dim("PENGUDROID_SURFACE_H", 1280);
+        (w, h) = guest_viewport();
     }
     if std::env::var_os("PENGUDROID_TRACE_GLESHIM").is_some() {
         eprintln!("[gleshim] eglCreateWindowSurface -> {w}x{h}");
@@ -5350,8 +5363,7 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
     // surface, with geometry taken from EGL_WIDTH/EGL_HEIGHT if supplied.
     const EGL_WIDTH: c_int = 0x3057;
     const EGL_HEIGHT: c_int = 0x3056;
-    let mut w = env_dim("PENGUDROID_SURFACE_W", 720);
-    let mut h = env_dim("PENGUDROID_SURFACE_H", 1280);
+    let (mut w, mut h) = guest_viewport();
     if !attribs.is_null() {
         if let Some(list) = read_attribs(attribs) {
             let mut i = 0;

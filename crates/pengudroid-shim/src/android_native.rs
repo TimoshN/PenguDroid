@@ -333,9 +333,26 @@ fn surface_dimension(var: &str, default: i32) -> i32 {
         .unwrap_or(default)
 }
 
-/// The guest display size, chosen by the launcher (portrait 720x1280 unless
-/// the activity is landscape-only or a size was requested).
+// Publish width and height in one operation across ART, BLAST and EGL.
+// Changing the process environment after ART starts would race native readers.
+static QT_VIEWPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_set_qt_viewport(width: u32, height: u32) {
+    QT_VIEWPORT.store((u64::from(width) << 32) | u64::from(height), std::sync::atomic::Ordering::Release);
+}
+
+#[no_mangle]
+pub extern "C" fn __pengudroid_qt_viewport() -> u64 {
+    QT_VIEWPORT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The real Qt viewport when known, otherwise the launcher's display size.
 pub(crate) fn surface_size() -> (i32, i32) {
+    let size = __pengudroid_qt_viewport();
+    if size != 0 {
+        return ((size >> 32) as i32, size as i32);
+    }
     (
         surface_dimension("PENGUDROID_SURFACE_W", 720),
         surface_dimension("PENGUDROID_SURFACE_H", 1280),
@@ -954,6 +971,11 @@ mod tests {
             unsafe { ANativeWindow_getHeight(std::ptr::null_mut()) },
             768
         );
+        __pengudroid_set_qt_viewport(720, 1480);
+        assert_eq!(surface_size(), (720, 1480));
+        assert_eq!(__pengudroid_qt_viewport(), (720u64 << 32) | 1480);
+        __pengudroid_set_qt_viewport(0, 0);
+        assert_eq!(surface_size(), (1024, 768));
         std::env::remove_var("PENGUDROID_SURFACE_W");
         std::env::remove_var("PENGUDROID_SURFACE_H");
     }

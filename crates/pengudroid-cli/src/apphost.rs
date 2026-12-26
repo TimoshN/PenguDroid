@@ -76,12 +76,13 @@ mod theme;
 /// lowers the density until such a window reports at least 600 dp on its short
 /// side and the framework switches to tablet layouts.
 fn geometry() -> crate::geometry::Geometry {
-    crate::geometry::Geometry::from_env()
+    rotation::current(crate::geometry::Geometry::from_env())
 }
 
 /// `(width, height)` of the surface in pixels.
 fn surface_size() -> (i32, i32) {
-    (surface_w(), surface_h())
+    let g = geometry();
+    (g.width, g.height)
 }
 
 /// Surface width in pixels.
@@ -1227,6 +1228,7 @@ fn configure_protolog(env: &JniEnv) -> bool {
 /// `ActivityThread.currentActivityThread()`.
 pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bool {
     crate::launcher::report_launch_stage("19/25 CONFIGURING ANDROID SERVICES...");
+    rotation::initial_viewport();
     let _ = APP_PACKAGE.set(spec.package.to_string());
     install_hosted_uid(spec.uid);
     if install_hosted_package(env, spec.package).is_none()
@@ -2705,7 +2707,7 @@ fn spawn_resized_pump(env: &JniEnv) {
             if pump {
                 pump_resized(&env, &mut seen);
             }
-            if follow_enabled() {
+            if follow_enabled() && !host_visibility::hidden() {
                 follow.poll(&env);
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -2731,7 +2733,7 @@ fn follow_enabled() -> bool {
 struct FollowResize {
     client: Option<crate::client::Client>,
     surface_id: Option<u32>,
-    tablet_viewport: rotation::Viewport,
+    qt_viewport: rotation::Viewport,
     /// Last `display_width`/`display_height` published to the environment.
     applied: Option<(u32, u32)>,
     /// Consecutive failed polls, so a surface that goes away reports once and
@@ -2744,7 +2746,7 @@ impl FollowResize {
         FollowResize {
             client: None,
             surface_id: None,
-            tablet_viewport: rotation::Viewport::default(),
+            qt_viewport: rotation::Viewport::default(),
             applied: None,
             failures: 0,
         }
@@ -2754,10 +2756,10 @@ impl FollowResize {
         // The GL shim publishes this each time it creates a window. It is re-read
         // on every tick because an app replaces its window — a splash handing over
         // to the game — and the daemon keeps only the live one.
-        // A tablet's most recently attached EGL window can be the map,
-        // a popup or a video. Only the Qt activity receives page geometry.
-        let tablet = std::env::var_os("PENGUDROID_QT_ROTATE").is_some();
-        let keys: &[&str] = if tablet {
+        // The last EGL window can be a map, popup or video. Only the
+        // main Qt activity receives page geometry.
+        let qt_viewport = std::env::var_os("PENGUDROID_QT_ROTATE").is_some();
+        let keys: &[&str] = if qt_viewport {
             &["PENGUDROID_SURFACE_ID"]
         } else {
             &["PENGUDROID_LAST_SURFACE_ID", "PENGUDROID_SURFACE_ID"]
@@ -2801,8 +2803,8 @@ impl FollowResize {
             }
         };
         self.failures = 0;
-        if tablet {
-            if self.tablet_viewport.changed(display_w, display_h) {
+        if qt_viewport {
+            if self.qt_viewport.changed(display_w, display_h) {
                 rotation::request(display_w, display_h);
             }
             return;

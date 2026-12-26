@@ -4609,6 +4609,7 @@ mod imp {
             let id = gfx.create_toplevel(2000, 1200, "Activity").unwrap().id;
             let mut previous = (2000, 1200);
             for (width, height) in [
+                (720, 1600), (720, 1480), (720, 1600), // phone bottom panel
                 (1200, 2000), (2000, 1200), // rotation
                 (2560, 1344), (2560, 1440), (2560, 1344), // monitor and taskbar
                 (2000, 1200), // back to the tablet

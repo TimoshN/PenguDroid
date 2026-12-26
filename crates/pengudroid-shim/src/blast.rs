@@ -782,15 +782,7 @@ unsafe fn dialog_frame(
     view_class: *mut c_void,
     params_class: *mut c_void,
 ) -> [i32; 4] {
-    let dimension = |name: &CStr| {
-        std::env::var(name.to_str().unwrap_or_default())
-            .ok()
-            .and_then(|value| value.trim().parse::<i32>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(720)
-    };
-    let display_w = dimension(c"PENGUDROID_SURFACE_W");
-    let display_h = dimension(c"PENGUDROID_SURFACE_H");
+    let (display_w, display_h) = crate::android_native::surface_size();
     let get_width = jni_get_method_id(env, view_class, c"getWidth", c"()I");
     let get_height = jni_get_method_id(env, view_class, c"getHeight", c"()I");
     let measured_w = if get_width.is_null() {
