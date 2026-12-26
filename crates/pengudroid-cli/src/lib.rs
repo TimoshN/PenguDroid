@@ -108,6 +108,7 @@ pub fn real_main(args: &[String]) -> i32 {
         "services" => cmd_services(),
         "telephony" => telephony::run(&args[2..]),
         "__daemon" => {
+            launcher::prepare_qt_dex_receipt();
             let daemon_args: Vec<String> = std::iter::once(args[0].clone())
                 .chain(args[2..].iter().cloned())
                 .collect();

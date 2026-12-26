@@ -45,6 +45,7 @@ extern "C" int cef_version_info(int entry);
 #include <QTextStream>
 #include <QThread>
 #include <QTimer>
+#include <QtEndian>
 #include <QUrl>
 #include <QtQml>
 
@@ -156,6 +157,7 @@ struct Options
 #ifdef PENGUDROID_AURORA_WEBVIEW
     WebEngineHost *browser = nullptr;
 #endif
+    bool packagedArt = false;
     bool cameraDiscovery = false;
     bool cameraPreview = false;
     bool cameraPhoto = false;
@@ -267,6 +269,7 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         QDir apps(runtimeBin.absoluteFilePath(QStringLiteral("../apps")));
         const QFileInfoList apks = apps.entryInfoList({QStringLiteral("*.apk")}, QDir::Files);
         if (apks.size() == 1) {
+            options.packagedArt = true;
             options.guestArgs = QStringList()
                 << apks.first().absoluteFilePath()
                 << QStringLiteral("--backend") << QStringLiteral("art");
@@ -369,6 +372,13 @@ void ensureDaemon(const Options &options, HostDiagnostics &diagnostics)
     qWarning("qthost: starting daemon: %s",
              qPrintable(command.join(QLatin1Char(' '))));
     QProcess *process = new QProcess(qApp);
+    // Only the daemon gets this hint, never a guest or an explicit CLI
+    // launch. It can check an existing DEX receipt while Qt builds the UI.
+    if (options.packagedArt) {
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PENGUDROID_QT_PREPARE_APK"), options.guestArgs.first());
+        process->setProcessEnvironment(env);
+    }
     process->setProgram(command.first());
     process->setArguments(command.mid(1));
     const QString logDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
@@ -394,12 +404,8 @@ void ensureDaemon(const Options &options, HostDiagnostics &diagnostics)
 }
 
 /** Opt-in census of StreamCamera modes; never opens or streams a camera. */
-void prepareCameraDiscovery(const Options &options)
+QByteArray discoverCameraModes()
 {
-    qunsetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES");
-    if (!options.cameraDiscovery)
-        return;
-
     namespace bridge = pengudroid::camera::bridge;
     const auto camera = bridge::createStreamCameraBackend();
     QStringList modes;
@@ -412,11 +418,40 @@ void prepareCameraDiscovery(const Options &options)
     }
     if (modes.isEmpty()) {
         qWarning("camera2-discovery: StreamCamera has no physical modes");
-        return;
+        return {};
     }
-    qputenv("PENGUDROID_CAMERA2_DISCOVERY_MODES", modes.join(QLatin1Char(';')).toLatin1());
     qInfo("camera2-discovery: found %d physical StreamCamera modes", modes.size());
+    return modes.join(QLatin1Char(';')).toLatin1();
 }
+
+// The StreamCamera manager makes synchronous Binder calls. Overlap the
+// inventory with QML loading; publish the result only from the main thread,
+// before spawning any guest. Opening a camera still requires a foreground grant.
+class CameraInventory final : public QThread {
+public:
+    ~CameraInventory() override { wait(); }
+    void publish() {
+        QElapsedTimer join;
+        join.start();
+        wait();
+        if (duration < 0) { // Thread creation failed; retain synchronous discovery.
+            run();
+        }
+        if (!modes.isEmpty())
+            qputenv("PENGUDROID_CAMERA2_DISCOVERY_MODES", modes);
+        qInfo("startup qt: camera inventory took %lld ms, waited %lld ms",
+              static_cast<long long>(duration), static_cast<long long>(join.elapsed()));
+    }
+private:
+    void run() override {
+        QElapsedTimer timer;
+        timer.start();
+        modes = discoverCameraModes();
+        duration = timer.elapsed();
+    }
+    QByteArray modes;
+    qint64 duration = -1;
+};
 
 namespace bridge = pengudroid::camera::bridge;
 
@@ -447,20 +482,29 @@ public:
     bridge::CameraSink sink = nullptr;
 
     int open() {
-        auto backend = bridge::createStreamCameraBackend(sink);
         int pair[2];
-        if (!backend || !foreground.valid() || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
             return -1;
-        control = fcntl(pair[0], F_DUPFD_CLOEXEC, 3);
-        if (control < 0) {
+        if (!attach(pair[0])) {
             close(pair[0]);
             close(pair[1]);
             return -1;
         }
-        worker = std::thread([this, fd = pair[0], camera = std::move(backend)] {
+        return pair[1];
+    }
+
+    // Takes ownership only on success. A deferred launch reuses the private
+    // window channel after its final startup record.
+    bool attach(int fd) {
+        if (worker.joinable() || !foreground.valid()) return false;
+        auto backend = bridge::createStreamCameraBackend(sink);
+        if (!backend) return false;
+        control = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (control < 0) return false;
+        worker = std::thread([this, fd, camera = std::move(backend)] {
             bridge::serve(fd, *camera, &foreground);
         });
-        return pair[1];
+        return true;
     }
 
     void setForeground(bool active) {
@@ -615,9 +659,95 @@ void monitorGuest(QProcess *process, HostDiagnostics &diagnostics, HostStorage &
     stopWithHost(process);
 }
 
+// Only inspect the two Silica constants here. A tablet needs the actual
+// oriented page, not the physical wl_output, so keep its normal launch order.
+bool earlyPhone(QQuickView *view, int &top)
+{
+    QQmlComponent metrics(view->engine());
+    metrics.setData("import QtQuick 2.0\nimport Sailfish.Silica 1.0\n"
+                    "QtObject { readonly property bool phone: Screen.sizeCategory < Screen.Large; "
+                    "readonly property int bar: Theme.statusbarHeight }", QUrl());
+    if (!metrics.isReady()) return false;
+    QScopedPointer<QObject> values(metrics.create());
+    if (!values || !values->property("phone").toBool()) return false;
+    top = values->property("bar").toInt();
+    return top > 0 && top <= 4096;
+}
+
+void exportDisplayHints(QQuickView *view, int top)
+{
+    // The daemon doesn't own the Qt window. Supply the actual output
+    // period as a hint, not a profile override or a free-running timer.
+    if (QScreen *screen = view->screen()) {
+        const qreal hz = screen->refreshRate();
+        if (hz >= 24 && hz <= 240) {
+            const auto period = qRound64(1.0e9 / hz);
+            qputenv("PENGUDROID_QT_FRAME_INTERVAL_NS", QByteArray::number(period));
+            qInfo("guest display: %.2f Hz, %lld ns", double(hz), period);
+        }
+    }
+    if (top > 0)
+        qputenv("PENGUDROID_QT_STATUSBAR_HEIGHT", QByteArray::number(top));
+}
+
+class WindowGate final {
+public:
+    ~WindowGate() { if (fd >= 0) close(fd); }
+    int begin() {
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+            return -1;
+        fd = pair[0];
+        return pair[1];
+    }
+
+    bool pending() const { return fd >= 0; }
+
+    bool publish(const Options &options, AndroidSurfaceItem *surface, int top, CameraGrant *grant) {
+        const int width = qRound(surface->width()), height = qRound(surface->height());
+        const QByteArray modes = qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES");
+        if (width <= 0 || width > 65535 || height <= 0 || height > 65535 ||
+                top < 0 || top > 4096 || modes.size() > 80) {
+            close(fd);
+            fd = -1;
+            return false;
+        }
+        // Until activation the channel has no camera broker or physical access.
+        int kind = 0;
+        if (options.cameraPreview && grant && !modes.isEmpty() && surface->isVisible()
+                && qGuiApp->applicationState() == Qt::ApplicationActive) {
+            const int camera = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+            if (camera >= 0 && grant->attach(camera)) {
+                kind = options.cameraVideo && options.microphone ? 3 : options.cameraPhoto ? 2 : 1;
+            } else if (camera >= 0) {
+                close(camera);
+            }
+        }
+        // Fixed little-endian prefix, followed by at most 80 ASCII bytes.
+        QByteArray record("PDW1");
+        record.resize(12);
+        auto *bytes = reinterpret_cast<uchar *>(record.data());
+        qToLittleEndian<quint16>(width, bytes + 4);
+        qToLittleEndian<quint16>(height, bytes + 6);
+        qToLittleEndian<quint16>(top, bytes + 8);
+        bytes[10] = kind;
+        bytes[11] = modes.size();
+        record += modes;
+        const bool sent = send(fd, record.constData(), record.size(), MSG_NOSIGNAL) == record.size();
+        close(fd);
+        fd = -1;
+        if (!sent && kind) grant->revoke();
+        if (sent && kind) qInfo("camera2-preview: passed foreground preview grant to runtime launcher");
+        return sent;
+    }
+
+private:
+    int fd = -1;
+};
+
 /** Supervise the launcher even before it opens a broker surface or launch log. */
 void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStorage &storage,
-                 HostOpenUri &links, CameraGrant *grant = nullptr)
+                 HostOpenUri &links, CameraGrant *grant = nullptr, int window = -1)
 {
     if (options.binary.isEmpty() || options.guestArgs.isEmpty()) {
         diagnostics.fail(QObject::tr("Не найден APK для запуска. В пакете должен быть один файл APK в каталоге apps/."));
@@ -637,6 +767,12 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStora
     int camera = -1, web = -1;
     auto env = QProcessEnvironment::systemEnvironment();
     env.remove(QStringLiteral("PENGUDROID_AURORA_WEBVIEW_FD"));
+    env.remove(QStringLiteral("PENGUDROID_QT_WINDOW_FD"));
+    if (window >= 0) {
+        env.insert(QStringLiteral("PENGUDROID_QT_WINDOW_FD"), QString::number(window));
+        if (options.cameraPreview)
+            env.insert(QStringLiteral("PENGUDROID_VIDEO_TEXTURES"), QStringLiteral("1"));
+    }
 #ifdef PENGUDROID_AURORA_WEBVIEW
     if (!options.browser || (web = options.browser->guestFd()) < 0) {
         diagnostics.fail(QObject::tr("Не удалось создать канал Aurora WebView."));
@@ -648,7 +784,7 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStora
         version << QString::number(cef_version_info(i));
     env.insert(QStringLiteral("PENGUDROID_AURORA_CHROME_VERSION"), version.join(QLatin1Char('.')));
 #endif
-    if (grant && qGuiApp->applicationState() == Qt::ApplicationActive
+    if (window < 0 && grant && qGuiApp->applicationState() == Qt::ApplicationActive
             && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty()) {
         camera = grant->open();
         if (camera >= 0) {
@@ -661,14 +797,18 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStora
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"), QStringLiteral("1"));
         } else qWarning("camera2-preview: preview unavailable; falling back to discovery");
     }
-    auto *guest = new RuntimeGuest(camera, web);
+    auto *guest = new RuntimeGuest(window >= 0 ? window : camera, web);
     guest->setProcessEnvironment(env);
     guest->setProcessChannelMode(QProcess::MergedChannels);
     guest->setStandardOutputFile(bootstrapLog);
-    monitorGuest(guest, diagnostics, storage, camera >= 0 ? grant : nullptr);
+    monitorGuest(guest, diagnostics, storage, camera >= 0 || window >= 0 ? grant : nullptr);
     links.attach(guest);
+    QElapsedTimer launch;
+    launch.start();
+    if (QElapsedTimer::clockType() == QElapsedTimer::MonotonicClock)
+        qInfo("startup qt: spawn guest mono_ms=%lld", static_cast<long long>(launch.msecsSinceReference()));
     guest->start(command.first(), command.mid(1));
-    if (camera >= 0 || web >= 0) {
+    if (camera >= 0 || web >= 0 || window >= 0) {
         const bool started = guest->waitForStarted(3000);
         if (camera >= 0) {
             close(camera);
@@ -754,6 +894,8 @@ void connectHost(HostLink &link, HostDiagnostics &diagnostics, const QString &pa
     QElapsedTimer elapsed;
     elapsed.start();
     QObject::connect(timer, &QTimer::timeout, &diagnostics, [&, timer, elapsed, path, connected] {
+        if (timer->interval() == 0)
+            timer->setInterval(80);
         if (!diagnostics.error().isEmpty()) {
             timer->stop();
             timer->deleteLater();
@@ -768,7 +910,9 @@ void connectHost(HostLink &link, HostDiagnostics &diagnostics, const QString &pa
                              .arg(path, link.connectionError()));
         }
     });
-    timer->start(80);
+    // Keep the first attempt queued so the surface and its signal handlers
+    // are ready, without an unconditional 80 ms delay for a ready daemon.
+    timer->start(0);
 }
 
 } // namespace
@@ -810,6 +954,10 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     const QString uiLog = hostCachePath() + QStringLiteral("/ui.log");
     const qint64 uiStart = QFileInfo(uiLog).size();
     qInstallMessageHandler(logMessage);
+    // Qt's monotonic reference on Linux is CLOCK_MONOTONIC, shared with
+    // ART stage timestamps and the first frameSwapped diagnostic.
+    if (QElapsedTimer::clockType() == QElapsedTimer::MonotonicClock)
+        qInfo("startup qt: main mono_ms=%lld", static_cast<long long>(startup.msecsSinceReference()));
     QStringList rawArguments;
     for (int index = 1; index < argc; ++index)
         rawArguments.append(QString::fromLocal8Bit(argv[index]));
@@ -872,6 +1020,17 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     QObject::connect(qApp, &QCoreApplication::aboutToQuit, &link, [&grant] { grant.revoke(); });
 
     CameraProbe probe;
+    qunsetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES");
+    // Start the independent broker before QML compilation and camera
+    // discovery. Only the guest needs the final viewport and media grants.
+    if (!options.selfTest && options.startDaemon) {
+        diagnostics.note(QObject::tr("Запуск демона PenguDroid"));
+        ensureDaemon(options, diagnostics);
+        qInfo("startup qt: daemon requested at %lld ms", static_cast<long long>(startup.elapsed()));
+    }
+    CameraInventory inventory;
+    if (!options.selfTest && options.cameraDiscovery)
+        inventory.start();
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
 #ifdef PENGUDROID_AURORA_WEBVIEW
     options.browser = new WebEngineHost(view.data());
@@ -890,6 +1049,20 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             desktopEntry(QStringLiteral("X-Aurora-Application/Orientation"), QStringLiteral("Portrait")));
     view->rootContext()->setContextProperty(QStringLiteral("hostIconSource"), applicationIcon());
     view->rootContext()->setContextProperty(QStringLiteral("hostVersion"), application->applicationVersion());
+    WindowGate gate;
+    int earlyTop = 0;
+    if (options.packagedArt && options.startDaemon && !options.selfTest && diagnostics.error().isEmpty()
+            && !QFile::exists(hostCachePath() + QStringLiteral("/camera-profile-once"))
+            && !QFile::exists(hostCachePath() + QStringLiteral("/serial-window"))
+            && !qEnvironmentVariableIsSet("PENGUDROID_DEBUG_WRAP")
+            && earlyPhone(view.data(), earlyTop)) {
+        const int peer = gate.begin();
+        if (peer >= 0) {
+            exportDisplayHints(view.data(), earlyTop);
+            launchGuest(options, diagnostics, storage, links, &grant, peer);
+            close(peer);
+        }
+    }
     view->setSource(QUrl(QStringLiteral("qrc:/qml/qthost.qml")));
     qInfo("startup qt: QML loaded at %lld ms", static_cast<long long>(startup.elapsed()));
 
@@ -903,20 +1076,17 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 surface->startSelfTest();
         });
     } else {
-        if (options.cameraDiscovery)
+        if (options.cameraDiscovery) {
             diagnostics.note(QObject::tr("Проверка доступных режимов камеры"));
-        prepareCameraDiscovery(options);
+            inventory.publish();
+        }
         // Only the explicit preview, photo and video profiles can grant Camera2 access.
         const bool previewConfigured = options.cameraPreview
                 && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
-        if (options.startDaemon) {
-            diagnostics.note(QObject::tr("Запуск демона PenguDroid"));
-            ensureDaemon(options, diagnostics);
-        }
         if (diagnostics.error().isEmpty())
             diagnostics.note(QObject::tr("Ожидание соединения с демоном PenguDroid"));
         connectHost(link, diagnostics, options.socketPath,
-                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &storage, &links, previewConfigured]() {
+                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &storage, &links, &gate, previewConfigured]() {
             diagnostics.note(QObject::tr("Демон подключён; подготовка окна Android"));
             qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
             if (options.calls)
@@ -934,21 +1104,9 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             }
             if (!options.launchGuest)
                 return;
-            // The daemon doesn't own the Qt window. Supply the actual output
-            // period as a hint, not a profile override or a free-running timer.
-            if (QScreen *screen = view->screen()) {
-                const qreal hz = screen->refreshRate();
-                if (hz >= 24 && hz <= 240) {
-                    const auto period = qRound64(1.0e9 / hz);
-                    qputenv("PENGUDROID_QT_FRAME_INTERVAL_NS", QByteArray::number(period));
-                    qInfo("guest display: %.2f Hz, %lld ns", double(hz), period);
-                }
-            }
-            // Pass the theme height even when the bar starts hidden: the
-            // launcher also needs it when the user turns the bar back on.
-            const int top = surface ? view->rootObject()->property("guestStatusHeight").toInt() : 0;
-            if (top > 0)
-                qputenv("PENGUDROID_QT_STATUSBAR_HEIGHT", QByteArray::number(top));
+            const int top = view->rootObject()->property("guestStatusHeight").toInt();
+            if (!gate.pending())
+                exportDisplayHints(view.data(), top);
             // Silica rotates the page, not the physical wl_output. The actual
             // Android item also excludes any space reserved by the window.
             if (surface && view->rootObject()->property("tabletDisplay").toBool()) {
@@ -962,8 +1120,19 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                         qputenv("PENGUDROID_QT_ROTATE", "1");
                 }
             }
-            if (!previewConfigured || !surface) {
-                launchGuest(options, diagnostics, storage, links);
+            const auto launch = [&options, &grant, &diagnostics, &storage, &links, &gate, &startup, surface, top, previewConfigured]() {
+                CameraGrant *camera = previewConfigured && surface->isVisible() ? &grant : nullptr;
+                if (gate.pending()) {
+                    if (!gate.publish(options, surface, top, camera))
+                        diagnostics.fail(QObject::tr("Не удалось передать параметры окна Android."));
+                    else
+                        qInfo("startup qt: window ready at %lld ms", static_cast<long long>(startup.elapsed()));
+                } else {
+                    launchGuest(options, diagnostics, storage, links, camera);
+                }
+            };
+            if (!previewConfigured) {
+                launch();
                 return;
             }
 
@@ -974,9 +1143,6 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             QObject::connect(surface, &QQuickItem::visibleChanged, surface, updateCamera);
             QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, surface, updateCamera);
             QObject::connect(surface, &QObject::destroyed, &grant, [&grant] { grant.revoke(); });
-            const auto launch = [&options, &grant, &diagnostics, &storage, &links, surface]() {
-                launchGuest(options, diagnostics, storage, links, surface->isVisible() ? &grant : nullptr);
-            };
             if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
                 grant.sink = cameraStats<false>;
                 QObject::connect(&probe, &CameraProbe::proceed, &link, launch);

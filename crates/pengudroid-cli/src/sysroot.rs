@@ -1151,6 +1151,14 @@ fn resolve_launch_geometry(
 
 /// `pengudroid art-test --sysroot <dir>`
 pub fn art_test(args: &[String]) -> i32 {
+    let window = match crate::qt_transport::take_window() {
+        Ok(fd) => fd,
+        Err(e) => { eprintln!("art-test: {e}"); return 1; }
+    };
+    if window.is_some() && std::env::var_os("PENGUDROID_DEBUG_WRAP").is_some() {
+        eprintln!("art-test: debug wrappers require synchronous Qt launch");
+        return 1;
+    }
     let preview_grant = crate::camera_discovery::take_inherited_grant();
     let webview_fd = crate::qt_transport::take(crate::qt_transport::WEBVIEW);
     let mut root: Option<PathBuf> = None;
@@ -1232,6 +1240,18 @@ pub fn art_test(args: &[String]) -> i32 {
         );
         return 1;
     }
+    // Fonts and system roots have no dependency on the prepared library
+    // path. Join before exec: neither a worker nor a half-built trust store
+    // may escape to the next process.
+    let android_data = android_data_dir(&layout);
+    let android_data = std::fs::canonicalize(&android_data).unwrap_or(android_data);
+    let assets_job = (layout.data_only() && crate::launcher::parallel_startup()).then(|| {
+        let root = layout.root.clone();
+        let data = android_data.clone();
+        crate::launcher::StartupJob::start("art.prepare_system_assets", move || {
+            crate::aurora_assets::prepare(&root, &data)
+        })
+    }).flatten();
     let configured_guest = std::env::var_os("PENGUDROID_ARM64_GUEST_ROOT");
     let guest_requested = passthrough
         .iter()
@@ -1515,13 +1535,16 @@ pub fn art_test(args: &[String]) -> i32 {
     }
     // realpath(3) resolves symlinks before the shim projects /data paths
     // back into the guest. Pass the canonical backing directory to it.
-    let android_data = android_data_dir(&layout);
-    let android_data = std::fs::canonicalize(&android_data).unwrap_or(android_data);
     cmd.env_remove("PENGUDROID_SYSTEM_ASSETS");
     // Keep the private directory alive while waiting for the child. In Qt
-    // mode exec replaces us, and the next launch cleans up stale directories.
+    // mode exec replaces us; __art claims its directory until process exit.
     let system_assets = if layout.data_only() {
-        match crate::aurora_assets::prepare(&layout.root, &android_data) {
+        let prepared = assets_job.and_then(|job| job.wait("art.wait_system_assets"))
+            .unwrap_or_else(|| {
+                let _span = crate::launcher::startup_span("art.prepare_system_assets");
+                crate::aurora_assets::prepare(&layout.root, &android_data)
+            });
+        match prepared {
             Ok(dir) => dir,
             Err(error) => {
                 eprintln!("pengudroid: cannot prepare Aurora fonts and CA roots: {error}");
@@ -1611,6 +1634,7 @@ pub fn art_test(args: &[String]) -> i32 {
     // Only the final ART process holds the grant. Avoid passing it through
     // a user-supplied diagnostic wrapper or retaining it while waiting.
     if std::env::var_os("PENGUDROID_DEBUG_WRAP").is_none() {
+        crate::qt_transport::forward(&mut cmd, crate::qt_transport::WINDOW, window.as_ref());
         crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
         crate::qt_transport::forward(&mut cmd, crate::qt_transport::WEBVIEW, webview_fd.as_ref());
         if preview_grant.is_some() {
@@ -1740,6 +1764,11 @@ fn java_library_path(
 
 /// `pengudroid __art --sysroot <dir>` — load libart and try to start a VM.
 pub fn art_main(args: &[String]) -> i32 {
+    crate::aurora_assets::claim();
+    let window = match crate::qt_transport::take_window() {
+        Ok(fd) => fd,
+        Err(e) => { eprintln!("art: {e}"); return 1; }
+    };
     crate::camera_discovery::init_art_grant();
     *crate::qt_transport::ART_WEBVIEW.lock().unwrap() =
         crate::qt_transport::take(crate::qt_transport::WEBVIEW);
@@ -2024,23 +2053,44 @@ pub fn art_main(args: &[String]) -> i32 {
 
     let mut vm: *mut c_void = std::ptr::null_mut();
     let mut env: *mut c_void = std::ptr::null_mut();
+    // The DEX cache is now final. This worker only reads files: never
+    // share JNIEnv, mutate package state or enter ART during VM creation.
+    let apk_job = if app_loader && !classpath.is_empty() && crate::launcher::parallel_startup() {
+        let paths = classpath.clone();
+        crate::launcher::StartupJob::start("apk.analyze", move || analyze_apk(&paths))
+    } else {
+        None
+    };
     crate::launcher::report_launch_stage("8/25 CALLING JNI_CREATEJAVAVM...");
     println!(
         "art: calling JNI_CreateJavaVM ({} options) main={main_class:?} probe={probe_class:?} cp={classpath:?} jni={jni_libs:?} reg={register_libs:?}",
         vm_options.len()
     );
-    // SAFETY: the argument block matches the JNI ABI.
-    let rc = unsafe {
-        create(
-            &mut vm,
-            &mut env,
-            &mut init as *mut JavaVMInitArgs as *mut c_void,
-        )
+    let rc = {
+        let _span = crate::launcher::startup_span("art.create_java_vm");
+        // SAFETY: the argument block matches the JNI ABI.
+        unsafe {
+            create(
+                &mut vm,
+                &mut env,
+                &mut init as *mut JavaVMInitArgs as *mut c_void,
+            )
+        }
     };
     match rc {
         JNI_OK => {
             println!("art: JNI_CreateJavaVM returned JNI_OK (vm={vm:p}, env={env:p})");
             println!("art: a live JavaVM is available");
+            // Boot the VM with the broker's output geometry, but don't
+            // register framework natives or run app code until the actual
+            // Qt item is wired to that broker and grants have been resolved.
+            if let Some(window) = window {
+                let _span = crate::launcher::launch_span("qt.await_window");
+                if let Err(error) = crate::camera_discovery::await_window(window) {
+                    eprintln!("art: Qt window handoff failed: {error}");
+                    return 1;
+                }
+            }
             if std::env::var_os("PENGUDROID_TRACE_FINDCLASS").is_some() {
                 // SAFETY: `env` is the live JNIEnv returned above.
                 unsafe { install_findclass_tracer(env) };
@@ -2227,7 +2277,7 @@ pub fn art_main(args: &[String]) -> i32 {
                         eprintln!("apphost: main-thread preparation failed; not binding the app");
                         return 1;
                     }
-                    if !bind_application_now(&env, &classpath) {
+                    if !bind_application_now(&env, &classpath, apk_job) {
                         eprintln!("apphost: application bind failed; not entering the main Looper");
                         return 1;
                     }
@@ -3150,9 +3200,70 @@ pub(crate) fn set_runtime_target_sdk(env: &crate::jni::JniEnv, target: i32) -> O
         .then_some(())
 }
 
+struct ApkAnalysis {
+    info: crate::apk::ApkInfo,
+    split_names: Option<Vec<String>>,
+    provider_classes: crate::apk::DexClassIndex,
+}
+
+fn analyze_apk(classpath: &[String]) -> Result<ApkAnalysis, String> {
+    let apk = classpath.first().ok_or("missing APK")?;
+    let info = crate::apk::read_apk(apk)?;
+    let split_names: Option<Vec<_>> = if classpath.len() == 1 {
+        None
+    } else {
+        classpath.iter().skip(1)
+            .map(|path| crate::apk::read_apk(path).ok()?.split_name)
+            .collect()
+    };
+    let provider_classes = if info.providers.iter().any(|provider| provider.enabled) {
+        index_provider_classes(classpath)
+    } else {
+        crate::apk::DexClassIndex::default()
+    };
+    Ok(ApkAnalysis { info, split_names, provider_classes })
+}
+
+fn index_provider_classes(classpath: &[String]) -> crate::apk::DexClassIndex {
+    let index_started = std::time::Instant::now();
+    let mut provider_classes = crate::apk::DexClassIndex::default();
+    let cached_index = if let Some(paths) = crate::apk::runtime_dex_class_path() {
+        (|| -> Result<(), String> {
+            for path in paths.split(':').filter(|path| path.ends_with(".dex")) {
+                provider_classes.extend_from_dex_file(std::path::Path::new(path))?;
+            }
+            Ok(())
+        })()
+    } else {
+        Ok(())
+    };
+    if let Err(error) = cached_index {
+        eprintln!("apphost: cannot index cached DEX files: {error}; reading the APK");
+        provider_classes = crate::apk::DexClassIndex::default();
+    }
+    if provider_classes.len() == 0 {
+        for apk in classpath {
+            if let Err(error) = provider_classes.extend_from_apk(apk) {
+                eprintln!("apphost: cannot index DEX classes in {apk}: {error}");
+            }
+        }
+    }
+    println!(
+        "apphost: indexed {} DEX class definitions from {} APK(s) in {} ms",
+        provider_classes.len(),
+        classpath.len(),
+        index_started.elapsed().as_millis()
+    );
+    provider_classes
+}
+
 /// Bind an APK on the prepared ActivityThread's main Looper thread.
 /// Failure must propagate before the caller enters the application's main loop.
-fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool {
+fn bind_application_now(
+    env: &crate::jni::JniEnv,
+    classpath: &[String],
+    apk_job: Option<crate::launcher::StartupJob<Result<ApkAnalysis, String>>>,
+) -> bool {
     let Some(apk) = classpath.first().cloned() else {
         eprintln!("apphost: --bind-app needs --classpath <apk>");
         return false;
@@ -3172,10 +3283,12 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         return false;
     }
     if std::env::var_os("PENGUDROID_TRACE_ROOTFS").is_some() {
-        eprintln!("apphost: reading APK metadata after acquiring ActivityThread");
+        eprintln!("apphost: resolving APK metadata after acquiring ActivityThread");
     }
     crate::launcher::report_launch_stage("15/25 READING APK MANIFEST...");
-    let info = match crate::apk::read_apk(&apk) {
+    let analysis = apk_job.and_then(|job| job.wait("apk.wait_analysis"))
+        .unwrap_or_else(|| analyze_apk(classpath));
+    let ApkAnalysis { info, split_names, provider_classes } = match analysis {
         Ok(i) => i,
         Err(e) => {
             eprintln!("apphost: {e}");
@@ -3288,45 +3401,7 @@ fn bind_application_now(env: &crate::jni::JniEnv, classpath: &[String]) -> bool 
         .skip(1)
         .map(|p| std::path::PathBuf::from(p))
         .collect();
-    // Play Asset Delivery looks up installed asset packs by manifest split
-    // name, not by the filename or by an index into splitSourceDirs alone.
-    let split_names: Option<Vec<_>> = if splits.is_empty() {
-        None
-    } else {
-        classpath.iter().skip(1)
-            .map(|path| crate::apk::read_apk(path).ok()?.split_name)
-            .collect()
-    };
     crate::launcher::report_launch_stage("18/25 CHECKING CONTENT PROVIDERS...");
-    let index_started = std::time::Instant::now();
-    let mut provider_classes = crate::apk::DexClassIndex::default();
-    let cached_index = if let Some(paths) = crate::apk::runtime_dex_class_path() {
-        (|| -> Result<(), String> {
-            for path in paths.split(':').filter(|path| path.ends_with(".dex")) {
-                provider_classes.extend_from_dex_file(std::path::Path::new(path))?;
-            }
-            Ok(())
-        })()
-    } else {
-        Ok(())
-    };
-    if let Err(error) = cached_index {
-        eprintln!("apphost: cannot index cached DEX files: {error}; reading the APK");
-        provider_classes = crate::apk::DexClassIndex::default();
-    }
-    if provider_classes.len() == 0 {
-        for apk in classpath {
-            if let Err(error) = provider_classes.extend_from_apk(apk) {
-                eprintln!("apphost: cannot index DEX classes in {apk}: {error}");
-            }
-        }
-    }
-    println!(
-        "apphost: indexed {} DEX class definitions from {} APK(s) in {} ms",
-        provider_classes.len(),
-        classpath.len(),
-        index_started.elapsed().as_millis()
-    );
     // Respect android:enabled="false" exactly as PackageManager does. MAX's
     // DpsInitProvider is explicitly disabled in the vendor manifest; invoking
     // it anyway made the original APK fail before Application.onCreate.
@@ -3600,9 +3675,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_apk_propagates_from_analysis_worker() {
+        let apk = tempfile::NamedTempFile::new().unwrap();
+        let paths = vec![apk.path().to_str().unwrap().to_owned()];
+        let expected = analyze_apk(&paths).err().unwrap();
+        let task = crate::launcher::StartupJob::start("apk.test", move || analyze_apk(&paths)).unwrap();
+        assert_eq!(task.wait("apk.wait_test").unwrap().err(), Some(expected));
+    }
+
+    #[test]
+    #[ignore = "requires PENGUDROID_TEST_WEB_APK built by fixtures/webview/aurora/build.sh"]
+    fn parallel_analysis_of_provider_free_fixture() {
+        let paths = vec![std::env::var("PENGUDROID_TEST_WEB_APK").unwrap()];
+        let task = crate::launcher::StartupJob::start("apk.test", move || analyze_apk(&paths)).unwrap();
+        let analysis = task.wait("apk.wait_test").unwrap().unwrap();
+        assert_eq!(analysis.info.package, "org.pengudroid.webtest");
+        assert!(analysis.split_names.is_none());
+        assert!(analysis.info.providers.is_empty());
+        assert_eq!(analysis.provider_classes.len(), 0);
+    }
+
+    #[test]
     fn binding_without_classpath_fails_before_accessing_jni() {
         let env = crate::jni::JniEnv(std::ptr::null_mut());
-        assert!(!bind_application_now(&env, &[]));
+        assert!(!bind_application_now(&env, &[], None));
     }
 
     #[test]

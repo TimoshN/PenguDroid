@@ -42,6 +42,37 @@ guest HWUI ──gralloc──▶ daemon (PENGUDROID_QT_HOST=1) ──native han
 | The surface item + node + input translation | `qt-host/src/androidsurface.cpp` |
 | Build + RPM | `tools/build-aurora-qt-host.sh`, `rpm/aurora/qthost.spec`, `rpm/aurora/qthost-maxnext.desktop`, `rpm/aurora/qthost.desktop` |
 
+## Early ART startup on phones
+
+For the automatically discovered single-APK layout the Qt host can start the
+supervised launcher **before** `qthost.qml` is loaded. A small Silica component
+checks the screen category and status bar height on the actual Qt engine. The
+launcher waits for the dedicated daemon, never creating a competing listener.
+The daemon supplies the physical Wayland output for the guest surface just as
+in the serial path. DPI, frame interval and theme hints are available before
+`exec`; no process environment is mutated to publish a window after VM creation.
+The surface ID is allocated before the Qt item exists. Initial progress may
+therefore be available in the startup log before the Qt link receives STATUS.
+
+The host forwards one private anonymous stream (`PENGUDROID_QT_WINDOW_FD`)
+through the launcher and `art-test` to `__art`. After `JNI_CreateJavaVM`, but
+before registering Android runtime natives, the guest waits for the host to
+wire the actual surface. The host writes one `PDW1` record: three little-endian
+u16 values (item width, height and theme bar height), a u8 grant kind (0 none,
+1 preview, 2 photo, 3 video), a u8 length and at most 80 ASCII bytes of camera
+modes. Item pixels may exclude insets and do not replace the physical display.
+The reader checks the theme hint, bounds the read timeout and fails closed on
+EOF or malformed framing. Only a configured, visible, foreground camera
+profile starts a camera broker. In that case the same socket carries Camera2
+after the startup record, with its normal blocking mode and focus revocation.
+Otherwise both endpoints close after the handoff. WebView has a separate FD.
+
+Tablets need the final oriented page size. They, explicit guest commands,
+external-daemon launches, the interactive camera probe and missing Silica
+metrics use the original order. A `serial-window` file beside `ui.log` also
+forces that order for comparison. Remove it before timing early launches.
+Package the updated host and runtime together. See the [startup measurements](AURORA_MAXNEXT_STARTUP.md).
+
 ## The wire protocol
 
 The link uses the same framing as the main control socket (u32

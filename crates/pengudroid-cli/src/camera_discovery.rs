@@ -21,6 +21,29 @@ pub(super) struct Grant {
 }
 
 static ART_GRANT: Mutex<Option<Grant>> = Mutex::new(None);
+static WINDOW_MODES: OnceLock<String> = OnceLock::new();
+
+/// Only the host can start the broker on its end of this socket. The
+/// descriptor alone, before the ready record, grants no access to a camera.
+pub(super) fn await_window(fd: OwnedFd) -> std::io::Result<()> {
+    let mut socket = std::os::unix::net::UnixStream::from(fd);
+    let ready = crate::qt_transport::read_window(&mut socket)?;
+    if std::env::var("PENGUDROID_QT_STATUSBAR_HEIGHT").ok()
+        .and_then(|v| v.parse::<u16>().ok()).unwrap_or(0) != ready.top
+    {
+        return Err(std::io::Error::other("Qt display configuration changed during startup"));
+    }
+    let display = crate::geometry::Geometry::from_env();
+    println!("startup window: item={}x{} top={} display={}x{} dpi={} camera={}",
+        ready.width, ready.height, ready.top, display.width, display.height, display.density_dpi, ready.camera);
+    WINDOW_MODES.set(ready.modes).map_err(|_| std::io::Error::other("duplicate Qt window"))?;
+    set_art_grant((ready.camera != 0).then(|| Grant {
+        fd: socket.into(),
+        photo: ready.camera >= 2,
+        video: ready.camera == 3 && cfg!(any(target_arch = "aarch64", target_arch = "arm")),
+    }));
+    Ok(())
+}
 
 /// Called at entry to launch/art-test, before they can start other threads.
 pub(super) fn take_inherited_grant() -> Option<Grant> {
@@ -57,7 +80,10 @@ pub(super) fn forward_grant(cmd: &mut std::process::Command, grant: Option<&Gran
 }
 
 pub(super) fn init_art_grant() {
-    let grant = take_inherited_grant();
+    set_art_grant(take_inherited_grant());
+}
+
+fn set_art_grant(grant: Option<Grant>) {
     if grant.is_some() {
         // android.system.Os.write can race host shutdown. Let it return EPIPE
         // rather than killing ART when the user revokes the grant.
@@ -78,7 +104,8 @@ pub(super) fn install(env: &JniEnv) -> Installed {
     if std::env::var("PENGUDROID_QT_HOST").as_deref() != Ok("1") {
         return Installed::default();
     }
-    let Ok(modes) = std::env::var("PENGUDROID_CAMERA2_DISCOVERY_MODES") else {
+    let Some(modes) = WINDOW_MODES.get().cloned()
+        .or_else(|| std::env::var("PENGUDROID_CAMERA2_DISCOVERY_MODES").ok()) else {
         return Installed::default();
     };
     if modes.is_empty() || modes.len() > 80 {

@@ -337,6 +337,10 @@ fn offer_runtime_install() -> Option<PathBuf> {
 
 /// `pengudroid launch <app.apk> [options]`
 pub fn launch(args: &[String]) -> i32 {
+    let window = match crate::qt_transport::take_window() {
+        Ok(fd) => fd,
+        Err(e) => { eprintln!("pengudroid launch: {e}"); return 1; }
+    };
     let preview_grant = crate::camera_discovery::take_inherited_grant();
     let webview_fd = crate::qt_transport::take(crate::qt_transport::WEBVIEW);
     let mut apk_path: Option<String> = None;
@@ -536,6 +540,15 @@ pub fn launch(args: &[String]) -> i32 {
         return 1;
     }
 
+    let early_broker = if window.is_some() {
+        let _span = launch_span("qt.await_broker");
+        match crate::broker::Broker::wait_for_qt(&pengudroid_proto::default_socket_path()) {
+            Ok(broker) => Some(broker),
+            Err(error) => { eprintln!("pengudroid launch: {error}"); return 1; }
+        }
+    } else {
+        None
+    };
     let _launch_lock = match acquire_launch_lock(&info.package) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
@@ -604,7 +617,9 @@ pub fn launch(args: &[String]) -> i32 {
             }
             report_launch_stage("2/25 STARTING RUNTIME BROKER...");
             let mut broker =
-                match crate::broker::Broker::start(&pengudroid_proto::default_socket_path()) {
+                match early_broker.map_or_else(
+                    || crate::broker::Broker::start(&pengudroid_proto::default_socket_path()), Ok,
+                ) {
                     Ok(broker) => broker,
                     Err(error) => {
                         eprintln!("pengudroid launch: {error}");
@@ -743,6 +758,9 @@ pub fn launch(args: &[String]) -> i32 {
                 }
                 Err(error) => {
                     eprintln!("pengudroid launch: loading surface unavailable: {error}");
+                    if window.is_some() {
+                        return 1;
+                    }
                     None
                 }
             };
@@ -911,7 +929,8 @@ pub fn launch(args: &[String]) -> i32 {
             crate::camera_discovery::forward_grant(&mut cmd, preview_grant.as_ref());
             crate::qt_transport::forward(&mut cmd, crate::qt_transport::WEBVIEW, webview_fd.as_ref());
             report_startup_detail("Starting the ART helper and waiting for Android framework initialization");
-            let status = crate::broker::supervise(cmd, (preview_grant, webview_fd));
+            crate::qt_transport::forward(&mut cmd, crate::qt_transport::WINDOW, window.as_ref());
+            let status = crate::broker::supervise(cmd, (preview_grant, webview_fd, window));
             finish_art_application(status, &_loading_surface);
             // Join the broker thread so the process cannot exit while the
             // compositor still holds buffers published by it.
@@ -2114,6 +2133,51 @@ fn resolve_package_apk_path(path: String) -> String {
     path
 }
 
+/// The dedicated Qt daemon starts before QML. Use that time to refresh an
+/// existing ART cache receipt after an RPM update. Do this before listening:
+/// the launcher won't race the check or contend for its own package lock.
+/// Never build a missing cache or block daemon readiness on a large bundle.
+pub(crate) fn prepare_qt_dex_receipt() {
+    const KEY: &str = "PENGUDROID_QT_PREPARE_APK";
+    let Some(apk) = std::env::var_os(KEY) else { return };
+    // SAFETY: __daemon entry, before starting the server or any worker.
+    unsafe { std::env::remove_var(KEY) };
+    if std::env::var("PENGUDROID_QT_HOST").as_deref() != Ok("1") {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let check = || -> Option<bool> {
+        let apps = aurora_package_data_dir()?.join("apps").canonicalize().ok()?;
+        let base = Path::new(&apk).canonicalize().ok()?;
+        if base.parent()? != apps || base.extension()? != "apk" {
+            return None;
+        }
+        let mut paths = vec![base.to_str()?.to_owned()];
+        paths.extend(packaged_split_paths(&base).ok()?);
+        let mut remaining = 64 * 1024 * 1024u64;
+        for path in &paths {
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            if !metadata.is_file() || !Path::new(path).canonicalize().ok()?.starts_with(&apps) {
+                return None;
+            }
+            remaining = remaining.checked_sub(metadata.len())?;
+        }
+        let package = crate::apk::read_apk(&paths[0]).ok()?.package;
+        if !storage::valid_package(&package) {
+            return None;
+        }
+        let root = aurora_user_dirs()?.0.join("pengudroid/prefixes").join(&package)
+            .join("code_cache/pengudroid-dex-v2");
+        if !root.is_dir() {
+            return None;
+        }
+        let _lock = acquire_launch_lock(&package).ok()??;
+        Some(crate::apk::existing_dex_cache(&paths, &root).ok()?.is_some())
+    };
+    println!("startup daemon: ART cache ready={} took {} ms",
+        check().unwrap_or(false), started.elapsed().as_millis());
+}
+
 /// Read the RPM's numbered split APKs beside its main `apps/<name>.apk`.
 /// The same layout can also be used from an unpacked directory for testing.
 fn packaged_split_paths(base: &Path) -> Result<Vec<String>, String> {
@@ -2443,6 +2507,41 @@ fn record_launch_stage(stage: &str) {
     println!("pengudroid launch stage: {stage} (at {elapsed} ms)");
 }
 
+pub(crate) fn parallel_startup() -> bool {
+    std::env::var_os("PENGUDROID_QT_HOST").is_some()
+        && std::env::var_os("PENGUDROID_PARALLEL_STARTUP").is_none_or(|v| v != "0")
+        && std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() > 1)
+}
+
+/// One bounded piece of startup work. Always join on early return, including
+/// setup failures before exec. A failed spawn or panic selects the serial path;
+/// a normal Err from the work itself must be propagated by the caller.
+pub(crate) struct StartupJob<T>(Option<std::thread::JoinHandle<T>>);
+
+impl<T: Send + 'static> StartupJob<T> {
+    pub(crate) fn start(name: &'static str, work: impl FnOnce() -> T + Send + 'static) -> Option<Self> {
+        let task = std::thread::Builder::new().name(name.into()).spawn(move || {
+            // Record the duration without overwriting the main progress step.
+            let _span = LaunchSpan { name, started_ms: launch_monotonic_ms() };
+            work()
+        }).ok()?;
+        Some(Self(Some(task)))
+    }
+
+    pub(crate) fn wait(mut self, name: &'static str) -> Option<T> {
+        let _span = LaunchSpan { name, started_ms: launch_monotonic_ms() };
+        self.0.take()?.join().ok()
+    }
+}
+
+impl<T> Drop for StartupJob<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            let _ = task.join();
+        }
+    }
+}
+
 /// Timed substage within the existing numbered progress stages. Unlike a
 /// progress update, this never changes the splash or opens a broker connection.
 pub struct LaunchSpan {
@@ -2715,6 +2814,16 @@ mod tests {
         assert_eq!(aurora_webview_provider_dir(&app), Some(provider.clone()));
         assert_eq!(aurora_webview_provider_dir(&root.join("no-native-libs")), Some(provider));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_job_preserves_errors_and_joins_on_early_return() {
+        let task = StartupJob::start("test.result", || Err::<(), _>(42)).unwrap();
+        assert_eq!(task.wait("test.wait"), Some(Err(42)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = StartupJob::start("test.cleanup", move || tx.send(7).unwrap()).unwrap();
+        drop(task);
+        assert_eq!(rx.try_recv(), Ok(7));
     }
 
     #[test]

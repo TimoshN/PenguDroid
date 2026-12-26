@@ -987,7 +987,13 @@ mod imp {
         /// Replaces the old spinner: the user sees the current boot stage or
         /// the error that stopped the launch.
         fn repaint_loading(&mut self) {
-            // Paint the shared CPU image on every transport. AArch64 EGL skips
+            // Qt already draws STATUS over its own window. Its role-less
+            // wl_surface is only a placeholder; don't fill a full guest-sized
+            // framebuffer and commit a dummy buffer for every startup stage.
+            if self.qt_host.is_some() {
+                return;
+            }
+            // Paint the shared CPU image on native transports. AArch64 EGL skips
             // only the incompatible wl_shm attach; Graphics presents this same
             // image with eglSwapBuffers below.
             let egl_loading = self.wlegl_enabled && !cfg!(target_arch = "arm");
@@ -4500,6 +4506,30 @@ mod imp {
             assert_eq!(fit_window((720, 1280), (1000, 700)), (393, 700));
             assert_eq!(fit_window((1280, 720), (700, 1000)), (700, 393));
             assert_eq!(fit_window((320, 240), (1000, 700)), (320, 240));
+        }
+
+        #[test]
+        fn qt_loading_status_does_not_paint_the_guest_buffer() {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return;
+            }
+            let mut gfx = Graphics::connect().expect("Wayland compositor");
+            let (link, host) = crate::qthost::QtHostLink::test_pair();
+            gfx.set_qt_host(link);
+            let id = gfx.create_toplevel(320, 480, "Activity").unwrap().id;
+            host.recv_frame().unwrap(); // Initial status.
+            let mut map = gfx.state.surfaces[&id].region.map_mut().unwrap();
+            map.as_mut_slice().fill(0x55);
+            for (status, error) in [("4/25 CONFIGURING ART HELPER...", 0), ("Launch failed", 1)] {
+                assert!(gfx.set_surface_status(id, status.into()));
+                let (body, fds) = host.recv_frame().unwrap();
+                assert!(fds.is_empty());
+                assert_eq!(body[0], 0x02);
+                assert_eq!(body[1..5], id.to_le_bytes());
+                assert_eq!(body[5], error);
+                assert_eq!(&body[8..], status.as_bytes());
+                assert!(map.as_mut_slice().iter().all(|&b| b == 0x55));
+            }
         }
 
         #[test]

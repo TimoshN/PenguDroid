@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong, c_void};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::sync::{Once, OnceLock};
 use std::path::Path;
 
 use libloading::Library;
@@ -50,37 +52,92 @@ fn system_view(system: &Path, cache: &Path) -> io::Result<TempDir> {
     Ok(assets)
 }
 
-// Qt launches exec the helper, so destructors don't run on a normal exit.
-// Never reuse a previous writer's trust store, even when the PID is recycled.
+// exec replaces the helper; TempDir cannot clean up after that. Keep
+// building a fresh private view every time, but never scan/unlink older
+// certificate trees on the critical path to JNI_CreateJavaVM.
+const ASSETS: &str = "pengudroid-system-assets";
+const MANAGED: &str = ".lease-v1";
+
 fn private_dir(cache: &Path) -> io::Result<TempDir> {
-    let parent = cache.join("pengudroid-system-assets");
+    let parent = cache.join(ASSETS);
     fs::create_dir_all(&parent)?;
-    for entry in fs::read_dir(&parent)?.flatten() {
-        let name = entry.file_name();
-        let Some((pid, suffix)) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("art-"))
-            .and_then(|s| s.split_once('-'))
-        else {
-            continue;
-        };
-        let Ok(pid) = pid.parse::<libc::pid_t>() else {
-            continue;
-        };
-        if suffix.len() == 6
-            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-            && pid > 0
-            && unsafe { libc::kill(pid, 0) } < 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
     tempfile::Builder::new()
         .prefix(&format!("art-{}-", std::process::id()))
         .rand_bytes(6)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)
+}
+
+fn asset_pid(path: &Path) -> Option<libc::pid_t> {
+    let (pid, suffix) = path.file_name()?.to_str()?.strip_prefix("art-")?.split_once('-')?;
+    if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    pid.parse().ok().filter(|&p| p > 0)
+}
+
+// Linux flock is tied to the open directory, not the sandbox's PID
+// namespace. Recycled PIDs (very common under Sailjail) are not leases.
+fn lock_dir(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+static ACTIVE: OnceLock<(std::path::PathBuf, fs::File)> = OnceLock::new();
+
+/// Called in __art after exec, before application code. Only directories
+/// bearing this marker participate in lease-based reclamation.
+pub(crate) fn claim() {
+    let Some(path) = std::env::var_os("PENGUDROID_SYSTEM_ASSETS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let Some(cache) = std::env::var_os("ANDROID_DATA") else { return };
+    let parent = Path::new(&cache).join(ASSETS);
+    if path.parent() != Some(&parent) || asset_pid(&path) != Some(std::process::id() as i32) {
+        return;
+    }
+    if let Ok(lease) = lock_dir(&path) {
+        if fs::OpenOptions::new().write(true).create_new(true).open(path.join(MANAGED)).is_ok() {
+            let _ = ACTIVE.set((parent, lease));
+        }
+    }
+}
+
+fn reclaim(parent: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(parent) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if asset_pid(&path).is_none() {
+            continue;
+        }
+        let Ok(_lock) = lock_dir(&path) else { continue };
+        // A new helper may still be writing a tree before exec; old
+        // versions didn't use a lease at all. Never guess from a PID.
+        if path.join(MANAGED).symlink_metadata().is_ok_and(|m| m.is_file())
+            && fs::remove_dir_all(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub(crate) fn activity_layer_visible() {
+    let Some((parent, _)) = ACTIVE.get() else { return };
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("asset-reclaim".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let started = std::time::Instant::now();
+            let removed = reclaim(parent);
+            println!("system-assets: removed {removed} stale views in {} ms", started.elapsed().as_millis());
+        });
+    });
 }
 
 // Android's TrustedCertificateStore looks up <subject_hash_old>.<collision>.
@@ -258,6 +315,29 @@ fn fonts(root: &Path, out: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_only_marked_unlocked_views_even_when_pid_is_reused() {
+        let cache = tempfile::tempdir().unwrap();
+        let parent = cache.path().join(ASSETS);
+        let live = private_dir(cache.path()).unwrap();
+        let stale = private_dir(cache.path()).unwrap();
+        let pending = private_dir(cache.path()).unwrap();
+        let lock = lock_dir(live.path()).unwrap();
+        for dir in [&live, &stale] {
+            fs::File::create(dir.path().join(MANAGED)).unwrap();
+        }
+        let other = cache.path().join("unrelated");
+        fs::create_dir(&other).unwrap();
+        fs::File::create(other.join(MANAGED)).unwrap();
+        symlink(&other, parent.join("art-1-abcdef")).unwrap();
+        assert_eq!(reclaim(&parent), 1);
+        assert!(live.path().is_dir() && pending.path().is_dir() && other.is_dir());
+        assert!(!stale.path().exists());
+        drop(lock);
+        assert_eq!(reclaim(&parent), 1);
+        assert!(pending.path().is_dir() && other.is_dir());
+    }
 
     #[test]
     fn old_manifest_keeps_bundled_assets() {

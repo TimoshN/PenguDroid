@@ -229,6 +229,21 @@ impl Broker {
         })
     }
 
+    /// Early Qt launches race the external daemon's setup. Never bind a
+    /// second listener, and don't take the APK lock while it checks DEX.
+    pub fn wait_for_qt(socket: &Path) -> Result<Broker, String> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            if let Ok(conn) = Connection::connect_endpoint(socket) {
+                if conn.set_read_timeout(Some(Duration::from_secs(2))).is_ok() && probe(&conn) {
+                    return Ok(Broker { socket: socket.to_owned(), thread: None });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("timed out waiting for the Qt broker".into())
+    }
+
     /// Ask the accept loop to stop and wait for the broker thread. Attaching
     /// to an external daemon owns nothing, so this is a no-op there.
     ///
@@ -284,7 +299,7 @@ impl Broker {
 fn supervised_art_preserves_signal_exit_status() {
     let mut guest = std::process::Command::new("/bin/sh");
     guest.args(["-c", "kill -TERM $$"]);
-    assert_eq!(supervise(guest, (None, None)), 128 + libc::SIGTERM);
+    assert_eq!(supervise(guest, (None, None, None)), 128 + libc::SIGTERM);
 }
 
 /// Spawn the ART launcher command and supervise it for the launch path.
@@ -294,7 +309,11 @@ fn supervised_art_preserves_signal_exit_status() {
 /// `__art` guest); the direct child is escalated only if it survives that.
 pub fn supervise(
     mut cmd: std::process::Command,
-    inherited_grants: (Option<crate::camera_discovery::Grant>, Option<std::os::fd::OwnedFd>),
+    inherited_grants: (
+        Option<crate::camera_discovery::Grant>,
+        Option<std::os::fd::OwnedFd>,
+        Option<std::os::fd::OwnedFd>,
+    ),
 ) -> i32 {
     let started = cmd.spawn();
     // The launcher must not keep the transport alive after the ART child exits.

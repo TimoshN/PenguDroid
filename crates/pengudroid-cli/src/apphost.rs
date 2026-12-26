@@ -1242,6 +1242,9 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot resolve framework ServiceManager ABI");
         return false;
     }
+    // Identity, target SDK and the service manager are established. The
+    // verifier needs none of the camera/audio/UI bridges being set up next.
+    let signing = SigningJob::start(env, spec);
     let camera = camera_discovery::install(env);
     if !camera.discovery {
         max_camera::configure(spec.package, spec.version_code);
@@ -1373,7 +1376,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot build ApplicationInfo");
         return false;
     };
-    install_package_manager_replies(env, app_info, spec);
+    install_package_manager_replies(env, app_info, spec, signing);
     if install_storage_volumes(env, spec).is_none() {
         env.exception_check();
         eprintln!("apphost: no primary storage volume; getExternalFilesDir() will be null");
@@ -13866,6 +13869,7 @@ fn register_window_layers<'a>(
                 println!("apphost: layer native={native:#x} root={root_id} type={window_type} visible={visible} frame={frame:?} surface_insets={surface_insets:?}");
                 if visible && window_type == 1 {
                     crate::boot_dex_paging::activity_layer_visible();
+                    crate::aurora_assets::activity_layer_visible();
                 }
                 let surface_ref = registered
                     .get(&native)
@@ -14345,6 +14349,7 @@ fn install_class_loader_on(
     unpacked_dex: Option<&str>,
     parent: ApkLoaderParent,
 ) -> bool {
+    let _span = crate::launcher::startup_span("android.install_class_loader");
     if loaded_apk.is_null() {
         return false;
     }
@@ -16910,6 +16915,81 @@ fn install_reply(data: &[u8], symbol: &str) {
     }
 }
 
+/// Run on a newly spawned native thread only. Local JNI handles are never
+/// returned to the caller; detach after releasing worker frames, even on unwind.
+fn with_attached_worker<T>(vm: usize, work: impl FnOnce(&JniEnv) -> Option<T>) -> Option<T> {
+    struct Detach(*mut c_void);
+    impl Drop for Detach {
+        fn drop(&mut self) {
+            // SAFETY: this thread attached to this VM below. Invocation
+            // interface slot 5 is DetachCurrentThread on both ARM ABIs.
+            unsafe {
+                let table = *(self.0 as *const *const *const c_void);
+                let detach: unsafe extern "C" fn(*mut c_void) -> i32 =
+                    std::mem::transmute(*table.add(5));
+                detach(self.0);
+            }
+        }
+    }
+    let vm = vm as *mut c_void;
+    let env = attach_current_thread(vm)?;
+    let _detach = Detach(vm);
+    work(&env)
+}
+
+fn signing_apk(spec: &AppSpec<'_>) -> std::path::PathBuf {
+    std::env::var_os("PENGUDROID_SIGNATURE_APK")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| spec.apk.to_path_buf())
+}
+
+// Only global references cross the thread boundary. The owner remains on
+// the main thread through publication and joins even on an earlier bind error.
+struct SigningJob<'a> {
+    env: &'a JniEnv,
+    task: Option<crate::launcher::StartupJob<Option<[usize; 2]>>>,
+    refs: Option<[usize; 2]>,
+}
+
+impl<'a> SigningJob<'a> {
+    fn start(env: &'a JniEnv, spec: &AppSpec<'_>) -> Option<Self> {
+        if !crate::launcher::parallel_startup() {
+            return None;
+        }
+        let vm = env.get_java_vm()? as usize;
+        let apk = signing_apk(spec);
+        let sdk = spec.target_sdk;
+        let task = crate::launcher::StartupJob::start("android.verify_app_signature", move || {
+            with_attached_worker(vm, |worker| {
+                let (info, signatures) = parse_apk_signing(worker, &apk, sdk)?;
+                let info = worker.new_global_ref(info)?;
+                let Some(signatures) = worker.new_global_ref(signatures) else {
+                    worker.delete_global_ref(info);
+                    return None;
+                };
+                Some([info as usize, signatures as usize])
+            })
+        })?;
+        Some(Self { env, task: Some(task), refs: None })
+    }
+
+    fn result(&mut self) -> Option<(JObject, JObject)> {
+        if let Some(task) = self.task.take() {
+            self.refs = task.wait("android.wait_app_signature").flatten();
+        }
+        self.refs.map(|[info, sigs]| (info as JObject, sigs as JObject))
+    }
+}
+
+impl Drop for SigningJob<'_> {
+    fn drop(&mut self) {
+        if let Some((info, signatures)) = self.result() {
+            self.env.delete_global_ref(info);
+            self.env.delete_global_ref(signatures);
+        }
+    }
+}
+
 /// Verify the real signing certificate chain with Android's own APK verifier.
 /// No placeholder certificate is used when verification succeeds.
 fn parse_apk_signing(env: &JniEnv, apk: &Path, target_sdk: i32) -> Option<(JObject, JObject)> {
@@ -17163,7 +17243,12 @@ fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> 
 /// lines later `handleBindApplication` asks for the `ApplicationInfo` and
 /// dereferences `metaData` on the result. There is no package manager here, so
 /// both answers are built from the `ApplicationInfo` we already have.
-fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSpec<'_>) {
+fn install_package_manager_replies(
+    env: &JniEnv,
+    app_info: JObject,
+    spec: &AppSpec<'_>,
+    mut signing: Option<SigningJob<'_>>,
+) {
     if install_service_info_replies(env, app_info, spec).is_none() {
         eprintln!("apphost: could not publish manifest ServiceInfo metadata");
     }
@@ -17215,16 +17300,11 @@ fn install_package_manager_replies(env: &JniEnv, app_info: JObject, spec: &AppSp
     // A diagnostic APK may have its DEX changed after the vendor signed it.
     // In that case an explicitly supplied original APK is the only acceptable
     // source of the vendor certificate chain; never invent a replacement.
-    let signing_apk = std::env::var_os("PENGUDROID_SIGNATURE_APK")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| spec.apk.to_path_buf());
-    let (real_signing_info, real_signatures) = {
+    let result = signing.as_mut().and_then(SigningJob::result).or_else(|| {
         let _span = crate::launcher::launch_span("android.verify_app_signature");
-        match parse_apk_signing(env, &signing_apk, spec.target_sdk) {
-            Some((info, signatures)) => (Some(info), Some(signatures)),
-            None => (None, None),
-        }
-    };
+        parse_apk_signing(env, &signing_apk(spec), spec.target_sdk)
+    });
+    let (real_signing_info, real_signatures) = result.unzip();
     // Keep the legacy signatures field populated for unsigned fixtures.
     // This metadata belongs to the hosted package, not the Android platform.
     if let Some(array) = real_signatures {

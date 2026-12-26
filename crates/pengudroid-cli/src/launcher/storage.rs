@@ -81,7 +81,7 @@ fn execute(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn valid_package(package: &str) -> bool {
+pub(super) fn valid_package(package: &str) -> bool {
     package.split('.').all(|part| {
         !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     })

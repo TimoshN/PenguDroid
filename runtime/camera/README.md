@@ -84,7 +84,14 @@ period with exhausted producer credits.
 Direct Camera2 encoder outputs, image analysis, torch, capture bursts and
 shared camera sessions are not implemented.
 
-The inherited socket is a one-launch grant. Leaving the foreground or hiding
+On early Qt launches, the inherited window socket initially carries only a
+[window-ready record](../../docs/AURORA_QT_HOST.md#early-art-startup-on-phones).
+The host starts a broker only for an eligible foreground preview profile.
+ART consumes exactly the startup record, restores blocking I/O and hands the
+same socket to Camera2 only if granted. Other profiles close it after startup.
+The original serial launch path still passes a separate preview descriptor.
+
+The granted socket is good for one launch. Leaving the foreground or hiding
 the guest surface stops acquisition and invalidates the current capture, even
 if the guest never requests another frame. While suspended the host rejects
 START. Returning to a visible, active window permits a fresh START; it never

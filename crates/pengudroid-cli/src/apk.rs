@@ -600,8 +600,10 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
     Ok(cached)
 }
 
-fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Option<String>, String> {
-    use sha2::{Digest, Sha256};
+/// Validate an existing receipt only. An early Qt check never extracts or
+/// replaces files and never publishes a class path to the daemon. The guest
+/// checks the source stamp again and owns all cache misses and OAT links.
+pub(crate) fn existing_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Option<String>, String> {
     let manifest = dex_source_manifest(classpath)?;
     let manifest_path = root.join("sources-v3");
     let digest_path = root.join("content-sha256");
@@ -616,9 +618,10 @@ fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Opt
         if let Ok(previous) = std::fs::read_to_string(&digest_path) {
             let started = std::time::Instant::now();
             if dex_source_digests(classpath)? == previous && dex_source_manifest(classpath)? == manifest {
-                let pending = root.join(format!("sources-v3.tmp-{}", std::process::id()));
-                std::fs::write(&pending, &manifest)
-                    .and_then(|()| std::fs::rename(&pending, &manifest_path))
+                let mut pending = tempfile::NamedTempFile::new_in(root)
+                    .map_err(|e| format!("cannot create APK source stamp: {e}"))?;
+                std::io::Write::write_all(&mut pending, manifest.as_bytes())
+                    .and_then(|()| pending.persist(&manifest_path).map_err(|e| e.error))
                     .map_err(|e| format!("cannot refresh APK source stamp: {e}"))?;
                 println!("dex-cache: APK content unchanged after path or metadata change (SHA-256 in {} ms); reusing DEX/resources", started.elapsed().as_millis());
                 return Ok(Some(cached));
@@ -626,6 +629,15 @@ fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Opt
         }
     }
 
+    Ok(None)
+}
+
+fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    if let Some(cached) = existing_dex_cache(classpath, root)? {
+        return Ok(Some(cached));
+    }
+    let manifest = dex_source_manifest(classpath)?;
     let started = std::time::Instant::now();
     let mut sources = Vec::new();
     let mut needs_unpack = false;
@@ -1874,15 +1886,20 @@ mod tests {
         let data = make_zip("classes.dex", &[1; 128]); // unaligned ZIP payload
         std::fs::write(&apk, &data).unwrap();
         let first = [apk.display().to_string()];
+        assert!(existing_dex_cache(&first, &root).unwrap().is_none());
+        assert!(!root.exists());
         let cached = prepare_dex_cache(&first, &root).unwrap().unwrap();
         let dex = std::path::Path::new(&cached);
         let inode = dex.metadata().unwrap().ino();
         std::fs::write(&new_apk, &data).unwrap();
         let second = [new_apk.display().to_string()];
+        assert_eq!(existing_dex_cache(&second, &root).unwrap().unwrap(), cached);
         assert_eq!(prepare_dex_cache(&second, &root).unwrap().unwrap(), cached);
         assert_eq!(dex.metadata().unwrap().ino(), inode);
         assert_eq!(std::fs::read_to_string(root.join("sources-v3")).unwrap(), dex_source_manifest(&second).unwrap());
         std::fs::write(&new_apk, make_zip("classes.dex", &[2; 128])).unwrap();
+        assert!(existing_dex_cache(&second, &root).unwrap().is_none());
+        assert_eq!(std::fs::read(dex).unwrap(), [1; 128]);
         assert_eq!(prepare_dex_cache(&second, &root).unwrap().unwrap(), cached);
         assert_eq!(std::fs::read(dex).unwrap(), [2; 128]);
         std::fs::remove_dir_all(dir).unwrap();

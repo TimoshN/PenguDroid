@@ -387,18 +387,10 @@ impl<'a> ArchiveJob<'a> {
         let pm = env.new_global_ref(archive_package_manager(env, context)?)?;
         let pm_addr = pm as usize;
         let task = std::thread::Builder::new().name("pengudroid-webview-verify".into()).spawn(move || {
-            let vm = vm as *mut c_void;
-            let env = attach_current_thread(vm)?;
-            let result = verify_archive(&env, pm_addr as JObject, &apk)
-                .and_then(|info| env.new_global_ref(info)).map(|info| info as usize);
-            // SAFETY: this worker attached itself above. It returns only a
-            // global reference, released on the ART main thread after join.
-            unsafe {
-                let table = *(vm as *const *const *const c_void);
-                let detach: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(*table.add(5));
-                detach(vm);
-            }
-            result
+            with_attached_worker(vm, |env| {
+                let info = verify_archive(env, pm_addr as JObject, &apk)?;
+                env.new_global_ref(info).map(|info| info as usize)
+            })
         });
         match task {
             Ok(task) => Some(Self { env, pm, joined: std::ptr::null_mut(), task: Some(task) }),
