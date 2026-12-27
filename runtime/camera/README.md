@@ -19,7 +19,7 @@ MAX-specific attachment adapter.
 
 - **`--camera2-discovery`:** Camera2 can list IDs and read characteristics.
   Opens are denied.
-- **`--camera2-preview`:** For a foreground launch, `connectDevice` can provide
+- **`--camera2-preview`:** While the host is in the foreground, `connectDevice` can provide
   one physical camera for a repeating preview request on a PRIVATE display
   surface. A JPEG/YUV ImageReader can be registered but stays idle.
 - **`--camera2-photo`:** The guest also accepts a non-repeating still request
@@ -86,10 +86,13 @@ shared camera sessions are not implemented.
 
 On early Qt launches, the inherited window socket initially carries only a
 [window-ready record](../../docs/AURORA_QT_HOST.md#early-art-startup-on-phones).
-The host starts a broker only for an eligible foreground preview profile.
-ART consumes exactly the startup record, restores blocking I/O and hands the
-same socket to Camera2 only if granted. Other profiles close it after startup.
-The original serial launch path still passes a separate preview descriptor.
+An explicit preview-capable profile with a valid inventory gets a broker
+independently of initial focus. ART consumes exactly the startup record,
+restores blocking I/O and hands the same socket to Camera2 only if granted.
+Other profiles close it after startup. The serial launch path still passes
+a separate preview descriptor. In both paths the broker begins with capture
+disabled, uses the host's current exposure state and tracks subsequent changes.
+A delayed activation doesn't require a new socket or an app restart.
 
 The granted socket is good for one launch. Losing focus stops physical
 acquisition even if the guest never requests another frame. If the window

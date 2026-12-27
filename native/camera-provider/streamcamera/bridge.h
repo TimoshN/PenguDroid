@@ -78,7 +78,9 @@ private:
     const int wake_;
     // High word: visibility epoch. Low word: transition counter and
     // state (0 hidden, 1 active, 2 visible without focus).
-    std::atomic<uint64_t> generation_{1};
+    // A socket may exist before the host window has ever been visible.
+    // No physical START is eligible until the UI explicitly activates it.
+    std::atomic<uint64_t> generation_{0};
 };
 
 // One authorized transport, at most one running camera. EOF, bad framing,

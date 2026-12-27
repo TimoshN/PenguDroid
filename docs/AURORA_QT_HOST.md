@@ -118,10 +118,12 @@ application, an automatically sized guest queries the daemon for the current
 Android item size. This is the guest viewport, not a change to the physical
 Wayland output. See [guest geometry](#guest-geometry-and-rotation).
 The reader checks the theme hint, bounds the read timeout and fails closed on
-EOF or malformed framing. Only a configured, visible, foreground camera
-profile starts a camera broker. In that case the same socket carries Camera2
-after the startup record, with its normal blocking mode and focus revocation.
-Otherwise both endpoints close after the handoff. WebView has a separate FD.
+EOF or malformed framing. With an explicit preview, photo or video profile
+and a valid StreamCamera inventory, the same socket carries Camera2 after
+the startup record. The grant kind describes the transport, **not** permission
+to start a sensor in the background. The broker starts disabled and follows
+the host's live foreground and exposure signals. Other profiles close both
+endpoints after the handoff. WebView has a separate FD.
 
 Tablets need the final oriented page size. They, explicit guest commands,
 external-daemon launches, the interactive camera probe and missing Silica
@@ -2223,10 +2225,10 @@ On release 155 the signed ARMv7 runtime passed both isolated PulseAudio
 tests (Opus: 48,648 mono samples, AAC: 23 stereo blocks). On a remote
 launch without a foreground preview grant it logged `camera2-discovery:
 installed read-only media.camera` and published only the ten decoders.
-The desktop flag alone is insufficient. Close MaxNext and launch from
-the icon in the foreground; check for `camera2-video: installed media.camera
-with host video grant` before testing recording. Do not equate physical
-mode discovery with permission to capture.
+In that older host a launch before focus could permanently select discovery.
+Current hosts check focus at capture time instead. Check for `camera2-video:
+installed media.camera with host video grant` before testing recording. Do
+not equate physical mode discovery with permission to capture.
 
 ##### ARMv7 video-message cadence
 
@@ -2838,8 +2840,18 @@ characteristics, and request camera `0`. The probe returned `CAMERA_DISABLED`
 as designed.
 
 The explicit `--camera2-preview` and `--camera2-photo` test profiles establish
-a one-launch foreground grant without a Qt startup dialog. Normal launches
-do not grant Camera2 preview or still capture. The preview profile uses the
+a one-launch camera channel without a Qt startup dialog. The video profile
+uses the same channel. A slow foreground transition no longer converts the
+entire launch to discovery-only after one second. Both early and serial
+launches reuse the backend that enumerated the modes and receive a channel
+even if the window is not yet active. Only an active, visible, exposed guest
+may start a physical stream; activation by itself never opens a camera.
+`camera2-preview: broker attached kind=3 active=0` followed by
+`camera2-preview: foreground restored` is a valid video startup sequence.
+The mock sensor in `qt-host/tests/windowgate.pro` exercises both launch paths,
+late activation, suspension, permanent revocation and discovery-only mode.
+
+Normal launches do not grant Camera2 preview or still capture. The preview profile uses the
 same StreamCamera wire protocol, but connects Camera2
 `connectDevice` directly to a preview-only session in the guest rather than
 starting a HAL or `cameraserver`. On `.108` (MaxNext r111), opening the

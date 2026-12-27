@@ -213,7 +213,8 @@ bool Client::start(const Mode& mode) {
         active_ = mode;
         return true;
     }
-    if (!reply || (reply->op != Op::Rejected && reply->op != Op::Suspended)) disconnect();
+    if (!reply || (reply->op != Op::Rejected && reply->op != Op::Suspended &&
+                   reply->op != Op::FocusPaused)) disconnect();
     return false;
 }
 

@@ -60,6 +60,7 @@ SOURCES += \
 
 HEADERS += \
     src/androidsurface.h \
+    src/windowgate.h \
     src/compositoroutput.h \
     src/backswipe.h \
     src/popuphandoff.h \

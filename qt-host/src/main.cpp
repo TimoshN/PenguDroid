@@ -24,7 +24,7 @@
 extern "C" int cef_version_info(int entry);
 #endif
 #ifndef Q_MOC_RUN // Qt 5.6 moc cannot parse C++17 nested namespaces.
-#include "../../native/camera-provider/streamcamera/bridge.h"
+#include "windowgate.h"
 #endif
 
 #include <QCryptographicHash>
@@ -45,7 +45,6 @@ extern "C" int cef_version_info(int entry);
 #include <QTextStream>
 #include <QThread>
 #include <QTimer>
-#include <QtEndian>
 #include <QUrl>
 #include <QtQml>
 
@@ -54,7 +53,6 @@ extern "C" int cef_version_info(int entry);
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <thread>
 
 namespace {
 /** The Sailjail sandbox names the per-application data and cache
@@ -404,10 +402,8 @@ void ensureDaemon(const Options &options, HostDiagnostics &diagnostics)
 }
 
 /** Opt-in census of StreamCamera modes; never opens or streams a camera. */
-QByteArray discoverCameraModes()
+QByteArray discoverCameraModes(const bridge::Backend *camera)
 {
-    namespace bridge = pengudroid::camera::bridge;
-    const auto camera = bridge::createStreamCameraBackend();
     QStringList modes;
     if (camera) {
         for (const auto &mode : camera->modes()) {
@@ -425,35 +421,38 @@ QByteArray discoverCameraModes()
 }
 
 // The StreamCamera manager makes synchronous Binder calls. Overlap the
-// inventory with QML loading; publish the result only from the main thread,
-// before spawning any guest. Opening a camera still requires a foreground grant.
+// inventory with QML loading. Hand the very same backend to the broker:
+// a second discovery on the UI thread can delay activation or fail.
 class CameraInventory final : public QThread {
 public:
+    explicit CameraInventory(bridge::CameraSink sink) : sink(sink) {}
     ~CameraInventory() override { wait(); }
-    void publish() {
+    std::unique_ptr<bridge::Backend> publish() {
         QElapsedTimer join;
         join.start();
         wait();
         if (duration < 0) { // Thread creation failed; retain synchronous discovery.
             run();
         }
-        if (!modes.isEmpty())
-            qputenv("PENGUDROID_CAMERA2_DISCOVERY_MODES", modes);
         qInfo("startup qt: camera inventory took %lld ms, waited %lld ms",
               static_cast<long long>(duration), static_cast<long long>(join.elapsed()));
+        if (modes.isEmpty() || !qputenv("PENGUDROID_CAMERA2_DISCOVERY_MODES", modes))
+            return nullptr;
+        return std::move(backend);
     }
 private:
     void run() override {
         QElapsedTimer timer;
         timer.start();
-        modes = discoverCameraModes();
+        backend = bridge::createStreamCameraBackend(sink);
+        modes = discoverCameraModes(backend.get());
         duration = timer.elapsed();
     }
+    bridge::CameraSink sink;
+    std::unique_ptr<bridge::Backend> backend;
     QByteArray modes;
     qint64 duration = -1;
 };
-
-namespace bridge = pengudroid::camera::bridge;
 
 template<bool baseline>
 void cameraStats(const bridge::Mode &mode, const bridge::CameraWindow &w, bool last)
@@ -473,67 +472,6 @@ void cameraStats(const bridge::Mode &mode, const bridge::CameraWindow &w, bool l
           w.reads ? w.waitNs / 1e6 / w.reads : 0, int(last));
 }
 
-// Focus loss stops physical acquisition without spending the one-launch
-// socket. Guest exit, link loss and host shutdown revoke it permanently.
-class CameraGrant final : public QObject {
-public:
-    ~CameraGrant() { revoke(); if (worker.joinable()) worker.join(); }
-
-    bridge::CameraSink sink = nullptr;
-
-    int open() {
-        int pair[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
-            return -1;
-        if (!attach(pair[0])) {
-            close(pair[0]);
-            close(pair[1]);
-            return -1;
-        }
-        return pair[1];
-    }
-
-    // Takes ownership only on success. A deferred launch reuses the private
-    // window channel after its final startup record.
-    bool attach(int fd) {
-        if (worker.joinable() || !foreground.valid()) return false;
-        auto backend = bridge::createStreamCameraBackend(sink);
-        if (!backend) return false;
-        control = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-        if (control < 0) return false;
-        worker = std::thread([this, fd, camera = std::move(backend)] {
-            bridge::serve(fd, *camera, &foreground);
-        });
-        return true;
-    }
-
-    void setForeground(bool active, bool visible) {
-        if (control < 0 || (eligible == active && exposed == visible)) return;
-        if (!foreground.set(active, visible)) {
-            revoke();
-            return;
-        }
-        eligible = active;
-        exposed = visible;
-        qInfo("camera2-preview: foreground %s", active ? "restored" : visible ? "paused" : "suspended");
-    }
-
-    void revoke() {
-        if (control < 0) return;
-        foreground.set(false);
-        shutdown(control, SHUT_RDWR);
-        close(control);
-        control = -1;
-        qInfo("camera2-preview: host grant revoked");
-    }
-private:
-    int control = -1;
-    bool eligible = true;
-    bool exposed = true;
-    bridge::Foreground foreground;
-    std::thread worker;
-};
-
 // One-shot, opt-in measurement before starting ART. Use the same broker
 // and foreground grant as a guest, draining frames without displaying or
 // storing them. A cache marker alone must never open the camera.
@@ -543,7 +481,6 @@ class CameraProbe final : public QThread {
     Q_PROPERTY(bool measuring READ measuring NOTIFY changed)
 public:
     CameraProbe() {
-        grant.sink = cameraStats<true>;
         connect(this, &QThread::finished, this, [this] {
             grant.revoke();
             busy = false;
@@ -572,8 +509,11 @@ public:
     Q_INVOKABLE void choose(bool accepted) {
         if (!pending) return;
         pending = false;
-        if (accepted && surface && surface->isVisible()
+        if (accepted && surface && surface->isVisible() && surface->window()
+                && surface->window()->isExposed()
                 && qGuiApp->applicationState() == Qt::ApplicationActive) {
+            grant.configure(bridge::createStreamCameraBackend(cameraStats<true>), false, false);
+            grant.setForeground(true, true);
             fd = grant.open();
             if (fd >= 0) {
                 busy = true;
@@ -692,61 +632,6 @@ void exportDisplayHints(QQuickView *view, int top)
         qputenv("PENGUDROID_QT_STATUSBAR_HEIGHT", QByteArray::number(top));
 }
 
-class WindowGate final {
-public:
-    ~WindowGate() { if (fd >= 0) close(fd); }
-    int begin() {
-        int pair[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
-            return -1;
-        fd = pair[0];
-        return pair[1];
-    }
-
-    bool pending() const { return fd >= 0; }
-
-    bool publish(const Options &options, AndroidSurfaceItem *surface, int top, CameraGrant *grant) {
-        const int width = qRound(surface->width()), height = qRound(surface->height());
-        const QByteArray modes = qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES");
-        if (width <= 0 || width > 65535 || height <= 0 || height > 65535 ||
-                top < 0 || top > 4096 || modes.size() > 80) {
-            close(fd);
-            fd = -1;
-            return false;
-        }
-        // Until activation the channel has no camera broker or physical access.
-        int kind = 0;
-        if (options.cameraPreview && grant && !modes.isEmpty() && surface->isVisible()
-                && qGuiApp->applicationState() == Qt::ApplicationActive) {
-            const int camera = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-            if (camera >= 0 && grant->attach(camera)) {
-                kind = options.cameraVideo && options.microphone ? 3 : options.cameraPhoto ? 2 : 1;
-            } else if (camera >= 0) {
-                close(camera);
-            }
-        }
-        // Fixed little-endian prefix, followed by at most 80 ASCII bytes.
-        QByteArray record("PDW1");
-        record.resize(12);
-        auto *bytes = reinterpret_cast<uchar *>(record.data());
-        qToLittleEndian<quint16>(width, bytes + 4);
-        qToLittleEndian<quint16>(height, bytes + 6);
-        qToLittleEndian<quint16>(top, bytes + 8);
-        bytes[10] = kind;
-        bytes[11] = modes.size();
-        record += modes;
-        const bool sent = send(fd, record.constData(), record.size(), MSG_NOSIGNAL) == record.size();
-        close(fd);
-        fd = -1;
-        if (!sent && kind) grant->revoke();
-        if (sent && kind) qInfo("camera2-preview: passed foreground preview grant to runtime launcher");
-        return sent;
-    }
-
-private:
-    int fd = -1;
-};
-
 /** Supervise the launcher even before it opens a broker surface or launch log. */
 void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStorage &storage,
                  HostOpenUri &links, CameraGrant *grant = nullptr, int window = -1)
@@ -786,16 +671,15 @@ void launchGuest(const Options &options, HostDiagnostics &diagnostics, HostStora
         version << QString::number(cef_version_info(i));
     env.insert(QStringLiteral("PENGUDROID_AURORA_CHROME_VERSION"), version.join(QLatin1Char('.')));
 #endif
-    if (window < 0 && grant && qGuiApp->applicationState() == Qt::ApplicationActive
-            && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty()) {
+    if (window < 0 && grant && grant->kind()) {
         camera = grant->open();
         if (camera >= 0) {
             env.insert(QStringLiteral("PENGUDROID_CAMERA2_PREVIEW_FD"), QString::number(camera));
             env.remove(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"));
             env.remove(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"));
-            if (options.cameraPhoto)
+            if (grant->kind() >= 2)
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_PHOTO"), QStringLiteral("1"));
-            if (options.cameraVideo && options.microphone)
+            if (grant->kind() == 3)
                 env.insert(QStringLiteral("PENGUDROID_CAMERA2_VIDEO"), QStringLiteral("1"));
         } else qWarning("camera2-preview: preview unavailable; falling back to discovery");
     }
@@ -1030,7 +914,9 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
         ensureDaemon(options, diagnostics);
         qInfo("startup qt: daemon requested at %lld ms", static_cast<long long>(startup.elapsed()));
     }
-    CameraInventory inventory;
+    const QString probePath = hostCachePath() + QStringLiteral("/camera-profile-once");
+    const bool profiling = options.cameraPreview && QFile::exists(probePath);
+    CameraInventory inventory(profiling ? cameraStats<false> : nullptr);
     if (!options.selfTest && options.cameraDiscovery)
         inventory.start();
     QScopedPointer<QQuickView> view(Aurora::Application::createView());
@@ -1054,7 +940,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     WindowGate gate;
     int earlyTop = 0;
     if (options.packagedArt && options.startDaemon && !options.selfTest && diagnostics.error().isEmpty()
-            && !QFile::exists(hostCachePath() + QStringLiteral("/camera-profile-once"))
+            && !profiling
             && !QFile::exists(hostCachePath() + QStringLiteral("/serial-window"))
             && !qEnvironmentVariableIsSet("PENGUDROID_DEBUG_WRAP")
             && earlyPhone(view.data(), earlyTop)) {
@@ -1084,15 +970,17 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     } else {
         if (options.cameraDiscovery) {
             diagnostics.note(QObject::tr("Проверка доступных режимов камеры"));
-            inventory.publish();
+            auto camera = inventory.publish();
+            // Discovery alone never configures a Camera2 transport.
+            if (options.cameraPreview)
+                grant.configure(std::move(camera), options.cameraPhoto,
+                                options.cameraVideo && options.microphone);
         }
-        // Only the explicit preview, photo and video profiles can grant Camera2 access.
-        const bool previewConfigured = options.cameraPreview
-                && !qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES").isEmpty();
+        const bool previewConfigured = grant.kind() != 0;
         if (diagnostics.error().isEmpty())
             diagnostics.note(QObject::tr("Ожидание соединения с демоном PenguDroid"));
         connectHost(link, diagnostics, options.socketPath,
-                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &storage, &links, &gate, previewConfigured]() {
+                   [&link, &options, &view, &surface, &startup, &grant, &calls, &probe, &diagnostics, &storage, &links, &gate, previewConfigured, profiling, probePath]() {
             diagnostics.note(QObject::tr("Демон подключён; подготовка окна Android"));
             qInfo("startup qt: daemon connected at %lld ms", static_cast<long long>(startup.elapsed()));
             if (options.calls)
@@ -1127,16 +1015,19 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 }
             }
             const auto launch = [&options, &grant, &diagnostics, &storage, &links, &gate, &startup, surface, top, previewConfigured]() {
-                CameraGrant *camera = previewConfigured && surface->isVisible() ? &grant : nullptr;
+                CameraGrant *camera = previewConfigured ? &grant : nullptr;
+                // Seed the same live exposure state used for subsequent changes
+                // before either launch path can deliver a descriptor to ART.
+                if (camera) surface->sendWindowVisibility(surface->isVisible());
                 if (gate.pending()) {
-                    if (!gate.publish(options, surface, top, camera))
+                    if (!gate.publish(qRound(surface->width()), qRound(surface->height()), top,
+                                      qgetenv("PENGUDROID_CAMERA2_DISCOVERY_MODES"), camera))
                         diagnostics.fail(QObject::tr("Не удалось передать параметры окна Android."));
                     else
                         qInfo("startup qt: window ready at %lld ms", static_cast<long long>(startup.elapsed()));
                 } else {
                     launchGuest(options, diagnostics, storage, links, camera);
                 }
-                if (camera) surface->sendWindowVisibility(surface->isVisible());
             };
             if (!previewConfigured) {
                 launch();
@@ -1149,32 +1040,15 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
                 surface->sendWindowVisibility(surface->isVisible());
             });
             QObject::connect(surface, &QObject::destroyed, &grant, [&grant] { grant.revoke(); });
-            if (QFile::remove(hostCachePath() + QStringLiteral("/camera-profile-once"))) {
-                grant.sink = cameraStats<false>;
+            if (profiling && QFile::remove(probePath)) {
                 QObject::connect(&probe, &CameraProbe::proceed, &link, launch);
                 probe.offer(surface);
                 return;
             }
-            if (qGuiApp->applicationState() == Qt::ApplicationActive) {
-                launch();
-            } else {
-                // Aurora may report activation just after the daemon connects.
-                // Give explicit camera profiles one brief chance to start in
-                // the foreground; launchGuest falls back to discovery otherwise.
-                auto *timer = new QTimer(&link);
-                timer->setSingleShot(true);
-                QObject::connect(timer, &QTimer::timeout, timer, [timer, launch]() {
-                    timer->blockSignals(true);
-                    launch();
-                    timer->deleteLater();
-                });
-                QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, timer,
-                                 [timer](Qt::ApplicationState state) {
-                    if (state == Qt::ApplicationActive)
-                        timer->start(0);
-                });
-                timer->start(1000);
-            }
+            // Do not race window activation against a startup deadline.
+            // Inactive/hidden launches get a dormant broker, not a permanent
+            // discovery-only Camera2 service.
+            launch();
         });
     }
 
