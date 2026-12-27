@@ -99,6 +99,16 @@ downloaded. ARM32 support includes Bionic jump buffers, stat and pthread
 layouts, signal sets/actions, mmap2 offsets, Hybris pthread keys, and explicit
 softfp-to-hard-float GLES/libm boundaries.
 
+On ARMv7, glibc's startup code pops `argc` and overwrites that word with
+`stack_end`. Native libraries walking the initial argument and environment
+vectors from the Linux stack base then see a pointer instead of a count.
+Both runtime executables wrap the call to `__libc_start_main` on armhf:
+when the arguments overlap, they move the three stack arguments down by
+eight bytes and restore the count, preserving the original argv and auxv.
+AArch64 passes stack_end in a register and uses its stock entry point.
+With `PENGUDROID_AURORA_SDK` set, run
+`bash crates/pengudroid-cli/tests/initial_stack.sh` to check both SDK loaders.
+
 On the ARMv7hl test device, the development MAX RPM now
 reaches a pixel-verified interactive login UI after a cold phone reboot. The
 ordinary APM/desktop launch needs no device-global `setprop`: gleshim logs
@@ -865,6 +875,20 @@ texture in the caller's current context cannot provide that storage.
   transport limit and the video zero-copy setting do not control bitmaps.
   Driver incRef/decRef callbacks pin the native client buffer when a texture
   survives its EGLImage.
+
+Hybris gralloc is initialized once per graphics host, shared by window
+targets, HWUI bitmaps and video. Release individual handles, not the
+allocator, when a surface disappears. On ARMv7 PowerVR an early 1×1 surface
+could be released before the real window appeared. Tearing down gralloc at
+that point caused later window allocations to return 7 and HWUI to report
+`Could not create EGL image` even though the image cache was populated.
+
+A guest handle owns one copy of each vendor fd. Foreign clones are matched
+against live copies under the handle registry lock; no additional identity
+fds are held. At a 1024-fd soft limit the allocator stops accepting new
+GPU-only bitmap requests at 896 open descriptors, leaving headroom for
+SQLite, networking and temporary imports. This is a soft guard, not a
+change to the process limit. Existing bitmap owners retain their handles.
 
 Both shims must be updated together. CPU-mapped buffers, codec output and
 other formats do not opt into this bitmap path.

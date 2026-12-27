@@ -1786,6 +1786,27 @@ fn gpu_bitmap(desc: &HardwareBufferDesc) -> bool {
     desc.usage == GPU_SAMPLED_IMAGE && desc.format == FORMAT_RGBA_8888 && desc.layers == 1
 }
 
+/// GPU bitmaps can outlive a whole screen in the application's image cache.
+/// Leave space for transient imports, EGL fences, files, sockets and SQLite.
+/// The count is advisory; the actual allocator still handles concurrent use.
+fn bitmap_fd_ceiling(soft_limit: usize) -> usize {
+    soft_limit.saturating_sub((soft_limit / 8).clamp(16, 128))
+}
+
+fn bitmap_fd_pressure() -> bool {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0
+        || limit.rlim_cur == libc::RLIM_INFINITY
+    {
+        return false;
+    }
+    let ceiling = bitmap_fd_ceiling(limit.rlim_cur as usize);
+    match std::fs::read_dir("/proc/self/fd") {
+        Ok(fds) => fds.take(ceiling).count() >= ceiling,
+        Err(e) => matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)),
+    }
+}
+
 unsafe fn allocate_bitmap_dma(desc: &mut HardwareBufferDesc) -> Option<i32> {
     if !gpu_bitmap(desc) {
         return None;
@@ -1854,6 +1875,14 @@ pub unsafe extern "C" fn AHardwareBuffer_allocate(
         d.stride = d.width;
     }
     const CLONE_HANDLE: i32 = 3;
+    if gpu_bitmap(&d) && bitmap_fd_pressure() {
+        // A memfd fallback would spend the same reserve and cannot back
+        // a cross-context HWUI bitmap. Report a normal allocation failure.
+        *out = std::ptr::null_mut();
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| eprintln!("[ahb] GPU bitmap refused: low file descriptor headroom"));
+        return -libc::ENOMEM;
+    }
     let dma = allocate_bitmap_dma(&mut d);
     if dma.is_none() && gpu_bitmap(&d) {
         if let Some((handle, stride)) = crate::gralloc_buffer::allocate_bitmap(d.width, d.height) {
@@ -2543,6 +2572,15 @@ mod plane_layout_tests {
             stride,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn bitmap_budget_preserves_fd_headroom_without_changing_system_limits() {
+        assert_eq!(bitmap_fd_ceiling(1024), 896);
+        assert_eq!(bitmap_fd_ceiling(4096), 3968);
+        assert_eq!(bitmap_fd_ceiling(256), 224);
+        assert_eq!(bitmap_fd_ceiling(64), 48);
+        assert_eq!(bitmap_fd_ceiling(8), 0);
     }
 
     #[test]

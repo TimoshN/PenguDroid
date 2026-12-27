@@ -217,8 +217,6 @@ struct Allocation {
     // A vendor handle address is reusable; it cannot identify Qt cache entries.
     id: u32,
     storage_width: u32,
-    /// One duplicate of every descriptor, to recognise copies by `kcmp`.
-    identity: Vec<OwnedFd>,
     copies: usize,
 }
 
@@ -279,7 +277,8 @@ unsafe fn build_handle(descriptors: &[OwnedFd], ints: &[i32]) -> (*mut c_void, u
     (Box::into_raw(words.into_boxed_slice()) as *mut c_void, len)
 }
 
-/// Build one more guest handle for a live allocation.
+/// Build one more guest handle for a test allocation.
+#[cfg(test)]
 unsafe fn copy_of(
     state: &mut State,
     cookie: u64,
@@ -395,10 +394,6 @@ fn register_allocation(
         unsafe { (api.release)(cookie) };
         return None;
     }
-    let Some(identity) = duplicate(fds) else {
-        unsafe { (api.release)(cookie) };
-        return None;
-    };
     static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let result = state(|state| {
         if state.allocations.contains_key(&cookie) {
@@ -414,7 +409,6 @@ fn register_allocation(
                 stride: info.stride,
                 format: info.format,
                 usage: info.usage,
-                identity,
                 copies: 0,
             },
         );
@@ -442,51 +436,35 @@ fn register_allocation(
     result
 }
 
+/// Borrow an existing copy while holding the registry lock. Every live
+/// allocation has a copy, so there is no need to pin a second set of fds
+/// just for identity. Imported handles still own independent descriptors.
+fn registered_copy<'a>(state: &'a State, handle: *const c_void, fds: &[i32]) -> Option<&'a Copy> {
+    state.copies.get(&(handle as usize)).or_else(|| {
+        state.copies.values().find(|copy| {
+            copy.descriptors
+                .iter()
+                .any(|owned| fds.iter().any(|fd| same_file(owned.as_raw_fd(), *fd)))
+        })
+    })
+}
+
 /// The live allocation a guest handle belongs to, by address or by identity.
 pub fn find(handle: *const c_void) -> Option<GrallocView> {
-    // SAFETY: callers pass the address of a guest `native_handle_t`.
+    // SAFETY: callers pass a live native_handle_t, including its fd array.
     let (num_fds, _) = unsafe { header(handle) }?;
-    let registered = state(|state| !state.allocations.is_empty());
-    if !registered {
-        return None;
-    }
-    let key = handle as usize;
+    let fds = unsafe { std::slice::from_raw_parts(handle.cast::<i32>().add(3), num_fds as usize) };
     state(|state| {
-        if let Some(copy) = state.copies.get(&key) {
-            return state
-                .allocations
-                .get(&copy.cookie)
-                .map(|allocation| GrallocView {
-                    cookie: copy.cookie,
-                    width: allocation.width,
-                    height: allocation.height,
-                    stride: allocation.stride,
-                    format: allocation.format,
-                    usage: allocation.usage,
-                });
-        }
-        // SAFETY: `num_fds` descriptors follow the header just read.
-        let descriptors = (0..num_fds as usize)
-            .map(|index| unsafe { *handle.cast::<i32>().add(3 + index) })
-            .collect::<Vec<_>>();
-        state
-            .allocations
-            .iter()
-            .find(|(_, allocation)| {
-                allocation.identity.iter().any(|owned| {
-                    descriptors
-                        .iter()
-                        .any(|fd| same_file(owned.as_raw_fd(), *fd))
-                })
-            })
-            .map(|(cookie, allocation)| GrallocView {
-                cookie: *cookie,
-                width: allocation.width,
-                height: allocation.height,
-                stride: allocation.stride,
-                format: allocation.format,
-                usage: allocation.usage,
-            })
+        let copy = registered_copy(state, handle, fds)?;
+        let allocation = state.allocations.get(&copy.cookie)?;
+        Some(GrallocView {
+            cookie: copy.cookie,
+            width: allocation.width,
+            height: allocation.height,
+            stride: allocation.stride,
+            format: allocation.format,
+            usage: allocation.usage,
+        })
     })
 }
 
@@ -507,18 +485,16 @@ pub(crate) unsafe fn export(handle: *const c_void) -> Option<(u32, u32, Vec<i32>
 pub fn import(handle: *const c_void) -> Option<*mut c_void> {
     // The caller already checked ownership or video support. Bitmap imports
     // must also work when video zero-copy is disabled.
-    let (_, ints) = (unsafe { words_of(handle) })?;
-    let view = find(handle)?;
+    let (fds, ints) = (unsafe { words_of(handle) })?;
     state(|state| {
-        let descriptors: Vec<OwnedFd> = state
-            .allocations
-            .get(&view.cookie)?
-            .identity
+        let copy = registered_copy(state, handle, &fds)?;
+        let cookie = copy.cookie;
+        let descriptors = copy
+            .descriptors
             .iter()
             .map(|fd| fd.try_clone().ok())
-            .collect::<Option<_>>()?;
-        // SAFETY: the descriptors are duplicated before the handle is built.
-        unsafe { copy_of(state, view.cookie, &descriptors, &ints) }
+            .collect::<Option<Vec<_>>>()?;
+        Some(insert_copy(state, cookie, descriptors, &ints))
     })
 }
 
@@ -673,7 +649,6 @@ mod tests {
                     stride: width,
                     format: 0x32315659,
                     usage: 0x133,
-                    identity: identity.iter().map(|fd| fd.try_clone().unwrap()).collect(),
                     copies: 0,
                 },
             );
@@ -733,9 +708,15 @@ mod tests {
         assert!(unsafe { export(foreign.0) }.is_none());
         // SAFETY: test handles.
         unsafe {
-            assert!(free(second));
-            assert!(state(|state| state.allocations.contains_key(&cookie)));
             assert!(free(handle));
+            // The original copy no longer exists. A foreign clone must
+            // still resolve through the surviving copy and remain importable.
+            let imported = import(foreign.0).expect("import from surviving descriptors");
+            assert!(free(second));
+            assert_eq!(find(imported).unwrap().cookie, cookie);
+            assert!(find(foreign.0).is_some_and(|view| view.cookie == cookie));
+            assert!(free(imported));
+            assert!(find(foreign.0).is_none());
             assert!(!state(|state| state.allocations.contains_key(&cookie)));
             assert!(!state(|state| state
                 .copies
@@ -751,12 +732,15 @@ mod tests {
     #[test]
     fn different_buffers_stay_apart() {
         let (first, identity, ints) = register(64, 64);
-        let (second, _, _) = register(64, 64);
+        let (second, other, other_ints) = register(64, 64);
         assert_ne!(first, second);
+        let other_handle = state(|s| unsafe { copy_of(s, second, &other, &other_ints) }).unwrap();
         let handle = state(|state| unsafe { copy_of(state, first, &identity, &ints) }).unwrap();
         assert!(find(handle).is_some_and(|view| view.cookie == first));
         assert!(same_file(identity[0].as_raw_fd(), identity[0].as_raw_fd()));
         assert!(!same_file(identity[0].as_raw_fd(), identity[1].as_raw_fd()));
+        assert_eq!(find(other_handle).unwrap().cookie, second);
+        unsafe { assert!(free(other_handle)) };
         // SAFETY: test handle.
         unsafe {
             assert!(free(handle));

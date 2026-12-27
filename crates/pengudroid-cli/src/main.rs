@@ -1,4 +1,6 @@
 include!("../arm64-tls/reserve.rs");
+#[cfg(pengudroid_armv7_start)]
+core::arch::global_asm!(include_str!("../armv7-start.S"), options(raw));
 
 fn main() {
     // Restore the default SIGPIPE disposition: Rust ignores it, which turns a

@@ -263,6 +263,16 @@ Android delivers pending results to the caller before its next `onResume`.
 This covers cancellation and ordinary result Intents, not returning file
 descriptors or other Binder objects, or removing an entire task.
 
+The host requests a final RESUMED state, as Android 17's
+`ResumeActivityItem` does. This clears a stale `mStartedActivity` before
+result delivery. If the caller opens a child from its first `onResume`,
+the framework can defer attaching the caller's window until the child
+finishes. Never call `makeVisible` with a null decor during that interval.
+To exercise this path, launch the [visibility fixture](../fixtures/activity-visibility/build.sh)
+with `--component org.pengudroid.visibility.ResultActivity` and run
+`python3 fixtures/activity-visibility/check.py --result LOG` on that
+launch alone. Receiving the result without drawing the caller is a failure.
+
 When the last activity finishes, the Qt host must not keep displaying its
 retired frame. The main Looper drains all queued transitions first (a finish
 may launch a replacement). If the stack is still empty, the guest releases

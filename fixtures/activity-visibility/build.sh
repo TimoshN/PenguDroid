@@ -10,7 +10,7 @@ mkdir -p "$out"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/dex"
-javac --release 8 -classpath "$ANDROID_JAR" -d "$tmp/classes" MainActivity.java
+javac --release 8 -classpath "$ANDROID_JAR" -d "$tmp/classes" MainActivity.java ResultActivity.java
 java -cp "$R8_JAR" com.android.tools.r8.D8 --release --min-api 26 \
     --lib "$ANDROID_JAR" --output "$tmp/dex" "$tmp/classes/org/pengudroid/visibility/"*.class
 "${AAPT2:-aapt2}" link -I "$ANDROID_JAR" -o "$tmp/base.apk" --manifest AndroidManifest.xml \

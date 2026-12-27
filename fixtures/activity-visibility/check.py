@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one launch log with one or more complete hide/show cycles."""
+"""Check one launch log for hide/show cycles or a deferred first draw."""
 import argparse
 import re
 from pathlib import Path
@@ -33,8 +33,22 @@ def check(log):
     return count
 
 
+def check_result(log):
+    events = re.findall(r'result-probe (result delivered|caller drawn)', log)
+    if events != ['result delivered', 'caller drawn']:
+        raise ValueError(f'expected one result and a subsequent caller draw, got {events}')
+    if 'Activity.makeVisible threw' in log:
+        raise ValueError('host tried to attach a missing window')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
+    parser.add_argument('--result', action='store_true', help='check ResultActivity instead')
     args = parser.parse_args()
-    print('passed cycles:', check(args.log.read_text(errors='replace')))
+    log = args.log.read_text(errors='replace')
+    if args.result:
+        check_result(log)
+        print('passed activity result and caller draw')
+    else:
+        print('passed cycles:', check(log))

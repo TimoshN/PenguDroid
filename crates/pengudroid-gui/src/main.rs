@@ -12,6 +12,11 @@ use std::rc::Rc;
 
 slint::include_modules!();
 include!("../../pengudroid-cli/arm64-tls/reserve.rs");
+#[cfg(pengudroid_armv7_start)]
+core::arch::global_asm!(
+    include_str!("../../pengudroid-cli/armv7-start.S"),
+    options(raw)
+);
 
 struct State {
     registry: Registry,

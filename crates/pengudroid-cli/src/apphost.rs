@@ -5219,8 +5219,11 @@ fn handle_activity_finish(env: &JniEnv, request: &ActivityRequestRecord) -> bool
             if previous.finished_in_create {
                 return true; // its queued finish will resume the caller
             }
-            resume_existing_activity(env, thread, thread_class, previous.record as JObject);
-            println!("apphost: activity finished; the previous one is resumed");
+            if resume_existing_activity(env, thread, thread_class, previous.record as JObject) {
+                println!("apphost: activity finished; the previous one is resumed");
+            } else {
+                eprintln!("apphost: could not resume the previous activity");
+            }
         }
     }
     true
@@ -13262,6 +13265,12 @@ fn force_visible(env: &JniEnv, record: JObject) {
     let Some(decor_field) = env.field_id(activity_class, "mDecor", "Landroid/view/View;") else {
         return;
     };
+    // A redirect during onResume may intentionally leave mDecor unset.
+    // makeVisible assumes ActivityThread already prepared the window.
+    let decor = env.object_field(activity, decor_field);
+    if decor.is_null() {
+        return;
+    }
     if let Some(make_visible) = env.method_id(activity_class, "makeVisible", "()V") {
         if !env.call_void(activity, make_visible, &[]) {
             eprintln!("apphost: Activity.makeVisible threw");
@@ -13313,7 +13322,6 @@ fn force_visible(env: &JniEnv, record: JObject) {
     let Some(schedule) = env.method_id(root_class, "scheduleTraversals", "()V") else {
         return;
     };
-    let decor = env.object_field(activity, decor_field);
     let Some(view_field) = env.field_id(root_class, "mView", "Landroid/view/View;") else {
         return;
     };
@@ -13324,7 +13332,7 @@ fn force_visible(env: &JniEnv, record: JObject) {
         if root.is_null() {
             continue;
         }
-        if decor.is_null() || !env.is_same_object(env.object_field(root, view_field), decor) {
+        if !env.is_same_object(env.object_field(root, view_field), decor) {
             continue;
         }
         // handleResumeActivity can leave the window stopped when returning
@@ -14363,14 +14371,18 @@ fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: 
     };
     let reason = env.new_string("pengudroid");
     println!("apphost: calling handleResumeActivity");
+    // Like ResumeActivityItem, we target RESUMED, not an intermediate
+    // lifecycle step. ActivityThread must clear hideForNow and the previous
+    // startActivityForResult's mStartedActivity *before* delivering results.
+    // Otherwise the caller may never receive a window when its child finishes.
     let ok = env.call_void(
         thread,
         handle,
         &[
             JValue { l: record },
-            JValue { z: 0 },
-            JValue { z: 0 },
-            JValue { z: 0 },
+            JValue { z: 1 }, // finalStateRequest
+            JValue { z: 0 }, // isForward
+            JValue { z: 0 }, // shouldSendCompatFakeFocus
             JValue { l: reason },
         ],
     );

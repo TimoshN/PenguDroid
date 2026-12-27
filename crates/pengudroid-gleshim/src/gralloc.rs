@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::RawFd;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 
 use pengudroid_proto::abi::{ANDROID_RGBA_8888, HAL_BGRA_8888, NATIVE_FD_FLAG, WLEGL_FD_FLAG};
 use pengudroid_proto::{BufferCrop, Message};
@@ -159,7 +159,6 @@ impl Drop for GrallocTarget {
             match host().and_then(|host| gralloc_api(host)) {
                 Ok(api) => {
                     let rc = (api.release)(self.handle, 1);
-                    (api.deinitialize)();
                     let survived = libc::fcntl(self.fd, libc::F_GETFD) != -1;
                     eprintln!(
                         "[gleshim:gralloc] released fd={} handle={:p} rc={rc} fd_closed={}",
@@ -1575,18 +1574,97 @@ type GrallocInitialize = unsafe extern "C" fn(c_int);
 type GrallocAllocate =
     unsafe extern "C" fn(u32, u32, c_int, u32, *mut *mut c_void, *mut u32) -> c_int;
 type GrallocRelease = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type GrallocDeinitialize = unsafe extern "C" fn();
 type GrallocLock =
     unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, *mut *mut c_void) -> i32;
 type GrallocUnlock = unsafe extern "C" fn(*mut c_void) -> i32;
 
 pub(super) struct GrallocApi {
-    pub(super) initialize: GrallocInitialize,
-    pub(super) allocate: GrallocAllocate,
+    initialized: Once,
+    initialize: GrallocInitialize,
+    allocate_raw: GrallocAllocate,
     pub(super) release: GrallocRelease,
-    pub(super) deinitialize: GrallocDeinitialize,
     pub(super) lock: GrallocLock,
     pub(super) unlock: GrallocUnlock,
+}
+
+impl GrallocApi {
+    /// Hybris owns a process-wide allocator, not one per surface. Tearing it
+    /// down after a temporary surface can break every later bitmap import.
+    /// Only individual handles are released; the driver lives with HOST.
+    pub(super) unsafe fn allocate(
+        &self,
+        width: u32,
+        height: u32,
+        format: c_int,
+        usage: u32,
+        handle: *mut *mut c_void,
+        stride: *mut u32,
+    ) -> c_int {
+        self.initialized.call_once(|| (self.initialize)(0));
+        (self.allocate_raw)(width, height, format, usage, handle, stride)
+    }
+}
+
+#[test]
+fn one_allocator_survives_temporary_targets_and_failed_allocations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STARTS: AtomicUsize = AtomicUsize::new(0);
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn initialize(_: c_int) {
+        STARTS.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn allocate(
+        width: u32, _: u32, _: i32, _: u32, handle: *mut *mut c_void, stride: *mut u32,
+    ) -> c_int {
+        if width == 0 || STARTS.load(Ordering::SeqCst) != 1 {
+            return 7;
+        }
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        *handle = Box::into_raw(Box::new(width)).cast();
+        *stride = width;
+        0
+    }
+    unsafe extern "C" fn release(handle: *mut c_void, _: c_int) -> c_int {
+        drop(Box::from_raw(handle.cast::<u32>()));
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+        0
+    }
+    unsafe extern "C" fn lock(
+        _: *mut c_void, _: i32, _: i32, _: i32, _: i32, _: i32, _: *mut *mut c_void,
+    ) -> i32 {
+        -1
+    }
+    unsafe extern "C" fn unlock(_: *mut c_void) -> i32 {
+        -1
+    }
+    let api = GrallocApi {
+        initialized: Once::new(),
+        initialize,
+        allocate_raw: allocate,
+        release,
+        lock,
+        unlock,
+    };
+    let request = |width, format, usage| unsafe {
+        let mut handle = std::ptr::null_mut();
+        let mut stride = 0;
+        let rc = api.allocate(width, width, format, usage, &mut handle, &mut stride);
+        if rc == 0 {
+            assert_eq!(stride, width);
+            (api.release)(handle, 1);
+        }
+        rc
+    };
+    assert_eq!(request(1, 5, 0x303), 0);
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    assert_eq!(request(0, 5, 0x303), 7);
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(request(720, 5, 0x303), 0));
+        scope.spawn(|| assert_eq!(request(53, 1, 0x100), 0));
+    });
+    assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
 }
 
 /// Check the actually loaded GL stack and the complete native-buffer API.
@@ -1604,7 +1682,7 @@ pub(super) fn support(host: &Host) -> Result<(), String> {
             {
                 return Err("Hybris EGL native-buffer image/texture API is incomplete".into());
             }
-            // Loading the API also verifies all four libgralloc entry points.
+            // Resolve the same API used by surfaces, bitmaps and video.
             // No allocation is attempted until a real surface requests it.
             unsafe { gralloc_api(host) }.map(|_| ())
         })
@@ -1838,27 +1916,32 @@ fn prepare_hybris_tls(host: &Host) {
     }
 }
 
-pub(super) unsafe fn gralloc_api(host: &Host) -> Result<GrallocApi, String> {
-    // Only Linux+Hybris/gralloc enters this architecture-specific workaround.
-    // Ordinary Linux and the dma-buf path never call it.
+pub(super) unsafe fn gralloc_api(host: &Host) -> Result<&'static GrallocApi, String> {
+    // The host EGL namespace is fixed for the process. TLS setup is still
+    // per calling thread, even when the API has already been resolved.
+    static API: OnceLock<Result<GrallocApi, String>> = OnceLock::new();
     prepare_hybris_tls(host);
+    API.get_or_init(|| load_gralloc_api(host))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+unsafe fn load_gralloc_api(host: &Host) -> Result<GrallocApi, String> {
     let handle = open_host_gralloc(host);
     if handle.is_null() {
         return Err("cannot load host libgralloc.so.1".into());
     }
     Ok(GrallocApi {
+        initialized: Once::new(),
         initialize: sym_ptr(handle, "hybris_gralloc_initialize")
             .and_then(cast_fn)
             .ok_or("hybris_gralloc_initialize is unavailable")?,
-        allocate: sym_ptr(handle, "hybris_gralloc_allocate")
+        allocate_raw: sym_ptr(handle, "hybris_gralloc_allocate")
             .and_then(cast_fn)
             .ok_or("hybris_gralloc_allocate is unavailable")?,
         release: sym_ptr(handle, "hybris_gralloc_release")
             .and_then(cast_fn)
             .ok_or("hybris_gralloc_release is unavailable")?,
-        deinitialize: sym_ptr(handle, "hybris_gralloc_deinitialize")
-            .and_then(cast_fn)
-            .ok_or("hybris_gralloc_deinitialize is unavailable")?,
         lock: sym_ptr(handle, "hybris_gralloc_lock")
             .and_then(cast_fn)
             .ok_or("hybris_gralloc_lock is unavailable")?,
@@ -1872,14 +1955,11 @@ unsafe fn allocate_gralloc(host: &Host, width: u32, height: u32) -> Result<Grall
     let api = gralloc_api(host)?;
     let mut handle = std::ptr::null_mut();
     let mut stride = 0u32;
-    (api.initialize)(0);
-    trace_pthread_bridge(host, "after gralloc initialize");
     log_hybris_ipc_state();
     // HW_RENDER | HW_TEXTURE | SW_READ_OFTEN: request linear CPU-readable data.
-    let rc = (api.allocate)(width, height, 5, 0x303, &mut handle, &mut stride);
+    let rc = api.allocate(width, height, 5, 0x303, &mut handle, &mut stride);
     trace_pthread_bridge(host, "after gralloc allocate");
     if rc != 0 || handle.is_null() {
-        (api.deinitialize)();
         return Err(format!(
             "hybris_gralloc_allocate failed: rc={rc} handle={handle:p}"
         ));
@@ -1888,7 +1968,6 @@ unsafe fn allocate_gralloc(host: &Host, width: u32, height: u32) -> Result<Grall
     let num_fds = *header.add(1);
     if num_fds < 1 {
         (api.release)(handle, 1);
-        (api.deinitialize)();
         return Err("gralloc handle contains no file descriptor".into());
     }
     let mut fd = *header.add(3);
@@ -1937,7 +2016,6 @@ unsafe fn allocate_gralloc(host: &Host, width: u32, height: u32) -> Result<Grall
         }
         let Some(index) = selected else {
             (api.release)(handle, 1);
-            (api.deinitialize)();
             return Err("no gralloc fd is mmap-able for wl_shm".into());
         };
         fd = *header.add(3 + index as usize);
@@ -1945,7 +2023,6 @@ unsafe fn allocate_gralloc(host: &Host, width: u32, height: u32) -> Result<Grall
     }
     if fd < 0 {
         (api.release)(handle, 1);
-        (api.deinitialize)();
         return Err("gralloc handle has an invalid file descriptor".into());
     }
     Ok(GrallocTarget {
@@ -2141,47 +2218,12 @@ pub(super) fn probe_gralloc_once() {
 unsafe fn probe_gralloc() -> Result<(), String> {
     let host = host()?;
     support(host)?;
-    let gralloc = open_host_gralloc(host);
-    let gralloc = if gralloc.is_null() {
-        None
-    } else {
-        Some(gralloc)
-    }
-    .ok_or_else(|| {
-        let error = unsafe { libc::dlerror() };
-        if error.is_null() {
-            "cannot load host libgralloc.so.1".to_string()
-        } else {
-            format!(
-                "cannot load host libgralloc.so.1: {}",
-                unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy(),
-            )
-        }
-    })?;
-    type Initialize = unsafe extern "C" fn(c_int);
-    type Allocate = unsafe extern "C" fn(u32, u32, c_int, u32, *mut *mut c_void, *mut u32) -> c_int;
-    type Release = unsafe extern "C" fn(*mut c_void, c_int);
-    type Deinitialize = unsafe extern "C" fn();
-    let initialize: Initialize = sym_ptr(gralloc, "hybris_gralloc_initialize")
-        .and_then(cast_fn)
-        .ok_or("hybris_gralloc_initialize is unavailable")?;
-    let allocate: Allocate = sym_ptr(gralloc, "hybris_gralloc_allocate")
-        .and_then(cast_fn)
-        .ok_or("hybris_gralloc_allocate is unavailable")?;
-    let release: Release = sym_ptr(gralloc, "hybris_gralloc_release")
-        .and_then(cast_fn)
-        .ok_or("hybris_gralloc_release is unavailable")?;
-    let deinitialize: Deinitialize = sym_ptr(gralloc, "hybris_gralloc_deinitialize")
-        .and_then(cast_fn)
-        .ok_or("hybris_gralloc_deinitialize is unavailable")?;
-    prepare_hybris_tls(host);
+    let api = gralloc_api(host)?;
     let mut handle = std::ptr::null_mut();
     let mut stride = 0u32;
-    initialize(0);
     // HW_RENDER | HW_TEXTURE | SW_READ_OFTEN.
-    let rc = allocate(64, 64, 5, 0x303, &mut handle, &mut stride);
+    let rc = api.allocate(64, 64, 5, 0x303, &mut handle, &mut stride);
     if rc != 0 || handle.is_null() {
-        deinitialize();
         return Err(format!(
             "hybris_gralloc_allocate failed: rc={rc} handle={handle:p}"
         ));
@@ -2237,8 +2279,7 @@ unsafe fn probe_gralloc() -> Result<(), String> {
             destroy(lock_state().display as EGLDisplay, image);
         }
     }
-    release(handle, 1);
-    deinitialize();
+    (api.release)(handle, 1);
     Ok(())
 }
 

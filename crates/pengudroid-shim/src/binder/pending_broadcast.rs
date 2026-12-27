@@ -57,6 +57,8 @@ enum Target {
     Broadcast {
         class: String,
         action: Option<String>,
+        uri: Option<String>,
+        scoped: bool,
     },
     ActivityView {
         uri: String,
@@ -93,10 +95,14 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
         return None;
     }
     let (action, at) = read_string8(data, at + 12)?;
-    let (uri, at) = match (kind, u32_at(data, at)?) {
-        (BROADCAST, 0) => (None, at + 4),
-        (ACTIVITY, 1..=3) if action.as_deref() == Some("android.intent.action.VIEW") => {
-            read_string8(data, at + 4)?
+    // API 37 writes StringUri, OpaqueUri and HierarchicalUri as a type
+    // followed by the encoded String8. Intent.filterEquals compares the URI,
+    // not its representation. Reading it does not dereference it.
+    let (uri, at) = match u32_at(data, at)? {
+        0 if kind == BROADCAST => (None, at + 4),
+        1..=3 => {
+            let (encoded, end) = read_string8(data, at + 4)?;
+            (Some(encoded?), end)
         }
         _ => return None,
     };
@@ -111,11 +117,19 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
         (BROADCAST, Some(package)) if package == hosted => {
             let (class, at) = read_string16(data, at)?;
             let class = class.filter(|name| !name.is_empty())?;
-            (Target::Broadcast { class, action }, at)
+            (
+                Target::Broadcast {
+                    class,
+                    action,
+                    uri,
+                    scoped: scope.is_some(),
+                },
+                at,
+            )
         }
         // A null ComponentName has only one null String16. Keep the full
         // data URI in the identity; extras such as the title are not keys.
-        (ACTIVITY, None) => {
+        (ACTIVITY, None) if action.as_deref() == Some("android.intent.action.VIEW") => {
             let uri = uri?;
             let (scheme, _) = uri.split_once(':')?;
             if !super::activity_resolve::valid_scheme(scheme) {
@@ -151,7 +165,7 @@ fn parse(data: &[u8], with_feature: bool, hosted: &str) -> Option<(Key, u32)> {
     // general mutable PendingIntents. RuStoreExport delivers the local result.
     let installer_result = hosted == "ru.vk.store"
         && flags == MUTABLE
-        && matches!(&target, Target::Broadcast { class, action: None }
+        && matches!(&target, Target::Broadcast { class, action: None, uri: None, .. }
             if class == "ru.vk.store.lib.installer.session.SessionInstallerBroadcastReceiver");
     if !installer_result
         && (flags & IMMUTABLE == 0
@@ -247,6 +261,8 @@ mod tests {
             target: Target::Broadcast {
                 class: "example.app.Receiver".into(),
                 action: Some("example.action".into()),
+                uri: None,
+                scoped: false,
             },
         }
     }
@@ -312,6 +328,46 @@ mod tests {
                 "example.app"
             )
             .is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_broadcast_identity_includes_data_uri() {
+        let flags = IMMUTABLE | UPDATE_CURRENT;
+        let request_with_data = |feature, kind: u32, uri: Option<&str>, target, flags: u32| {
+            let mut data = header(feature, BROADCAST, "example.app");
+            data.extend(u32::MAX.to_ne_bytes()); // null action
+            data.extend(kind.to_ne_bytes());
+            if let Some(value) = uri {
+                string8(&mut data, value);
+            } else {
+                data.extend(u32::MAX.to_ne_bytes());
+            }
+            for word in [u32::MAX, u32::MAX, 0, 0, u32::MAX] {
+                data.extend(word.to_ne_bytes()); // MIME, identifier, flags, extended flags, scope
+            }
+            data.extend(super::super::string16(target));
+            data.extend(super::super::string16("example.app.CancelReceiver"));
+            data.extend([0; 16]);
+            for word in [u32::MAX - 1, u32::MAX, u32::MAX, flags, 0, 0] {
+                data.extend(word.to_ne_bytes());
+            }
+            parse(&data, feature, "example.app")
+        };
+        for feature in [false, true] {
+            let request =
+                |kind, uri| request_with_data(feature, kind, Some(uri), "example.app", flags);
+            let (first, actual) = request(2, "task:one").unwrap(); // Uri.fromParts
+            assert_eq!(actual, flags);
+            assert_eq!(first, request(1, "task:one").unwrap().0);
+            assert_ne!(first, request(2, "task:two").unwrap().0);
+            assert!(request(3, "task://queue/1").is_some());
+            assert!(request(4, "task:one").is_none());
+            assert!(request_with_data(feature, 2, None, "example.app", flags).is_none());
+            assert!(request_with_data(feature, 2, Some("task:one"), "other.app", flags).is_none());
+            assert!(
+                request_with_data(feature, 2, Some("task:one"), "example.app", MUTABLE).is_none()
+            );
         }
     }
 

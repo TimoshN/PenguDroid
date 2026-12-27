@@ -107,15 +107,8 @@ where
 }
 
 fn api() -> Result<&'static GrallocApi, String> {
-    static API: std::sync::OnceLock<Result<GrallocApi, String>> = std::sync::OnceLock::new();
-    match API.get_or_init(|| {
-        let host = host()?;
-        // SAFETY: `host()` has loaded the driver; `gralloc_api` only resolves symbols.
-        unsafe { gralloc_api(&host) }
-    }) {
-        Ok(api) => Ok(api),
-        Err(error) => Err(error.clone()),
-    }
+    // SAFETY: HOST owns the driver namespace shared with surface targets.
+    unsafe { gralloc_api(host()?) }
 }
 
 pub(super) fn enabled() -> bool {
@@ -171,8 +164,7 @@ pub unsafe extern "C" fn __pengudroid_gralloc_allocate_v2(
     };
     let mut handle = std::ptr::null_mut();
     let mut stride = 0u32;
-    (api.initialize)(0);
-    let rc = (api.allocate)(width, height, format, usage, &mut handle, &mut stride);
+    let rc = api.allocate(width, height, format, usage, &mut handle, &mut stride);
     if rc != 0 || handle.is_null() {
         trace(format_args!(
             "allocate {width}x{height} format={format:#x} usage={usage:#x} failed rc={rc}"
