@@ -162,6 +162,7 @@ void PackagerBackend::start(const QStringList &args)
     m_progress = -1;
     emit progressChanged();
     setStatus(QStringLiteral("start"), tr("Starting"));
+    m_building = args.value(0) == QLatin1String("build");
     setBusy(true);
     m_lastError.clear();
     emit lastErrorChanged();

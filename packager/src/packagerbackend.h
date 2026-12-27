@@ -15,6 +15,7 @@ class PackagerBackend : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(bool building READ building NOTIFY busyChanged)
     Q_PROPERTY(QString stage READ stage NOTIFY stageChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
     Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
@@ -32,6 +33,7 @@ public:
     ~PackagerBackend() override;
 
     bool busy() const { return m_busy; }
+    bool building() const { return m_busy && m_building; }
     QString stage() const { return m_stage; }
     QString statusText() const { return m_status; }
     double progress() const { return m_progress; }
@@ -85,6 +87,7 @@ private:
     QProcess *m_process = nullptr;
     QByteArray m_buffer;
     bool m_busy = false;
+    bool m_building = false;
     QString m_stage;
     QString m_status;
     double m_progress = -1;

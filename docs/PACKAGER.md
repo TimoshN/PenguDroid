@@ -472,6 +472,15 @@ Every command prints one compact JSON object per line (`progress`, `log`,
 and `--tool dump --apk FILE --id 0x7f…` are debugging aids that print a binary
 XML resource or the configurations of a resource id.
 
+## Power during an RPM build
+
+The GUI requests both `Nemo.KeepAlive.KeepAlive` and
+`DisplayBlanking.preventBlanking` for the whole build, including optional
+AOT, verification and signing. The requests follow the worker, not a page or
+a progress timer. Finishing, failing or cancelling a build releases both.
+APK analysis, the file picker and standalone CLI invocations do not request
+either lock. Aurora's power settings are not modified.
+
 ## Optional app AOT in Packager
 
 Enable **Компилировать DEX заранее (AOT)** for an APK/XAPK, pass `--aot` to

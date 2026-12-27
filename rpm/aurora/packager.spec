@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.20
+Version:        0.3.23
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,14 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Mon Dec 28 2026 PenguDroid contributors - 0.3.23-1
+- Bundle PenguDroid 0.3.15 with the ARMv7 process startup fix.
+- Restore the caller window after returning from an activity launched for a result.
+* Sun Dec 27 2026 PenguDroid contributors - 0.3.22-1
+- Request system keep-alive and prevent display blanking during GUI RPM builds.
+* Sun Dec 27 2026 PenguDroid contributors - 0.3.21-1
+- Bundle PenguDroid 0.3.14 with a shared Hybris allocator and reduced bitmap descriptor usage.
+- Preserve data URIs in explicit broadcast PendingIntent identities for download notifications.
 * Sun Dec 27 2026 PenguDroid contributors - 0.3.20-1
 - Keep the host personality when launching the ARM32 AOT compiler under Sailjail.
 * Sun Dec 27 2026 PenguDroid contributors - 0.3.19-1
