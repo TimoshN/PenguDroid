@@ -143,6 +143,7 @@ set -eu
 test -s "$1"
 for arg; do
     case "$arg" in
+        -j*) jobs=${arg#-j} ;;
         --oat-file=*) oat=${arg#*=} ;;
         --output-vdex=*) vdex=${arg#*=} ;;
         --dex-file=*) test -s "${arg#*=}" ;;
@@ -152,6 +153,13 @@ for arg; do
     esac
 done
 test -s "$ANDROID_ROOT/framework/boot-51.jar"
+printf '%s\n' "$jobs" >> "$1.jobs"
+if test -f "$1.crash" && test "$jobs" -gt 1; then
+    printf incomplete > "$oat"
+    printf incomplete > "$vdex"
+    kill -KILL $$
+fi
+test ! -e "$oat" && test ! -e "$vdex"
 printf '\177ELF%s' "$isa:$dex:$pcl" > "$oat"
 printf vdex > "$vdex"
 """)
@@ -162,7 +170,13 @@ printf vdex > "$vdex"
         code = xapk('code.xapk', ('split.apk', split.getvalue()), ('base.apk', base))
         assert tool('analyze', '--apk', code, event='analysis')['dexCount'] == 2
         assert 'Qt host' in build(code, '--aot', '--standalone', fail=True)['message']
+        info = tool('info', '--template', template, event='info')['template']
+        limit = info['aotMaxJobs']
+        auto = info['aotDefaultJobs']
+        assert 1 <= limit <= 8 and auto == min(4, limit)
+        jobs = compiler / 'dex2oat.jobs'
         compiled = file_digests(build(code, '--aot'))
+        assert jobs.read_text().splitlines() == [str(auto)] * 2
         assert not any('/aot/' in name or 'dex2oat' in name for name in compiled)
         context = []
         for i, folder in enumerate([f'/usr/share/{default_id}/apps/oat/{isa}/org_pengudroid_simpleactivity',
@@ -174,11 +188,27 @@ printf vdex > "$vdex"
             assert compiled[f'{folder}/{stem}.odex'] == hashlib.sha256(expected).hexdigest()
             assert compiled[f'{folder}/{stem}.vdex'] == hashlib.sha256(b'vdex').hexdigest()
             context.append(location)
-        # The GUI passes JSON, not the --aot flag. A zero compiler exit
-        # without an output pair must still stop the build.
-        linker.write_text('#!/bin/sh\nexit 0\n')
+        for invalid in ('-1', '9', 'many'):
+            assert 'error' == build(code, '--aot', '--aot-jobs', invalid, fail=True)['event']
+        jobs.unlink()
+        build(code, '--aot', '--aot-jobs', '1')
+        assert jobs.read_text().splitlines() == ['1', '1']
+        # The GUI passes a numeric thread count through JSON.
         config = dict(apkPath=str(BASE), templateRoot=str(template), workDir=str(root / 'work'),
-                      outputDir=str(root), iconMode="Scale", webView=False, sign=False, aot=True)
+                      outputDir=str(root), iconMode="Scale", webView=False, sign=False, aot=True, aotJobs=8)
+        jobs.unlink()
+        tool('build', '--config', json.dumps(config), event='result')
+        assert jobs.read_text().splitlines() == [str(limit)]
+        if auto > 1:
+            (compiler / 'dex2oat.crash').touch()
+            jobs.unlink()
+            build(code, '--aot')
+            assert jobs.read_text().splitlines() == [str(auto), '1', '1']
+            jobs.unlink()
+            assert 'dex2oat failed' in build(code, '--aot', '--aot-jobs', '2', fail=True)['message']
+            assert jobs.read_text().splitlines() == ['2']
+        # Even a successful exit needs a complete output pair.
+        linker.write_text('#!/bin/sh\nexit 0\n')
         error = tool('build', '--config', json.dumps(config), event='error', fail=True)
         assert 'invalid dex2oat output' in error['message'], error
         linker.write_text('#!/bin/sh\nexit 3\n')

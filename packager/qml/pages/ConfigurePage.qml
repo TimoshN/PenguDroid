@@ -67,6 +67,7 @@ Page {
             "permissions": permissions,
             "customIconPath": page.customIcon,
             "aot": aotSwitch.checked,
+            "aotJobs": aotSwitch.checked ? Math.max(0, aotJobs.currentIndex) : 0,
             "webView": webView.currentIndex !== 2,
             "auroraWebView": webView.currentIndex === 1,
             "sign": packager.signingAvailable
@@ -286,9 +287,28 @@ Page {
                 width: parent.width
                 enabled: packager.templateInfo.aotAvailable === true && page.analysis.dexCount > 0
                 text: qsTr("Компилировать DEX заранее (AOT)")
-                description: !packager.templateInfo.aotAvailable ? qsTr("В этой сборке Packager нет dex2oat.")
+                description: packager.templateInfo.aotChecking ? qsTr("Проверка загрузчика dex2oat…")
+                             : packager.templateInfo.aotLoaderFailed ? qsTr("Не удалось запустить загрузчик dex2oat. Доступна сборка без AOT. Подробности в ui.log.")
+                             : !packager.templateInfo.aotAvailable ? qsTr("В этой сборке Packager нет dex2oat.")
                              : !page.analysis.dexCount ? qsTr("В приложении нет classes.dex.")
                              : qsTr("Файлов DEX: %1. Компиляция с dex2oat требует памяти и времени, увеличивает размер RPM и может ускорить запуск.").arg(page.analysis.dexCount)
+            }
+            ComboBox {
+                id: aotJobs
+                visible: aotSwitch.checked
+                width: parent.width
+                label: qsTr("Потоки AOT")
+                description: qsTr("Больше потоков может ускорить сборку, но увеличивает нагрев. При сбоях выберите один поток.")
+                currentIndex: 0
+                menu: ContextMenu {
+                    Repeater {
+                        model: 1 + (packager.templateInfo.aotMaxJobs || 1)
+                        MenuItem {
+                            text: index === 0 ? qsTr("Авто (%1)").arg(packager.templateInfo.aotDefaultJobs || 1)
+                                              : String(index)
+                        }
+                    }
+                }
             }
             ComboBox {
                 id: webView

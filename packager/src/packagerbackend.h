@@ -22,7 +22,7 @@ class PackagerBackend : public QObject
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(QVariantMap analysis READ analysis NOTIFY analysisChanged)
     Q_PROPERTY(QVariantMap result READ result NOTIFY resultChanged)
-    Q_PROPERTY(QVariantMap templateInfo READ templateInfo CONSTANT)
+    Q_PROPERTY(QVariantMap templateInfo READ templateInfo NOTIFY templateInfoChanged)
     Q_PROPERTY(QString outputDir READ outputDir NOTIFY outputDirChanged)
     Q_PROPERTY(bool signingAvailable READ signingAvailable CONSTANT)
     Q_PROPERTY(bool templateReady READ templateReady CONSTANT)
@@ -65,6 +65,7 @@ signals:
     void analysisChanged();
     void resultChanged();
     void outputDirChanged();
+    void templateInfoChanged();
     void analysisReady();
     void buildFinished();
     void failed(const QString &message);
@@ -74,6 +75,7 @@ private slots:
     void processFinished(int exitCode, QProcess::ExitStatus status);
 
 private:
+    void checkAotLoader(const QString &tools);
     void setBusy(bool busy);
     void setStatus(const QString &stage, const QString &text);
     void appendLog(const QString &line);

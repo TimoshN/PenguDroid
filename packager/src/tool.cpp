@@ -148,6 +148,14 @@ int build(const QCommandLineParser &parser)
         if (parser.isSet(QStringLiteral("level")))
             config.gzipLevel = parser.value(QStringLiteral("level")).toInt();
         config.aot = parser.isSet(QStringLiteral("aot"));
+        if (parser.isSet(QStringLiteral("aot-jobs"))) {
+            bool ok;
+            config.aotJobs = option("aot-jobs").toInt(&ok);
+            if (!ok) {
+                emitError(QStringLiteral("--aot-jobs requires an integer from 0 to 8"));
+                return 2;
+            }
+        }
         config.standalone = parser.isSet(QStringLiteral("standalone"));
         config.webView = !parser.isSet(QStringLiteral("no-webview"));
         config.auroraWebView = parser.isSet(QStringLiteral("aurora-webview"));
@@ -438,6 +446,7 @@ int run(int argc, char *argv[])
                        outputOption, templateOption, keyOption, certOption, permissionOption, categoryOption,
                        levelOption, entryOption, idOption, rpmOption, noVerifyOption,
                        QCommandLineOption(QStringLiteral("aot"), QStringLiteral("compile app DEX with dex2oat (Qt host only)")),
+                       QCommandLineOption(QStringLiteral("aot-jobs"), QStringLiteral("dex2oat threads: 0 (auto) or 1 to 8"), QStringLiteral("n")),
                        QCommandLineOption(QStringLiteral("standalone"), QStringLiteral("use the legacy launcher without Qt host or WebView")),
                        QCommandLineOption(QStringLiteral("aurora-webview"), QStringLiteral("use experimental Aurora WebView instead of bundling Android Chromium")),
                        QCommandLineOption(QStringLiteral("no-webview"), QStringLiteral("omit the system WebView provider")),

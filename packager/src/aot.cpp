@@ -8,6 +8,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QThread>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -17,6 +18,18 @@ namespace Packager {
 QString aotIsa()
 {
     return deviceArch() == QLatin1String("armv7hl") ? QStringLiteral("arm") : QStringLiteral("arm64");
+}
+
+int maxAotJobs()
+{
+    return qBound(1, QThread::idealThreadCount(), 8);
+}
+
+int defaultAotJobs()
+{
+    // One ART heap, parallel method compilation. More than four threads
+    // showed diminishing returns on the eight-core ARMv7 device.
+    return qMin(4, maxAotJobs());
 }
 
 bool isAppDex(const QString &name)
@@ -97,7 +110,7 @@ bool prepareBoot(const Template &tpl, const QString &tools, const QString &scrat
 } // namespace
 
 bool compileDex(const Template &tpl, const QList<Apk::ZipReader *> &apks, const QString &scratch,
-                QList<AotPair> *pairs, const ProgressCallback &progress, QString *error)
+                int requestedJobs, QList<AotPair> *pairs, const ProgressCallback &progress, QString *error)
 {
     const QString tools = QDir(tpl.root).absoluteFilePath(QStringLiteral("aot"));
     const QString dexDir = QStringLiteral("code_cache/pengudroid-dex-v2/");
@@ -151,16 +164,16 @@ bool compileDex(const Template &tpl, const QList<Apk::ZipReader *> &apks, const 
                                   QStringLiteral("i18n"), QStringLiteral("tzdata")})
         env.insert(QStringLiteral("ANDROID_%1_ROOT").arg(module.toUpper()), system + QStringLiteral("/apex/com.android.") + module);
 
+    int jobs = requestedJobs ? qMin(requestedJobs, maxAotJobs()) : defaultAotJobs();
     QStringList context;
     int done = 0;
     for (const AotPair &pair : *pairs) {
         const QString dex = dexDir + pair.stem + QStringLiteral(".dex");
         const QString base = scratch + QLatin1Char('/') + pair.stem;
-        progress(QStringLiteral("dex2oat"), pair.stem, done, pairs->size());
         // Same imageless CC profile and hosted system PCL parent as tools/aot-compile-apk.sh.
         const QStringList args = {
             tools + "/dex2oat", "--instruction-set=" + aotIsa(), "--instruction-set-variant=generic",
-            "--compiler-filter=speed", "--copy-dex-files=false", "-j1", "--no-generate-build-id",
+            "--compiler-filter=speed", "--copy-dex-files=false", "--no-generate-build-id",
             "--avoid-storing-invocation", "--dex-file=" + scratch + '/' + dex, "--dex-location=" + dex,
             "--boot-image=/apex/com.android.art/javalib/" + aotIsa() + "/boot.art",
             "--oat-file=" + base + ".odex", "--output-vdex=" + base + ".vdex",
@@ -169,15 +182,27 @@ bool compileDex(const Template &tpl, const QList<Apk::ZipReader *> &apks, const 
             "--runtime-arg", "-Xbootclasspath-locations:" + locations.join(':'),
             "--runtime-arg", "-Xms512m", "--runtime-arg", "-Xmx768m"
         };
-        CompilerProcess compiler;
-        compiler.setProcessEnvironment(env);
-        compiler.setWorkingDirectory(scratch);
-        compiler.setProcessChannelMode(QProcess::MergedChannels);
-        compiler.start(tools + QStringLiteral("/ld-android.so"), args);
-        if (!compiler.waitForStarted() || !compiler.waitForFinished(-1)
-                || compiler.exitStatus() != QProcess::NormalExit || compiler.exitCode() != 0) {
-            *error = QStringLiteral("dex2oat failed for %1 (exit %2): %3")
-                .arg(pair.stem).arg(compiler.exitCode()).arg(compiler.error() == QProcess::FailedToStart
+        for (;;) {
+            const QString threads = QStringLiteral("-j%1").arg(jobs);
+            progress(QStringLiteral("dex2oat"), pair.stem + QLatin1Char(' ') + threads, done, pairs->size());
+            CompilerProcess compiler;
+            compiler.setProcessEnvironment(env);
+            compiler.setWorkingDirectory(scratch);
+            compiler.setProcessChannelMode(QProcess::MergedChannels);
+            compiler.start(tools + QStringLiteral("/ld-android.so"), QStringList(args) << threads);
+            const bool finished = compiler.waitForStarted() && compiler.waitForFinished(-1);
+            if (finished && compiler.exitStatus() == QProcess::NormalExit && compiler.exitCode() == 0)
+                break;
+            // Some ARM32 ART builds crash on large DEX with multiple threads.
+            // In auto mode retry this DEX once, then stay serial for this APK.
+            if (finished && !requestedJobs && jobs > 1 && compiler.exitStatus() == QProcess::CrashExit) {
+                jobs = 1;
+                QFile::remove(base + QStringLiteral(".odex"));
+                QFile::remove(base + QStringLiteral(".vdex"));
+                continue;
+            }
+            *error = QStringLiteral("dex2oat failed for %1 %2 (exit %3): %4")
+                .arg(pair.stem, threads).arg(compiler.exitCode()).arg(!finished
                     ? compiler.errorString() : QString::fromUtf8(compiler.readAll().right(4096)));
             return false;
         }

@@ -484,11 +484,43 @@ The Packager RPM installs the Android 17 linker (`ld-android.so`), dex2oat32
 or dex2oat64 and their own Bionic libraries from the same multilib GSI. The
 worker stages the 52 boot JARs from the actual template in launcher order.
 It compiles root `classes*.dex` in ZIP order, base first then selected splits,
-with the hosted class loader context and one compiler thread (`speed`,
-768 MiB ART heap limit, no boot image). Large inputs need substantial RAM,
-free scratch space and time. Nonstandard DEX preceding application code,
+with the hosted class loader context (`speed`, 768 MiB ART heap limit,
+no boot image). Large inputs need substantial RAM, free scratch space and
+time. Nonstandard DEX preceding application code,
 duplicate DEX names, or compiler errors stop the build; retry without AOT.
 On ARM32 Bionic requires thread IDs below 65536.
+
+Since 0.3.19, **Потоки AOT** controls parallel method compilation inside
+one dex2oat process. Auto uses up to four CPU threads. A single ART heap
+keeps memory use down, and DEX files retain their original classpath order.
+If the compiler crashes in parallel auto mode, the worker discards the
+partial pair, retries that DEX with one thread and stays serial for the
+rest of the build. Normal compilation errors are not retried.
+Use `--aot --aot-jobs N` or `"aot":true,"aotJobs":N`: 0 means auto,
+1 restores serial compilation, and 2–8 request a fixed thread count
+limited to the CPUs available to Packager. Explicit modes do not retry.
+
+Packager 0.3.18 supports kernels without `MADV_WIPEONFORK` (e.g. 4.9.190).
+The stock Android 17 loader aborts even on `--help` on these kernels, before
+the first DEX is read. During staging, the compiler's private loader and
+libc use stateless calls to Bionic `getentropy` instead of caching random
+state across calls. No memory advice is faked. The build checks both
+input hashes for each ABI and uses the matching cross GCC and binutils;
+a different GSI needs a compatibility review. The source GSI and guest
+libraries are unchanged. Run `PENGUDROID_GSI_ROOT=… python3 tools/test_aurora_dex2oat.py`
+to compare the original and staged loader syscalls under QEMU. Compiler
+errors are also recorded in Packager's `ui.log`.
+
+On ARM32 the stock linker also requests `PER_LINUX32` during program startup.
+Sailjail denies even its initial `personality(0xffffffff)` query. Since 0.3.20
+the pinned compiler loader keeps the inherited personality instead; dex2oat's
+ISA is explicitly `arm` regardless of the machine name returned by uname.
+No sandbox permissions are added. The AArch64 linker does not make this
+request. The GUI checks the installed loader asynchronously with
+`--list dex2oat` inside the app sandbox and logs the result to `ui.log`.
+This tests dependency loading, not compilation. Neither `--help` (which
+returns earlier) nor a successful SSH build tests this path. CLI
+`--tool info` still reports the files present without executing a template.
 
 Only the original APKs and matching ODEX/VDEX pairs go into the guest alongside
 the normal runtime. Each APK's pairs live in its sibling

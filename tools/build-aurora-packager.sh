@@ -425,7 +425,7 @@ for library in libwebviewchromium_plat_support.so libwebviewchromium_loader.so; 
     chmod 0644 "$WEBVIEW_DIR/$library"
 done
 
-# The compiler uses unmodified Bionic libraries, not the guest shims.
+# The compiler uses its own Bionic libraries, not the guest shims.
 python3 "$ROOT/tools/stage-aurora-dex2oat.py" "$GSI_ROOT/system" "$RUNTIME_PREP" \
     "$PAYLOAD/template/runtime/$RUNTIME_NAME" "$HOST_BIN" "$PAYLOAD/aot"
 printf '%s\n' "$RUNTIME_PROFILE" > "$PAYLOAD/template/profile"
@@ -479,7 +479,7 @@ rm -rf "$PAYLOAD/template/lib" "$PAYLOAD/template/runtime" "$WEBVIEW_DIR"
 du -sh "$PAYLOAD/template.tar" "$PAYLOAD/template" "$STAGE/usr/bin/$PKG"
 
 echo "=== $ARCH: pack RPM ==="
-rm -rf "$WORK/rpm/RPMS"
+# Keep previous releases available for rollback until the new RPM is verified.
 mkdir -p "$WORK/rpm/SOURCES" "$WORK/rpm/BUILD"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
     -C "$(dirname "$STAGE")" -czf "$WORK/rpm/SOURCES/pengudroid-packager.tar.gz" \

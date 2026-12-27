@@ -8,6 +8,7 @@ import shutil
 import subprocess
 
 from aurora_art import boot_jars
+from aurora_dex2oat_compat import adapt_bionic
 
 
 def stage(system, isa, runtime, host, dest):
@@ -50,6 +51,11 @@ def stage(system, isa, runtime, host, dest):
                 raise ValueError(f'missing {isa} dex2oat dependency: {name}')
             install(source, target)
             pending.append(source)
+
+    # Android 17's cached arc4random requires MADV_WIPEONFORK (Linux 4.14+).
+    # Never modify the source GSI or the libraries packed for guest apps.
+    adapt_bionic(dest / 'ld-android.so', isa)
+    adapt_bionic(dest / 'lib/libc.so', isa)
 
     # Preserve the launcher's order. Only paths are duplicated, not the JARs.
     jars = boot_jars(host, runtime.resolve())

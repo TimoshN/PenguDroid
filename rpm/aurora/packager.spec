@@ -6,7 +6,7 @@
 
 AutoReqProv:    no
 Name:           io.github.denizomer10.PenguDroidPackager
-Version:        0.3.17
+Version:        0.3.20
 # tools/build-aurora-packager.sh passes --define "packager_release N".
 Release:        %{?packager_release}%{!?packager_release:1}
 Summary:        Builds Aurora OS RPM packages with the PenguDroid runtime from Android APKs
@@ -42,6 +42,13 @@ cp -a usr %{buildroot}/
 /usr/share/icons/hicolor/*/apps/io.github.denizomer10.PenguDroidPackager.png
 
 %changelog
+* Sun Dec 27 2026 PenguDroid contributors - 0.3.20-1
+- Keep the host personality when launching the ARM32 AOT compiler under Sailjail.
+* Sun Dec 27 2026 PenguDroid contributors - 0.3.19-1
+- Parallelize dex2oat method compilation, with automatic and manual thread limits.
+* Sun Dec 27 2026 PenguDroid contributors - 0.3.18-1
+- Use stateless Bionic getentropy for dex2oat on kernels without MADV_WIPEONFORK.
+- Bundle PenguDroid 0.3.13.
 * Sun Dec 27 2026 PenguDroid contributors - 0.3.17-1
 - Bundle PenguDroid 0.3.12 with updated Qt lifecycle, rendering and local accounts.
 - Offer per-app dex2oat compilation and show template and launch capabilities.

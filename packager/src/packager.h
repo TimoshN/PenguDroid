@@ -121,6 +121,7 @@ struct BuildConfig {
     int gzipLevel = 6;
     bool standalone = false;
     bool aot = false;
+    int aotJobs = 0; //!< 0 = automatic, otherwise dex2oat's worker thread limit.
     bool webView = true;
     bool auroraWebView = false;
     bool sign = true;

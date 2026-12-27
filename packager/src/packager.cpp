@@ -525,6 +525,8 @@ QJsonObject Template::toJson() const
                    QString::fromUtf8(readPrefix(source, 64)).trimmed());
     }
     out.insert(QStringLiteral("aotAvailable"), hasDex2oat(*this));
+    out.insert(QStringLiteral("aotMaxJobs"), maxAotJobs());
+    out.insert(QStringLiteral("aotDefaultJobs"), defaultAotJobs());
     out.insert(QStringLiteral("qtHostPresent"), hasFile(qtHostBinary));
     out.insert(QStringLiteral("webViewPresent"), webViewPresent());
     out.insert(QStringLiteral("auroraWebViewPresent"), hasFile(qtHostBinary + QStringLiteral("-aurora")));
@@ -842,6 +844,8 @@ BuildConfig BuildConfig::fromJson(const QJsonObject &json)
     c.gzipLevel = json.value(QStringLiteral("gzipLevel")).toInt(c.gzipLevel);
     c.standalone = json.value(QStringLiteral("standalone")).toBool(false);
     c.aot = json.value(QStringLiteral("aot")).toBool();
+    if (json.contains(QStringLiteral("aotJobs")))
+        c.aotJobs = json.value(QStringLiteral("aotJobs")).toInt(-1);
     c.webView = json.value(QStringLiteral("webView")).toBool(true);
     c.auroraWebView = json.value(QStringLiteral("auroraWebView")).toBool(false);
     c.sign = json.value(QStringLiteral("sign")).toBool(true);
@@ -1280,6 +1284,10 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         return false;
     }
     const bool qtHost = !config.standalone;
+    if (config.aotJobs < 0 || config.aotJobs > 8 || (!config.aot && config.aotJobs != 0)) {
+        *error = QStringLiteral("aotJobs requires AOT and must be 0 (auto) or 1 to 8");
+        return false;
+    }
     if (config.aot && (!qtHost || !hasDex2oat(tpl))) {
         *error = QStringLiteral("AOT requires Qt host and a template with dex2oat");
         return false;
@@ -1478,7 +1486,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         QList<ZipReader *> archives;
         for (AppApk *apk : apks)
             archives.append(&apk->zip);
-        if (!compileDex(tpl, archives, aotScratch->path(), &pairs, progress, error))
+        if (!compileDex(tpl, archives, aotScratch->path(), cfg.aotJobs, &pairs, progress, error))
             return false;
     }
 

@@ -14,8 +14,10 @@ struct AotPair {
 bool isAppDex(const QString &name);
 bool hasDex2oat(const Template &tpl);
 QString aotIsa();
+int maxAotJobs();
+int defaultAotJobs();
 bool compileDex(const Template &tpl, const QList<Apk::ZipReader *> &apks, const QString &scratch,
-                QList<AotPair> *pairs, const ProgressCallback &progress, QString *error);
+                int requestedJobs, QList<AotPair> *pairs, const ProgressCallback &progress, QString *error);
 
 } // namespace Packager
 #endif

@@ -33,8 +33,45 @@ PackagerBackend::PackagerBackend(QObject *parent)
     using namespace Packager;
     const Template tpl = Template::discover(defaultTemplateRoot());
     m_templateInfo = toMap(tpl.toJson());
+    if (m_templateInfo.value(QStringLiteral("aotAvailable")).toBool())
+        checkAotLoader(tpl.root + QStringLiteral("/aot"));
     m_outputDir = defaultOutputDir();
     QDir().mkpath(m_outputDir);
+}
+
+void PackagerBackend::checkAotLoader(const QString &tools)
+{
+    // Test the installed loader under the UI's actual Sailjail policy. --help
+    // returns too early; --list resolves dex2oat's DSOs without compiling.
+    m_templateInfo.insert(QStringLiteral("aotAvailable"), false);
+    m_templateInfo.insert(QStringLiteral("aotChecking"), true);
+    auto *probe = new QProcess(this);
+    QProcessEnvironment env;
+    env.insert(QStringLiteral("LD_LIBRARY_PATH"), tools + QStringLiteral("/lib"));
+    probe->setProcessEnvironment(env);
+    const auto complete = [this, probe](bool ok) {
+        const QString detail = probe->error() == QProcess::FailedToStart
+            ? probe->errorString() : QString::fromUtf8(probe->readAllStandardError().right(1024)).trimmed();
+        if (ok)
+            qInfo("AOT loader: dex2oat dependencies resolved in app sandbox");
+        else
+            qWarning("AOT loader failed (exit %d): %s", probe->exitCode(), qPrintable(detail));
+        m_templateInfo.insert(QStringLiteral("aotChecking"), false);
+        m_templateInfo.insert(QStringLiteral("aotAvailable"), ok);
+        m_templateInfo.insert(QStringLiteral("aotLoaderFailed"), !ok);
+        emit templateInfoChanged();
+        probe->deleteLater();
+    };
+    connect(probe, &QProcess::errorOccurred, this, [complete](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            complete(false);
+    });
+    connect(probe, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
+            this, [complete](int code, QProcess::ExitStatus status) {
+        complete(status == QProcess::NormalExit && code == 0);
+    });
+    probe->start(tools + QStringLiteral("/ld-android.so"),
+                 {QStringLiteral("--list"), tools + QStringLiteral("/dex2oat")});
 }
 
 PackagerBackend::~PackagerBackend()
@@ -219,6 +256,8 @@ void PackagerBackend::handleObject(const QVariantMap &object)
         emit resultChanged();
     } else if (event == QLatin1String("error")) {
         m_lastError = object.value(QStringLiteral("message")).toString();
+        if (m_stage == QLatin1String("dex2oat"))
+            qWarning("AOT compilation failed: %s", qPrintable(m_lastError));
         appendLog(tr("Error: ") + m_lastError);
         emit lastErrorChanged();
     } else {
