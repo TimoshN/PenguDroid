@@ -232,7 +232,10 @@ its data and extras. For a top `singleTop` or `singleTask` target or a launch
 with `FLAG_ACTIVITY_SINGLE_TOP`, the framework delivers `onNewIntent` between
 pause and resume. A forwarding activity that finishes in `onCreate` is never
 shown: its caller stays paused until the queued finish, so it can receive the
-forwarded intent before resuming. This does not implement general task-stack
+forwarded intent before resuming. This also applies to the launcher. If no
+caller exists, the host creates the target instead of attempting `onNewIntent`
+on the finishing launcher. Stage 25 and the warm-up timer start with the first
+activity that survives `onCreate`. This does not implement general task-stack
 search or `CLEAR_TOP` across arbitrary live activities.
 
 Hosted activities use distinct task-manager `BinderProxy` tokens. Android 17

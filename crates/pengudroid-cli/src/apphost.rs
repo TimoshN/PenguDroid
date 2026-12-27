@@ -11810,7 +11810,16 @@ struct HostedActivityRecord {
 /// Its queued start precedes its finish, but it never became the resumed top.
 fn launch_predecessor(stack: &[HostedActivityRecord]) -> (Option<HostedActivityRecord>, bool) {
     let top = stack.iter().rev().find(|r| !r.finished_in_create).copied();
-    (top, stack.last().is_some_and(|r| r.finished_in_create))
+    let paused = top.is_some() && stack.last().is_some_and(|r| r.finished_in_create);
+    (top, paused)
+}
+
+#[test]
+fn forwarding_launcher_has_no_single_top_target() {
+    let relay = HostedActivityRecord { record: 1, token: 1, finished_in_create: true };
+    let (previous, paused) = launch_predecessor(&[relay]);
+    assert!(previous.is_none());
+    assert!(!paused);
 }
 
 #[test]
@@ -11865,10 +11874,6 @@ fn deliver_top_intent(
         return None;
     }
     let activity_class = env.find_class("android/app/Activity")?;
-    let resumed = env.method_id(activity_class, "isResumed", "()Z")?;
-    if env.call_boolean(activity, resumed, &[])? == already_paused {
-        return None;
-    }
     let component = env.method_id(
         activity_class,
         "getComponentName",
@@ -11880,6 +11885,12 @@ fn deliver_top_intent(
     let class_name = env.call_object(component, class_name, &[])?;
     if env.get_string(class_name)? != target {
         return Some(false);
+    }
+    // Only the matching instance must be ready for onNewIntent. A different
+    // component must still be launched even if the old one never resumed.
+    let resumed = env.method_id(activity_class, "isResumed", "()Z")?;
+    if env.call_boolean(activity, resumed, &[])? == already_paused {
+        return None;
     }
 
     let referrer = env.find_class("com/android/internal/content/ReferrerIntent")?;
@@ -12533,20 +12544,20 @@ fn launch_hosted_activity(
         }
         Some(activity) => {
             println!("apphost: Activity launch returned for {activity_name}");
-            if !initial_launch {
-                let class = env.find_class("android/app/Activity")?;
-                let finishing = env.method_id(class, "isFinishing", "()Z")?;
-                if env.call_boolean(activity, finishing, &[])? {
-                    println!("apphost: {activity_name} finished during onCreate");
-                    let record = env.new_global_ref(record)?;
-                    let token = registration.id;
-                    std::mem::forget(registration);
-                    return Some(HostedActivityRecord {
-                        record: record as usize,
-                        token,
-                        finished_in_create: true,
-                    });
-                }
+            // A launcher can itself be a trampoline. Retain its token for the
+            // queued finish, but never start, resume or attach its window.
+            let class = env.find_class("android/app/Activity")?;
+            let finishing = env.method_id(class, "isFinishing", "()Z")?;
+            if env.call_boolean(activity, finishing, &[])? {
+                println!("apphost: {activity_name} finished during onCreate");
+                let record = env.new_global_ref(record)?;
+                let token = registration.id;
+                std::mem::forget(registration);
+                return Some(HostedActivityRecord {
+                    record: record as usize,
+                    token,
+                    finished_in_create: true,
+                });
             }
             // Initial resource lookup needs no override. A subsequent local
             // relaunch, however, copies both parts of MergedConfiguration
@@ -12591,7 +12602,10 @@ fn launch_hosted_activity(
                 env.exception_clear();
                 println!("apphost: secondary software view layer for {activity_name}: {software:?}");
             }
-            if initial_launch {
+            // Stage 25 and framework warm-up belong to the first non-finishing
+            // activity, which may be the target of one or more trampolines.
+            let first_start = ACTIVITY_STARTED_MS.load(std::sync::atomic::Ordering::Acquire) == 0;
+            if first_start {
                 crate::launcher::report_launch_stage("25/25 STARTING AND RESUMING ACTIVITY...");
                 ACTIVITY_STARTED_MS.store(monotonic_ms() as u64, std::sync::atomic::Ordering::Release);
             }
@@ -12599,11 +12613,11 @@ fn launch_hosted_activity(
             // ON_RESUME; deliver the missing START step so activities that gate
             // behavior on `onStart` (SDLActivity's native thread) work.
             {
-                let _span = initial_launch.then(|| crate::launcher::launch_span("activity.on_start"));
+                let _span = first_start.then(|| crate::launcher::launch_span("activity.on_start"));
                 start_activity(env, thread_class, thread, record);
             }
             {
-                let _span = initial_launch.then(|| crate::launcher::launch_span("activity.on_resume"));
+                let _span = first_start.then(|| crate::launcher::launch_span("activity.on_resume"));
                 resume_activity(env, thread_class, thread, record);
                 // Receivers are often registered in Activity.onResume.
                 let _ = deliver_connectivity_receivers(env, loaded_apk);
@@ -12611,10 +12625,10 @@ fn launch_hosted_activity(
             // The framework calls makeVisible only when it decides the window
             // will be visible; explicitly attach the decor for the first draw.
             {
-                let _span = initial_launch.then(|| crate::launcher::launch_span("activity.make_visible_and_attach"));
+                let _span = first_start.then(|| crate::launcher::launch_span("activity.make_visible_and_attach"));
                 force_visible(env, record);
             }
-            if initial_launch {
+            if first_start {
                 crate::launcher::report_launch_complete();
             }
             if std::env::var_os("PENGUDROID_TRACE_GEOMETRY").is_some() {
