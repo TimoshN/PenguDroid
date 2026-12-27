@@ -44,6 +44,8 @@ LIBS += -lEGL -lGLESv2 -ldl
 SOURCES += \
     src/main.cpp \
     src/androidsurface.cpp \
+    src/compositoroutput.cpp \
+    ../native/compositor/compositor.cpp \
     src/guestnotifications.cpp \
     src/auroracalls.cpp \
     src/gralloc.cpp \
@@ -58,9 +60,11 @@ SOURCES += \
 
 HEADERS += \
     src/androidsurface.h \
+    src/compositoroutput.h \
     src/backswipe.h \
     src/popuphandoff.h \
-    src/windowcomposition.h \
+    ../native/compositor/windowcomposition.h \
+    ../native/compositor/compositor.h \
     src/gralloc.h \
     src/dmabuf.h \
     src/cameraimport.h \

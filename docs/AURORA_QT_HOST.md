@@ -490,6 +490,53 @@ A popup's video stays above the activity but below the popup controls even
 when HWUI replaces the popup producer. Input remains with the activity.
 TextureView producers stay offscreen.
 
+### Internal GLES compositor
+
+`PENGUDROID_COMPOSITOR=internal` selects PenguDroid's native GLES compositor.
+Set it in the **host** environment, not the guest launcher. Under RuntimeManager
+create an empty `internal-compositor` file in the host cache (beside `ui.log`)
+and restart the app. An explicit environment value wins; `qt` or no selection
+keeps the original per-layer Qt scene graph. The single-layer `--selftest`
+alone does not exercise blending.
+
+* [native/compositor](../native/compositor/) has no Qt dependency. It resolves
+  window order and normalized destination/source rectangles for both paths.
+  The internal path draws those quads bottom-to-top using premultiplied
+  source-over blending, multiplying **both** RGB and alpha by inherited opacity.
+  The output uses the top activity's pixel dimensions, not the scaled QML size.
+* The compositor runs in the host process at scene-graph sync, **not** in a
+  separate daemon context. [CompositorOutput](../qt-host/src/compositoroutput.cpp)
+  reuses existing gralloc/EGLImage, dma-buf and CPU snapshot imports. Qt Quick
+  presents one texture, provides the GL context and still owns the Aurora UI
+  and input. There is no new wire format, GPU readback or cross-context copy.
+  CPU snapshots still require their original upload. One full-opacity root
+  bypasses the pass entirely.
+* Three lazily allocated RGBA textures are reused on the same GL command
+  stream (about 30.4 MiB at 1080×2460 with RGBA8). GL ordering protects output
+  reuse; a shared EGL_KHR_fence_sync fence after the pass protects leased YV12
+  input buffers until the last read completes. Without fences the host finishes
+  GL work before returning a lease. This is not a producer-side transaction
+  linking independently delivered Android window and decoder updates.
+* `internal GLES ... layers=N, Qt textures=1` in `ui.log` confirms a composite
+  was submitted, not physical scanout. A failed initialization, allocation,
+  draw or texture wrap falls back to the full Qt stack for that session.
+  The extra GPU pass can cost bandwidth; compare `guest-frame-profile` traces
+  on the same device before drawing FPS conclusions.
+
+Standalone checks (Mesa EGL, no Qt required):
+
+```sh
+c++ -std=c++17 -DEGL_NO_X11 native/compositor/compositor.cpp \
+    qt-host/tests/compositor_test.cpp -lGLESv2 -lEGL -o /tmp/pd-compositor-test
+EGL_PLATFORM=surfaceless /tmp/pd-compositor-test
+```
+
+For the end-to-end Qt Quick check build `qt-host/tests/compositor_host.pro`
+with qmake and make. Run `compositor-host-test` on an EGL-backed Qt platform
+(on desktop X11 use `QT_XCB_GL_INTEGRATION=xcb_egl`). It feeds CPU frames
+through the real surface item, checks output pixels while moving a popup and
+asserts that two Qt layers become one. Neither fixture requires an APK.
+
 ### Window stack and composition
 
 The hosted process has no Android system_server. Instead, the main Looper
@@ -3818,7 +3865,7 @@ pacing against Qt consumption rather than generating more snapshots.
   failed `eglMakeCurrent` with "surface is unavailable or belongs to another
   process", after which HWUI aborted. A subsequent launch of the same RPM
   succeeded; this is separate from the verified Qt coordinate transform.
-- EGL-backed `SurfaceView` layers use the Qt scene graph, not Wayland
+- By default EGL-backed `SurfaceView` layers use the Qt scene graph, not Wayland
   `wl_subsurface` objects (see [Android surface identity](#android-surface-identity)).
   Software video uses CPU snapshots but shares the same layer ordering.
 - Without gralloc, the Qt presenter can export an EGL texture or, on an

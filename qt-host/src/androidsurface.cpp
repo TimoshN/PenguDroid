@@ -4,6 +4,7 @@
  * Copyright (c) 2026 PenguDroid contributors, Apache-2.0.
  */
 #include "androidsurface.h"
+#include "compositoroutput.h"
 #include "dmabuf.h"
 #include "popuphandoff.h"
 
@@ -104,6 +105,17 @@ private:
     QRectF m_uv;
 };
 
+struct SurfaceNode : QSGNode
+{
+    std::vector<CompositorOutput::Layer> layers;
+    std::unique_ptr<CompositorOutput> output;
+};
+
+WindowComposition::Rect pixels(const QRect &r)
+{
+    return {double(r.x()), double(r.y()), double(r.width()), double(r.height())};
+}
+
 QList<qint32> frameKey(const GuestFrame &frame)
 {
     QList<qint32> key;
@@ -121,6 +133,9 @@ QList<qint32> frameKey(const GuestFrame &frame)
 AndroidSurfaceItem::AndroidSurfaceItem(QQuickItem *parent)
     : QQuickItem(parent)
 {
+    m_internalCompositor = qgetenv("PENGUDROID_COMPOSITOR") == "internal";
+    if (m_internalCompositor)
+        qInfo("PenguDroid compositor: internal requested, single-layer passthrough enabled");
     setFlag(ItemHasContents, true);
     // Qt 5.6 delivers touch events to items that accept mouse buttons (the
     // MouseArea delivery path); there is no setAcceptTouchEvents yet.
@@ -966,65 +981,77 @@ QSGNode *AndroidSurfaceItem::updatePaintNode(QSGNode *old, UpdatePaintNodeData *
     // render thread sees one complete plan; moves only change geometry.
     if (m_sceneDirty)
         rebuildScene();
-    QSGNode *root = old ? old : new QSGNode;
+    auto *root = old ? static_cast<SurfaceNode *>(old) : new SurfaceNode;
+    root->layers.clear();
+    QSize outputSize;
+    for (const auto &draw : m_drawList) {
+        Layer &layer = *m_layers.find(draw.id);
+        WindowComposition::Quad quad{{}, {}, draw.opacity};
+        if (layer.videoLease >= 0) {
+            const QRect &c = layer.videoCrop;
+            const double w = layer.textureSize.width(), h = layer.textureSize.height();
+            quad.uv = {c.x() / w, c.y() / h, c.width() / w, c.height() / h};
+        } else if (layer.isDmabuf ? !layer.dmabufTopDown : !layer.isCpu && m_flipY) {
+            quad.uv = {0, 1, 1, -1};
+        }
+        if (layer.parent) {
+            const QSize display = m_layers.constFind(layer.parent)->textureSize;
+            const QRect owner = draw.owner && draw.owner != layer.parent
+                    ? m_layers.constFind(draw.owner)->rect : QRect(QPoint(), display);
+            if (!WindowComposition::place(quad, pixels(layer.rect), pixels(owner),
+                                          display.width(), display.height()))
+                continue;
+        } else {
+            // During an activity transition the top root sets output resolution.
+            outputSize = layer.textureSize;
+        }
+        root->layers.push_back({layer.texture, quad, layer.isCpu,
+                                layer.videoLease >= 0 ? &layer.videoReads : nullptr});
+    }
+
+    // A single full-opacity activity is already the final texture. Otherwise
+    // submit the whole latched scene in one pass, never a partial Qt stack.
+    if (m_internalCompositor && !root->layers.empty()
+            && (root->layers.size() > 1 || root->layers.front().quad.opacity != 255)) {
+        if (!root->output)
+            root->output.reset(new CompositorOutput);
+        QSGTexture *frame = root->output->render(window(), outputSize, root->layers);
+        if (frame) {
+            root->layers.clear();
+            root->layers.push_back({frame, {{}, {}, 255}, false, nullptr});
+        } else {
+            qWarning("PenguDroid compositor: falling back to Qt for this session");
+            m_internalCompositor = false;
+            root->output.reset();
+        }
+    }
+
     QSGNode *next = root->firstChild();
     const QRectF fullRect = boundingRect();
-
-    for (const auto &draw : m_drawList) {
-        const Layer &layer = *m_layers.constFind(draw.id);
-        QRectF rect = fullRect;
-        QRectF uv(0, 0, 1, 1);
-        if (layer.parent) {
-            const Layer &base = *m_layers.constFind(layer.parent);
-            const QSize display = base.textureSize;
-            if (display.isEmpty() || layer.rect.isEmpty())
-                continue;
-            const qreal sx = fullRect.width() / display.width();
-            const qreal sy = fullRect.height() / display.height();
-            QRectF dst(layer.rect);
-            QRectF clip{QPointF(), QSizeF(display)};
-            if (draw.owner && draw.owner != layer.parent) {
-                const QRectF owner(m_layers.constFind(draw.owner)->rect);
-                dst.translate(owner.topLeft());
-                clip = clip.intersected(owner);
-            }
-            const QRectF visible = dst.intersected(clip);
-            if (visible.isEmpty())
-                continue;
-            // Clip in the window's space, cropping source texture coordinates
-            // by the same fraction rather than stretching the visible part.
-            uv = QRectF((visible.x() - dst.x()) / dst.width(),
-                        (visible.y() - dst.y()) / dst.height(),
-                        visible.width() / dst.width(), visible.height() / dst.height());
-            rect = QRectF(fullRect.x() + visible.x() * sx, fullRect.y() + visible.y() * sy,
-                          visible.width() * sx, visible.height() * sy);
-        }
+    for (const auto &layer : root->layers) {
+        // Qt will sample these inputs later, so a previous internal read fence
+        // is not sufficient if we switched to the fallback presentation path.
+        if (layer.videoReads)
+            layer.videoReads->reset();
         QSGOpacityNode *opacity;
         if (next) {
             opacity = static_cast<QSGOpacityNode *>(next);
             next = next->nextSibling();
         } else {
             opacity = new QSGOpacityNode;
-            opacity->appendChildNode(new LayerNode(root->firstChild() == nullptr));
+            opacity->appendChildNode(new LayerNode(!m_internalCompositor && !root->firstChild()));
             root->appendChildNode(opacity);
         }
-        opacity->setOpacity(draw.opacity / 255.0);
-        if (layer.videoLease >= 0) {
-            // CPU-written Android YV12 is top-down. Compose the producer's
-            // crop with the scene clip, excluding any gralloc padding.
-            const QRect &c = layer.videoCrop;
-            const QSize &s = layer.textureSize;
-            uv = QRectF((c.x() + c.width() * uv.x()) / s.width(),
-                        (c.y() + c.height() * uv.y()) / s.height(),
-                        c.width() * uv.width() / s.width(),
-                        c.height() * uv.height() / s.height());
-        }
-        const bool flip = layer.isDmabuf ? !layer.dmabufTopDown
-                                          : layer.videoLease < 0 && !layer.isCpu && m_flipY;
-        if (flip)
-            uv = QRectF(uv.x(), 1 - uv.y(), uv.width(), -uv.height());
+        opacity->setOpacity(layer.quad.opacity / 255.0);
+        const auto &dst = layer.quad.dst;
+        const auto &src = layer.quad.uv;
+        const QRectF rect(fullRect.x() + dst.x * fullRect.width(),
+                          fullRect.y() + dst.y * fullRect.height(),
+                          dst.width * fullRect.width(), dst.height * fullRect.height());
+        const QRectF uv(src.x, src.y, src.width, src.height);
         static_cast<LayerNode *>(opacity->firstChild())->setFrame(layer.texture, rect, uv);
     }
+    root->layers.clear();
     while (next) {
         QSGNode *unused = next;
         next = next->nextSibling();
@@ -1057,8 +1084,12 @@ void AndroidSurfaceItem::releaseVideo(Layer &layer)
         return;
     // The guest may dequeue and overwrite this slot as soon as it sees EOF.
     // Wait for earlier draws only when retiring a sampled video texture.
-    if (QOpenGLContext *gl = QOpenGLContext::currentContext())
+    if (layer.videoReads) {
+        WindowComposition::waitForReads(layer.videoReads);
+        layer.videoReads.reset();
+    } else if (QOpenGLContext *gl = QOpenGLContext::currentContext()) {
         gl->functions()->glFinish();
+    }
     ::close(layer.videoLease);
     layer.videoLease = -1;
 }

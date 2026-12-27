@@ -1065,6 +1065,10 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
             close(peer);
         }
     }
+    // RuntimeManager launches cannot always pass a custom environment.
+    if (!qEnvironmentVariableIsSet("PENGUDROID_COMPOSITOR")
+            && QFile::exists(hostCachePath() + QStringLiteral("/internal-compositor")))
+        qputenv("PENGUDROID_COMPOSITOR", "internal");
     view->setSource(QUrl(QStringLiteral("qrc:/qml/qthost.qml")));
     qInfo("startup qt: QML loaded at %lld ms", static_cast<long long>(startup.elapsed()));
 

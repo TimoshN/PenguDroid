@@ -8,7 +8,7 @@
 #define QTHOST_HOSTLINK_H
 
 #include "qthostprotocol.h"
-#include "windowcomposition.h"
+#include "../../native/compositor/windowcomposition.h"
 
 #include <QObject>
 #include <QString>

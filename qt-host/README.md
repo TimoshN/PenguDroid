@@ -19,6 +19,7 @@ qt-host/
                             crates/pengudroid-daemon/src/egl.rs)
     androidsurface.{h,cpp}  QQuickItem: texture import, touch/key input,
                             geometry reporting
+    compositoroutput.{h,cpp} bridges native/compositor to one Qt texture
     qthostprotocol.h        wire constants shared with qthost.rs
 ```
 
@@ -33,6 +34,15 @@ pengudroid-qthost [--selftest] [--no-daemon] [--no-launch]
 Arguments after the options are forwarded verbatim to
 `pengudroid --cli launch …`. `--selftest` runs the internal gralloc
 pattern producer with no daemon and no guest.
+
+## Internal GLES compositor (opt-in)
+
+Set `PENGUDROID_COMPOSITOR=internal` **on the host** before launch, or
+create the empty file `internal-compositor` next to the host's `ui.log`
+and restart. Remove the file or set `PENGUDROID_COMPOSITOR=qt` to restore
+the default. A single activity passes through directly. To exercise blending,
+open a popup or a layered SurfaceView and look for `internal GLES` in the
+log. [Architecture and tests](../docs/AURORA_QT_HOST.md#internal-gles-compositor).
 
 ## Back gesture
 

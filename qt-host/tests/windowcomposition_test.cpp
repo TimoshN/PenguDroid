@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 PenguDroid contributors, Apache-2.0. */
 // g++ -std=c++17 windowcomposition_test.cpp -o scene-test && ./scene-test
-#include "../src/windowcomposition.h"
+#include "../../native/compositor/windowcomposition.h"
 
 #include <cassert>
 
@@ -16,6 +16,16 @@ static std::vector<uint32_t> ids(const std::vector<Draw> &draws)
 
 int main()
 {
+    // Clip against both an off-screen popup and the physical display. Keep
+    // producer cropping and a bottom-up texture orientation through clipping.
+    Quad q{{}, {0.25, 1, 0.5, -1}, 128};
+    assert(place(q, {0, -2, 8, 8}, {-2, 2, 8, 4}, 8, 8));
+    assert(q.dst.x == 0 && q.dst.y == 0.25 && q.dst.width == 0.75 && q.dst.height == 0.5);
+    assert(q.uv.x == 0.375 && q.uv.y == 0.75 && q.uv.width == 0.375 && q.uv.height == -0.5);
+    assert(!place(q, {10, 10, 1, 1}, {0, 0, 8, 8}, 8, 8));
+    assert(!place(q, {0, 0, 0, 2}, {0, 0, 8, 8}, 8, 8));
+    assert(!place(q, {}, {}, 0, 0));
+
     std::vector<Buffer> ready = {
         {1, 0, 0, 0, 0, false},     // activity
         {2, 1, 0, 65, -1, false},   // map UI submits before map

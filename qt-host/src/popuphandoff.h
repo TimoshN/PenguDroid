@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 PenguDroid contributors, Apache-2.0. */
 #pragma once
 
-#include "windowcomposition.h"
+#include "../../native/compositor/windowcomposition.h"
 
 // Called during scene-graph sync, after importing pending frames. A live
 // Android window can span multiple EGL producers, even before video starts.

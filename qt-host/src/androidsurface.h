@@ -12,6 +12,7 @@
 #ifndef QTHOST_ANDROIDSURFACE_H
 #define QTHOST_ANDROIDSURFACE_H
 
+#include "../../native/compositor/compositor.h"
 #include "backswipe.h"
 #include "gralloc.h"
 #include "hostlink.h"
@@ -179,6 +180,7 @@ private:
         bool dmabufTopDown = false;
         quint64 videoTicket = 0;
         int videoLease = -1;
+        WindowComposition::Fence videoReads;
         QRect videoCrop;
         bool hasFrame = false;
         // Popup geometry in parent buffer pixels (parent == 0 for a root).
@@ -210,6 +212,7 @@ private:
     GrallocImporter m_gralloc;
     quint64 m_videoTicket = 0;
     bool m_loggedDmabuf = false;
+    bool m_internalCompositor = false;
     QMetaObject::Connection m_dmabufInvalidation;
 
     QMap<quint32, Layer> m_layers;

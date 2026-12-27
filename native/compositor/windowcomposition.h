@@ -30,6 +30,43 @@ struct Draw {
     uint8_t opacity;
 };
 
+// Both presenters use the same normalized rectangles. Android's origin is
+// top left. A negative source height means GL row zero is the bottom row.
+struct Rect {
+    constexpr Rect(double x = 0, double y = 0, double width = 1, double height = 1)
+        : x(x), y(y), width(width), height(height) {}
+    double x, y, width, height;
+};
+
+struct Quad {
+    Rect dst;
+    Rect uv;
+    uint8_t opacity;
+};
+
+// dst is in the owner's pixels, owner in display pixels. The initial UVs
+// already exclude padding (e.g. a decoder's visible YV12 crop).
+inline bool place(Quad &quad, Rect dst, Rect owner, int width, int height)
+{
+    if (width <= 0 || height <= 0 || dst.width <= 0 || dst.height <= 0)
+        return false;
+    dst.x += owner.x;
+    dst.y += owner.y;
+    const double x = std::max({0., owner.x, dst.x});
+    const double y = std::max({0., owner.y, dst.y});
+    const double w = std::min({double(width), owner.x + owner.width, dst.x + dst.width}) - x;
+    const double h = std::min({double(height), owner.y + owner.height, dst.y + dst.height}) - y;
+    if (w <= 0 || h <= 0)
+        return false;
+    quad.dst = {x / width, y / height, w / width, h / height};
+    Rect &uv = quad.uv;
+    uv.x += uv.width * (x - dst.x) / dst.width;
+    uv.y += uv.height * (y - dst.y) / dst.height;
+    uv.width *= w / dst.width;
+    uv.height *= h / dst.height;
+    return true;
+}
+
 inline void appendStack(uint32_t activity, const std::vector<Plane> &planes,
                         const std::vector<Buffer> &ready, std::vector<Draw> &out)
 {
