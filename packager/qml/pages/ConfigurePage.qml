@@ -66,8 +66,9 @@ Page {
             "categories": [categoryValues[categoryCombo.currentIndex]],
             "permissions": permissions,
             "customIconPath": page.customIcon,
-            "webView": webViewSwitch.checked || auroraWebViewSwitch.checked,
-            "auroraWebView": auroraWebViewSwitch.checked,
+            "aot": aotSwitch.checked,
+            "webView": webView.currentIndex !== 2,
+            "auroraWebView": webView.currentIndex === 1,
             "sign": packager.signingAvailable
         }
     }
@@ -281,21 +282,28 @@ Page {
                 text: qsTr("Среда Android")
             }
             TextSwitch {
-                id: auroraWebViewSwitch
+                id: aotSwitch
                 width: parent.width
-                visible: packager.templateInfo.auroraWebViewPresent === true
-                text: qsTr("WebView Авроры (экспериментальный)")
-                description: qsTr("Вместо Android Chromium. Не все функции Android WebView поддерживаются.")
+                enabled: packager.templateInfo.aotAvailable === true && page.analysis.dexCount > 0
+                text: qsTr("Компилировать DEX заранее (AOT)")
+                description: !packager.templateInfo.aotAvailable ? qsTr("В этой сборке Packager нет dex2oat.")
+                             : !page.analysis.dexCount ? qsTr("В приложении нет classes.dex.")
+                             : qsTr("Файлов DEX: %1. Компиляция с dex2oat требует памяти и времени, увеличивает размер RPM и может ускорить запуск.").arg(page.analysis.dexCount)
             }
-            TextSwitch {
-                id: webViewSwitch
+            ComboBox {
+                id: webView
                 width: parent.width
-                text: qsTr("Android WebView")
-                checked: packager.templateInfo.webViewPresent === true
-                enabled: !auroraWebViewSwitch.checked && packager.templateInfo.webViewPresent === true
-                description: packager.templateInfo.arch === "armv7hl"
-                             ? qsTr("Web-страницы внутри приложения. На ARMv7 некоторые страницы могут отображаться без текста.")
-                             : qsTr("Web-страницы внутри приложения. Увеличивает размер RPM.")
+                label: "WebView"
+                currentIndex: packager.templateInfo.webViewPresent ? 0 : 2
+                description: currentIndex === 1 ? qsTr("Экспериментальный режим без Android Chromium. Не все функции поддерживаются.")
+                             : currentIndex === 2 ? qsTr("Встроенные веб-страницы могут не открыться.")
+                             : packager.templateInfo.arch === "armv7hl" ? qsTr("На ARMv7 некоторые страницы могут отображаться без текста.")
+                             : qsTr("Добавляет Android Chromium в RPM.")
+                menu: ContextMenu {
+                    MenuItem { text: "Android Chromium"; enabled: packager.templateInfo.webViewPresent === true }
+                    MenuItem { text: qsTr("Аврора (экспериментальный)"); enabled: packager.templateInfo.auroraWebViewPresent === true }
+                    MenuItem { text: qsTr("Отключить") }
+                }
             }
 
             SectionHeader {

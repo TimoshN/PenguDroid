@@ -93,6 +93,7 @@ struct AnalyzeResult {
     QString suggestedPackage;
     QString suggestedVersion;
     QString suggestedRelease;
+    int dexCount = 0;
     int entryCount = 0;
     int splitCount = 0;
 
@@ -119,6 +120,7 @@ struct BuildConfig {
     QString workDir;
     int gzipLevel = 6;
     bool standalone = false;
+    bool aot = false;
     bool webView = true;
     bool auroraWebView = false;
     bool sign = true;

@@ -29,12 +29,13 @@ static void readsMetadataAndAppliesStages()
     VERIFY(QFile::link(installed, QDir(root.path()).filePath(QStringLiteral("current"))));
     COMPARE(HostDiagnostics::installedRpmVersion(root.path()), QStringLiteral("1.9-3.qt"));
     VERIFY(put(QDir(root.path()).filePath(QStringLiteral("pengudroid-app.json")),
-        "{\"apkPackage\":\"org.example.guest\",\"apkVersion\":\"2.5 Beta\",\"apkVersionCode\":\"25\",\"rpmVersion\":\"2.5-1\"}"));
+        "{\"apkPackage\":\"org.example.guest\",\"apkVersion\":\"2.5 Beta\",\"apkVersionCode\":\"25\",\"rpmVersion\":\"2.5-1\",\"aotPairs\":2}"));
     HostDiagnostics host(QStringLiteral("org.example.Guest"), QStringLiteral("0.3.1"), root.path(),
                          HostDiagnostics::installedRpmVersion(root.path()));
     COMPARE(host.rpmVersion(), QStringLiteral("1.9-3.qt"));
     COMPARE(host.apkVersion(), QStringLiteral("2.5 Beta"));
     COMPARE(host.apkVersionCode(), QStringLiteral("25"));
+    COMPARE(host.aotPairs(), 2);
     const QString log = QDir(root.path()).filePath(QStringLiteral("launch.log"));
     host.addLog(QStringLiteral("Guest"), log, 0, true);
     VERIFY(put(log, "pengudroid launch stage: 1/25 LOCATING RUNTIME (at 4 ms)\n"

@@ -8,28 +8,14 @@ media plugins and their transitive dependencies, including literal dlopen names.
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 
+from aurora_art import boot_jars
 from aurora_lean_metadata import compat_config
 from diagnostics.aurora_runtime_deps import PROTECTED, dependencies
 
 
 BASELINE = Path(__file__).resolve().parents[1] / 'rpm/aurora/maxnext-arm64-minimal-libs.files'
-
-
-def boot_jars(host, runtime):
-    # The data-only image has no boot.art. Require the complete resolved class
-    # path instead of relying on the overall sysroot verdict.
-    result = subprocess.run([host, 'sysroot', runtime], capture_output=True, text=True)
-    lines = [line.strip() for line in result.stdout.splitlines()
-             if line.strip().startswith('BOOTCLASSPATH=')]
-    if len(lines) != 1:
-        raise ValueError('could not determine boot class path')
-    paths = {Path(p).resolve() for p in lines[0].split('=', 1)[1].split(':')}
-    if len(paths) != 52 or not all(p.is_file() and runtime in p.parents for p in paths):
-        raise ValueError('expected 52 packaged Android 17 boot class path jars')
-    return paths
 
 
 # These are command-line entry points, not shared Java libraries. Never
@@ -157,7 +143,7 @@ def empty_runtime_dirs(template, runtime, files, removed, seen):
 
 def exclusions(template, runtime, host, traces, extra, *, lean=False):
     system = runtime / 'system'
-    boot = boot_jars(host, runtime)
+    boot = set(boot_jars(host, runtime))
     baseline = set(BASELINE.read_text().splitlines()) | {'libpower.so'}
     for line in (system / 'etc/public.libraries.txt').read_text().splitlines():
         fields = line.partition('#')[0].split()

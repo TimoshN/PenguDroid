@@ -122,7 +122,68 @@ def main():
         assert Path(result['rpmPath']).name.startswith(default_id + '-'), result
         assert files[installed + '.apk'] == hashlib.sha256(base).hexdigest()
         assert files[installed + '.splits/001.apk'] == hashlib.sha256(assets).hexdigest()
-        assert not any(name.lower().endswith('.xapk') for name in files)
+        assert not any(name.lower().endswith(('.xapk', '.odex', '.vdex')) for name in files)
+        assert analysis['dexCount'] == 1
+        assert 'dex2oat' in build(valid, '--aot', fail=True)['message']
+
+        # Exercise the compiler contract without requiring an Android GSI on CI.
+        # The checked-in DEX fixtures are real; only the compiler is a stub.
+        compiler = template / 'aot'
+        (compiler / 'lib').mkdir(parents=True)
+        (compiler / 'lib/libart.so').write_bytes(b'ART')
+        (compiler / 'dex2oat').write_bytes(b'dex2oat')
+        jars = [f'system/framework/boot-{i}.jar' for i in range(52)]
+        for jar in jars:
+            (template / 'template/runtime' / runtime / jar).write_bytes(b'boot')
+        (compiler / 'boot.txt').write_text('\n'.join(jars) + '\n')
+        linker = compiler / 'ld-android.so'
+        isa = 'arm' if arch == 'armv7hl' else 'arm64'
+        linker.write_text(r"""#!/bin/sh
+set -eu
+test -s "$1"
+for arg; do
+    case "$arg" in
+        --oat-file=*) oat=${arg#*=} ;;
+        --output-vdex=*) vdex=${arg#*=} ;;
+        --dex-file=*) test -s "${arg#*=}" ;;
+        --instruction-set=*) isa=${arg#*=} ;;
+        --class-loader-context=*) pcl=${arg#*=} ;;
+        --dex-location=*) dex=${arg#*=} ;;
+    esac
+done
+test -s "$ANDROID_ROOT/framework/boot-51.jar"
+printf '\177ELF%s' "$isa:$dex:$pcl" > "$oat"
+printf vdex > "$vdex"
+""")
+        linker.chmod(0o755)
+        split = io.BytesIO(assets)
+        with zipfile.ZipFile(split, 'a') as z:
+            z.writestr('classes.dex', (REPO / 'runtime/power/classes.dex').read_bytes())
+        code = xapk('code.xapk', ('split.apk', split.getvalue()), ('base.apk', base))
+        assert tool('analyze', '--apk', code, event='analysis')['dexCount'] == 2
+        assert 'Qt host' in build(code, '--aot', '--standalone', fail=True)['message']
+        compiled = file_digests(build(code, '--aot'))
+        assert not any('/aot/' in name or 'dex2oat' in name for name in compiled)
+        context = []
+        for i, folder in enumerate([f'/usr/share/{default_id}/apps/oat/{isa}/org_pengudroid_simpleactivity',
+                                    f'{installed}.splits/oat/{isa}/001']):
+            stem = f'{i:03}-classes'
+            location = f'code_cache/pengudroid-dex-v2/{stem}.dex'
+            pcl = 'PCL[' + ':'.join(context) + '];PCL[]'
+            expected = b'\x7fELF' + f'{isa}:{location}:{pcl}'.encode()
+            assert compiled[f'{folder}/{stem}.odex'] == hashlib.sha256(expected).hexdigest()
+            assert compiled[f'{folder}/{stem}.vdex'] == hashlib.sha256(b'vdex').hexdigest()
+            context.append(location)
+        # The GUI passes JSON, not the --aot flag. A zero compiler exit
+        # without an output pair must still stop the build.
+        linker.write_text('#!/bin/sh\nexit 0\n')
+        config = dict(apkPath=str(BASE), templateRoot=str(template), workDir=str(root / 'work'),
+                      outputDir=str(root), iconMode="Scale", webView=False, sign=False, aot=True)
+        error = tool('build', '--config', json.dumps(config), event='error', fail=True)
+        assert 'invalid dex2oat output' in error['message'], error
+        linker.write_text('#!/bin/sh\nexit 3\n')
+        assert 'dex2oat failed' in build(code, '--aot', fail=True)['message']
+        assert not list((root / 'work').rglob('aot-*')), 'AOT scratch leaked'
 
         # An update can explicitly retain the legacy dotted RPM ID without
         # replacing or editing the real APK package ID.
@@ -183,7 +244,7 @@ def main():
         obb = xapk('with-obb.xapk', ('base.apk', base), (f'Android/obb/{PACKAGE}/main.obb', b'data'))
         assert 'separate OBB' in str(tool('analyze', '--apk', obb, event='error', fail=True))
         assert not list((root / 'work').glob('xapk-*')), 'XAPK scratch leaked'
-        print('XAPK base selection, ABI validation, intact RPM payload, and cleanup verified.')
+        print('XAPK base selection, ABI validation, DEX AOT, intact RPM payload and cleanup verified.')
 
 
 if __name__ == '__main__':

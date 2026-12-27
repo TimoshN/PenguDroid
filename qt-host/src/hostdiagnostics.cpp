@@ -36,6 +36,7 @@ HostDiagnostics::HostDiagnostics(const QString &packageId, const QString &runtim
     QFile metadata(QDir(dataDir).filePath(QStringLiteral("pengudroid-app.json")));
     if (metadata.open(QIODevice::ReadOnly)) {
         const auto info = QJsonDocument::fromJson(metadata.read(16 * 1024)).object();
+        m_aotPairs = info.value(QStringLiteral("aotPairs")).toInt(-1);
         m_apkId = info.value(QStringLiteral("apkPackage")).toString();
         m_apkVersion = info.value(QStringLiteral("apkVersion")).toString();
         m_apkVersionCode = info.value(QStringLiteral("apkVersionCode")).toString();

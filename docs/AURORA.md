@@ -1302,7 +1302,8 @@ What it took to get there, in the order the device rejected the output:
 
 * **Aurora 5 only executes what the package manager installed** (IMA
   appraisal, `security.ima` on every system binary; `/home` is `noexec`), so
-  dex2oat cannot run on the device. The host runs it instead.
+  this workflow runs dex2oat on the host. Alternatively, [Packager](PACKAGER.md#optional-app-aot-in-packager)
+  ships the compiler in its signed RPM and packages the results before installation.
 * The x86_64 `libart.so` of `.toolchain/sysroot-android17` has no arm64 code
   generator ("Unknown InstructionSet: Arm64" in `JniCallingConvention::Create`),
   so `speed` runs the arm64 dex2oat of the full runtime tree under

@@ -5,6 +5,7 @@
  */
 #include "packager.h"
 #include "apkinfo.h"
+#include "aot.h"
 #include "packager-version.h"
 #include "releasehistory.h"
 #include "rpmwriter.h"
@@ -518,6 +519,12 @@ QJsonObject Template::toJson() const
     out.insert(QStringLiteral("root"), root);
     out.insert(QStringLiteral("pengudroidBinary"), pengudroidBinary);
     out.insert(QStringLiteral("pengudroidBinaryPresent"), QFileInfo::exists(pengudroidBinary));
+    for (const QString &field : {QStringLiteral("version"), QStringLiteral("profile")}) {
+        const auto source = looseFile(root + QStringLiteral("/template/") + field);
+        out.insert(field == QLatin1String("version") ? QStringLiteral("runtimeVersion") : QStringLiteral("runtimeProfile"),
+                   QString::fromUtf8(readPrefix(source, 64)).trimmed());
+    }
+    out.insert(QStringLiteral("aotAvailable"), hasDex2oat(*this));
     out.insert(QStringLiteral("qtHostPresent"), hasFile(qtHostBinary));
     out.insert(QStringLiteral("webViewPresent"), webViewPresent());
     out.insert(QStringLiteral("auroraWebViewPresent"), hasFile(qtHostBinary + QStringLiteral("-aurora")));
@@ -574,6 +581,7 @@ QJsonObject AnalyzeResult::toJson() const
     out.insert(QStringLiteral("suggestedVersion"), suggestedVersion);
     out.insert(QStringLiteral("suggestedRelease"), suggestedRelease);
     out.insert(QStringLiteral("outputSubdirectory"), apkStorageName(androidPackage));
+    out.insert(QStringLiteral("dexCount"), dexCount);
     out.insert(QStringLiteral("entryCount"), entryCount);
     out.insert(QStringLiteral("splitCount"), splitCount);
     return out;
@@ -752,6 +760,9 @@ bool analyze(const QString &apkPath, const QString &workDirIn, AnalyzeResult *re
     const QString nativePrefix = QStringLiteral("lib/") + r.hostAbi + QLatin1Char('/');
     for (AppApk *apk : input.selectedApks(r.hostAbi)) {
         r.entryCount += apk->zip.entries().size();
+        for (const ZipEntry &entry : apk->zip.entries())
+            if (isAppDex(entry.name))
+                ++r.dexCount;
         for (const ZipEntry &entry : apk->zip.entriesWithPrefix(nativePrefix)) {
             const QString name = entry.name.mid(nativePrefix.size());
             if (!name.contains(QLatin1Char('/')) && name.endsWith(QLatin1String(".so")))
@@ -830,6 +841,7 @@ BuildConfig BuildConfig::fromJson(const QJsonObject &json)
     c.workDir = s("workDir");
     c.gzipLevel = json.value(QStringLiteral("gzipLevel")).toInt(c.gzipLevel);
     c.standalone = json.value(QStringLiteral("standalone")).toBool(false);
+    c.aot = json.value(QStringLiteral("aot")).toBool();
     c.webView = json.value(QStringLiteral("webView")).toBool(true);
     c.auroraWebView = json.value(QStringLiteral("auroraWebView")).toBool(false);
     c.sign = json.value(QStringLiteral("sign")).toBool(true);
@@ -1268,6 +1280,10 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         return false;
     }
     const bool qtHost = !config.standalone;
+    if (config.aot && (!qtHost || !hasDex2oat(tpl))) {
+        *error = QStringLiteral("AOT requires Qt host and a template with dex2oat");
+        return false;
+    }
     if (config.auroraWebView && (!qtHost || !config.webView)) {
         *error = QStringLiteral("Aurora WebView requires Qt host and enabled WebView");
         return false;
@@ -1451,6 +1467,21 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
             return false;
     }
 
+    std::unique_ptr<QTemporaryDir> aotScratch;
+    QList<AotPair> pairs;
+    if (cfg.aot) {
+        aotScratch.reset(new QTemporaryDir(QDir(workDir).absoluteFilePath(QStringLiteral("aot-XXXXXX"))));
+        if (!aotScratch->isValid()) {
+            *error = QStringLiteral("cannot create dex2oat work directory");
+            return false;
+        }
+        QList<ZipReader *> archives;
+        for (AppApk *apk : apks)
+            archives.append(&apk->zip);
+        if (!compileDex(tpl, archives, aotScratch->path(), &pairs, progress, error))
+            return false;
+    }
+
     // 3. Payload: cpio inside gzip inside a hashing sink.
     QString walkError;
     QVector<TreeEntry> libTree = templateTree(tpl, QStringLiteral("lib"), &walkError);
@@ -1497,6 +1528,10 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
                    + treeSize(libTree) + treeSize(runtimeTree);
     for (AppApk *apk : apks)
         total += QFileInfo(apk->zip.path()).size();
+    const QStringList extensions = {QStringLiteral(".odex"), QStringLiteral(".vdex")};
+    for (const AotPair &pair : pairs)
+        for (const QString &ext : extensions)
+            total += QFileInfo(aotScratch->path() + QLatin1Char('/') + pair.stem + ext).size();
     if (qtHost)
         total += QFileInfo(host).size();
     if (includeWebView) {
@@ -1553,6 +1588,7 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
         ok = ok && addBytes(dataDir + QStringLiteral("/qt-host.png"), fileMode, icons.value(172));
         QJsonObject metadata;
         metadata.insert(QStringLiteral("apkPackage"), manifest.package);
+        metadata.insert(QStringLiteral("aotPairs"), pairs.size());
         if (!targets.isEmpty())
             metadata.insert(QStringLiteral("openUriTargets"), QJsonArray::fromStringList(targets));
         metadata.insert(QStringLiteral("apkVersion"), manifest.versionName);
@@ -1566,15 +1602,35 @@ bool build(const BuildConfig &config, BuildResult *result, const ProgressCallbac
     ok = ok && addFile(dataDir + QStringLiteral("/LICENSE"), fileMode, tpl.licenseFile);
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/apps"), dirMode, error);
     ok = ok && addFile(apkTarget, 0000444, zip.path());
+    const QString apkStem = apkTarget.left(apkTarget.size() - 4);
+    const QString splitDir = apkStem + QStringLiteral(".splits");
     if (apks.size() > 1) {
         // Qt still discovers exactly one APK in apps/. The launcher adds the
         // sibling .splits directory in order; archive paths never reach CPIO.
-        const QString splitDir = apkTarget.left(apkTarget.size() - 4) + QStringLiteral(".splits");
         ok = ok && cpio.addDirectory(splitDir, dirMode, error);
         for (int i = 1; ok && i < apks.size(); ++i)
             ok = addFile(splitDir + QStringLiteral("/%1.apk").arg(i, 3, 10, QLatin1Char('0')),
                          0000444, apks.at(i)->zip.path());
     }
+    // Each APK owns its own oat/<isa>/<APK stem>, including numbered splits.
+    QSet<QString> oatDirs;
+    for (const AotPair &pair : pairs) {
+        const QString root = (pair.apkIndex ? splitDir : dataDir + QStringLiteral("/apps")) + QStringLiteral("/oat");
+        const QString isaDir = root + QLatin1Char('/') + aotIsa();
+        const QString dir = isaDir + QLatin1Char('/') + (pair.apkIndex
+            ? QStringLiteral("%1").arg(pair.apkIndex, 3, 10, QLatin1Char('0')) : QFileInfo(apkName).completeBaseName());
+        for (const QString &path : {root, isaDir, dir}) {
+            if (!oatDirs.contains(path)) {
+                ok = ok && cpio.addDirectory(path, dirMode, error);
+                oatDirs.insert(path);
+            }
+        }
+        for (const QString &ext : extensions) {
+            const QString suffix = QLatin1Char('/') + pair.stem + ext;
+            ok = ok && addFile(dir + suffix, 0000444, aotScratch->path() + suffix);
+        }
+    }
+    aotScratch.reset();
     ok = ok && cpio.addDirectory(dataDir + QStringLiteral("/lib"), dirMode, error);
     for (const TreeEntry &entry : libTree) {
         if (!ok)

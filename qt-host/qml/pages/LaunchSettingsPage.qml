@@ -15,7 +15,7 @@ Page {
 
     function load(settings) {
         execution.currentIndex = Math.max(0, execution.keys.indexOf(settings.execution))
-        useAot.checked = !settings.disableAot
+        useAot.checked = hostDiagnostics.aotPairs !== 0 && !settings.disableAot
         heap.text = settings.heapMb || ""
         warmup.text = settings.jitWarmup || ""
         threshold.text = settings.jitThreshold || ""
@@ -27,7 +27,7 @@ Page {
     function save() {
         var values = {
             execution: execution.keys[execution.currentIndex],
-            disableAot: !useAot.checked,
+            disableAot: hostDiagnostics.aotPairs === 0 ? !!hostStorage.launchSettings.disableAot : !useAot.checked,
             codec2: codec.keys[codec.currentIndex],
             graphics: graphics.keys[graphics.currentIndex],
             webview: webview.keys[webview.currentIndex]
@@ -84,10 +84,12 @@ Page {
             }
             TextSwitch {
                 id: useAot
-                enabled: !page.interpreter
+                enabled: !page.interpreter && hostDiagnostics.aotPairs !== 0
                 text: qsTr("Использовать AOT")
                 description: page.interpreter ? qsTr("В режиме -Xint код выполняет интерпретатор.")
-                                              : qsTr("Использовать готовые файлы ODEX/VDEX, если они есть в пакете. Новые файлы не компилируются.")
+                             : hostDiagnostics.aotPairs === 0 ? qsTr("В пакете нет AOT. Чтобы добавить его, пересоберите приложение с dex2oat в Packager.")
+                             : hostDiagnostics.aotPairs > 0 ? qsTr("Пар ODEX/VDEX в пакете: %1. При отключении файлы останутся в пакете.").arg(hostDiagnostics.aotPairs)
+                             : qsTr("Использовать готовые файлы ODEX/VDEX, если они есть в пакете. Новые файлы не компилируются.")
             }
             TextField {
                 id: heap

@@ -86,6 +86,18 @@ if (( AOT_ONLY )); then
     rm -rf -- "$oat"
     mkdir -p "$oat"
     install -m 0444 "$TEMP/compiled/"*.{odex,vdex} "$oat/"
+    if [[ -f $DATA/pengudroid-app.json ]]; then
+        python3 - "$DATA/pengudroid-app.json" "$oat" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+metadata, oat = map(Path, sys.argv[1:])
+info = json.loads(metadata.read_text())
+info['aotPairs'] = sum(path.with_suffix('.vdex').is_file() for path in oat.glob('*.odex'))
+metadata.write_text(json.dumps(info, ensure_ascii=False, separators=(',', ':')))
+PY
+    fi
 else
     # Retain the package ID, icon, name and permissions. Aurora starts the Silica
     # executable without an embedded command line; it discovers the single APK.

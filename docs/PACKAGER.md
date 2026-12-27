@@ -30,11 +30,11 @@ runs on the phone; no build host or `rpmbuild` is needed.
 - For foreground GPS, the APK must declare `ACCESS_FINE_LOCATION` and the
   package must request Aurora `Location` (`--permission Location`). See
   [Android LocationManager](AURORA_QT_HOST.md#android-locationmanager).
-- APK DEX is not compiled ahead of time on the phone. The launcher requests
-  ART JIT by default for all apps. To force the interpreter for one app, set
-  `PENGUDROID_ART_JIT=0` in its prefix's `pengudroid.env` and restart it.
-  Existing RPMs embed their own launcher; rebuild them with the updated
-  template to pick up the new default.
+- ART JIT remains the default. Packager can also [compile the application's
+  DEX ahead of time](#optional-app-aot-in-packager). In a generated app,
+  open the cover gear → **Настройки запуска** to disable packaged AOT or
+  select the interpreter for the next launch. Rebuild existing RPMs to
+  update their embedded launcher and runtime.
 
 ## Opening a package from Files
 
@@ -80,6 +80,8 @@ rebuilding the launcher if you change the Java sources.
 /usr/share/<packager>/template/qt-host.open-uri           optional RuntimeManager capability marker
 /usr/share/<packager>/template/qt-host-aurora             optional launcher linked to Aurora WebView
 /usr/share/<packager>/template/pengudroid                 generic PenguDroid multi-call binary
+/usr/share/<packager>/template/version, profile           runtime version and build profile
+/usr/share/<packager>/aot/                                private Android linker, dex2oat, Bionic libraries, boot.txt
 /usr/share/<packager>/template/LICENSE
 /usr/share/<packager>/template.tar                       libraries, minimized runtime, WebView platform helpers
 /usr/share/<packager>/template/webview/webview.apk        original signed provider, including its native libraries
@@ -87,8 +89,7 @@ rebuilding the launcher if you change the Java sources.
 /usr/share/<packager>/keys/regular_key.pem, regular_cert.pem
 ```
 
-The installed template and signing tool are non-executable files. Aurora's regular
-security profile only allows `/usr/bin/<package>` to be executable, so the
+The installed template and signing tool are non-executable files. The
 packager runs the two ELF files through the dynamic loader
 (`/lib/ld-linux-aarch64.so.1 <file> …`), which maps them regardless of the file
 mode. The generated app installs the Qt host as `/usr/bin/<app>` and runs
@@ -134,7 +135,7 @@ declarations from 5.1.3.85 were used for the device tests. Link to the target's
 own libraries. The embedded Android adapter can be rebuilt with
 `ANDROID_JAR=… R8_JAR=… runtime/aurora-webview/build.sh` before rebuilding Rust.
 
-Select **WebView Авроры (экспериментальный)** in Packager, pass
+Select **WebView → Аврора (экспериментальный)** in Packager, pass
 `--aurora-webview` to `--tool build`, or specify
 `"webView":true,"auroraWebView":true` in the build JSON. The app RPM uses
 `qt-host-aurora` as its sole launcher and omits the WebView provider APK and
@@ -231,6 +232,10 @@ offline `tools/diagnostics/webview-fonts.html` probe. This is not a test of ever
 Telegram Mini App or an ARMv7 device test.
 
 ## Building the application
+
+Install `chrpath` on the build host. The template builder removes qmake's
+build-target RPATH from the ordinary Qt launcher because the final app ID
+is assigned later. The optional Aurora WebView launcher keeps only `/usr/lib/cef`.
 
 ```sh
 tools/build-aurora-packager.sh --arch aarch64
@@ -440,7 +445,7 @@ The same binary is the worker used by the GUI; it can be run over ssh:
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool analyze --apk ~/Downloads/app.apk
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool build \
     --apk ~/Downloads/app.apk [--release N] [--orientation Portrait] [--permission Internet …] \
-    [--icon ~/Pictures/icon.png] [--output-dir DIR] [--level 6] [--no-sign] [--no-verify]
+    [--icon ~/Pictures/icon.png] [--output-dir DIR] [--level 6] [--aot] [--no-sign] [--no-verify]
     # default release: next for the Android package
     # default output: ~/Documents/PenguDroid/<Android package>/
 /usr/bin/io.github.denizomer10.PenguDroidPackager --tool sign --rpm FILE [--key PEM --cert PEM]
@@ -467,6 +472,31 @@ Every command prints one compact JSON object per line (`progress`, `log`,
 and `--tool dump --apk FILE --id 0x7f…` are debugging aids that print a binary
 XML resource or the configurations of a resource id.
 
+## Optional app AOT in Packager
+
+Enable **Компилировать DEX заранее (AOT)** for an APK/XAPK, pass `--aot` to
+`--tool build`, or use `"aot":true` in build JSON. The default is off.
+**О приложении** and `--tool info` show the runtime version, profile and
+available components. The option needs the Qt host, a template with
+`aotAvailable` and application DEX. It is independent of the WebView choice.
+
+The Packager RPM installs the Android 17 linker (`ld-android.so`), dex2oat32
+or dex2oat64 and their own Bionic libraries from the same multilib GSI. The
+worker stages the 52 boot JARs from the actual template in launcher order.
+It compiles root `classes*.dex` in ZIP order, base first then selected splits,
+with the hosted class loader context and one compiler thread (`speed`,
+768 MiB ART heap limit, no boot image). Large inputs need substantial RAM,
+free scratch space and time. Nonstandard DEX preceding application code,
+duplicate DEX names, or compiler errors stop the build; retry without AOT.
+On ARM32 Bionic requires thread IDs below 65536.
+
+Only the original APKs and matching ODEX/VDEX pairs go into the guest alongside
+the normal runtime. Each APK's pairs live in its sibling
+`oat/<isa>/<APK stem>/` directory. They are never executed from the Packager
+cache. The launch settings report the shipped pair count, not a guarantee
+that ART accepted the code. Check the launch log and executable mappings.
+Do not enable the experimental ART boot image with these imageless pairs.
+
 ## Precompile an existing Qt-host RPM on the build host
 
 Use this for a locally built, single-APK Qt package whose launch log shows
@@ -482,8 +512,8 @@ PENGUDROID_AOT_TOOLCHAIN="$HOME/.cache/pengudroid/runtime/android17-arm64/system
 ```
 
 This runs [dex2oat](../tools/aot-compile-apk.sh) under QEMU against the RPM's
-own boot class path. It replaces only `apps/oat/<isa>/<APK stem>/` in the
-payload, preserving the original signed APK, Qt launcher and flags. No boot
+own boot class path. It replaces `apps/oat/<isa>/<APK stem>/` and refreshes
+the pair count in app metadata when present, preserving the original signed APK, Qt launcher and flags. No boot
 image is built. For an RPM already carrying the optional single boot image,
 select that exact image rather than the default imageless compilation:
 

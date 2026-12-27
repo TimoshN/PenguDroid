@@ -9,6 +9,7 @@
 #     `de-bionic` tool (used as the launcher only in legacy standalone mode),
 #   - `template.tar`, an uncompressed ustar with the prepared libraries,
 #     minimized Android runtime and WebView libraries,
+#   - a private dex2oat toolchain for optional per-app AOT,
 #   - `template/webview/webview.apk`, the original signed provider, or a
 #     separately signed resource/DEX APK with --split-webview,
 #   - `bin/rpmsign-external` from the Platform SDK target and the public
@@ -33,7 +34,7 @@
 #
 # Requirements on the build host: Rust 1.93 with the target standard library,
 # the cross gcc/ar, the Aurora Platform SDK (qmake runs inside its sb2 target),
-# rpmbuild, and the prepared Android 17 GSI trees (see docs/AURORA.md).
+# rpmbuild, chrpath, and the prepared Android 17 GSI trees (see docs/AURORA.md).
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -313,6 +314,11 @@ install -m 0644 "$ROOT/LICENSE" "$PAYLOAD/template/LICENSE"
 # In the Packager RPM both are data files. In generated RPMs the Qt host is
 # the sole executable and calls PenguDroid through the dynamic loader.
 install -m 0644 "$QT_HOST_BIN" "$PAYLOAD/template/qt-host"
+# auroraapp.prf injects /usr/share/pengudroid-qthost/lib. That directory
+# belongs to the build target, not to the app ID chosen by the worker.
+if readelf -d "$PAYLOAD/template/qt-host" | grep -Eq '\((RPATH|RUNPATH)\)'; then
+    chrpath -d "$PAYLOAD/template/qt-host"
+fi
 if readelf -d "$QT_HOST_BIN" | grep -Fq '[libruntime-manager-qt5.so.1]'; then
     printf '1\n' > "$PAYLOAD/template/qt-host.open-uri"
 fi
@@ -418,6 +424,12 @@ for library in libwebviewchromium_plat_support.so libwebviewchromium_loader.so; 
     "$HOST_BIN" de-bionic "$GSI_ROOT/system/$GSI_LIBDIR/$library" "$WEBVIEW_DIR/$library" >/dev/null
     chmod 0644 "$WEBVIEW_DIR/$library"
 done
+
+# The compiler uses unmodified Bionic libraries, not the guest shims.
+python3 "$ROOT/tools/stage-aurora-dex2oat.py" "$GSI_ROOT/system" "$RUNTIME_PREP" \
+    "$PAYLOAD/template/runtime/$RUNTIME_NAME" "$HOST_BIN" "$PAYLOAD/aot"
+printf '%s\n' "$RUNTIME_PROFILE" > "$PAYLOAD/template/profile"
+awk -f "$ROOT/qt-host/workspace-version.awk" "$ROOT/Cargo.toml" > "$PAYLOAD/template/version"
 
 # Signing tool from the Platform SDK target and the public regular test key.
 install -m 0644 "$SYSROOT/usr/bin/rpmsign-external" "$PAYLOAD/bin/rpmsign-external"

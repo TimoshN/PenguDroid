@@ -147,6 +147,7 @@ int build(const QCommandLineParser &parser)
         }
         if (parser.isSet(QStringLiteral("level")))
             config.gzipLevel = parser.value(QStringLiteral("level")).toInt();
+        config.aot = parser.isSet(QStringLiteral("aot"));
         config.standalone = parser.isSet(QStringLiteral("standalone"));
         config.webView = !parser.isSet(QStringLiteral("no-webview"));
         config.auroraWebView = parser.isSet(QStringLiteral("aurora-webview"));
@@ -436,6 +437,7 @@ int run(int argc, char *argv[])
                        summaryOption, licenseOption, urlOption, orientationOption, iconModeOption, iconOption,
                        outputOption, templateOption, keyOption, certOption, permissionOption, categoryOption,
                        levelOption, entryOption, idOption, rpmOption, noVerifyOption,
+                       QCommandLineOption(QStringLiteral("aot"), QStringLiteral("compile app DEX with dex2oat (Qt host only)")),
                        QCommandLineOption(QStringLiteral("standalone"), QStringLiteral("use the legacy launcher without Qt host or WebView")),
                        QCommandLineOption(QStringLiteral("aurora-webview"), QStringLiteral("use experimental Aurora WebView instead of bundling Android Chromium")),
                        QCommandLineOption(QStringLiteral("no-webview"), QStringLiteral("omit the system WebView provider")),

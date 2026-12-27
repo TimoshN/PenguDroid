@@ -19,6 +19,7 @@ class HostDiagnostics : public QObject
     Q_OBJECT
     Q_PROPERTY(QString packageId READ packageId CONSTANT)
     Q_PROPERTY(QString runtimeVersion READ runtimeVersion CONSTANT)
+    Q_PROPERTY(int aotPairs READ aotPairs CONSTANT)
     Q_PROPERTY(QString rpmVersion READ rpmVersion CONSTANT)
     Q_PROPERTY(QString apkId READ apkId NOTIFY changed)
     Q_PROPERTY(QString apkVersion READ apkVersion NOTIFY changed)
@@ -41,6 +42,7 @@ public:
 
     QString packageId() const { return m_packageId; }
     QString runtimeVersion() const { return m_runtimeVersion; }
+    int aotPairs() const { return m_aotPairs; }
     QString rpmVersion() const { return m_rpmVersion; }
     QString apkId() const { return m_apkId; }
     QString apkVersion() const { return m_apkVersion; }
@@ -93,6 +95,7 @@ private:
     void addDetail(const QString &text);
     QString recentLogs(qint64 maxBytes, int maxLines) const;
 
+    int m_aotPairs = -1; // Older templates do not describe the shipped AOT files.
     QString m_packageId, m_runtimeVersion, m_rpmVersion, m_apkId, m_apkVersion, m_apkVersionCode;
     QString m_status, m_error, m_errorDetails, m_savedPath, m_saveError;
     QVariantMap m_launchProfile;

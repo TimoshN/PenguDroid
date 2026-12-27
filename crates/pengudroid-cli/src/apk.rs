@@ -640,7 +640,9 @@ fn prepare_dex_cache(classpath: &[String], root: &std::path::Path) -> Result<Opt
     let manifest = dex_source_manifest(classpath)?;
     let started = std::time::Instant::now();
     let mut sources = Vec::new();
-    let mut needs_unpack = false;
+    // Even aligned, stored DEX needs an individual location when the RPM
+    // supplies per-DEX ODEX/VDEX rather than an oat file for the whole APK.
+    let mut needs_unpack = classpath.iter().any(|apk| precompiled_odex_count(apk) > 0);
     for path in classpath {
         let data = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
         let entries = read_central_directory(&data)?;
@@ -1874,6 +1876,24 @@ mod tests {
         assert!(oat_dir.join("000-classes2.vdex").symlink_metadata().is_err());
         assert!(oat_dir.join("000-classes2.odex").symlink_metadata().is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aligned_dex_uses_individual_locations_for_packaged_aot() {
+        let dir = scratch("aligned-aot");
+        let root = dir.join("cache");
+        let apk = dir.join("base.apk");
+        // 30-byte local header + 14-byte name is 4-byte aligned.
+        std::fs::write(&apk, make_zip("classes123.dex", &[1; 128])).unwrap();
+        let paths = [apk.display().to_string()];
+        assert!(prepare_dex_cache(&paths, &root).unwrap().is_none());
+        let shipped = precompiled_odex_dir(&paths[0]).unwrap();
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(shipped.join("000-classes123.odex"), b"oat").unwrap();
+        std::fs::write(shipped.join("000-classes123.vdex"), b"vdex").unwrap();
+        let dex = prepare_dex_cache(&paths, &root).unwrap().unwrap();
+        assert_eq!(install_precompiled_odex(&paths, &dex, true).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@
 # Ahead-of-time compile an APK's DEX for the Aurora runtime (arm64 or arm).
 #
 # Aurora 5 only executes files the package manager installed (IMA appraisal),
-# so dex2oat cannot run on the device. The build host runs the Android 17
+# so this host-side workflow (unlike Packager's bundled compiler) runs Android 17
 # dex2oat of the runtime (build CP2A.260605.012) through Android's own
 # linker and compiles for the guest ISA. The default Aurora runtime is
 # imageless; boot image experiments must use matching ART artifacts.
