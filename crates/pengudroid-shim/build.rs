@@ -528,6 +528,11 @@ fn write_version_script(out_dir: &PathBuf) {
     // Bind unversioned guest exit() to the shim without interposing on a
     // host DSO's explicit exit@GLIBC_* reference.
     let mut libc_globals = String::from("__pengudroid_ver_libc; exit");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        libc_globals.push_str("; readdir; readdir_r");
+    }
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
         libc_globals.push_str(
             "; read; close; lseek; malloc; free; munmap; mprotect; strstr",

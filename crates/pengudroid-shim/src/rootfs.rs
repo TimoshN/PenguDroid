@@ -925,6 +925,48 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut c_void {
     }
 }
 
+// Android's <dirent.h> makes dirent identical to dirent64 on both ARM
+// ABIs. On ARMv7 glibc's narrow readdir instead puts d_name at byte 11,
+// and can fail with EOVERFLOW for large directory offsets. Use the host
+// wide reader directly: DIR ownership, record lifetime and errno stay with
+// libc. LP64 already uses the wide layout for the ordinary functions.
+#[cfg(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")))]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(offset_of!(libc::dirent64, d_off) == 8);
+    assert!(offset_of!(libc::dirent64, d_reclen) == 16);
+    assert!(offset_of!(libc::dirent64, d_type) == 18);
+    assert!(offset_of!(libc::dirent64, d_name) == 19);
+    assert!(size_of::<libc::dirent64>() == 280);
+    #[cfg(target_arch = "aarch64")]
+    assert!(offset_of!(libc::dirent, d_name) == 19);
+};
+
+#[cfg(all(target_arch = "arm", target_env = "gnu", not(test)))]
+mod bionic_dirent {
+    use libc::{c_int, dirent64, DIR};
+
+    // Never return a wide entry to a host readdir@GLIBC_2.4 caller.
+    std::arch::global_asm!(
+        ".symver __pengudroid_bionic_readdir, readdir@@LIBC",
+        ".symver __pengudroid_bionic_readdir_r, readdir_r@@LIBC",
+    );
+
+    #[no_mangle]
+    unsafe extern "C" fn __pengudroid_bionic_readdir(dir: *mut DIR) -> *mut dirent64 {
+        libc::readdir64(dir)
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn __pengudroid_bionic_readdir_r(
+        dir: *mut DIR,
+        entry: *mut dirent64,
+        result: *mut *mut dirent64,
+    ) -> c_int {
+        libc::readdir64_r(dir, entry, result)
+    }
+}
+
 /// `fopen(path, mode)`.
 #[no_mangle]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void {
