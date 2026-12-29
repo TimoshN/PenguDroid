@@ -59,6 +59,18 @@ fn arguments(data: &[u8]) -> Option<(Option<String>, u64, u32)> {
 // as getPackageInfo but returns an int, including INVALID_UID on misses.
 pub(super) const GET_PACKAGE_UID: u32 = 5;
 pub(super) const GET_NAME_FOR_UID: u32 = 21;
+pub(super) const GET_INSTALL_SOURCE_INFO: u32 = 55;
+
+// getInstallSourceInfo(String, int) has no flags argument. Distinguish an
+// invalid parcel from a valid lookup of a package that is not installed.
+pub(super) fn install_source_visible(data: &[u8]) -> Option<bool> {
+    let args = after_interface_token(data, "android.content.pm.IPackageManager")?;
+    let (name, at) = read_string16(args, 0)?;
+    let user = u32::from_le_bytes(args.get(at..)?.try_into().ok()?);
+    Some(user == current_user()
+        && name.is_some()
+        && *HOSTED_PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) == name)
+}
 
 fn current_user() -> u32 {
     #[cfg(target_os = "android")]

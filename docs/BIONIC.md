@@ -295,15 +295,29 @@ APK, not a user-installed application. The label inside that fixture says
   uses the LoadedApk and manifest factory for creation; Instrumentation
   runs the rest of the offscreen lifecycle. This is not a complete
   ActivityTaskManager/WindowManager stack.
-- The probe measures, lays out and draws the decor view into a 480×720
-  software bitmap. Check `display/frame.png` (and `display64/frame.png` for a
+- The bootstrap installs the AndroidKeyStore JCA provider normally registered
+  by ZygoteInit. Its hosted Keystore2 store is per package and software-only,
+  not a TEE. When the host has no notification channels or Wi-Fi displays,
+  the respective queries return a typed empty list and an unavailable
+  WifiDisplayStatus, rather than null. The public NDK list includes the
+  pinned platform libjnigraphics and libOpenSLES on both ABIs.
+- On systems without the Android nice limit, ART/libutils priority hints
+  for local threads are bounded by the current nice value and RLIMIT_NICE.
+  Bionic performs the actual operation and reports failures. Direct NDK
+  priority calls from application libraries aren't remapped.
+- The software host uses an API-37 ViewRootImpl and its AttachInfo to
+  dispatch attach before measure and detach before destruction. It skips
+  the constructor's speculative gralloc prefetch because this runtime
+  has no mapper HAL. The host still performs layout and draws into a
+  480×720 bitmap, not a SurfaceFlinger window. Check
+  `display/<package>/frame.png` (or `display64/<package>/frame.png` for a
   multilib build) next to report.txt. In window mode only the host ABI
   presents live: a socket pair grants a single outstanding write to a
   shared ARGB buffer. Qt copies it into a QQuickPaintedItem. This timed test
   closes after 15 seconds of presentation. The primary Qt pointer is
   translated from the letterboxed viewport into ACTION_DOWN/MOVE/UP/CANCEL
-  on the main Looper. There is no multitouch, IME, hardware composition or
-  attachment to a real ViewRootImpl.
+  on the main Looper. There is no multitouch, IME, hardware composition,
+  accelerated TextureView or automatic WindowManager traversal.
 - This remains separate from the normal Qt APK launcher. Use only a trusted
   test payload. The diagnostic ID owns its own data, not the data of any
   installed production package. All payloads in the same diagnostic ID
@@ -316,6 +330,20 @@ and 61 submitted frames, then activity destruction and status 0. Unlike
 1.0-14 the presenter queues a stop request and keeps the channel open
 until the guest is reaped. The host-native AArch64 Qt window has **not**
 been tested on an AArch64 Aurora installation.
+
+Release 1.0-23: the original signed Telegram 13.4.6 APK reached its
+welcome screen on both guest ABIs in QEMU and on the same multilib
+Aurora ARMv7hl device. The device's two 480×720 PNGs matched byte for
+byte, including the title, text, page indicator and start button. The
+ARMv7 Qt window presented 59 frames before timed shutdown. The animated
+TextureView was absent. No sign-in, networking or messaging was tested;
+this is a first-screen result, not a production client.
+
+Release 1.0-24: MAX 26.46.1 reached the phone-number screen on both
+guest ABIs in QEMU and on the multilib ARMv7hl device. The device frames
+matched byte for byte. No number was entered and no sign-in was attempted.
+The QEMU run also logged missing RenderScript and media JNI libraries;
+the login screen does not imply these features work.
 
 ## Single base APK on the portable framework
 
@@ -375,6 +403,10 @@ the installed package through getPackageUid, getNameForUid and
 getPackagesForUid using that UID, not an invented Android application ID.
 Queries for a missing package or a different user return INVALID_UID. This
 one-package model does not provide Android user isolation or shared UIDs.
+For the hosted package and current user, getInstallSourceInfo describes a
+local file without an Android installer, initiator or update owner. Other
+package names return a null typed object. JobScheduler's namespace and
+snapshot queries return typed empty lists; this does not schedule jobs.
 
 Each ABI keeps the original per-package directory for the default storage
 context. A sibling directory backs the other context, selected according to
@@ -385,8 +417,11 @@ the separation remain in the original directory; no migration is attempted.
 The independent [components fixture](../fixtures/bionic/components/) exercises
 a non-launcher first Activity, launcher alias, manifest factory, provider
 order and process isolation, JNI, target SDK propagation, the public NDK
-library namespace, Binder UID and signing queries, and separate storage
-contexts. During attachBaseContext it also loads its JNI library, reads a
+library namespace, Binder UID and signing queries, separate storage
+contexts, install source and pending jobs, AndroidKeyStore lookup,
+notification channel enumeration, a
+foreground HandlerThread, and view attachment and detachment. During
+attachBaseContext it also loads its JNI library, reads a
 framework string and checks the default display and user unlock query.
 Its file checks cover framework resources, boot JARs, font configuration
 and time-zone data. For each path the mask 1023 means all eight native

@@ -14,6 +14,7 @@ public final class Components extends Application {
     private static native int bits();
     private static native int nativeTarget();
     private static native boolean hasNdk();
+    private static native int niceValue();
     private static native int pathChecks(String path);
 
     @Override protected void attachBaseContext(Context base) {
@@ -108,6 +109,23 @@ public final class Components extends Application {
             } catch (PackageManager.NameNotFoundException expected) {
                 // A missing package is not UID 0, even when testing as UID 0.
             }
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                InstallSourceInfo source = pm.getInstallSourceInfo(name);
+                if (source.getPackageSource() != PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE ||
+                        source.getInstallingPackageName() != null ||
+                        source.getInitiatingPackageName() != null)
+                    throw new AssertionError("incorrect local install source");
+                try {
+                    pm.getInstallSourceInfo(name + ".absent");
+                    throw new AssertionError("install source returned for missing package");
+                } catch (PackageManager.NameNotFoundException expected) {
+                    // Unknown package and unknown installer are distinct results.
+                }
+            }
+            android.app.job.JobScheduler jobs = getSystemService(android.app.job.JobScheduler.class);
+            if (jobs == null || !jobs.getAllPendingJobs().isEmpty())
+                throw new AssertionError("expected an empty job list");
+            System.out.println("components: install source and pending jobs OK");
             Context device = createDeviceProtectedStorageContext();
             if (isDeviceProtectedStorage() || !device.isDeviceProtectedStorage() ||
                     !getDataDir().equals(new java.io.File(info.dataDir)) ||
@@ -145,10 +163,58 @@ public final class Components extends Application {
         order += "app ";
         if (nativeTarget() != getApplicationInfo().targetSdkVersion)
             throw new AssertionError("native target SDK=" + nativeTarget());
-        if (!hasNdk()) throw new AssertionError("libandroid.so unavailable");
+        if (!hasNdk()) throw new AssertionError("public graphics or audio DSO unavailable");
+        try {
+            java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (store.containsAlias("org.pengudroid.components.never-created"))
+                throw new AssertionError("unexpected key");
+        } catch (java.security.GeneralSecurityException | java.io.IOException e) {
+            throw new AssertionError(e);
+        }
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        if (notifications.getNotificationChannels() == null ||
+                notifications.getNotificationChannel("never-created") != null)
+            throw new AssertionError("notification channel lookup");
+
+        // A foreground request on a worker must respect the host's limits.
+        // Framework and public NDK reads must both reflect the real priority.
+        android.os.HandlerThread worker = new android.os.HandlerThread("foreground",
+                android.os.Process.THREAD_PRIORITY_FOREGROUND);
+        worker.start();
+        try {
+            java.util.concurrent.FutureTask<Boolean> check = new java.util.concurrent.FutureTask<>(
+                    () -> android.os.Process.getThreadPriority(android.os.Process.myTid()) == niceValue());
+            if (!new android.os.Handler(worker.getLooper()).post(check) ||
+                    !check.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                throw new AssertionError("thread priority mismatch");
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        } finally {
+            worker.quitSafely();
+        }
+        System.out.println("components: keystore, channels, scheduling and public DSOs OK");
     }
     public static final class Other extends Activity {}
-    public static final class Main extends Activity {
+    public static final class Main extends Activity implements android.view.View.OnAttachStateChangeListener {
+        private boolean attached, detached;
+
+        @Override public void onViewAttachedToWindow(android.view.View v) {
+            if (v.getWindowToken() == null || v.getHandler() == null || attached)
+                throw new AssertionError("invalid attachment");
+            attached = true;
+        }
+
+        @Override public void onViewDetachedFromWindow(android.view.View v) {
+            if (!attached || detached) throw new AssertionError("invalid detachment");
+            detached = true;
+        }
+
+        @Override protected void onDestroy() {
+            if (!attached || !detached) throw new AssertionError("missing window callbacks");
+            super.onDestroy();
+        }
+
         @Override protected void onCreate(Bundle state) {
             super.onCreate(state);
             if (!"loader factory first second app activity ".equals(order))
@@ -170,6 +236,7 @@ public final class Components extends Application {
                 throw new AssertionError(e);
             }
             TextView view = new TextView(this);
+            view.addOnAttachStateChangeListener(this);
             view.setText("Components: " + bits() + "-bit OK");
             setContentView(view);
             System.out.println("components: factory, providers, alias, JNI and package queries OK");

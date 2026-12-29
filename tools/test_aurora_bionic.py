@@ -96,7 +96,8 @@ class PortableBionic(unittest.TestCase):
         self.assertIn("framework/framework-res.apk", inputs)
         for bits, lib in [("32", "lib"), ("64", "lib64")]:
             self.assertIn("bin/app_process" + bits, inputs)
-            for name in ["libbinder", "libandroid_runtime", "libhwui", "libandroidfw"]:
+            for name in ["libbinder", "libandroid_runtime", "libhwui", "libandroidfw",
+                         "libjnigraphics", "libOpenSLES"]:
                 self.assertIn(f"{lib}/{name}.so", inputs)
 
     def test_both_abis_and_consistent_core_runtime(self):

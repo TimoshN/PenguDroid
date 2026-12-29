@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -50,14 +51,27 @@ JNIEXPORT jint JNICALL Java_org_pengudroid_components_Components_nativeTarget(JN
     return android_get_application_target_sdk_version();
 }
 
+JNIEXPORT jint JNICALL Java_org_pengudroid_components_Components_niceValue(JNIEnv *env, jclass type)
+{
+    (void)env;
+    (void)type;
+    return getpriority(PRIO_PROCESS, 0);
+}
+
+static int available(const char *name, const char *symbol)
+{
+    void *lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 0;
+    int ok = dlsym(lib, symbol) != NULL;
+    dlclose(lib);
+    return ok;
+}
+
 JNIEXPORT jboolean JNICALL Java_org_pengudroid_components_Components_hasNdk(JNIEnv *env, jclass type)
 {
     (void)env;
     (void)type;
-    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return JNI_FALSE;
-    int ok = dlsym(lib, "ANativeWindow_getWidth") != NULL;
-    dlclose(lib);
-    return ok;
-
+    return available("libandroid.so", "ANativeWindow_getWidth") &&
+           available("libjnigraphics.so", "AndroidBitmap_getInfo") &&
+           available("libOpenSLES.so", "slCreateEngine");
 }

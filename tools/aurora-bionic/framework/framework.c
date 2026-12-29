@@ -100,6 +100,22 @@ static bool publish(JNIEnv *env, jbyteArray parcel, void (*set)(const uint8_t *,
     return true;
 }
 
+extern bool __pengudroid_binder_set_reply(const char *, size_t, uint32_t, const uint8_t *, size_t);
+
+JNIEXPORT jboolean JNICALL Java_FrameworkMain_serviceReply(JNIEnv *env, jclass cls,
+                                                           jstring service, jint code, jbyteArray body)
+{
+    (void)cls;
+    jsize size = (*env)->GetArrayLength(env, body);
+    const char *name = (*env)->GetStringUTFChars(env, service, NULL);
+    if (!name) return JNI_FALSE;
+    jbyte *data = (*env)->GetByteArrayElements(env, body, NULL);
+    bool ok = data && __pengudroid_binder_set_reply(name, strlen(name), code, (const uint8_t *)data, size);
+    if (data) (*env)->ReleaseByteArrayElements(env, body, data, JNI_ABORT);
+    (*env)->ReleaseStringUTFChars(env, service, name);
+    return ok;
+}
+
 JNIEXPORT jboolean JNICALL Java_FrameworkMain_display(JNIEnv *env, jclass cls, jbyteArray info)
 {
     (void)cls;

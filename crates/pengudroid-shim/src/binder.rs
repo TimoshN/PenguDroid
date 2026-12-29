@@ -6074,7 +6074,19 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             }
         }
     }
-    if let Some(body) = installed_reply(tr.target_handle, tr.code) {
+    if let Some(mut body) = installed_reply(tr.target_handle, tr.code) {
+        if tr.target_handle == handle_for("package") && tr.code == package_query::GET_INSTALL_SOURCE_INFO {
+            let data = if tr.data_ptr == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
+            };
+            match package_query::install_source_visible(data) {
+                Some(true) => {}
+                Some(false) => body = 0u32.to_le_bytes().to_vec(), // null typed object
+                None => return Reply::unknown_transaction(tr, "invalid install source arguments"),
+            }
+        }
         parcel.extend_from_slice(&body);
         if trace_enabled() {
             diag(&format!(
@@ -9690,6 +9702,26 @@ mod tests {
         assert_eq!(u32_at(&own, 4), Some(1)); // array length (not another status)
         assert_eq!(read_string16(&own, 8).unwrap().0.as_deref(), Some(name));
         assert_eq!(u32_at(&reply(uid ^ 0x4000_0000), 4), Some(u32::MAX));
+    }
+
+    #[test]
+    fn install_source_is_scoped_to_the_published_package_and_user() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "org.example";
+        let _host = reset_table(&HOSTED_PACKAGE, Some(name.into()));
+        let body = vec![1, 0, 0, 0, 42, 0, 0, 0];
+        let _replies = reset_table(&SERVICE_REPLIES, vec![("package".into(), 55, body.clone())]);
+        let query = |package: &str, user: Option<u32>| {
+            let mut data = service_request("android.content.pm.IPackageManager", package);
+            if let Some(user) = user {
+                data.extend_from_slice(&user.to_le_bytes());
+            }
+            unsafe { make_reply(&transaction(handle_for("package"), 55, &data), 1) }.parcel
+        };
+        assert_eq!(&query(name, Some(0))[4..12], &body);
+        assert_eq!(query("org.other", Some(0)), [0; 8]);
+        assert_eq!(query(name, Some(1)), [0; 8]);
+        assert_eq!(query(name, None), UNKNOWN_TRANSACTION.to_ne_bytes());
     }
 
     #[test]

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
@@ -250,6 +251,44 @@ FILESYSTEM_QUERY(statvfs)
 FILESYSTEM_QUERY(statvfs64)
 FILESYSTEM_QUERY(statfs)
 FILESYSTEM_QUERY(statfs64)
+
+// API 37 routes Process.setThreadPriority through ART's native niceness
+// setter or libutils. Only adapt the runtime libraries beside this adapter,
+// not arbitrary native callers in the application class-loader namespace.
+static int framework_scheduler(void *pc)
+{
+    Dl_info caller, self;
+    if (!dladdr(pc, &caller) || !caller.dli_fname ||
+        !dladdr((void *)&framework_scheduler, &self) || !self.dli_fname)
+        return 0;
+    const char *name = strrchr(caller.dli_fname, '/');
+    const char *here = strrchr(self.dli_fname, '/');
+    return name && here && name - caller.dli_fname == here - self.dli_fname &&
+           !strncmp(caller.dli_fname, self.dli_fname, here - self.dli_fname) &&
+           (!strcmp(name, "/libart.so") || !strcmp(name, "/libutils.so"));
+}
+
+// Aurora does not grant Android's zygote RLIMIT_NICE. Translate only
+// framework hints for our own threads to the closest permitted nice value.
+// Keep the NDK setpriority/getpriority ABI and propagate real failures.
+int setpriority(int which, id_t tid, int priority)
+{
+    void *pc = __builtin_extract_return_addr(__builtin_return_address(0));
+    if (which == PRIO_PROCESS && framework_scheduler(pc) &&
+            (tid == 0 || tid == (id_t)gettid() || syscall(SYS_tgkill, getpid(), tid, 0) == 0)) {
+        struct rlimit limit;
+        if (getrlimit(RLIMIT_NICE, &limit) == 0 && limit.rlim_cur < 40) {
+            errno = 0;
+            int current = getpriority(PRIO_PROCESS, tid);
+            if (!errno) {
+                int floor = 20 - (int)limit.rlim_cur;
+                if (floor > current) floor = current;
+                if (priority < floor) priority = floor;
+            }
+        }
+    }
+    BIONIC_CALL(setpriority, which, tid, priority);
+}
 
 int ashmem_create_region(const char *name, size_t size)
 {

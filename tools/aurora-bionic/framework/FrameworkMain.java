@@ -41,6 +41,7 @@ import java.util.Collections;
 public final class FrameworkMain {
     private static native boolean install(int[] codes);
     private static native boolean display(byte[] display);
+    private static native boolean serviceReply(String service, int code, byte[] body);
     private static native boolean publish(String name, byte[][] variants, byte[] activity);
     private static native boolean provider(String key, String authority, byte[] info);
     private static native long[] compat(int sdk);
@@ -77,12 +78,31 @@ public final class FrameworkMain {
         }
     }
 
+    private static void typedReply(String service, String type, String method, Parcelable value)
+            throws ReflectiveOperationException {
+        Parcel p = Parcel.obtain();
+        try {
+            p.writeTypedObject(value, 0);
+            if (!serviceReply(service, code(type, method), p.marshall()))
+                throw new IllegalStateException("cannot publish " + method);
+        } finally {
+            p.recycle();
+        }
+    }
+
+    // BaseParceledListSlice can only be written once, even when empty.
+    private static Parcelable emptySlice() throws ReflectiveOperationException {
+        return (Parcelable)Class.forName("android.content.pm.ParceledListSlice")
+                .getConstructor(java.util.List.class).newInstance(Collections.emptyList());
+    }
+
     private static void installServices() throws ReflectiveOperationException {
         System.loadLibrary("pdframework");
         if (code("content.pm.IPackageManager", "getPackageUid") != 5 ||
                 code("content.pm.IPackageManager", "getPackagesForUid") != 20 ||
-                code("content.pm.IPackageManager", "getNameForUid") != 21)
-            throw new IllegalStateException("IPackageManager UID ABI mismatch");
+                code("content.pm.IPackageManager", "getNameForUid") != 21 ||
+                code("content.pm.IPackageManager", "getInstallSourceInfo") != 55)
+            throw new IllegalStateException("IPackageManager ABI mismatch");
         if (!install(new int[] {
             code("os.IServiceManager", "getService"), code("os.IServiceManager", "checkService"),
             code("os.IServiceManager", "getService2"), code("os.IServiceManager", "checkService2"),
@@ -91,6 +111,14 @@ public final class FrameworkMain {
             code("app.IActivityManager", "bindService"), code("app.IActivityManager", "bindServiceInstance"),
             code("os.IUserManager", "isUserUnlocked"), code("os.IUserManager", "isUserUnlockingOrUnlocked")
         })) throw new IllegalStateException("IServiceManager ABI mismatch");
+
+        // These caches expect a typed result even when the service has no
+        // entries. Use the running framework to serialize each AIDL body.
+        typedReply("notification", "app.INotificationManager", "getNotificationChannels", emptySlice());
+        typedReply("jobscheduler", "app.job.IJobScheduler", "getAllPendingJobsInNamespace", emptySlice());
+        typedReply("jobscheduler", "app.job.IJobScheduler", "getAllJobSnapshots", emptySlice());
+        typedReply("display", "hardware.display.IDisplayManager", "getWifiDisplayStatus",
+                (Parcelable)construct(Class.forName("android.hardware.display.WifiDisplayStatus")));
 
         // This offscreen test has no hardware feature providers.
         Class<?> features = Class.forName("android.content.pm.SystemFeaturesCache");
@@ -239,6 +267,7 @@ public final class FrameworkMain {
         System.out.println("framework: resumed " + activity.getClass().getName());
 
         View decor = activity.getWindow().getDecorView();
+        attachDecor(activity, decor);
         decor.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                       View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
         decor.layout(0, 0, width, height);
@@ -311,10 +340,37 @@ public final class FrameworkMain {
         }
     }
 
+    // The software window has no SurfaceFlinger traversal. Use the actual
+    // framework root/session and dispatch the same attachment callbacks
+    // before measure, so children can use their window token and handlers.
+    private static void attachDecor(Activity activity, View decor) throws ReflectiveOperationException {
+        Class<?> type = Class.forName("android.view.ViewRootImpl");
+        // API 37 unconditionally schedules a one-time speculative gralloc
+        // warm-up in this constructor. This CPU-only host has no mapper HAL;
+        // even probing it aborts HWUI. Skip that prefetch, not allocations.
+        field(type, "sPreInitializedBufferAllocator").setBoolean(null, true);
+        Object root = type.getConstructor(Context.class, android.view.Display.class)
+                .newInstance(activity, activity.getWindowManager().getDefaultDisplay());
+        Object info = field(type, "mAttachInfo").get(root);
+        set(info, "mRootView", decor);
+        set(info, "mWindowVisibility", View.VISIBLE);
+        set(root, "mView", decor);
+        Method attach = View.class.getDeclaredMethod("dispatchAttachedToWindow", info.getClass(), int.class);
+        attach.setAccessible(true);
+        attach.invoke(decor, info, View.VISIBLE);
+    }
+
     private static void finish(Instrumentation instrumentation, Activity activity, Bitmap frame) {
         System.out.println("framework: stopping activity");
         instrumentation.callActivityOnPause(activity);
         instrumentation.callActivityOnStop(activity);
+        try {
+            Method detach = View.class.getDeclaredMethod("dispatchDetachedFromWindow");
+            detach.setAccessible(true);
+            detach.invoke(activity.getWindow().getDecorView());
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("software window detachment failed", e);
+        }
         instrumentation.callActivityOnDestroy(activity);
         frame.recycle();
         System.out.println("framework: activity destroyed");
@@ -393,6 +449,12 @@ public final class FrameworkMain {
         set(ai, "nativeLibraryRootDir", ai.nativeLibraryDir);
         set(ai, "primaryCpuAbi", abi);
         ai.flags |= ApplicationInfo.FLAG_INSTALLED;
+        // A standalone app_process has not run ZygoteInit.warmUpJcaProviders.
+        // Scope the hosted software Keystore2 store to this package, not the
+        // parent ANDROID_DATA directory shared by probe payloads.
+        android.system.Os.setenv("PENGUDROID_PREFIX", ai.dataDir, true);
+        Class.forName("android.security.keystore2.AndroidKeyStoreProvider")
+                .getMethod("install").invoke(null);
         ActivityInfo info = null;
         for (ActivityInfo candidate : pkg.activities) {
             if (component.equals(candidate.name) && candidate.enabled && candidate.exported) {
@@ -404,6 +466,14 @@ public final class FrameworkMain {
         final ActivityInfo launcher = info;
         launcher.applicationInfo = ai;
         publishPackage(pkg, launcher, signing);
+        // The payload is a local file, not installed by an Android package.
+        // The Binder broker checks the queried package and user.
+        Parcelable source = (Parcelable)Class.forName("android.content.pm.InstallSourceInfo")
+                .getConstructor(String.class, SigningInfo.class, String.class, String.class,
+                        String.class, int.class)
+                .newInstance(null, null, null, null, null,
+                        android.content.pm.PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE);
+        typedReply("package", "content.pm.IPackageManager", "getInstallSourceInfo", source);
         ArrayList<ProviderInfo> local = providers(pkg, launcher.processName);
         System.out.println("framework: archive target=" + ai.targetSdkVersion + " verified=" +
                 (signing != null) + " activities=" + pkg.activities.length + " providers=" + local.size()
