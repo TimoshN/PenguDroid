@@ -242,14 +242,16 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
         options.binary = QString::fromLocal8Bit(qgetenv("PENGUDROID_BINARY"));
     }
     if (options.binary.isEmpty()) {
-        // The package layout puts the multi-call binary under
-        // /usr/share/<package>/runtime-bin/pengudroid: this executable is
-        // /usr/bin/<package>, so the share tree is named after it.
+        // New packages can ship an executable helper under libexec. Older
+        // templates ship a non-executable sidecar in the application data.
         const QString ownName = QFileInfo(QString::fromLocal8Bit(argv0)).fileName();
         const QString shareRuntime = QStringLiteral("/usr/share/") + ownName
                                      + QStringLiteral("/runtime-bin/pengudroid");
         const QString packagedRuntime = packagedDataPath() + QStringLiteral("/runtime-bin/pengudroid");
-        if (QFile::exists(packagedRuntime)) {
+        const QString helper = QDir::cleanPath(packagedDataPath() + QStringLiteral("/../libexec/pengudroid"));
+        if (QFileInfo(helper).isExecutable() && QFileInfo(helper).isFile()) {
+            options.binary = helper;
+        } else if (QFile::exists(packagedRuntime)) {
             options.binary = packagedRuntime;
         } else if (QFile::exists(shareRuntime)) {
             options.binary = shareRuntime;
@@ -260,17 +262,19 @@ Options parseOptions(const QStringList &arguments, const char *argv0)
                 options.binary = sibling;
         }
     }
-    if (options.guestArgs.isEmpty() && options.launchGuest && !options.binary.isEmpty()) {
-        // Keep desktop Exec as the bare Silica executable: a dedicated package
-        // carries exactly one APK next to runtime-bin, not a hardcoded guest.
+    const bool originalLibs = options.guestArgs == QStringList{QStringLiteral("--original-libs")};
+    if ((options.guestArgs.isEmpty() || originalLibs) && options.launchGuest && !options.binary.isEmpty()) {
         const QDir runtimeBin = QFileInfo(options.binary).absoluteDir();
-        QDir apps(runtimeBin.absoluteFilePath(QStringLiteral("../apps")));
+        QDir apps(runtimeBin.absoluteFilePath(runtimeBin.dirName() == QStringLiteral("libexec")
+            ? QStringLiteral("../data/apps") : QStringLiteral("../apps")));
         const QFileInfoList apks = apps.entryInfoList({QStringLiteral("*.apk")}, QDir::Files);
         if (apks.size() == 1) {
             options.packagedArt = true;
             options.guestArgs = QStringList()
                 << apks.first().absoluteFilePath()
                 << QStringLiteral("--backend") << QStringLiteral("art");
+            if (originalLibs)
+                options.guestArgs << QStringLiteral("--original-libs");
         } else {
             qWarning("Expected exactly one packaged APK in %s, found %d",
                      qPrintable(apps.absolutePath()), apks.size());
@@ -312,10 +316,7 @@ QString runtimeLoader()
 #endif
 }
 
-/** Runs a program that ships without the executable bit (the regular
- *  security profile only allows /usr/bin/<package> to be executable) through
- *  the dynamic loader, which maps it regardless of the file mode. Same
- *  approach as the packager's template binary. */
+/** Only legacy data-directory sidecars require an explicit interpreter. */
 QStringList commandLine(const QString &program, const QStringList &args)
 {
     if (QFileInfo(program).isExecutable())
@@ -361,6 +362,8 @@ void ensureDaemon(const Options &options, HostDiagnostics &diagnostics)
     qputenv("PENGUDROID_CLI", options.binary.toLocal8Bit());
     if (!QFileInfo(options.binary).isExecutable()) {
         qputenv("PENGUDROID_SPAWN_LOADER", runtimeLoader().toLocal8Bit());
+    } else {
+        qunsetenv("PENGUDROID_SPAWN_LOADER");
     }
 
     QStringList arguments;

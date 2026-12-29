@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.pengudroid.components">
+    <application android:name=".Components" android:appComponentFactory=".Components$Factory"
+        android:theme="@android:style/Theme.Light.NoTitleBar" android:extractNativeLibs="true">
+        <activity android:name=".Components$Other" android:exported="true" />
+        <activity android:name=".Components$Main" android:exported="false" />
+        <activity-alias android:name=".Entry" android:targetActivity=".Components$Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <provider android:name=".Components$Second" android:authorities="org.pengudroid.components.second"
+            android:exported="false" android:initOrder="1"/>
+        <provider android:name=".Components$First" android:authorities="org.pengudroid.components.first"
+            android:exported="false" android:initOrder="3"/>
+        <provider android:name=".Components$Remote" android:authorities="org.pengudroid.components.remote"
+            android:exported="false" android:process=":worker"/>
+    </application>
+</manifest>

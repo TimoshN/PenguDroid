@@ -14,6 +14,8 @@ PenguDroid runs Android applications as Linux processes. Java and Kotlin code us
 
 The runtime target is **Android 17 / API 37 on x86_64 Linux**. This is a working compatibility layer under active development, not a promise that every Android application is supported.
 
+For ARMv7 and AArch64 runtime work, the experimental [standalone Bionic command](docs/BIONIC.md) runs Android PIEs and Java/JNI entry points under Android's original linker. It requires a separate Linux namespace setup and does not replace the graphical launcher.
+
 ## Working applications — real screenshots
 
 ### Genshin Impact 7.2.0

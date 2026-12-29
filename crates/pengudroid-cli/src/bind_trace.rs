@@ -3,21 +3,70 @@
 //! The framework performs application creation, provider installation and
 //! `Application.onCreate` inside one Java method. Replacing that method with a
 //! host-side sequence would change semantics, so a short-lived observer samples
-//! only the main thread's Java stack while the real call runs.
+//! the main stack and the presence of the framework's provider request.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::jni::{JObject, JniEnv};
+use crate::jni::{JFieldId, JObject, JniEnv};
 
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
+fn sample_interval(value: Option<&str>) -> Duration {
+    let ms = value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| (2..=100).contains(ms))
+        .unwrap_or(20);
+    Duration::from_millis(ms)
+}
+
+/// Read only reference presence. Do not iterate or invoke methods on a
+/// mutable List from the observer. All handles are local to the worker.
+struct ProviderProbe {
+    thread: JObject,
+    bound: JFieldId,
+    providers: JFieldId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Unbound,
+    Present,
+    Null,
+}
+
+impl ProviderProbe {
+    fn new(env: &JniEnv) -> Option<Self> {
+        let class = env.find_class("android/app/ActivityThread")?;
+        let data = env.find_class("android/app/ActivityThread$AppBindData")?;
+        Some(Self {
+            thread: crate::apphost::current_activity_thread(env)?,
+            bound: env.field_id(
+                class,
+                "mBoundApplication",
+                "Landroid/app/ActivityThread$AppBindData;",
+            )?,
+            providers: env.field_id(data, "providers", "Ljava/util/List;")?,
+        })
+    }
+
+    fn request(&self, env: &JniEnv) -> Request {
+        let data = env.object_field(self.thread, self.bound);
+        if data.is_null() {
+            Request::Unbound
+        } else if env.object_field(data, self.providers).is_null() {
+            Request::Null
+        } else {
+            Request::Present
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Phase {
     Framework,
     CreateApplication,
+    AttachApplication,
     InstallProviders,
     ApplicationOnCreate,
     Finish,
@@ -28,6 +77,7 @@ impl Phase {
         match self {
             Phase::Framework => "framework setup before Application",
             Phase::CreateApplication => "LoadedApk.makeApplicationInner",
+            Phase::AttachApplication => "Application.attach",
             Phase::InstallProviders => "ActivityThread.installContentProviders",
             Phase::ApplicationOnCreate => "Application.onCreate",
             Phase::Finish => "post-onCreate / finishAttachApplication",
@@ -40,11 +90,13 @@ struct Observation {
     at: Instant,
     phase: Phase,
     provider: Option<String>,
+    request: Option<(Request, Request)>,
 }
 
 struct Shared {
     observations: Mutex<Vec<Observation>>,
     samples: AtomicUsize,
+    interval: Duration,
 }
 
 pub struct BindTrace {
@@ -52,6 +104,65 @@ pub struct BindTrace {
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn enabled() -> bool {
+    std::env::var_os("PENGUDROID_TRACE_BIND").is_some_and(|value| value != "0")
+}
+
+/// Sampling can miss an entire provider installation. Observe the actual
+/// framework collections on the main thread at the two dispatch boundaries.
+/// Never enumerate providers, invoke an app-supplied List implementation or
+/// change AppBindData. The local map can already contain hosted providers.
+pub(crate) fn report_providers(
+    env: &JniEnv,
+    thread: JObject,
+    data: JObject,
+    original: JObject,
+    when: &str,
+) {
+    if !enabled() {
+        return;
+    }
+    let snapshot = || -> Option<()> {
+        let _frame = env.local_frame(16)?;
+        let bind = env.find_class("android/app/ActivityThread$AppBindData")?;
+        let providers =
+            env.object_field(data, env.field_id(bind, "providers", "Ljava/util/List;")?);
+        let restricted = env.boolean_field(data, env.field_id(bind, "restrictedBackupMode", "Z")?);
+        let list = env.find_class("java/util/ArrayList")?;
+        let size = env.method_id(list, "size", "()I")?;
+        let count = env.call_int(original, size, &[])?;
+        let request = if providers.is_null() {
+            "null".to_owned()
+        } else if env.is_same_object(providers, original) {
+            format!("original({count})")
+        } else if env.is_same_object(env.object_class(providers)?, list) {
+            format!("replacement({})", env.call_int(providers, size, &[])?)
+        } else {
+            "other-list".to_owned()
+        };
+        let activity_thread = env.find_class("android/app/ActivityThread")?;
+        let map = env.find_class("android/util/ArrayMap")?;
+        let map_size = env.method_id(map, "size", "()I")?;
+        let field = |name| env.field_id(activity_thread, name, "Landroid/util/ArrayMap;");
+        let lock = env.object_field(thread, field("mProviderMap")?);
+        let local = env.object_field(thread, field("mLocalProvidersByName")?);
+        if local.is_null() {
+            return None;
+        }
+        let installed = {
+            let _guard = env.monitor(lock)?;
+            env.call_int(local, map_size, &[])?
+        };
+        println!(
+            "bind-trace: providers {when} request={request} original_count={count} restricted_backup={restricted} local_by_name={installed}"
+        );
+        Some(())
+    };
+    if snapshot().is_none() {
+        eprintln!("bind-trace: provider counts unavailable {when}");
+    }
 }
 
 impl BindTrace {
@@ -62,7 +173,7 @@ impl BindTrace {
     ) -> Option<Self> {
         // Sampling Java stacks can itself perturb the main-thread timing.
         // The inexpensive phase timers remain enabled in ordinary launches.
-        if !std::env::var_os("PENGUDROID_TRACE_BIND").is_some_and(|value| value != "0") {
+        if !enabled() {
             return None;
         }
         let vm = env.get_java_vm()? as usize;
@@ -72,8 +183,10 @@ impl BindTrace {
                 at: started,
                 phase: Phase::Framework,
                 provider: None,
+                request: None,
             }]),
             samples: AtomicUsize::new(0),
+            interval: sample_interval(std::env::var("PENGUDROID_TRACE_BIND_MS").ok().as_deref()),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_shared = Arc::clone(&shared);
@@ -81,11 +194,11 @@ impl BindTrace {
         let thread = std::thread::Builder::new()
             .name("pengudroid-bind-trace".to_string())
             .spawn(move || {
-                let Some(env) = crate::apphost::attach_current_thread(vm as *mut std::ffi::c_void)
-                else {
-                    return;
-                };
-                observe(&env, &provider_names, &thread_shared, &thread_stop);
+                // Detach this short-lived worker before terminating the thread.
+                crate::apphost::with_attached_worker(vm, |env| {
+                    observe(env, &provider_names, &thread_shared, &thread_stop);
+                    Some(())
+                });
             })
             .ok()?;
         Some(Self {
@@ -109,7 +222,13 @@ impl BindTrace {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let samples = self.shared.samples.load(Ordering::Relaxed);
-        print_report(self.started, ended, &observations, samples);
+        print_report(
+            self.started,
+            ended,
+            &observations,
+            samples,
+            self.shared.interval,
+        );
     }
 }
 
@@ -138,28 +257,35 @@ fn observe(env: &JniEnv, providers: &[String], shared: &Shared, stop: &AtomicBoo
         return;
     };
 
-    let mut current = (Phase::Framework, None::<String>);
+    let probe = ProviderProbe::new(env);
+    let mut current = (Phase::Framework, None::<String>, None);
     while !stop.load(Ordering::Acquire) {
-        if let Some(stack) = stack_strings(env, thread, get_stack, to_string) {
+        let at = Instant::now();
+        if let Some((stack, request)) =
+            stack_sample(env, thread, get_stack, to_string, probe.as_ref())
+        {
             shared.samples.fetch_add(1, Ordering::Relaxed);
             let (mut phase, provider) = classify(&stack, providers);
-            if phase == Phase::Framework && current.0 == Phase::ApplicationOnCreate {
+            if phase == Phase::Framework
+                && matches!(current.0, Phase::ApplicationOnCreate | Phase::Finish)
+            {
                 phase = Phase::Finish;
             }
-            if (phase, provider.clone()) != current {
+            if (phase, provider.clone(), request) != current {
                 shared
                     .observations
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .push(Observation {
-                        at: Instant::now(),
+                        at,
                         phase,
                         provider: provider.clone(),
+                        request,
                     });
-                current = (phase, provider);
+                current = (phase, provider, request);
             }
         }
-        std::thread::sleep(SAMPLE_INTERVAL);
+        std::thread::sleep(shared.interval);
     }
     env.delete_global_ref(thread);
 }
@@ -179,14 +305,21 @@ fn main_thread(env: &JniEnv) -> Option<JObject> {
     env.new_global_ref(thread)
 }
 
-fn stack_strings(
+type StackSample = (Vec<String>, Option<(Request, Request)>);
+
+fn stack_sample(
     env: &JniEnv,
     thread: JObject,
     get_stack: crate::jni::JMethodId,
     to_string: crate::jni::JMethodId,
-) -> Option<Vec<String>> {
-    let _frame = env.local_frame(128)?;
+    probe: Option<&ProviderProbe>,
+) -> Option<StackSample> {
+    let _frame = env.local_frame(208)?;
+    // These are observations around getStackTrace, not a simultaneous
+    // snapshot. Report both so a transition is not attributed to one frame.
+    let before = probe.map(|probe| probe.request(env));
     let frames = env.call_object(thread, get_stack, &[])?;
+    let after = probe.map(|probe| probe.request(env));
     let mut result = Vec::new();
     for index in 0..env.array_length(frames).min(96) {
         let frame = env.array_get(frames, index);
@@ -200,7 +333,7 @@ fn stack_strings(
             result.push(line);
         }
     }
-    Some(result)
+    Some((result, before.zip(after)))
 }
 
 fn classify(stack: &[String], providers: &[String]) -> (Phase, Option<String>) {
@@ -227,6 +360,12 @@ fn classify(stack: &[String], providers: &[String]) -> (Phase, Option<String>) {
     }
     if stack
         .iter()
+        .any(|frame| frame.starts_with("android.app.Application.attach("))
+    {
+        return (Phase::AttachApplication, None);
+    }
+    if stack
+        .iter()
         .any(|frame| frame.starts_with("android.app.LoadedApk.makeApplicationInner("))
     {
         return (Phase::CreateApplication, None);
@@ -234,10 +373,17 @@ fn classify(stack: &[String], providers: &[String]) -> (Phase, Option<String>) {
     (Phase::Framework, None)
 }
 
-fn print_report(started: Instant, ended: Instant, observations: &[Observation], samples: usize) {
+fn print_report(
+    started: Instant,
+    ended: Instant,
+    observations: &[Observation],
+    samples: usize,
+    interval: Duration,
+) {
     let order = [
         Phase::Framework,
         Phase::CreateApplication,
+        Phase::AttachApplication,
         Phase::InstallProviders,
         Phase::ApplicationOnCreate,
         Phase::Finish,
@@ -254,6 +400,13 @@ fn print_report(started: Instant, ended: Instant, observations: &[Observation], 
         if to <= from {
             continue;
         }
+        if let Some((before, after)) = observation.request {
+            println!(
+                "bind-trace: sample +{}ms phase={:?} providers={before:?}/{after:?}",
+                from.saturating_duration_since(started).as_millis(),
+                observation.phase
+            );
+        }
         let duration = (to - from).as_millis();
         *durations.entry(observation.phase).or_default() += duration;
         if observation.phase == Phase::InstallProviders {
@@ -264,7 +417,7 @@ fn print_report(started: Instant, ended: Instant, observations: &[Observation], 
     }
     println!(
         "apphost: handleBindApplication breakdown ({} ms stack sampling, {samples} samples):",
-        SAMPLE_INTERVAL.as_millis()
+        interval.as_millis()
     );
     for phase in order {
         println!(
@@ -286,6 +439,23 @@ fn print_report(started: Instant, ended: Instant, observations: &[Observation], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_sampling_interval_is_bounded() {
+        for value in [None, Some("bad"), Some("0"), Some("1"), Some("101")] {
+            assert_eq!(sample_interval(value), Duration::from_millis(20));
+        }
+        assert_eq!(sample_interval(Some("2")), Duration::from_millis(2));
+    }
+
+    #[test]
+    fn attach_is_distinct_from_make_application() {
+        let stack = [
+            "android.app.Application.attach(Application.java:1)".to_owned(),
+            "android.app.LoadedApk.makeApplicationInner(LoadedApk.java:2)".to_owned(),
+        ];
+        assert_eq!(classify(&stack, &[]), (Phase::AttachApplication, None));
+    }
 
     #[test]
     fn stack_sampling_distinguishes_framework_application_and_providers() {

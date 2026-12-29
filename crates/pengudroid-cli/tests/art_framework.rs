@@ -1,6 +1,6 @@
 //! Uses the optional local Android sysroot to check real framework behavior.
 //! Ordinary unit tests cannot detect an empty WindowConfiguration or a native
-//! KeyCharacterMap parcel mismatch. No compositor or APK is needed here.
+//! KeyCharacterMap parcel mismatch. No compositor or external APK is needed.
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -29,6 +29,17 @@ fn run_framework_probe(
     blast: bool,
     native_display: bool,
     extra_env: &[(&str, &str)],
+) -> String {
+    run_framework_child(sysroot, label, blast, native_display, extra_env, None)
+}
+
+fn run_framework_child(
+    sysroot: &Path,
+    label: &str,
+    blast: bool,
+    native_display: bool,
+    extra_env: &[(&str, &str)],
+    bind_apk: Option<&Path>,
 ) -> String {
     let _turn = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let binary = std::env::current_exe()
@@ -76,6 +87,19 @@ fn run_framework_probe(
         command
             .env_remove("PENGUDROID_PROBE_BLAST_LIFECYCLE")
             .env("PENGUDROID_PROBE_PLATFORM_STATE", "1");
+    }
+    if let Some(apk) = bind_apk {
+        // Use the ordinary launcher path, including VM classpath separation,
+        // but stop before the persistent main loop. Isolate legacy /tmp data too.
+        command
+            .args(["--bind-app", "--main", "android.app.ActivityThread", "--classpath"])
+            .arg(apk)
+            .env("TMPDIR", &dir)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("PENGUDROID_DATA_ROOT", dir.join("data"))
+            .env("PENGUDROID_NATIVE_LIB_DIR", dir.join("lib"))
+            .env("PENGUDROID_PROBE_BIND_APPLICATION", "1")
+            .env_remove("PENGUDROID_LAUNCH_ACTIVITY");
     }
     command.envs(extra_env.iter().copied());
     let child = command.spawn().unwrap();
@@ -220,6 +244,7 @@ fn android17_process_identity_under_checkjni() {
         "process-identity: API-37 Linux nativeGetuid/nativeGeteuid/nativeGetgid/nativeGetegid registered (CriticalNative), uid=10000 gid=10000",
         "process-identity: Java Linux/Os uid=10000 euid=10000 gid=10000 egid=10000; Process.myUid=10000",
         "process-identity: VMRuntime target SDK = 34",
+        "apphost: native target SDK = 34, device API = 37",
         "process-identity: host libc getuid/geteuid/getgid/getegid unchanged",
         "process-identity: stable guest uid/gid=10000 passed",
     ] { assert!(text.contains(expected), "missing {expected}:\n{text}"); }
@@ -242,15 +267,113 @@ fn android17_main_dispatch_under_checkjni() {
         &[
             ("PENGUDROID_PROBE_MAIN_THREAD", "1"),
             ("PENGUDROID_PROBE_MAIN_DISPATCH", "1"),
+            ("PENGUDROID_TRACE_STARTUP_EXCEPTION", "1"),
         ],
     );
     for expected in [
         "main-dispatch: sMainThreadHandler identity and main Looper passed",
         "main-dispatch: background SharedPreferences.notifyListeners dispatched on main",
         "main-dispatch: background Handler.post Runnable executed by API-37 Looper.loopOnce",
+        "main-dispatch: initial Activity queue checkpoint passed",
+        "startup-exception: depth=0 type=java.util.regex.PatternSyntaxException message=utf16-length:",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
+    assert!(!text.contains("JNI DETECTED ERROR"), "{text}");
+}
+
+#[test]
+fn android17_main_handler_bind_under_checkjni() {
+    let Some(sysroot) = optional_android17_sysroot() else {
+        return;
+    };
+    let apk = sysroot.join("system/app/BasicDreams/BasicDreams.apk");
+    if !apk.is_file() {
+        eprintln!("skipping: optional API-37 BasicDreams fixture not present");
+        return;
+    }
+    for (label, pool) in [("api37-bind", "0"), ("api37-bind-ndk", "1")] {
+        let text = run_framework_child(
+            &sysroot,
+            label,
+            false,
+            false,
+            &[("PENGUDROID_BINDER_POOL", pool)],
+            Some(&apk),
+        );
+        assert!(text.contains("package-query: archive metadata and 0 hosted providers survived Binder"), "{text}");
+        let dispatched = text.find("apphost: dispatching BIND_APPLICATION").expect(&text);
+        let returned = text.find("ms (main Handler)").expect(&text);
+        let initial = text.find("app: mInitialApplication = android.app.Application").expect(&text);
+        let finished = text.find("art-test: application bind probe complete").expect(&text);
+        assert!(dispatched < returned && returned < initial && initial < finished, "{text}");
+        assert_eq!(text.matches("apphost: dispatching BIND_APPLICATION").count(), 1);
+        assert!(!text.contains("JNI DETECTED ERROR"), "{text}");
+        assert!(!text.contains("entering the main Looper"), "{text}");
+        let started = text.find("art: binder NDK thread pool started");
+        if pool == "1" {
+            assert!(started.is_some_and(|at| at < dispatched), "{text}");
+            assert!(!text[dispatched..].contains("Thread Pool max thread count is 0"), "{text}");
+        } else {
+            assert!(started.is_none(), "{text}");
+        }
+    }
+}
+
+/// A fast provider can be installed between two samples of the main stack.
+/// Verify the framework registration, not just the host's list builder.
+#[test]
+fn android17_provider_registration_under_checkjni() {
+    let Some(sysroot) = optional_android17_sysroot() else {
+        return;
+    };
+    let apk = sysroot.join("system/app/BookmarkProvider/BookmarkProvider.apk");
+    if !apk.is_file() {
+        eprintln!("skipping: optional API-37 BookmarkProvider fixture not present");
+        return;
+    }
+    let text = run_framework_child(
+        &sysroot,
+        "api37-provider-registration",
+        false,
+        false,
+        &[("PENGUDROID_TRACE_BIND", "1"), ("PENGUDROID_TRACE_BIND_MS", "2")],
+        Some(&apk),
+    );
+    assert!(text.contains("apphost: Android archive metadata compileSdk="), "{text}");
+    assert!(text.contains("package-query: archive metadata and 1 hosted providers survived Binder"), "{text}");
+    assert!(text.contains("breakdown (2 ms stack sampling,"), "{text}");
+    // Scheduling may miss a particular phase, but a sample taken while
+    // this fixture is bound must never report a null provider request.
+    for sample in text.lines().filter(|line| line.starts_with("bind-trace: sample ")) {
+        assert!(!sample.contains("Null"), "{sample}");
+    }
+    for (boundary, count) in [("before", 0), ("after", 1)] {
+        let expected = format!(
+            "bind-trace: providers {boundary} request=original(1) original_count=1 restricted_backup=false local_by_name={count}"
+        );
+        assert!(text.contains(&expected), "{text}");
+    }
+    assert!(text.contains("art-test: application bind probe complete"), "{text}");
+    assert!(!text.contains("JNI DETECTED ERROR"), "{text}");
+}
+
+#[test]
+fn android17_package_queries_under_checkjni() {
+    let Some(sysroot) = optional_android17_sysroot() else {
+        return;
+    };
+    let text = run_framework_probe(
+        &sysroot,
+        "api37-package-queries",
+        false,
+        false,
+        &[
+            ("PENGUDROID_PROBE_MAIN_THREAD", "1"),
+            ("PENGUDROID_PROBE_PACKAGE_QUERIES", "1"),
+        ],
+    );
+    assert!(text.contains("package-query: all 8 API-37 projections and verified signers passed"), "{text}");
     assert!(!text.contains("JNI DETECTED ERROR"), "{text}");
 }
 

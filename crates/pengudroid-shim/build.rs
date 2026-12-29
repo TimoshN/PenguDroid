@@ -42,15 +42,16 @@ mod vlog;
 
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    compile_c_shims(&out_dir);
+    let has_c_shims = compile_c_shims(&out_dir);
     compile_jump_shim(&out_dir);
     compile_math_shim(&out_dir);
     compile_syscall_paths(&out_dir);
-    write_version_script(&out_dir);
+    write_version_script(&out_dir, has_c_shims);
 
     println!("cargo:rustc-check-cfg=cfg(has_variadic_log)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/vlog.rs");
+    println!("cargo:rerun-if-changed=src/log_exports.txt");
     println!("cargo:rerun-if-changed=src/pathshim.rs");
     println!("cargo:rerun-if-changed=src/jump.rs");
     println!("cargo:rerun-if-changed=src/jump_aarch64.rs");
@@ -462,7 +463,7 @@ fn compile_syscall_paths(out_dir: &PathBuf) {
 /// * `vlog.c` — the C-variadic log entry points.
 /// * `pathshim.c` — the C-variadic `open`/`openat` family, which need the
 ///   optional `mode_t` argument that stable Rust cannot express.
-fn compile_c_shims(out_dir: &PathBuf) {
+fn compile_c_shims(out_dir: &PathBuf) -> bool {
     let dir = out_dir.join("cshims");
     std::fs::create_dir_all(&dir).expect("create C build dir");
     let a_path = dir.join("libpengudroid_cshims.a");
@@ -486,7 +487,7 @@ fn compile_c_shims(out_dir: &PathBuf) {
                 "cargo:warning=pengudroid-shim: no working C compiler; \
                  C-implemented entry points ({name}.c) are omitted"
             );
-            return;
+            return false;
         }
         objects.push(o_path);
     }
@@ -509,12 +510,57 @@ fn compile_c_shims(out_dir: &PathBuf) {
             println!("cargo:rustc-cdylib-link-arg=-Wl,--undefined={sym}");
         }
         println!("cargo:rustc-cfg=has_variadic_log");
+        true
     } else {
         println!(
             "cargo:warning=pengudroid-shim: could not archive the C shims; \
              C-implemented entry points are omitted"
         );
+        false
     }
+}
+
+// Emit the version script and the assembly invocation list from the same
+// declarations. Only integer/pointer ABI-compatible functions belong here.
+fn guest_libc_exports(dir: &std::path::Path, libc_globals: &mut String) -> String {
+    let arm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm");
+    let baseline = if arm { "GLIBC_2.4" } else { "GLIBC_2.17" };
+    let mut asm = String::new();
+    let mut libc_n = String::new();
+    let mut forward = |name: &str, host: &str, guest: &str, node: &mut String| {
+        writeln!(asm, "    pd_libc_forward {name}, {host}, {guest}").unwrap();
+        write!(node, "; {name}").unwrap();
+    };
+    for name in [
+        "memset", "memcpy", "memmove", "memcmp", "memchr", "memrchr", "memmem",
+        "read", "write", "close", "lseek", "malloc", "calloc", "realloc", "free",
+        "posix_memalign", "munmap", "mprotect", "madvise", "__stack_chk_fail",
+        "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
+        "strstr", "strchr", "strrchr", "strcpy", "strncpy", "strdup", "strndup",
+        "strspn", "strcspn", "strpbrk", "strcat", "strncat", "strtok_r",
+        "atoi", "strtol", "strtoul", "strtoll", "strtoull", "getpid", "getuid",
+        "pthread_self", "pthread_getcpuclockid",
+        // Bionic's unqualified time_t is a signed long, including LP32.
+        // ARM's separate time64 entry points are handled in lib.rs.
+        "time", "gmtime", "gmtime_r", "localtime", "localtime_r", "mktime", "timegm",
+        "strftime", "tzset", "gettimeofday", "sleep", "usleep", "sched_yield", "abort",
+    ] {
+        forward(name, baseline, "LIBC", libc_globals);
+    }
+    forward("clock_gettime", "GLIBC_2.17", "LIBC", libc_globals);
+    forward("gettid", "GLIBC_2.30", "LIBC", libc_globals);
+    forward("getauxval", if arm { "GLIBC_2.16" } else { baseline }, "LIBC", libc_globals);
+    if arm {
+        // ARM EABI has a different memset argument order; call the host's
+        // actual EABI entries, not the ISO C functions.
+        for op in ["memclr", "memcpy", "memmove", "memset"] {
+            for suffix in ["", "4", "8"] {
+                forward(&format!("__aeabi_{op}{suffix}"), baseline, "LIBC_N", &mut libc_n);
+            }
+        }
+    }
+    std::fs::write(dir.join("guest-libc.inc"), asm).expect("write guest libc forwarders");
+    libc_n
 }
 
 /// Assign the three anchor symbols to `LIBC`/`LIBM`/`LD`; everything else stays
@@ -523,28 +569,74 @@ fn compile_c_shims(out_dir: &PathBuf) {
 /// The C/assembly entry points are listed in the `LIBC` node as well: rustc
 /// emits its own export list for a cdylib, and a symbol that appears in *no*
 /// version node is hidden by it. Naming them here is what makes them visible.
-fn write_version_script(out_dir: &PathBuf) {
+fn write_version_script(out_dir: &PathBuf, has_c_shims: bool) {
     let map = out_dir.join("pengudroid-versions.map");
     // Bind unversioned guest exit() to the shim without interposing on a
     // host DSO's explicit exit@GLIBC_* reference.
     let mut libc_globals = String::from("__pengudroid_ver_libc; exit");
+    let mut libc_n = String::new();
+    let mut libc_q = String::new();
+    let mut libdl_android = String::new();
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
     {
         libc_globals.push_str("; readdir; readdir_r");
     }
-    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
-        libc_globals.push_str(
-            "; read; close; lseek; malloc; free; munmap; mprotect; strstr",
-        );
-    }
     if matches!(
         std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
         Ok("aarch64" | "arm")
     ) {
+        libc_n = guest_libc_exports(out_dir, &mut libc_globals);
         libc_globals.push_str(
             "; dlsym; dladdr; pthread_key_create; pthread_key_delete; pthread_getspecific; pthread_setspecific",
         );
+    }
+    // Never let a GLIBC-versioned host call use Bionic's smaller LP32 passwd.
+    // These aliases belong to the cdylib, not to host binaries using the rlib.
+    if matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("arm" | "aarch64"))
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        // The compat directory aliases libdl and libdl_android to this shim.
+        // Match API-37 symbol versions even without separate guest facades.
+        for (name, node) in [
+            ("android_get_device_api_level", &mut libc_q),
+            ("android_get_application_target_sdk_version", &mut libc_n),
+            ("android_set_application_target_sdk_version", &mut libdl_android),
+            ("android_dlopen_ext", &mut libc_globals),
+        ] {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,--defsym,{name}=__pengudroid_{name}");
+            write!(node, "; {name}").unwrap();
+        }
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,--defsym,dl_unwind_find_exidx=__pengudroid_dl_unwind_find_exidx");
+            libc_globals.push_str("; dl_unwind_find_exidx");
+        }
+        for name in [
+            "getpwuid", "getpwnam", "getpwuid_r", "getpwnam_r",
+            "getgrgid", "getgrnam", "getgrgid_r", "getgrnam_r", "setvbuf", "pthread_gettid_np",
+        ] {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,--defsym,{name}=__pengudroid_{name}");
+            let node = if matches!(name, "getgrgid_r" | "getgrnam_r") {
+                &mut libc_n
+            } else {
+                &mut libc_globals
+            };
+            write!(node, "; {name}").unwrap();
+        }
+    }
+    // The guest liblog facade tail-calls unique aliases, never its own
+    // public symbols. Both names refer to the same code and logger state.
+    if matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("arm" | "aarch64"))
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+        && has_c_shims
+        && std::env::var_os("CARGO_FEATURE_MEMDL").is_some()
+    {
+        for line in include_str!("src/log_exports.txt").lines() {
+            let (_, name) = line.split_once(' ').expect("liblog version and symbol");
+            let alias = format!("__pengudroid{name}");
+            println!("cargo:rustc-cdylib-link-arg=-Wl,--defsym,{alias}={name}");
+            write!(&mut libc_globals, "; {alias}").unwrap();
+        }
     }
     // On AArch64 these are the default LIBC implementations. Keeping them
     // unversioned also satisfies Android, but would additionally satisfy a
@@ -645,7 +737,13 @@ fn write_version_script(out_dir: &PathBuf) {
     let mut script = String::new();
     for node in NODES {
         let anchor = format!("__pengudroid_ver_{}", node.to_lowercase().replace('.', "_"));
-        script.push_str(&format!("{node} {{ global: {anchor}; }};"));
+        let extra = match *node {
+            "LIBC_N" => libc_n.as_str(),
+            "LIBC_Q" => libc_q.as_str(),
+            "LIBDL_ANDROID" => libdl_android.as_str(),
+            _ => "",
+        };
+        script.push_str(&format!("{node} {{ global: {anchor}{extra}; }};"));
     }
     // LLD processes a same-named versioned alias and its base implementation
     // in script order. LIBC comes last so the Android entry remains @@LIBC

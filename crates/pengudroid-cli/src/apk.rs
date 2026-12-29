@@ -45,6 +45,10 @@ pub struct Component {
     /// `android:authorities` of a `<provider>` (a `;`-separated list is kept
     /// verbatim, which is what `ProviderInfo.authority` expects).
     pub authority: Option<String>,
+    /// Explicit android:process (including the leading ':' of private processes).
+    pub process: Option<String>,
+    /// Higher priority providers initialize first within their process.
+    pub init_order: i32,
     /// `android:grantUriPermissions` of a `<provider>`.
     pub grant_uri_permissions: bool,
     /// Whether a service must not run inside the app's process.
@@ -66,6 +70,12 @@ pub struct Component {
     pub config_changes: u32,
 }
 
+impl Component {
+    pub fn is_launcher_activity(&self) -> bool {
+        self.is_launcher && self.enabled && self.exported
+    }
+}
+
 /// Everything PenguDroid extracts from a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApkInfo {
@@ -74,6 +84,7 @@ pub struct ApkInfo {
     pub split_name: Option<String>,
     pub version_name: Option<String>,
     pub version_code: Option<u32>,
+    pub version_code_major: Option<u32>,
     pub min_sdk: Option<u32>,
     pub target_sdk: Option<u32>,
     /// `android:label` when it is an inline string (not a resource reference).
@@ -82,6 +93,11 @@ pub struct ApkInfo {
     pub label_res: Option<u32>,
     /// `android:name` of `<application>` (custom Application subclass).
     pub application_class: Option<String>,
+    pub app_component_factory: Option<String>,
+    pub application_process: Option<String>,
+    pub extract_native_libs: Option<bool>,
+    pub hardware_accelerated: Option<bool>,
+    pub supports_rtl: bool,
     /// `android:theme` of `<application>` as a resource id.
     pub application_theme: Option<u32>,
     /// `android:networkSecurityConfig` of `<application>` as a resource id.
@@ -98,6 +114,16 @@ pub struct ApkInfo {
     pub uses_features: Vec<String>,
     /// The MAIN/LAUNCHER activity, if one is declared.
     pub main_activity: Option<String>,
+    /// Manifest component used by the launcher Intent, before alias resolution.
+    pub launcher_component: Option<String>,
+}
+
+/// Android expands private process names; global names do not use class-name
+/// resolution. A missing process inherits the containing application.
+fn process_name(package: &str, name: Option<String>) -> Option<String> {
+    name.filter(|s| !s.is_empty()).map(|s| {
+        if s.starts_with(':') { format!("{package}{s}") } else { s }
+    })
 }
 
 impl ApkInfo {
@@ -112,6 +138,52 @@ impl ApkInfo {
         } else {
             name.to_string()
         }
+    }
+
+    /// ApplicationInfo flags for the installed, code-bearing package.
+    pub fn application_flags(&self) -> i32 {
+        const HAS_CODE: i32 = 1 << 2;
+        const SUPPORTS_SCREEN_DENSITIES: i32 = 1 << 13;
+        const SUPPORTS_RTL: i32 = 1 << 22;
+        const INSTALLED: i32 = 1 << 23;
+        const EXTRACT_NATIVE_LIBS: i32 = 1 << 28;
+        const HARDWARE_ACCELERATED: i32 = 1 << 29;
+        let mut flags = HAS_CODE | SUPPORTS_SCREEN_DENSITIES | INSTALLED;
+        if self.hardware_accelerated.unwrap_or(self.target_sdk.unwrap_or(37) >= 14) {
+            flags |= HARDWARE_ACCELERATED;
+        }
+        if self.extract_native_libs.unwrap_or(true) {
+            flags |= EXTRACT_NATIVE_LIBS;
+        }
+        if self.supports_rtl {
+            flags |= SUPPORTS_RTL;
+        }
+        flags
+    }
+
+    pub fn long_version_code(&self) -> i64 {
+        (i64::from(self.version_code_major.unwrap_or(0)) << 32)
+            | i64::from(self.version_code.unwrap_or(1))
+    }
+
+    /// The hosted runtime only binds the application's primary process.
+    /// A component without an explicit process inherits the application's.
+    pub fn bind_providers(&self, classes: &DexClassIndex) -> Vec<Component> {
+        let primary = self.application_process.as_deref().unwrap_or(&self.package);
+        let mut providers: Vec<_> = self.providers.iter().filter(|provider| {
+            if !provider.enabled || provider.process.as_deref().is_some_and(|p| p != primary) {
+                return false;
+            }
+            // AppComponentFactory can supply its own ClassLoader and can
+            // instantiate providers not defined in the initial DEX files.
+            if self.app_component_factory.is_none() && !classes.contains(&provider.name) {
+                println!("apphost: skipping provider {} (class not in the APK)", provider.name);
+                return false;
+            }
+            true
+        }).cloned().collect();
+        providers.sort_by_key(|provider| std::cmp::Reverse(provider.init_order));
+        providers
     }
 
     /// `android:screenOrientation` declared for `activity` (a resolved class
@@ -590,14 +662,26 @@ pub fn prepare_runtime_dex_class_path(classpath: &[String]) -> Result<Option<Str
     let Some(prefix) = std::env::var_os("PENGUDROID_PREFIX") else {
         return Ok(None);
     };
-    let root = PathBuf::from(prefix)
-        .join("code_cache")
-        .join("pengudroid-dex-v2");
-    let cached = prepare_dex_cache(classpath, &root)?;
+    let direct = std::env::var("PENGUDROID_APK_CLASSPATH").as_deref() == Ok("1");
+    let cached = runtime_dex_cache(classpath, std::path::Path::new(&prefix), direct)?;
     if let Some(cached) = &cached {
         let _ = RUNTIME_DEX_CLASSPATH.set(cached.clone());
     }
     Ok(cached)
+}
+
+fn runtime_dex_cache(
+    classpath: &[String],
+    prefix: &std::path::Path,
+    direct: bool,
+) -> Result<Option<String>, String> {
+    if direct {
+        // Keep the APK locations and ZIP resources visible to PathClassLoader.
+        // Do not publish a cached DEX path or change any existing OAT links.
+        println!("dex-cache: direct APK class path ({} APKs)", classpath.len());
+        return Ok(None);
+    }
+    prepare_dex_cache(classpath, &prefix.join("code_cache/pengudroid-dex-v2"))
 }
 
 /// Validate an existing receipt only. An early Qt check never extracts or
@@ -912,6 +996,39 @@ impl NativeLib {
 /// List the native libraries in an APK across every ABI it ships.
 pub fn native_libs(path: &str) -> Result<Vec<NativeLib>, String> {
     Ok(native_lib_entries(ApkFile::open(path)?.entries.into_iter().map(|entry| entry.name)))
+}
+
+/// Keep the originals separate from both the prepared ELF cache and installed
+/// libraries. The supervising launcher owns this directory until ART exits.
+pub(crate) fn stage_original_libraries(
+    cache: &std::path::Path,
+    apks: &[String],
+    abi: &str,
+) -> Result<tempfile::TempDir, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let cache = cache.canonicalize().map_err(|e| format!("{}: {e}", cache.display()))?;
+    let dir = tempfile::Builder::new().prefix("apk-libs-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(cache).map_err(|e| format!("cannot stage APK libraries: {e}"))?;
+    let prefix = format!("lib/{abi}/");
+    for path in apks {
+        let apk = ApkFile::open(path)?;
+        for entry in &apk.entries {
+            let Some(name) = entry.name.strip_prefix(&prefix) else { continue };
+            if !name.ends_with(".so") || name.contains('/') {
+                continue;
+            }
+            // Fail on collisions, including duplicates across split APKs.
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .mode(0o400).open(dir.path().join(name))
+                .map_err(|e| format!("cannot stage {} from {path}: {e}", entry.name))?;
+            let bytes = apk.extract(&entry.name)?;
+            file.write_all(&bytes).map_err(|e| format!("cannot write {name}: {e}"))?;
+        }
+    }
+    Ok(dir)
 }
 
 /// List the native libraries of an in-memory APK.
@@ -1356,7 +1473,6 @@ impl LiteralViewTarget {
 #[derive(Default)]
 struct Frame {
     /// Resolved component name, set for component frames.
-    resolved_name: Option<String>,
     /// Index into the matching `ApkInfo` component vector.
     comp_index: Option<usize>,
     comp_kind: Option<CompKind>,
@@ -1405,6 +1521,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
     let mut refs = ManifestRefs::default();
     let mut pool: Vec<String> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
+    let mut alias_names = std::collections::BTreeMap::new();
 
     // Walk the chunk stream, starting just past the 8-byte file header.
     let mut off = header_size;
@@ -1430,6 +1547,7 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                         info.split_name = attr_str(&pool, &attrs, "split").filter(|s| !s.is_empty());
                         info.version_name = attr_str(&pool, &attrs, "versionName");
                         info.version_code = attr_int(&pool, &attrs, "versionCode");
+                        info.version_code_major = attr_int(&pool, &attrs, "versionCodeMajor");
                     }
                     "uses-sdk" => {
                         info.min_sdk = attr_int(&pool, &attrs, "minSdkVersion");
@@ -1456,6 +1574,13 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                             info.label = attr_str(&pool, &attrs, "label");
                         }
                         info.application_theme = attr_ref(&attrs, "theme");
+                        info.app_component_factory = attr_str(&pool, &attrs, "appComponentFactory")
+                            .filter(|s| !s.is_empty())
+                            .map(|name| info.resolve(&name));
+                        info.application_process = process_name(&info.package, attr_str(&pool, &attrs, "process"));
+                        info.extract_native_libs = attr_bool(&attrs, "extractNativeLibs");
+                        info.hardware_accelerated = attr_bool(&attrs, "hardwareAccelerated");
+                        info.supports_rtl = attr_bool(&attrs, "supportsRtl").unwrap_or(false);
                         info.network_security_config = attr_ref(&attrs, "networkSecurityConfig");
                         info.uses_cleartext_traffic = attr_bool(&attrs, "usesCleartextTraffic");
                         if let Some(n) = attr_str(&pool, &attrs, "name") {
@@ -1494,6 +1619,8 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                             is_launcher: false,
                             theme: attr_ref(&attrs, "theme"),
                             authority,
+                            process: process_name(&info.package, attr_str(&pool, &attrs, "process")),
+                            init_order: attr_int(&pool, &attrs, "initOrder").unwrap_or(0) as i32,
                             grant_uri_permissions: attr_bool(&attrs, "grantUriPermissions")
                                 .unwrap_or(false),
                             // If an explicit value is a resource we cannot resolve here,
@@ -1530,7 +1657,6 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 info.providers.len() - 1
                             }
                         };
-                        frame.resolved_name = Some(resolved);
                         frame.comp_index = Some(idx);
                         frame.comp_kind = Some(kind);
                         frame.explicit_exported = explicit;
@@ -1547,10 +1673,11 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                     // real class to instantiate (there is no package manager here
                     // to resolve aliases at launch time).
                     "activity-alias" => {
-                        let target = attr_str(&pool, &attrs, "targetActivity")
-                            .map(|t| info.resolve(&t))
-                            .or_else(|| attr_str(&pool, &attrs, "name").map(|n| info.resolve(&n)));
-                        if let Some(resolved) = target {
+                        let target = attr_str(&pool, &attrs, "targetActivity");
+                        let name = attr_str(&pool, &attrs, "name");
+                        if let (Some(target), Some(name)) = (target, name) {
+                            let resolved = info.resolve(&target);
+                            alias_names.insert(info.activities.len(), info.resolve(&name));
                             let explicit = attr_bool(&attrs, "exported");
                             let component = Component {
                                 name: resolved.clone(),
@@ -1559,6 +1686,8 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                 is_launcher: false,
                                 theme: attr_ref(&attrs, "theme"),
                                 authority: None,
+                                process: None,
+                                init_order: 0,
                                 grant_uri_permissions: false,
                                 isolated_process: false,
                                 service_actions: Vec::new(),
@@ -1576,7 +1705,6 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                             };
                             info.activities.push(component);
                             let idx = info.activities.len() - 1;
-                            frame.resolved_name = Some(resolved);
                             frame.comp_index = Some(idx);
                             frame.comp_kind = Some(CompKind::Activity);
                             frame.explicit_exported = explicit;
@@ -1674,25 +1802,10 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
                                     }
                                 }
                             }
-                            if frame.intent_main && frame.intent_launcher {
-                                match parent.comp_kind {
-                                    Some(CompKind::Activity) => {
-                                        info.activities[idx].is_launcher = true
-                                    }
-                                    Some(CompKind::Service) => {
-                                        info.services[idx].is_launcher = true
-                                    }
-                                    Some(CompKind::Receiver) => {
-                                        info.receivers[idx].is_launcher = true
-                                    }
-                                    Some(CompKind::Provider) => {
-                                        info.providers[idx].is_launcher = true
-                                    }
-                                    None => {}
-                                }
-                                if info.main_activity.is_none() {
-                                    info.main_activity = parent.resolved_name.clone();
-                                }
+                            if parent.comp_kind == Some(CompKind::Activity)
+                                && frame.intent_main && frame.intent_launcher
+                            {
+                                info.activities[idx].is_launcher = true;
                             }
                         }
                     }
@@ -1730,6 +1843,13 @@ fn parse_axml(data: &[u8]) -> Result<(ApkInfo, ManifestRefs), String> {
         off += csize;
     }
 
+    // Wait until default exported values have been resolved. A filter
+    // on a service, receiver or disabled alias is not a launch target.
+    if let Some(index) = info.activities.iter().position(Component::is_launcher_activity) {
+        let target = &info.activities[index].name;
+        info.main_activity = Some(target.clone());
+        info.launcher_component = Some(alias_names.remove(&index).unwrap_or_else(|| target.clone()));
+    }
     Ok((info, refs))
 }
 
@@ -1893,6 +2013,21 @@ mod tests {
         std::fs::write(shipped.join("000-classes123.vdex"), b"vdex").unwrap();
         let dex = prepare_dex_cache(&paths, &root).unwrap().unwrap();
         assert_eq!(install_precompiled_odex(&paths, &dex, true).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_apk_classpath_ignores_cache_without_replacing_it() {
+        let dir = scratch("direct-classpath");
+        let apk = dir.join("base.apk");
+        std::fs::write(&apk, make_zip("classes.dex", &[1; 128])).unwrap();
+        let paths = [apk.display().to_string()];
+        assert!(runtime_dex_cache(&paths, &dir, true).unwrap().is_none());
+        assert!(!dir.join("code_cache").exists());
+        let cached = runtime_dex_cache(&paths, &dir, false).unwrap().unwrap();
+        assert!(runtime_dex_cache(&paths, &dir, true).unwrap().is_none());
+        assert_eq!(std::fs::read(&cached).unwrap(), [1; 128]);
+        assert_eq!(runtime_dex_cache(&paths, &dir, false).unwrap(), Some(cached));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2244,6 +2379,77 @@ mod tests {
     }
 
     #[test]
+    fn component_factory_can_supply_providers_outside_the_static_dex_index() {
+        let mut b = Axml::new();
+        b.start("manifest", &[
+            ("package", A::Str("org.example")),
+            ("versionCode", A::Int(7)),
+            ("versionCodeMajor", A::Int(2)),
+        ]);
+        b.start("application", &[
+            ("appComponentFactory", A::Str(".Factory")),
+            ("extractNativeLibs", A::Bool(false)),
+            ("hardwareAccelerated", A::Bool(true)),
+            ("supportsRtl", A::Bool(true)),
+        ]);
+        for (name, process, priority, enabled) in [
+            (".First", "org.example", 1, true),
+            (".Remote", ":worker", 10, true),
+            (".Second", "org.example", 1, true),
+            (".Disabled", "org.example", 20, false),
+        ] {
+            b.start("provider", &[
+                ("name", A::Str(name)),
+                ("process", A::Str(process)),
+                ("initOrder", A::Int(priority)),
+                ("enabled", A::Bool(enabled)),
+            ]);
+            b.end("provider");
+        }
+        b.start("provider", &[("name", A::Str(".Early")), ("initOrder", A::Int(99))]);
+        b.end("provider");
+        b.end("application");
+        b.end("manifest");
+        let (mut info, _) = parse_axml(&b.finish()).unwrap();
+        assert_eq!(info.app_component_factory.as_deref(), Some("org.example.Factory"));
+        assert_eq!(info.long_version_code(), (2i64 << 32) | 7);
+        assert_eq!(info.extract_native_libs, Some(false));
+        assert_eq!(info.hardware_accelerated, Some(true));
+        assert!(info.supports_rtl);
+        assert_eq!(info.application_flags() & 0x30c0_0000, 0x20c0_0000);
+        let classes = DexClassIndex::default();
+        let providers = info.bind_providers(&classes);
+        assert_eq!(providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                   ["org.example.Early", "org.example.First", "org.example.Second"]);
+        info.app_component_factory = None;
+        assert!(info.bind_providers(&classes).is_empty());
+    }
+
+    #[test]
+    fn private_process_names_expand_and_components_inherit_the_application_process() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("org.test"))]);
+        b.start("application", &[("process", A::Str(":main")), ("appComponentFactory", A::Str(".Factory"))]);
+        b.start("provider", &[("name", A::Str(".Implicit"))]);
+        b.end("provider");
+        b.start("provider", &[("name", A::Str(".Explicit")), ("process", A::Str("org.test:main"))]);
+        b.end("provider");
+        b.start("provider", &[("name", A::Str(".Remote")), ("process", A::Str(":other"))]);
+        b.end("provider");
+        b.start("service", &[("name", A::Str(".Service")), ("process", A::Str("org.external"))]);
+        b.end("service");
+        b.end("application");
+        b.end("manifest");
+        let (info, _) = parse_axml(&b.finish()).unwrap();
+        assert_eq!(info.application_process.as_deref(), Some("org.test:main"));
+        assert_eq!(info.providers[2].process.as_deref(), Some("org.test:other"));
+        assert_eq!(info.services[0].process.as_deref(), Some("org.external"));
+        let selected = info.bind_providers(&DexClassIndex::default());
+        assert_eq!(selected.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                   ["org.test.Implicit", "org.test.Explicit"]);
+    }
+
+    #[test]
     fn application_label_preserves_resource_id_for_android() {
         let mut b = Axml::new();
         b.start("manifest", &[("package", A::Str("com.example.demo"))]);
@@ -2499,6 +2705,45 @@ mod tests {
     }
 
     #[test]
+    fn launcher_requires_an_enabled_exported_activity_or_alias() {
+        let mut b = Axml::new();
+        b.start("manifest", &[("package", A::Str("org.example"))]);
+        b.start("application", &[]);
+        for (tag, name, enabled, exported) in [
+            ("receiver", ".Receiver", true, true),
+            ("service", ".Service", true, true),
+            ("activity", ".Disabled", false, true),
+            ("activity", ".Private", true, false),
+            ("activity-alias", ".Entry", true, true),
+        ] {
+            let mut attrs = vec![
+                ("name", A::Str(name)),
+                ("enabled", A::Bool(enabled)),
+                ("exported", A::Bool(exported)),
+            ];
+            if tag == "activity-alias" {
+                attrs.push(("targetActivity", A::Str(".Private")));
+            }
+            b.start(tag, &attrs);
+            b.start("intent-filter", &[]);
+            b.start("action", &[("name", A::Str("android.intent.action.MAIN"))]);
+            b.end("action");
+            b.start("category", &[("name", A::Str("android.intent.category.LAUNCHER"))]);
+            b.end("category");
+            b.end("intent-filter");
+            b.end(tag);
+        }
+        b.end("application");
+        b.end("manifest");
+        let (info, _) = parse_axml(&b.finish()).unwrap();
+        assert_eq!(info.main_activity_name(), Some("org.example.Private"));
+        assert_eq!(info.launcher_component.as_deref(), Some("org.example.Entry"));
+        assert!(!info.activities[0].is_launcher_activity());
+        assert!(!info.activities[1].is_launcher_activity());
+        assert!(info.activities[2].is_launcher_activity());
+    }
+
+    #[test]
     fn parses_demo_manifest() {
         let axml = demo_manifest_axml();
         let (info, _) = parse_axml(&axml).expect("parse_axml");
@@ -2723,6 +2968,38 @@ mod tests {
         assert!(!index.contains("com.example.ReferencedOnly"));
         assert!(dex_class_descriptors(b"not a DEX").is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn original_libraries_are_private_abi_specific_and_not_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let apk = |name: &str, entry: &str, data: &[u8]| {
+            let path = root.path().join(name);
+            std::fs::write(&path, make_zip(entry, data)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        for abi in ["armeabi-v7a", "arm64-v8a"] {
+            let entry = format!("lib/{abi}/libdemo.so");
+            let bytes = b"\x7fELF\0untouched";
+            let paths = [
+                apk("base.apk", "lib/x86/libdemo.so", b"wrong ABI"),
+                apk("split.apk", &entry, bytes),
+                apk("data.apk", &format!("lib/{abi}/data.so"), b"not ELF"),
+                apk("nested.apk", &format!("lib/{abi}/../outside.so"), b"ignored"),
+            ];
+            let stage = stage_original_libraries(root.path(), &paths, abi).unwrap();
+            let path = stage.path().join("libdemo.so");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o400);
+            assert_eq!(std::fs::read(stage.path().join("data.so")).unwrap(), b"not ELF");
+            assert!(!root.path().join("outside.so").exists());
+            let duplicate = [paths[1].clone(), paths[1].clone()];
+            assert!(stage_original_libraries(root.path(), &duplicate, abi).is_err());
+            assert_eq!(extract_named(&paths[1], &entry).unwrap(), bytes);
+            drop(stage);
+            assert!(!path.exists());
+        }
     }
 
     #[test]

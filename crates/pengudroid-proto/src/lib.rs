@@ -2572,6 +2572,8 @@ impl NotificationUpdate {
     }
 }
 
+pub mod package_query;
+
 /// Well-known ABI constants that PenguDroid must speak.
 pub mod abi {
     use crate::Ioctl;

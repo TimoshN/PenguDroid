@@ -19,6 +19,7 @@ mod aurora_settings;
 mod battery;
 mod audio;
 mod bind_trace;
+mod bionic;
 mod boot_dex_paging;
 mod broker;
 mod bundle;
@@ -41,6 +42,7 @@ mod keymap_gesture;
 mod launch_profile;
 mod launcher;
 mod locale;
+mod main_dispatch;
 mod main_thread_probe;
 mod native;
 mod nativelib;
@@ -87,6 +89,7 @@ pub fn real_main(args: &[String]) -> i32 {
         "keymap-preset" => cmd_keymap_preset(&args[2..]),
         "sysroot" => sysroot::sysroot(&args[2..]),
         "runtime" => runtime::runtime(&args[2..]),
+        "bionic" => bionic::run(&args[2..]),
         "art-test" => sysroot::art_test(&args[2..]),
         "__art" => sysroot::art_main(&args[2..]),
         "geometry" => geometry::run(&args[2..]),
@@ -843,7 +846,7 @@ fn print_help() {
          \n\
          COMMANDS:\n\
          \x20   run <app.apk> [--component C] [-- ARGS]    launch a guest window\n\
-         \x20   launch <app.apk> [--backend auto|native|art]\n\
+         \x20   launch <app.apk> [--backend auto|native|art] [--original-libs]\n\
          \x20                                              Proton-style launcher (prefix + backend)\n\
          \x20   extract <app.apkm|.xapk|.apks|.apk> [--dest DIR] [--abi A]\n\
          \x20                                              unpack a bundle: base + splits + OBB\n\
@@ -861,6 +864,9 @@ fn print_help() {
          \x20   runtime [--status] [--download]           find/prepare the Android runtime (no --sysroot needed)\n\
          \x20   keymap-preset [<package> [WxH]]             print a built-in keymap (no args: list them)\n\
          \x20   sysroot <dir>                               inspect an extracted Android system tree\n\
+         \x20   bionic --sysroot <dir> [--arch arm|arm64] [--qemu]   original Android linker + ART\n\
+         \x20   bionic stage-apk FILE NEW_DIR arm|arm64 [arm64]   stage a portable framework payload\n\
+         \x20     --classpath <apk|jar|dex> --main <class> [-- args...] | --apk <apk> --list | --exec <PIE>\n\
          \x20   art-test --sysroot <dir>                    try JNI_CreateJavaVM against it\n\
          \x20     [--classpath <apk|jar>] [--find-class <C>] [--main <C>]\n\
          \x20     [--jni-lib <so>] [--register-natives <so>]\n\

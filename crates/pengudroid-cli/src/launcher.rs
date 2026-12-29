@@ -347,6 +347,7 @@ pub fn launch(args: &[String]) -> i32 {
     let mut prefix_arg: Option<String> = None;
     let mut sysroot_arg: Option<String> = None;
     let mut backend_arg: Option<String> = None;
+    let mut original_libs = false;
     let mut component: Option<String> = None;
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
@@ -360,6 +361,7 @@ pub fn launch(args: &[String]) -> i32 {
             "--prefix" => prefix_arg = it.next().cloned(),
             "--sysroot" => sysroot_arg = it.next().cloned(),
             "--backend" => backend_arg = it.next().cloned(),
+            "--original-libs" => original_libs = true,
             "--component" => component = it.next().cloned(),
             "--width" => match it.next().and_then(|v| v.parse().ok()) {
                 Some(v) => width = Some(v),
@@ -406,15 +408,13 @@ pub fn launch(args: &[String]) -> i32 {
     ensure_hybris_static_tls_surplus();
     let Some(apk_path) = apk_path.map(expand_user_path).map(resolve_package_apk_path) else {
         eprintln!(
-            "usage: pengudroid launch <app.apk> [--backend auto|native|art] [--prefix DIR] \
+            "usage: pengudroid launch <app.apk> [--backend auto|native|art] [--original-libs] [--prefix DIR] \
              [--sysroot DIR] [--width PX] [--height PX] [--density DPI] [-- ARGS]"
         );
         return 2;
     };
-    if let Some(path) = signature_apk {
-        // SAFETY: launch option parsing is still single-threaded. The value is
-        // inherited by the ART helper and consumed before app binding.
-        unsafe { std::env::set_var("PENGUDROID_SIGNATURE_APK", expand_user_path(path)) };
+    if signature_apk.is_some() || std::env::var_os("PENGUDROID_SIGNATURE_APK").is_some() {
+        eprintln!("pengudroid: --signature-apk is obsolete; only the launched APK is verified");
     }
 
     report_startup_detail("Reading the APK manifest and choosing a launch backend");
@@ -446,6 +446,12 @@ pub fn launch(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    original_libs |= prefix_flag(&env, "PENGUDROID_ORIGINAL_LIBS");
+    if original_libs && (backend != Backend::Art || !cfg!(any(target_arch = "arm", target_arch = "aarch64"))) {
+        eprintln!("pengudroid launch: --original-libs requires native ARMv7 or AArch64 and --backend art");
+        return 2;
+    }
 
     // RPMs install the APKs in place. Only direct bundle launches need to
     // materialise the base and additional APKs in the app's private prefix.
@@ -664,7 +670,7 @@ pub fn launch(args: &[String]) -> i32 {
             // picks *which* activity the host launches, never the entry point.
             let main = "android.app.ActivityThread".to_string();
             // With `--bind-app` the host plays the part `system_server` plays on
-            // a device: it calls `handleBindApplication` and then
+            // a device: it posts `BIND_APPLICATION` and then calls
             // `handleLaunchActivity` for the manifest's launcher activity. That
             // is the only path that reaches `ViewRootImpl.performTraversals` and
             // therefore the only one that draws.
@@ -895,6 +901,36 @@ pub fn launch(args: &[String]) -> i32 {
                 &env,
                 std::env::var_os("PENGUDROID_QT_HOST").is_some(),
             );
+            // art-test may exec __art. Keep ownership here in the supervising
+            // process, and never reuse a directory containing prepared DSOs.
+            cmd.env_remove("PENGUDROID_ORIGINAL_LIB_DIR");
+            let _original_libraries = if original_libs {
+                let mut apks = vec![app_path.clone()];
+                apks.extend_from_slice(&split_paths);
+                let abi = crate::nativelib::host_abi();
+                let prefix = match prefix.canonicalize() {
+                    Ok(path) => path,
+                    Err(error) => {
+                        eprintln!("pengudroid launch: cannot resolve {}: {error}", prefix.display());
+                        return 1;
+                    }
+                };
+                let dir = match apk::stage_original_libraries(&prefix.join("code_cache"), &apks, abi) {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        eprintln!("pengudroid launch: {error}");
+                        return 1;
+                    }
+                };
+                println!("pengudroid launch: original {abi} libraries from {} APK(s)", apks.len());
+                cmd.env("PENGUDROID_PREFIX", prefix)
+                    .env("PENGUDROID_ORIGINAL_LIB_DIR", dir.path())
+                    .env("PENGUDROID_NATIVE_LIB_DIR", dir.path())
+                    .env("PENGUDROID_NATIVE_LIB_DIRS", dir.path());
+                Some(dir)
+            } else {
+                None
+            };
             if info.package == "ru.vk.store" {
                 // The child's HOME is the private Android prefix. Export to
                 // the launcher's Downloads instead, under Aurora's own grant.
@@ -915,9 +951,11 @@ pub fn launch(args: &[String]) -> i32 {
                             .map(|(_, value)| value.clone())
                     })
             };
+            // Packaged ODEX pairs target the extracted DEX locations, not the APK.
+            let direct = prefix_flag(&env, "PENGUDROID_APK_CLASSPATH");
             configure_art_execution(
                 &mut cmd,
-                crate::apk::precompiled_odex_count(&app_path),
+                if direct { 0 } else { crate::apk::precompiled_odex_count(&app_path) },
                 setting("PENGUDROID_ART_JIT").as_deref(),
                 setting("PENGUDROID_ART_VM_OPTIONS").as_deref(),
                 &preferences,
@@ -1029,16 +1067,19 @@ pub(crate) fn aurora_package_data_dir() -> Option<PathBuf> {
             return Some(data);
         }
     }
-    // Qt packages run their sidecar through ld-linux, so current_exe is the
-    // loader. Only accept the sidecar's resolved path in the APM layout.
+    // Qt supplies the sidecar path even when a legacy package uses ld-linux.
+    // Resolve the APM version once so the runtime and data stay together.
     if let Some(sidecar) = std::env::var_os("PENGUDROID_SELF_EXE")
         .and_then(|path| std::fs::canonicalize(path).ok())
     {
         if let Some(data) = aurora_qt_runtime_data_dir(&sidecar) {
-            return Some(data.to_owned());
+            return Some(data);
         }
     }
     let executable = std::env::current_exe().ok()?;
+    if let Some(data) = aurora_qt_runtime_data_dir(&executable) {
+        return Some(data);
+    }
     // Inside Firejail current_exe may be /usr/bin/<package> even though APM
     // stores its data below /opt/app. The executable name is the package name.
     if let Some(package) = executable.file_name() {
@@ -1056,15 +1097,17 @@ pub(crate) fn aurora_package_data_dir() -> Option<PathBuf> {
     data.is_dir().then_some(data)
 }
 
-fn aurora_qt_runtime_data_dir(sidecar: &Path) -> Option<&Path> {
-    let runtime_bin = sidecar.parent()?;
-    let data = runtime_bin.parent()?;
-    let package = data.parent()?.parent()?;
-    (sidecar.file_name()? == "pengudroid"
-        && runtime_bin.file_name()? == "runtime-bin"
-        && data.file_name()? == "data"
-        && package.parent()? == Path::new("/opt/app"))
-        .then_some(data)
+fn aurora_qt_runtime_data_dir(sidecar: &Path) -> Option<PathBuf> {
+    if sidecar.file_name()? != "pengudroid" {
+        return None;
+    }
+    let bin = sidecar.parent()?;
+    let version = match bin.file_name()?.to_str()? {
+        "libexec" => bin.parent()?,
+        "runtime-bin" if bin.parent()?.file_name()? == "data" => bin.parent()?.parent()?,
+        _ => return None,
+    };
+    (version.parent()?.parent()? == Path::new("/opt/app")).then(|| version.join("data"))
 }
 
 /// Keep the signed provider separate from libraries supplied by an arbitrary APK.
@@ -2369,6 +2412,14 @@ fn art_guest_clears_the_qt_hosts_platform_unless_explicitly_configured() {
     assert_eq!(cmd.get_envs().next(), Some((key, Some("custom".as_ref()))));
 }
 
+// Match Command's inherited environment and last-write-wins overrides.
+fn prefix_flag(env: &[(String, String)], key: &str) -> bool {
+    env.iter().rev().find(|(k, _)| k == key).map_or_else(
+        || std::env::var(key).as_deref() == Ok("1"),
+        |(_, value)| value == "1",
+    )
+}
+
 fn apply_env(cmd: &mut std::process::Command, env: &[(String, String)]) {
     for (k, v) in env {
         cmd.env(k, v);
@@ -2781,7 +2832,11 @@ mod tests {
     fn qt_runtime_uses_its_own_apm_payload() {
         let data = Path::new("/opt/app/io.github.denizomer10.Troika/3.16.50-2.qt/data");
         let binary = data.join("runtime-bin/pengudroid");
-        assert_eq!(aurora_qt_runtime_data_dir(&binary), Some(data));
+        assert_eq!(aurora_qt_runtime_data_dir(&binary).as_deref(), Some(data));
+        let helper = data.parent().unwrap().join("libexec/pengudroid");
+        assert_eq!(aurora_qt_runtime_data_dir(&helper).as_deref(), Some(data));
+        assert_eq!(aurora_qt_runtime_data_dir(&data.join("libexec/pengudroid")), None);
+        assert_eq!(aurora_qt_runtime_data_dir(Path::new("/tmp/app/1/libexec/pengudroid")), None);
         let other = Path::new("/tmp/Troika/3.16.50-2.qt/data/runtime-bin/pengudroid");
         assert_eq!(aurora_qt_runtime_data_dir(other), None);
         let probe = data.join("runtime-bin/diagnostic");

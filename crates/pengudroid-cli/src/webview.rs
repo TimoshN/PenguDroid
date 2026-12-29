@@ -330,35 +330,12 @@ pub(super) fn probe_tick(env: &JniEnv, thread: JObject) {
     *probe = None;
 }
 
-fn archive_package_manager(env: &JniEnv, context: JObject) -> Option<JObject> {
-    if context.is_null() { return None; }
-    let class = env.find_class("android/content/Context")?;
-    let get = env.method_id(class, "getPackageManager", "()Landroid/content/pm/PackageManager;")?;
-    let pm = env.call_object(context, get, &[])?;
-    (!pm.is_null()).then_some(pm)
-}
+use super::package_archive::package_manager as archive_package_manager;
 
 fn verify_archive(env: &JniEnv, pm: JObject, apk: &Path) -> Option<JObject> {
     let _span = crate::launcher::launch_span("webview.verify_provider_archive");
-    let pm_class = env.find_class("android/content/pm/PackageManager")?;
-    let parse = env.method_id(
-        pm_class,
-        "getPackageArchiveInfo",
-        "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
-    )?;
-    // GET_SIGNATURES | GET_META_DATA: the framework collects and verifies the
-    // APK certificates; never substitute the hosted app's placeholder signer.
-    let info = env.call_object(
-        pm,
-        parse,
-        &[
-            JValue {
-                l: env.new_string(&apk.display().to_string()),
-            },
-            JValue { i: 0xc0 },
-        ],
-    )?;
-    (!info.is_null()).then_some(info)
+    use pengudroid_proto::package_query::{GET_META_DATA, GET_SIGNATURES, GET_SIGNING_CERTIFICATES};
+    package_archive::read(env, pm, apk, (GET_SIGNATURES | GET_SIGNING_CERTIFICATES | GET_META_DATA) as i32)
 }
 
 /// Opt-in: use the same Android archive parser via the system context while
@@ -655,6 +632,7 @@ fn publish_provider(
         package,
     ]
     .map(|code| code as u32);
+    package_query::publish(env, info)?;
     let package_bytes = marshal_object(env, info, "android/content/pm/PackageInfo")?;
     let app_bytes = marshal_object(env, application, "android/content/pm/ApplicationInfo")?;
     let response_bytes = marshal_object(env, response, "android/webkit/WebViewProviderResponse")?;

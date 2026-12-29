@@ -27,11 +27,19 @@ use pengudroid_socket::Connection;
 
 use crate::mediasession::Operation;
 
+#[path = "binder/keystore2.rs"]
 mod keystore2;
+#[path = "binder/activity_resolve.rs"]
 mod activity_resolve;
+#[path = "binder/package_query.rs"]
+mod package_query;
+#[path = "binder/location_permission.rs"]
 mod location_permission;
+#[path = "binder/memory_info.rs"]
 mod memory_info;
+#[path = "binder/pending_broadcast.rs"]
 mod pending_broadcast;
+#[path = "binder/surface_control.rs"]
 pub(crate) mod surface_control;
 
 /// Protocol version `libbinder` expects from Android 10 onward.
@@ -4838,9 +4846,9 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         if let Some((weak, cookie, at)) = find_local_binder(data) {
             let previous = APP_THREAD_WEAK.swap(weak, Ordering::Relaxed);
             APP_THREAD_COOKIE.store(cookie, Ordering::Relaxed);
-            if previous != weak {
+            if previous != weak && trace_enabled() {
                 diag(&format!(
-                    "[binder] captured app thread weak={weak:#x} cookie={cookie:#x} (object at offset {at}, target handle {})\n",
+                    "[binder] captured local Binder (object at offset {at}, target handle {})\n",
                     tr.target_handle
                 ));
             }
@@ -5549,45 +5557,16 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
             }
         }
     }
-    if tr.target_handle == handle_for("package") && tr.code == IPM_GET_PACKAGE_INFO {
-        let data = if tr.data_size > 0 && tr.data_ptr != 0 {
+    if tr.target_handle == handle_for("package")
+        && matches!(tr.code, IPM_GET_PACKAGE_INFO | IPM_GET_APPLICATION_INFO | package_query::GET_PACKAGE_UID)
+    {
+        let data = if tr.data_ptr != 0 {
             std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
         } else {
             &[]
         };
-        let Some((package, _)) = after_interface_token(data, "android.content.pm.IPackageManager")
-            .and_then(|args| read_string16(args, 0))
-        else {
-            return Reply::unknown_transaction(tr, "invalid getPackageInfo arguments");
-        };
-        let is_hosted = package.as_deref().is_some_and(|name| {
-            HOSTED_PACKAGE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_deref()
-                == Some(name)
-        });
-        let hosted_info;
-        let webview_info;
-        let info = if is_hosted {
-            hosted_info = PACKAGE_INFO.lock().unwrap_or_else(|e| e.into_inner());
-            hosted_info.as_slice()
-        } else if let Some(provider) = published_webview(package.as_deref()) {
-            webview_info = provider;
-            webview_info.package.as_slice()
-        } else {
-            &[]
-        };
-        // AIDL readTypedObject expects a presence word even when no metadata
-        // is published for this name. Android maps typed null to
-        // NameNotFoundException.
-        parcel.extend_from_slice(&u32::from(!info.is_empty()).to_ne_bytes());
-        parcel.extend_from_slice(info);
-        if trace_enabled() {
-            diag(&format!(
-                "[binder]   -> PackageInfo {package:?} ({} bytes)\n",
-                info.len()
-            ));
+        if !package_query::reply(tr.code, data, &mut parcel) {
+            return Reply::unknown_transaction(tr, "invalid package metadata arguments");
         }
     }
     if tr.target_handle == handle_for("surface_composer_client") {
@@ -6164,7 +6143,8 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         }
     }
     if tr.target_handle == handle_for("package")
-        && tr.code == *IPM_GET_PACKAGES_FOR_UID.lock().unwrap_or_else(|e| e.into_inner())
+        && (tr.code == package_query::GET_NAME_FOR_UID
+            || tr.code == *IPM_GET_PACKAGES_FOR_UID.lock().unwrap_or_else(|e| e.into_inner()))
     {
         let uid = if tr.data_ptr != 0 && tr.data_size > 0 {
             let data = std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize);
@@ -6179,41 +6159,18 @@ unsafe fn make_reply(tr: &TransactionData, pid: i32) -> Reply {
         // Java Process.myUid() reports the virtual app UID; local Binder calls
         // such as MediaSession validation still report the kernel effective UID.
         let package = hosted.as_deref().filter(|_| {
-            uid == Some(libc::geteuid()) || (android_uid != u32::MAX && uid == Some(android_uid))
+            let kernel_uid = if cfg!(target_os = "android") { libc::getuid() } else { libc::geteuid() };
+            uid == Some(kernel_uid) || (android_uid != u32::MAX && uid == Some(android_uid))
         });
         // The reply already has its AIDL status word. A second zero before
         // the array length makes createStringArray() return an empty array.
         if let Some(package) = package {
-            parcel.extend_from_slice(&1i32.to_ne_bytes());
+            if tr.code != package_query::GET_NAME_FOR_UID {
+                parcel.extend_from_slice(&1i32.to_ne_bytes());
+            }
             parcel.extend_from_slice(&string16(package));
         } else {
             parcel.extend_from_slice(&(-1i32).to_ne_bytes());
-        }
-    }
-    if tr.target_handle == handle_for("package") && tr.code == IPM_GET_APPLICATION_INFO {
-        let webview = WEBVIEW_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
-        let cached_app = APPLICATION_INFO.lock().unwrap_or_else(|e| e.into_inner());
-        let data = if tr.data_ptr != 0 {
-            std::slice::from_raw_parts(tr.data_ptr as *const u8, tr.data_size as usize)
-        } else {
-            &[]
-        };
-        let cached = if !webview.application.is_empty()
-            && parcel_contains_string16(data, "com.android.webview")
-        {
-            &webview.application
-        } else {
-            &*cached_app
-        };
-        if !cached.is_empty() {
-            parcel.extend_from_slice(&1u32.to_ne_bytes());
-            parcel.extend_from_slice(&cached);
-            if trace_enabled() {
-                diag(&format!(
-                    "[binder]   -> ApplicationInfo ({} bytes)\n",
-                    cached.len()
-                ));
-            }
         }
     }
     {
@@ -6518,7 +6475,11 @@ unsafe fn handle_write_read(wr: *mut WriteRead) -> c_int {
         + pending.iter().flatten().count() as u64 * transaction_size;
     let back_size = back_callbacks.len() as u64 * transaction_size;
     if out.len() as u64 + replies_size + back_size > wr.read_size {
-        *libc::__errno_location() = libc::ENOSPC;
+        #[cfg(target_os = "android")]
+        let errno = libc::__errno();
+        #[cfg(not(target_os = "android"))]
+        let errno = libc::__errno_location();
+        *errno = libc::ENOSPC;
         return -1;
     }
     let callback_limit = wr.read_size - replies_size;
@@ -9732,6 +9693,40 @@ mod tests {
     }
 
     #[test]
+    fn package_uid_and_name_round_trip() {
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "org.example";
+        let _host = reset_table(&HOSTED_PACKAGE, Some(name.into()));
+        let target = handle_for("package");
+        let uid = 10_021u32;
+        let old = HOSTED_ANDROID_UID.swap(uid, Ordering::AcqRel);
+        let token = || aidl_interface_token("android.content.pm.IPackageManager");
+        let query = |package, user: u32| {
+            let mut data = token();
+            write_string16(&mut data, package);
+            data.extend_from_slice(&(1u64 << 40).to_le_bytes());
+            data.extend_from_slice(&user.to_le_bytes());
+            unsafe { make_reply(&transaction(target, 5, &data), 1) }.parcel
+        };
+        let reverse = |id: u32| {
+            let mut data = token();
+            data.extend_from_slice(&id.to_le_bytes());
+            unsafe { make_reply(&transaction(target, 21, &data), 1) }.parcel
+        };
+        let own = query(Some(name), 0);
+        let absent = [query(None, 0), query(Some(name), 1), query(Some("org.other"), 0)];
+        let found = reverse(uid);
+        let unknown = reverse(u32::MAX);
+        HOSTED_ANDROID_UID.store(old, Ordering::Release);
+        assert_eq!(u32_at(&own, 4), Some(uid));
+        for reply in absent {
+            assert_eq!(u32_at(&reply, 4), Some(u32::MAX));
+        }
+        assert_eq!(read_string16(&found, 4).unwrap().0.as_deref(), Some(name));
+        assert_eq!(read_string16(&unknown, 4).unwrap().0, None);
+    }
+
+    #[test]
     fn package_component_enabled_settings_round_trip() {
         let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = reset_table(
@@ -9780,6 +9775,48 @@ mod tests {
             )
         };
         assert_eq!(&reply.parcel[4..8], &1u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn package_query_flags_select_typed_replies_and_validate_the_entire_request() {
+        use pengudroid_proto::package_query::{Parcel, COUNT, PACKAGE_FLAGS};
+        let _serial = CONTRACT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _host = reset_table(&HOSTED_PACKAGE, Some("org.example".into()));
+        let _cache = reset_table(&package_query::REPLIES, Default::default());
+        let rows: Vec<_> = (1..=COUNT as u32).map(u32::to_le_bytes).collect();
+        let mut views: Vec<_> = rows.iter().map(|b| Parcel { data: b.as_ptr(), len: b.len() }).collect();
+        let install = |views: &[Parcel]| unsafe {
+            let name = b"org.example";
+            package_query::__pengudroid_binder_set_package_queries_v1(
+                name.as_ptr(), name.len(), views.as_ptr(), views.len(),
+            )
+        };
+        assert!(install(&views));
+        views[0].len = 0;
+        assert!(!install(&views));
+        assert!(!install(&views[1..]));
+        drop(rows); // the setter copied each parcel
+        let query = |code, name: &str, flags: u64, user: u32, trim: usize| {
+            let mut data = aidl_interface_token("android.content.pm.IPackageManager");
+            write_string16(&mut data, Some(name));
+            data.extend_from_slice(&flags.to_le_bytes());
+            data.extend_from_slice(&user.to_le_bytes());
+            data.truncate(data.len() - trim);
+            unsafe { make_reply(&transaction(handle_for("package"), code, &data), 1) }
+        };
+        for (i, &flags) in PACKAGE_FLAGS.iter().enumerate() {
+            for (code, slot) in [(IPM_GET_PACKAGE_INFO, i), (IPM_GET_APPLICATION_INFO, 8 + i % 2)] {
+                let reply = query(code, "org.example", flags | (1 << 40) | 0x10000000, 0, 0);
+                assert_eq!(&reply.parcel[0..8], &[0, 0, 0, 0, 1, 0, 0, 0]);
+                assert_eq!(u32_at(&reply.parcel, 8), Some(slot as u32 + 1));
+                assert_eq!(query(code, "org.example", flags, 1, 0).parcel, [0; 8]);
+                assert_eq!(query(code, "org.example.other", flags, 0, 0).parcel, [0; 8]);
+                for trim in [1, 4, 8, 12] {
+                    let bad = query(code, "org.example", flags, 0, trim);
+                    assert_eq!(bad.parcel, UNKNOWN_TRANSACTION.to_ne_bytes());
+                }
+            }
+        }
     }
 
     #[test]

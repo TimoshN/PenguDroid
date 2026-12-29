@@ -272,15 +272,21 @@ Bionic symbols; glibc's `libc.so.6` supplies the remaining compatible symbols.
 `libz`/`libstdc++` map to the host libraries. The directory is used as
 `LD_LIBRARY_PATH`.
 
-Some ARM64 DSOs inspect the mapped libc ELF directly, so resolving imports
-via the process-wide symbol scope is not enough. Aurora Packager installs
-the preload shim as `lib/pengudroid-bionic/libc.so` outside the host search
-path, keeping its `libpengudroid_shim.so` SONAME. The compat aliases and
-the preload refer to the same file. For ABI-identical memory, string and
-file operations, `guest_libc.rs` exports `@@LIBC` tail calls to explicit
-`@GLIBC_2.17` imports. In particular, both sides use the same allocator.
-The ARM64 probe in `crates/pengudroid-shim/tests/guest_libc.c` checks this
-contract, including loader identity and host/guest symbol separation.
+On ARMv7 and AArch64 the shim also exports `memset`, `memcpy`, `memmove`
+and `memcmp` at version `LIBC`. Each tail call binds to the matching host
+symbol version (`GLIBC_2.4` or `GLIBC_2.17`), without changing the host's
+loader structures. See [original APK libraries](AURORA_QT_HOST.md#original-apk-libraries)
+for the ARM ART path that prepares ELF images only in memory.
+
+The AArch64 Aurora Packager and both ABIs of the original-libraries Qt
+test RPM install the preload shim as `lib/pengudroid-bionic/libc.so`
+outside the host search path, keeping its `libpengudroid_shim.so` SONAME.
+The compat aliases and the preload refer to the same file. The provider
+also forwards `read`, `close`, `lseek`, `malloc`, `free`, `munmap`,
+`mprotect` and `strstr` to the corresponding host ABI. Both sides use
+the same allocator; ARMv7 `lseek` uses a 32-bit offset, not `lseek64`.
+The probe in `crates/pengudroid-shim/tests/guest_libc.c` checks both ABIs,
+including loader identity and host/guest symbol separation.
 
 ### 8.4 Put it together (`nativelib`)
 
@@ -510,9 +516,82 @@ numbers and `--dump-jni` prints the resolved table for debugging (field
 accessors have no `V`/`A` variants, which makes a hand-written table easy to get
 wrong by exactly 44 slots — the VM's own symbol table settles it).
 
-Java then executes: a real APK's `classes.dex` is put on `-Djava.class.path` and
-resolved through the system class loader (`FindClass` alone only sees the boot
-class path), and `android.app.ActivityThread.main` can be invoked.
+For a single APK the host asks Android's own
+`PackageManager.getPackageArchiveInfo(GET_META_DATA | GET_PROVIDERS)` for
+`PackageInfo`, `ApplicationInfo` and the provider records. Android resolves
+resource references and computes manifest defaults, including SDK versions,
+icons, public/private flags, direct-boot awareness and provider permissions.
+The host supplies installation paths, ABI, installed status and the hosted
+user's UID. It publishes only independently verified signing data. The
+provider array is kept separate from the package query projections. Enabled
+providers selected for the primary process use their framework records for
+both the bind and lookups by class or individual authority. Private process
+names are expanded against the package; the process name and the list of
+packages in ActivityManager are distinct.
+
+A single archive cannot describe a split installation. Split bundles and
+APKs for which the framework parser returns no usable result retain the
+existing manifest reader; their metadata coverage is narrower. Parsing an
+archive does not install a package in a system-wide package manager.
+
+For a bound application, the hosted `LoadedApk` uses a default
+`PathClassLoader` for the APKs or their cached DEX files. When the manifest
+declares `android:appComponentFactory`, Android's `LoadedApk.createAppFactory`
+selects the factory with that loader. Its `instantiateClassLoader` receives
+a copy of `ApplicationInfo`; the returned loader becomes the application
+loader without replacing the default loader. Android's `Instrumentation`
+uses the same factory for component creation. When a factory is declared,
+the host must not require `ClassLoader.loadClass(activityName)` to succeed
+before calling the framework. The factory can instantiate an Activity
+whose implementation class differs from the declared component name.
+An explicit `PENGUDROID_PROBE_ACTIVITY_INSTANCE` still requests the raw
+class-loader diagnostic.
+
+The host posts `AppBindData` to the actual `ActivityThread.H` using the
+framework's `BIND_APPLICATION` code. The API-37 main Looper dispatches
+earlier messages and the bind itself, including provider installation and
+`Application.onCreate`. Only after a successful dispatch does the host
+check that `mBoundApplication` refers to this request and that the initial
+Application exists. A throwing bind is never retried by direct JNI call.
+
+The first Activity is not launched inline with the bind. After
+`handleBindApplication` returns, a synchronous marker on the main Handler
+lets the API-37 Looper dispatch earlier messages, including work enqueued
+during application initialization. The host stops at that marker, not at
+an empty queue. A dispatch exception, a quitting queue or a five-second
+checkpoint timeout fails startup; the watchdog cannot interrupt a running
+callback. The regular input and window pumps start only after a successful
+initial Activity launch.
+
+Only an enabled, exported Activity or alias matching MAIN and LAUNCHER in
+one filter is eligible as the default entry. Its launch Intent carries
+`ACTION_MAIN`, `CATEGORY_LAUNCHER` and the new-task and reset-task-if-needed
+flags. A URI launch remains a VIEW intent.
+
+With `PENGUDROID_APK_CLASSPATH=1` and no explicit overlay, the bound
+app uses `LoadedApk.getClassLoader` directly. This lets Android register
+the original code paths and library search path with libnativeloader at
+class-loader creation. It does not provide native linker isolation.
+The WebView provider retains its separate boot-parent loader.
+
+PackageManager metadata is marshalled by ART before publication. The host
+publishes eight `PackageInfo` variants and two `ApplicationInfo` variants
+atomically per package. The API-37 Binder shim reads the package name,
+64-bit flags and user ID; only published packages in user 0 are available.
+`GET_META_DATA` selects the application bundle, including when nested in a
+`PackageInfo`. The two signature flags are independent: `GET_SIGNATURES`
+requests legacy signatures (the oldest signer for a rotated key), while
+`GET_SIGNING_CERTIFICATES` requests `SigningInfo`. Match-only flags do not
+request signing data. Other optional PackageInfo fields are not implemented
+by this projection. An unverified hosted APK has no published signing data.
+The WebView update service keeps its separate full provider response.
+
+The initial provider list includes only enabled providers assigned to the
+primary process, in descending `initOrder`. A component factory can supply
+classes dynamically, so in that case the host does not discard providers
+absent from the initial DEX index. This does not start secondary processes.
+Standalone ART commands without an application loader use the system
+class path (`-Djava.class.path`).
 
 ### 10.1 Framework natives
 

@@ -11,7 +11,7 @@ This document describes PenguDroid's control protocol and CLI. See [LIMITATIONS.
 | `pengudroid stop` | Stop the daemon and wait for its socket to disappear. | Working |
 | `pengudroid demo` | Open the built-in demo window; no APK required. | Working; requires a Wayland session |
 | `pengudroid native <apk>` / `--lib lib.so` | Run a NativeActivity app without ART; `--isolate` adds seccomp. | Working |
-| `pengudroid launch <app.apk>` | Launch with an app-specific prefix under `~/.local/share/pengudroid/prefixes/<pkg>`. Reads overrides from `pengudroid.env` and selects the `native` or `art` backend from the APK. Supports `--backend`, `--prefix`, and `--sysroot`. | Working |
+| `pengudroid launch <app.apk>` | Launch with an app-specific prefix under `~/.local/share/pengudroid/prefixes/<pkg>`. Reads overrides from `pengudroid.env` and selects the `native` or `art` backend from the APK. Supports `--backend`, `--prefix`, `--sysroot`, and [experimental `--original-libs` for ARM ART](AURORA_QT_HOST.md#original-apk-libraries). | Working |
 | `pengudroid extract <file> [--dest DIR] [--abi A]` | Extract `.apk`, `.apkm`, `.xapk`, or `.apks` packages, including base APK, ABI-filtered splits, and OBB data under `Android/obb/<pkg>/`. | Working |
 | `pengudroid doctor <apk>` | Report whether an APK can run and what it is missing. | Working |
 | `pengudroid sysroot <dir>` | Inspect an extracted Android system tree. | Working |
@@ -60,6 +60,9 @@ override in `pengudroid.env` and restart the app to change one setting.
 | `PENGUDROID_GRALLOC_RING` | Requested on Qt/Hybris with default gralloc transport | Requires asynchronous EGL presentation, three buffers and at most two frames in flight. Set `0` to retain the copy. |
 | `PENGUDROID_STREAMCAMERA` | Automatic for ARMv7 Qt players with the host runtime and C ABI; ARM64 opt-in | H.264 playback only. The daemon checks decoder support on open. Set `0` for software decoding. |
 | `PENGUDROID_VIDEO_ZERO_COPY` | Qt/Hybris gralloc: `1` with the ARM32 Codec2 store; `window` otherwise. Off on other transports. | `window`: direct YV12 EGLImage import for Qt CPU window producers. `1`: also import gralloc-backed Codec2 output. `0`: use memfd. This controls presentation, not hardware decode. |
+| `PENGUDROID_APK_CLASSPATH` | Off | `1` passes the original base and split APK locations to ART instead of unpacked DEX and resources. For a bound app without an explicit overlay, Android's `LoadedApk` builds the class loader and registers its library paths. Bypasses packaged per-DEX OAT pairs without deleting the cache. Independent of native library loading. |
+| `PENGUDROID_ORIGINAL_LIBS` | Off | `1` selects `launch --original-libs` for this ART launch. Loads native libraries from the original base and split APKs instead of prepared copies. Requires an ARMv7 or AArch64 shim built with `memdl`. |
+| `PENGUDROID_DEBUG_MEMDL_STOP` | Off | Diagnostic only. `1` or a root library basename stops before its constructors and logs PID/ELF addresses. Resume with `SIGCONT` after attaching a debugger. Does not patch guest code or return values. |
 | `PENGUDROID_MEMDL` | Off | Experimental fallback after the normal `dlopen()` fails, for native ARMv7 ELF32 and AArch64 ELF64 only. No cross-ABI translation. `1` enables anonymous loading only outside `/usr/share/<package>/lib/`, in the app's private `code_cache`, per-package XDG cache and explicitly allowed directories. |
 | `PENGUDROID_MEMDL_DIRS` | Empty | Colon-separated additional directories allowed by the anonymous loader. Paths and dependencies are canonicalized; use only trusted, app-owned libraries. |
 
@@ -111,6 +114,70 @@ rather than being silently ignored. Known users are
 ([ANDROID17.md](ANDROID17.md)).
 
 ## Debug hooks for runtime faults
+
+For an isolated application bind test, use `art-test --bind-app --main
+android.app.ActivityThread --classpath <apk>` with
+`PENGUDROID_PROBE_BIND_APPLICATION=1` and no `PENGUDROID_LAUNCH_ACTIVITY`.
+The process exits after application initialization instead of entering
+the persistent event loop. This executes the APK's application code.
+The optional `android17_main_handler_bind_under_checkjni` test uses the
+Android 17 image's BasicDreams APK with temporary application data.
+For a framework-parsed APK this probe also compares installation paths,
+identity, SDK levels, icons and flags after a real PackageManager Binder
+round trip. It verifies that a metadata-only package query does not include
+the provider array, and resolves hosted providers by authority.
+
+With `PENGUDROID_TRACE_BIND=1`, the main thread also reports provider counts
+before and after a successful bind. `request` describes the current
+`AppBindData.providers` reference, `original_count` the size of the original
+ArrayList at that point, and `local_by_name` the total entries registered
+in the process's `ActivityThread.mLocalProvidersByName`. Compare the two
+counts: hosted providers may already exist before the bind. No authority,
+provider metadata or Parcel is logged by these snapshots. A zero-duration
+provider phase in the separate sampling report does not imply zero installs.
+The optional `android17_provider_registration_under_checkjni` test exercises
+a real Android 17 BookmarkProvider registration with isolated temporary data.
+
+`PENGUDROID_TRACE_BIND_MS` sets the delay between samples (2–100 ms, default
+20). Shorter delays can significantly change startup timing. Each reported
+phase or request change includes two reads of the provider reference around
+`Thread.getStackTrace()`: `Unbound` means there is no bound application yet,
+`Present` means a non-null reference (not necessarily non-empty), and `Null`
+means a bound application with a null reference. These are unsynchronized
+observations, not an atomic snapshot or identification of the writer.
+The observer does not invoke methods on the provider list.
+
+If a startup `Looper.loopOnce` dispatch throws, `PENGUDROID_TRACE_STARTUP_EXCEPTION=1`
+adds the actual exception type, null or UTF-16 message length, cause presence
+and suppressed count for up to eight distinct throwables. This supplements
+the usual JNI stack trace, which can use an app-specific `toString()`.
+It does not retry the message or continue startup. A normal queue quit is
+reported separately. Diagnostics are off by default because Java getters
+may execute application code. The optional value `text` also prints escaped
+messages up to 160 UTF-16 units. Treat all such logs as private; use this
+mode only on trusted input. The existing JNI stack trace is not redacted.
+
+`PENGUDROID_BINDER_POOL=1` starts the optional Binder worker through
+`ABinderProcess_startThreadPool` before main-thread preparation. It requires
+the API-37 runtime's `libbinder_ndk.so`; startup fails if the requested
+pool cannot be started. Leave unset or set to `0` for the default synchronous
+broker. The worker shares the hosted Binder device. This does not add a
+system server or implement remote service death notifications.
+
+The standalone `art-test` probe with `PENGUDROID_PROBE_MAIN_THREAD=1` and
+`PENGUDROID_PROBE_PACKAGE_QUERIES=1` checks the API-37 PackageManager
+proxy against the sysroot's signed `framework-res.apk`. Run
+`cargo test -p pengudroid-cli --test art_framework android17_package_queries_under_checkjni`
+with a local API-37 sysroot and matching shim to exercise all flag combinations.
+
+For an API-37 launch with `PENGUDROID_TRACE_BINDER=1`, pipe **one launch**
+into `python3 tools/diagnostics/package-query-trace.py < launch.log`.
+It reports complete `getPackageInfo` and `getApplicationInfo` transactions:
+an anonymous package/user index, the 64-bit flags, selected flag names
+and the returned metadata size. The index is local to each run. Equal
+sizes alone do not prove equal contents. Truncated and interleaved records
+may be omitted. The original trace includes raw parcels and can contain
+private data; disable tracing after diagnosis and share only the summary.
 
 `PENGUDROID_CRASH_BT=1` installs the shim's last-resort fault handler after
 `JNI_CreateJavaVM`. It does **not** replace an existing handler: whatever was

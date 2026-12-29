@@ -1384,7 +1384,13 @@ pub fn art_test(args: &[String]) -> i32 {
     // the class loader's native library directories (that is an Android linker
     // feature), so the app's own `lib/<abi>/*.so` have to be on
     // `LD_LIBRARY_PATH` -- which glibc reads once, before the process starts.
+    // Original APK libraries belong exclusively to the app class loader.
+    // Never let glibc pick them up as unprepared framework dependencies.
+    let originals = std::env::var_os("PENGUDROID_ORIGINAL_LIB_DIR").is_some();
     for apk in classpath_apks(&passthrough) {
+        if originals {
+            break;
+        }
         let Ok(info) = crate::apk::read_apk(&apk) else {
             continue;
         };
@@ -1765,6 +1771,15 @@ fn java_library_path(
 /// `pengudroid __art --sysroot <dir>` — load libart and try to start a VM.
 pub fn art_main(args: &[String]) -> i32 {
     crate::aurora_assets::claim();
+    if std::env::var_os("PENGUDROID_ORIGINAL_LIB_DIR").is_some() {
+        // Old shims and builds without memdl cannot safely load APKs with
+        // packed relocations. Fail before any app constructors are invoked.
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__pengudroid_original_libs_v1".as_ptr()) };
+        if marker.is_null() {
+            eprintln!("art: --original-libs requires a matching ARM shim with memdl enabled");
+            return 1;
+        }
+    }
     let window = match crate::qt_transport::take_window() {
         Ok(fd) => fd,
         Err(e) => { eprintln!("art: {e}"); return 1; }
@@ -2264,8 +2279,11 @@ pub fn art_main(args: &[String]) -> i32 {
                 return 1;
             }
             if let Some(class) = main_class {
-                if std::env::var_os("PENGUDROID_BINDER_POOL").is_some() {
-                    start_binder_pool(libs.as_deref());
+                if std::env::var_os("PENGUDROID_BINDER_POOL").is_some_and(|v| v == "1") {
+                    if let Err(error) = start_binder_pool() {
+                        eprintln!("art: cannot start requested Binder pool: {error}");
+                        return 1;
+                    }
                 }
                 if bind_app {
                     crate::launcher::report_launch_stage("12/25 PREPARING MAIN LOOPER...");
@@ -2278,8 +2296,14 @@ pub fn art_main(args: &[String]) -> i32 {
                         return 1;
                     }
                     if !bind_application_now(&env, &classpath, apk_job) {
-                        eprintln!("apphost: application bind failed; not entering the main Looper");
+                        eprintln!("apphost: application startup failed; not entering the main Looper");
                         return 1;
+                    }
+                    if std::env::var_os("PENGUDROID_PROBE_BIND_APPLICATION").is_some()
+                        && std::env::var_os("PENGUDROID_LAUNCH_ACTIVITY").is_none()
+                    {
+                        println!("art-test: application bind probe complete");
+                        return 0;
                     }
                     crate::apphost::loop_forever(&env);
                     return 0;
@@ -2290,6 +2314,12 @@ pub fn art_main(args: &[String]) -> i32 {
                 && !crate::process_identity::probe(&env)
             {
                 eprintln!("apphost: process-identity probe failed");
+                return 1;
+            }
+            if std::env::var_os("PENGUDROID_PROBE_PACKAGE_QUERIES").is_some()
+                && crate::apphost::probe_package_queries(&env).is_none()
+            {
+                eprintln!("apphost: package metadata probe failed");
                 return 1;
             }
             if std::env::var_os("PENGUDROID_PROBE_ACTIVITY_REQUESTS").is_some()
@@ -3196,8 +3226,23 @@ pub(crate) fn set_runtime_target_sdk(env: &crate::jni::JniEnv, target: i32) -> O
         return None;
     }
     let set = env.method_id(class, "setTargetSdkVersion", "(I)V")?;
-    env.call_void(runtime, set, &[crate::jni::JValue { i: target }])
-        .then_some(())
+    env.call_void(runtime, set, &[crate::jni::JValue { i: target }]).then_some(())?;
+    // VMRuntime updates the native loader through libart. Detect a missing
+    // bridge or a second shim instance instead of assuming this propagated.
+    let query = |symbol| -> Option<i32> {
+        let address = crate::apphost::shim_symbol(symbol)?;
+        // Both NDK accessors have the C signature int(void).
+        let get: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
+        Some(unsafe { get() })
+    };
+    let native = query("android_get_application_target_sdk_version")?;
+    let device = query("android_get_device_api_level")?;
+    if native != (if target == 0 { device } else { target }) {
+        eprintln!("apphost: native target SDK {native} differs from VMRuntime target {target}");
+        return None;
+    }
+    println!("apphost: native target SDK = {native}, device API = {device}");
+    Some(())
 }
 
 struct ApkAnalysis {
@@ -3216,7 +3261,9 @@ fn analyze_apk(classpath: &[String]) -> Result<ApkAnalysis, String> {
             .map(|path| crate::apk::read_apk(path).ok()?.split_name)
             .collect()
     };
-    let provider_classes = if info.providers.iter().any(|provider| provider.enabled) {
+    let provider_classes = if info.app_component_factory.is_none()
+        && info.providers.iter().any(|provider| provider.enabled)
+    {
         index_provider_classes(classpath)
     } else {
         crate::apk::DexClassIndex::default()
@@ -3349,7 +3396,11 @@ fn bind_application_now(
     // ActivitySplash dies on its first one).
     crate::launcher::report_launch_stage("17/25 EXTRACTING NATIVE LIBRARIES...");
     let mut extracted = 0usize;
+    let originals = std::env::var_os("PENGUDROID_ORIGINAL_LIB_DIR").is_some();
     for apk in classpath {
+        if originals {
+            break;
+        }
         let libs = match crate::apk::native_libs(apk) {
             Ok(v) => v,
             Err(e) => {
@@ -3402,32 +3453,7 @@ fn bind_application_now(
         .map(|p| std::path::PathBuf::from(p))
         .collect();
     crate::launcher::report_launch_stage("18/25 CHECKING CONTENT PROVIDERS...");
-    // Respect android:enabled="false" exactly as PackageManager does. MAX's
-    // DpsInitProvider is explicitly disabled in the vendor manifest; invoking
-    // it anyway made the original APK fail before Application.onCreate.
-    // Also drop providers whose class the APK does not ship. A missing one makes
-    // `installContentProviders` throw, which aborts the whole
-    // `handleBindApplication`; a split-based bundle can legitimately lack a
-    // feature split that its manifest still names.
-    let usable_providers: Vec<crate::apk::Component> = info
-        .providers
-        .iter()
-        .filter(|p| {
-            if !p.enabled {
-                println!("apphost: skipping disabled provider {}", p.name);
-                return false;
-            }
-            let present = provider_classes.contains(&p.name);
-            if !present {
-                println!(
-                    "apphost: skipping provider {} (class not in the APK)",
-                    p.name
-                );
-            }
-            present
-        })
-        .cloned()
-        .collect();
+    let usable_providers = info.bind_providers(&provider_classes);
     if std::env::var_os("PENGUDROID_TRACE_ROOTFS").is_some() {
         eprintln!("apphost: APK and provider scan complete; building application spec");
     }
@@ -3447,6 +3473,9 @@ fn bind_application_now(
         declares_precise_location: info.permissions.iter().any(|name| name == "android.permission.ACCESS_FINE_LOCATION"),
         declares_coarse_location: info.permissions.iter().any(|name| name == "android.permission.ACCESS_COARSE_LOCATION"),
         app_class: info.application_class.as_deref(),
+        app_component_factory: info.app_component_factory.as_deref(),
+        application_flags: info.application_flags(),
+        process_name: info.application_process.as_deref().unwrap_or(&package),
         providers: &usable_providers,
         // A hosted `startActivity` builds the target `ActivityInfo` from the
         // manifest entry, so every activity is available to the host, not just
@@ -3474,7 +3503,7 @@ fn bind_application_now(
         // (empty dex path, so the APK's classes are unreachable).
         uid: 10_000,
         version_name: info.version_name.as_deref(),
-        version_code: info.version_code.unwrap_or(1),
+        long_version_code: info.long_version_code(),
         application_meta: &info.application_meta,
         services: &info.services,
     };
@@ -3484,59 +3513,39 @@ fn bind_application_now(
     crate::apphost::bind_application(env, thread, &spec)
 }
 
-/// Start libbinder's thread pool in this process.
-///
-/// A real app process inherits its binder threads from zygote: the pool is
-/// started before the fork, so `system_server`'s callbacks (`bindApplication`,
-/// `scheduleLaunchActivity`) have a thread to arrive on. We do not fork from a
-/// zygote, so nothing is reading the binder device and an app would sit in
-/// `Looper.loop()` forever.
-///
-/// KNOWN BROKEN (hence `PENGUDROID_BINDER_POOL`): calling `ProcessState::self()`
-/// from here SIGSEGVs inside `ProcessState::init` — the fault is a store into
-/// libbinder's own text mapping (`r15` points into the code segment), which
-/// suggests the object layout/C++ runtime state init expects is not what a
-/// glibc-hosted call provides. The app's *own* binder use works, so the fix has
-/// to reach the pool from the same context that creates `ProcessState` (a JNI
-/// entry point) rather than from the host side.
-fn start_binder_pool(libs: Option<&Path>) {
-    // Open by *soname* on purpose: glibc keys loaded objects by the name they
-    // were resolved with, so dlopening an absolute path here can map a second
-    // copy of libbinder.so. That copy would have its own ProcessState singleton,
-    // and initialising it re-enters `ProcessState::init` on a half-built object
-    // (observed as a SIGSEGV inside init).
-    let _ = libs;
-    let handle =
-        unsafe { libc::dlopen(c"libbinder.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+/// Start libbinder's worker through the NDK after ART native registration.
+/// ProcessState::self() returns an sp<ProcessState>, not a raw pointer.
+/// Calling that C++ method with a pointer-returning C signature omits its
+/// hidden result storage (different on ARM and AArch64) and corrupts memory.
+/// Use the platform wrapper, which also owns the strong reference lifetime.
+fn start_binder_pool() -> Result<(), String> {
+    type Start = unsafe extern "C" fn();
+    type Started = unsafe extern "C" fn() -> bool;
+    // Use the same library as the framework, not a second path-based copy.
+    let handle = unsafe { libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
-        diag(&format!("art: dlopen(libbinder.so) failed: {}", dlerror()));
-        return;
+        return Err(format!("cannot load libbinder_ndk.so: {}", dlerror()));
     }
-    diag(&format!("art: libbinder.so handle {handle:p}"));
-    let self_fn = unsafe { libc::dlsym(handle, c"_ZN7android12ProcessState4selfEv".as_ptr()) };
-    let start_fn = unsafe {
-        libc::dlsym(
-            handle,
-            c"_ZN7android12ProcessState15startThreadPoolEv".as_ptr(),
-        )
-    };
-    if self_fn.is_null() || start_fn.is_null() {
-        diag("art: libbinder has no ProcessState::self/startThreadPool");
-        return;
+    let start = unsafe { libc::dlsym(handle, c"ABinderProcess_startThreadPool".as_ptr()) };
+    let started = unsafe { libc::dlsym(handle, c"ABinderProcess_isThreadPoolStarted".as_ptr()) };
+    if start.is_null() || started.is_null() {
+        unsafe { libc::dlclose(handle) };
+        return Err("required binder NDK process APIs unavailable".into());
     }
-    type SelfFn = unsafe extern "C" fn() -> *mut c_void;
-    type StartFn = unsafe extern "C" fn(*mut c_void);
-    let get_self: SelfFn = unsafe { std::mem::transmute(self_fn) };
-    let start: StartFn = unsafe { std::mem::transmute(start_fn) };
-    let state = unsafe { get_self() };
-    if state.is_null() {
-        diag("art: ProcessState::self() returned null");
-        return;
+    // SAFETY: binder_process.h declares these as void(void) and bool(void).
+    // Keep the library loaded until process exit once the worker can run.
+    let start = unsafe { std::mem::transmute::<*mut c_void, Start>(start) };
+    let started = unsafe { std::mem::transmute::<*mut c_void, Started>(started) };
+    unsafe {
+        if !started() {
+            start();
+        }
+        if !started() {
+            return Err("ABinderProcess_startThreadPool did not start the pool".into());
+        }
     }
-    unsafe { start(state) };
-    diag(&format!(
-        "art: binder thread pool started (ProcessState {state:p})"
-    ));
+    diag("art: binder NDK thread pool started");
+    Ok(())
 }
 
 /// Run `<class>.main(String[])` on a live VM.

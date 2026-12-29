@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=PenguDroid Bionic probe
+Name[ru]=Проверка Bionic PenguDroid
+Icon=io.github.denizomer10.PenguDroidBionicProbe
+Exec=io.github.denizomer10.PenguDroidBionicProbe
+X-Nemo-Application-Type=silica-qt5
+X-Nemo-Single-Instance=yes
+Categories=Development;
+
+[X-Application]
+OrganizationName=io.github.denizomer10
+ApplicationName=PenguDroidBionicProbe
+Permissions=

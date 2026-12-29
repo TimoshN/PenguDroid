@@ -37,6 +37,9 @@ cp -a usr %{buildroot}/
 
 %files
 /usr/bin/%{pkg}
+%if 0%{?qthost_libexec}
+/usr/libexec/%{pkg}/
+%endif
 /usr/share/%{pkg}/
 /usr/share/applications/%{pkg}.desktop
 /usr/share/icons/hicolor/*/apps/%{pkg}.png

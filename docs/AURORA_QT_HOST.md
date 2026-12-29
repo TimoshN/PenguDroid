@@ -323,6 +323,104 @@ that DEX with the system class loader as parent and invoke
 its own random package scope, temporary directory and key, not the current
 app's accounts. The fixture is not in the production DEX.
 
+### Original APK libraries
+
+`pengudroid launch app.apk --backend art --original-libs` (or
+`PENGUDROID_ORIGINAL_LIBS=1` in the prefix's `pengudroid.env`) is an opt-in
+ARMv7/AArch64 mode for testing trusted APKs. The launcher extracts the
+process ABI's flat `lib/<abi>/*.so` entries from the base and split APKs
+into a new private directory below `code_cache`. Files are read-only,
+duplicates fail the launch, and the supervisor removes the directory when
+ART exits. The application class loader sees this directory, but it is
+not added to glibc's startup library path.
+
+Some native loaders read ELF dynamic entries directly. Bionic keeps pointer
+values relative to the load bias, but glibc usually rewrites writable tables
+with absolute addresses. Adding the load bias twice is invalid.
+
+For an original-libraries Qt RPM, set `PENGUDROID_QT_GUEST_PROVIDERS=1`
+**at build time** to use distinct `liblog.so`, `libdl.so` and `libm.so` names.
+Their entry points forward to the preloaded shim or ABI-compatible host
+functions. Before signing, the converter marks the RELRO-covered
+`PT_DYNAMIC` tables of the staged shim and all top-level platform DSOs
+(`lib/*.so`) read-only, including indirect framework dependencies. It
+does not recurse into package subdirectories. Aurora's glibc 2.38 then
+leaves their pointers relative.
+This does not change `PT_LOAD` permissions, edit host loader structures,
+modify APK files or make other glibc modules Bionic-compatible.
+
+The API level and application target are separate values. The native
+loader and ART share the manifest target; startup checks the target
+returned by the NDK after `VMRuntime.setTargetSdkVersion`. The shim exports
+`android_get_device_api_level@LIBC_Q`, the target getter at `LIBC_N`,
+and the runtime setter at `LIBDL_ANDROID`. The distinct guest `libdl.so`
+forwards the target getter and `android_dlopen_ext@LIBC` to that same
+shim, with `dl_unwind_find_exidx@LIBC` only on ARMv7. This does not add
+support for Android linker namespace isolation or RELRO sharing.
+
+The guest `libc.so` also exports the ordinary calendar functions, including
+`time` and `gmtime_r`, against `LIBC`. Their `time_t` is 32 bits on ARMv7
+and 64 bits on AArch64. ARMv7's explicitly named `time64` APIs are separate.
+For stdio, the shim maps `__sF` entries at the Bionic stride (84 or 152
+bytes, respectively) to host standard streams. `setvbuf` translates these
+pointers but passes through a `funopen` cookie stream.
+
+Bionic passwd and group lookups use Android's built-in AID names and
+per-user application, isolated and group ranges, not the host NSS database.
+Vendor-specific account files are not implemented. The ARMv7 passwd layout
+omits `pw_gecos`; passing it to glibc would write beyond the caller's struct.
+These lookups do not change the process credentials or native UID queries.
+
+On ARMv7 and AArch64, `pthread_self`, `gettid`, `pthread_gettid_np` and
+`pthread_getcpuclockid` are available through the Bionic `LIBC` node.
+For another live host pthread, the shim derives its Linux TID from the
+NPTL per-thread scheduler clock ID, not from the caller or a private
+pthread structure offset. The guest libc fixture queries both threads
+while they are alive and compares the results with their own kernel TIDs.
+
+Test this layout with `bash crates/pengudroid-shim/tests/guest_providers.sh
+arm /path/to/libpengudroid_shim.so /path/to/aurora-sysroot` or the matching
+`aarch64` arguments. Use a matching cross GCC and the Aurora target sysroot;
+other glibc versions may treat read-only dynamic tables differently.
+
+The shim handles these paths before glibc: Android packed relocations
+may otherwise be silently ignored. ELF preparation and relocation happen
+in process memory only. Private dependencies stay in the same directory;
+system sonames use the runtime providers. This requires a matching shim
+built with `memdl`, not the general cache fallback switch. The mode does
+not supply a Bionic process or emulate a private linker's internal data.
+NativeBridge, NativeActivity and cross-ABI loading are not supported here.
+
+For loader diagnostics, `PENGUDROID_DEBUG_MEMDL_STOP=libname.so` (or `1`
+for every root) stops the helper with `SIGSTOP` immediately before that
+library's constructors. The log reports the helper PID, ELF bias, init arrays
+and `JNI_OnLoad` when exported. Resume with `SIGCONT`. Debugger attachment
+remains subject to the normal OS permissions, including Yama. This mode is
+not for ordinary launches.
+
+Within a load group, the shim searches private dependencies breadth-first
+in `DT_NEEDED` order. Constructors run dependency-first and finalizers run
+in reverse. Reopening an already mapped library (including a dependency)
+acquires a reference to the same object. `RTLD_NOLOAD` never maps a new
+object; `RTLD_NODELETE` pins the group after its last close. A dependency
+handle searches that dependency and its children, not its parent's private
+exports. Separately loaded roots do not yet share all common dependencies.
+
+The memory loader keeps ELF symbol versions. Private relocations and guest
+`dlvsym` select versions by name, not by the object-local numeric index;
+`dlsym` picks the default export. Only runtime providers may fall back to
+an unversioned host implementation for a versioned import. Guest lookup
+translates the ARMv7 Bionic `RTLD_DEFAULT` and `RTLD_NEXT` handles; on
+AArch64 they already match the host. This does not emulate Bionic's full
+caller-dependent namespace search.
+
+For a single-APK Qt test RPM, use
+`tools/build-aurora-apk-qt-host.sh --original-libs BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS`
+with a matching Qt host and generic unified build. The converter keeps the
+intact APK as the only source of app libraries and installs the runtime as
+`/usr/libexec/<package>/pengudroid` (0755). Existing packages with a
+non-executable `runtime-bin/pengudroid` still use the legacy interpreter.
+
 ### Optional native library loading
 
 The opt-in `PENGUDROID_MEMDL` fallback is shared between ARMv7 and AArch64.

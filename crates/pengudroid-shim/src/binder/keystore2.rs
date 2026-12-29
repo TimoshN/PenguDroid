@@ -17,6 +17,7 @@ use super::{
     TransactionData,
 };
 
+#[path = "keystore2/rsa.rs"]
 mod rsa;
 
 pub(super) const SERVICE: &str = "android.system.keystore2.IKeystoreService/default";

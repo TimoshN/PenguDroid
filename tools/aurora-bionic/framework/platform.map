@@ -1,0 +1,8 @@
+LIBC {
+    global:
+        __open_2; open; open64; __openat_2; openat; openat64;
+        stat; stat64; lstat; lstat64; fstatat; fstatat64; access; faccessat;
+        statvfs; statvfs64; statfs; statfs64;
+        mmap; ioctl; ashmem_create_region;
+    local: *;
+};

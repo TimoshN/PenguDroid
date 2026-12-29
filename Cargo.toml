@@ -14,6 +14,7 @@ members = [
     "crates/pengudroid-daemon",
     "crates/pengudroid-cli",
     "crates/pengudroid-shim",
+    "crates/pengudroid-bionic-binder",
     "crates/pengudroid-nativebridge",
     "crates/pengudroid-device",
 ]

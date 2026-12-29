@@ -4,13 +4,12 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::jni::{JMethodId, JObject, JValue, JniEnv, JNI_OK};
+use crate::jni::{JObject, JValue, JniEnv, JNI_OK};
+use crate::main_dispatch::{dispatch_until_done, future_task, object, require};
 
 type ProbeResult<T> = Result<T, &'static str>;
-
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn run(env: &JniEnv) -> bool {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(env))) {
@@ -26,18 +25,6 @@ pub fn run(env: &JniEnv) -> bool {
             false
         }
     }
-}
-
-fn require(condition: bool, message: &'static str) -> ProbeResult<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(message)
-    }
-}
-
-fn object(value: Option<JObject>, message: &'static str) -> ProbeResult<JObject> {
-    value.filter(|value| !value.is_null()).ok_or(message)
 }
 
 fn probe(env: &JniEnv) -> ProbeResult<()> {
@@ -192,6 +179,23 @@ fn probe(env: &JniEnv) -> ProbeResult<()> {
     // the marker without a dispatch exception also drains that notification.
     println!("main-dispatch: background SharedPreferences.notifyListeners dispatched on main");
     println!("main-dispatch: background Handler.post Runnable executed by API-37 Looper.loopOnce");
+    crate::main_dispatch::before_activity(env, thread)?;
+    println!("main-dispatch: initial Activity queue checkpoint passed");
+    if std::env::var_os("PENGUDROID_TRACE_STARTUP_EXCEPTION").is_some_and(|v| v == "1") {
+        // The same JNI entry point as loopOnce: distinguish false from a
+        // thrown exception and verify the retained local ref under CheckJNI.
+        let pattern = env.find_class("java/util/regex/Pattern").ok_or("Pattern missing")?;
+        let matches = env.static_method_id(pattern, "matches", "(Ljava/lang/String;Ljava/lang/CharSequence;)Z")
+            .ok_or("Pattern.matches missing")?;
+        let input = env.new_string("x");
+        let run = |regex| env.call_static_boolean_result(
+            pattern, matches, &[JValue { l: env.new_string(regex) }, JValue { l: input }],
+        );
+        require(run("y") == Ok(false), "failed to distinguish false from throw")?;
+        let thrown = run("(").err().ok_or("missing syntax exception")?;
+        crate::main_dispatch::report_exception(env, thrown, false).ok_or("exception trace failed")?;
+        require(run("x") == Ok(true), "probe left an exception pending")?;
+    }
     Ok(())
 }
 
@@ -351,174 +355,6 @@ fn notify_preferences(env: &JniEnv, path: &str) -> ProbeResult<()> {
         env.call_void(editor, notify, &[JValue { l: result }]),
         "background SharedPreferences.notifyListeners threw",
     )
-}
-
-fn future_task(env: &JniEnv, result: JObject) -> ProbeResult<JObject> {
-    let thread_class = env.find_class("java/lang/Thread").ok_or("Thread missing")?;
-    let thread_ctor = env
-        .method_id(thread_class, "<init>", "()V")
-        .ok_or("Thread constructor missing")?;
-    // An unstarted Thread is a standard-library Runnable whose run() is a no-op.
-    let runnable = object(
-        env.new_object(thread_class, thread_ctor, &[]),
-        "cannot create no-op Runnable",
-    )?;
-    let class = env
-        .find_class("java/util/concurrent/FutureTask")
-        .ok_or("FutureTask missing")?;
-    let ctor = env
-        .method_id(class, "<init>", "(Ljava/lang/Runnable;Ljava/lang/Object;)V")
-        .ok_or("FutureTask Runnable constructor missing")?;
-    object(
-        env.new_object(class, ctor, &[JValue { l: runnable }, JValue { l: result }]),
-        "cannot create FutureTask",
-    )
-}
-
-fn dispatch_until_done(
-    env: &JniEnv,
-    main: JObject,
-    task: JObject,
-    is_done: JMethodId,
-) -> ProbeResult<()> {
-    let handler_class = env
-        .find_class("android/os/Handler")
-        .ok_or("watchdog Handler missing")?;
-    let create_async = env
-        .static_method_id(
-            handler_class,
-            "createAsync",
-            "(Landroid/os/Looper;)Landroid/os/Handler;",
-        )
-        .ok_or("API-37 Handler.createAsync missing")?;
-    let handler = object(
-        env.call_static_object(handler_class, create_async, &[JValue { l: main }]),
-        "cannot create watchdog Handler",
-    )?;
-    let timeout = future_task(env, std::ptr::null_mut())?;
-    let post = env
-        .method_id(handler_class, "postDelayed", "(Ljava/lang/Runnable;J)Z")
-        .ok_or("Handler.postDelayed missing")?;
-    let remove = env
-        .method_id(handler_class, "removeCallbacks", "(Ljava/lang/Runnable;)V")
-        .ok_or("Handler.removeCallbacks missing")?;
-    let mut callback = Callback {
-        env: *env,
-        handler,
-        runnable: timeout,
-        remove,
-        active: true,
-    };
-    // An asynchronous timeout can wake next() even if a synchronization barrier
-    // prevents the ordinary main Handler's marker from being dispatched.
-    require(
-        env.call_boolean(
-            handler,
-            post,
-            &[
-                JValue { l: timeout },
-                JValue {
-                    j: DISPATCH_TIMEOUT.as_millis() as i64,
-                },
-            ],
-        ) == Some(true),
-        "cannot post dispatch watchdog",
-    )?;
-
-    let binder = env
-        .find_class("android/os/Binder")
-        .ok_or("Binder missing")?;
-    let clear = env
-        .static_method_id(binder, "clearCallingIdentity", "()J")
-        .ok_or("clearCallingIdentity missing")?;
-    let restore = env
-        .static_method_id(binder, "restoreCallingIdentity", "(J)V")
-        .ok_or("restoreCallingIdentity missing")?;
-    let token = env
-        .call_static_long(binder, clear, &[])
-        .ok_or("clearCallingIdentity threw")?;
-    let _identity = BinderIdentity {
-        env: *env,
-        class: binder,
-        restore,
-        token,
-    };
-    let ident = env
-        .call_static_long(binder, clear, &[])
-        .ok_or("cannot establish loop identity")?;
-    let looper = env
-        .find_class("android/os/Looper")
-        .ok_or("dispatch Looper missing")?;
-    let once = env
-        .static_method_id(looper, "loopOnce", "(Landroid/os/Looper;JI)Z")
-        .ok_or("API-37 Looper.loopOnce missing")?;
-    let deadline = Instant::now() + DISPATCH_TIMEOUT;
-    while !env
-        .call_boolean(task, is_done, &[])
-        .ok_or("FutureTask.isDone threw")?
-    {
-        require(
-            Instant::now() < deadline && env.call_boolean(timeout, is_done, &[]) == Some(false),
-            "main Looper did not dispatch the background Runnable before the deadline",
-        )?;
-        let _iteration = env
-            .local_frame(8)
-            .ok_or("cannot allocate dispatch local frame")?;
-        require(
-            env.call_static_boolean(
-                looper,
-                once,
-                &[JValue { l: main }, JValue { j: ident }, JValue { i: 0 }],
-            ) == Some(true),
-            "API-37 Looper.loopOnce threw or the queue quit",
-        )?;
-    }
-    require(callback.cancel(), "cannot remove dispatch watchdog")
-}
-
-struct Callback {
-    env: JniEnv,
-    handler: JObject,
-    runnable: JObject,
-    remove: JMethodId,
-    active: bool,
-}
-
-impl Callback {
-    fn cancel(&mut self) -> bool {
-        if !self.active {
-            return true;
-        }
-        self.active = false;
-        self.env
-            .call_void(self.handler, self.remove, &[JValue { l: self.runnable }])
-    }
-}
-
-impl Drop for Callback {
-    fn drop(&mut self) {
-        if !self.cancel() {
-            eprintln!("main-dispatch: watchdog cleanup threw");
-        }
-    }
-}
-
-struct BinderIdentity {
-    env: JniEnv,
-    class: JObject,
-    restore: JMethodId,
-    token: i64,
-}
-
-impl Drop for BinderIdentity {
-    fn drop(&mut self) {
-        if !self
-            .env
-            .call_static_void(self.class, self.restore, &[JValue { j: self.token }])
-        {
-            eprintln!("main-dispatch: restoring Binder identity threw");
-        }
-    }
 }
 
 struct ScratchDir(PathBuf);

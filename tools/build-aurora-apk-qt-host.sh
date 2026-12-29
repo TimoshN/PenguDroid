@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 # Convert a standalone RPM produced by PenguDroid Packager to a Qt-host RPM.
-# Usage: build-aurora-apk-qt-host.sh BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS
+# Usage: build-aurora-apk-qt-host.sh [--original-libs] BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS
+# --original-libs uses a Qt RPM's intact APK, without shipping prepared app DSOs.
+# PENGUDROID_QT_GUEST_PROVIDERS=1 adds glibc 2.38 read-only platform tables
+# and requires the target cross GCC. Only valid with --original-libs.
 # RUST_ARTIFACTS is the generic unified Aurora build (see build-aurora-packager.sh).
 # --aot-only BASE_RPM NEW_RELEASE recompiles just the APK of an existing Qt RPM.
 set -euo pipefail
 
 AOT_ONLY=0
-if [[ ${1:-} == --aot-only ]]; then
-    AOT_ONLY=1
-    shift
+ORIGINAL_LIBS=0
+case ${1:-} in
+    --aot-only) AOT_ONLY=1; shift ;;
+    --original-libs) ORIGINAL_LIBS=1; shift ;;
+esac
+if [[ ${PENGUDROID_QT_GUEST_PROVIDERS:-0} == 1 ]] && (( ! ORIGINAL_LIBS )); then
+    echo 'error: PENGUDROID_QT_GUEST_PROVIDERS requires --original-libs' >&2
+    exit 2
 fi
 if (( (AOT_ONLY && $# != 2) || (!AOT_ONLY && $# != 4) )); then
-    echo "usage: $0 BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS" >&2
+    echo "usage: $0 [--original-libs] BASE_RPM NEW_RELEASE QT_HOST_BIN RUST_ARTIFACTS" >&2
     echo "       $0 --aot-only BASE_RPM NEW_RELEASE" >&2
     exit 2
 fi
@@ -104,21 +112,82 @@ else
     if [[ $(grep -c '^Exec=' "$DESKTOP") != 1 ]]; then
         echo 'error: expected exactly one desktop Exec entry' >&2; exit 2
     fi
-    sed -i "s/^Exec=.*/Exec=$PACKAGE/" "$DESKTOP"
+    if (( ORIGINAL_LIBS )); then
+        check_abi "$RUST/libpengudroid_shim.so"
+        readelf -W --dyn-syms "$RUST/libpengudroid_shim.so" | grep -w '__pengudroid_original_libs_v1' >/dev/null
+        # Keep the existing Qt host's permission/feature switches. Remove
+        # only disposable, already-adapted copies in this private RPM stage.
+        python3 - "$DATA" "$DESKTOP" "$PACKAGE" "$VERSION-$RELEASE.qt" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+data, desktop = map(Path, sys.argv[1:3])
+meta = data / 'pengudroid-app.json'
+info = json.loads(meta.read_text())
+package = info['apkPackage']
+if not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+', package):
+    raise SystemExit('invalid Android package in Qt metadata')
+private = data / 'lib' / package
+if private.is_dir():
+    for entry in private.iterdir():
+        if entry.is_file() and entry.suffix == '.so':
+            entry.unlink()
+    private.rmdir()
+info['rpmVersion'] = sys.argv[4]
+meta.write_text(json.dumps(info, ensure_ascii=False))
+lines = desktop.read_text().splitlines()
+for i, line in enumerate(lines):
+    if line.startswith('Exec='):
+        if line[5:].split()[0] not in (sys.argv[3], '/usr/bin/' + sys.argv[3]):
+            raise SystemExit('expected a Qt host desktop entry')
+        lines[i] += ' --original-libs'
+desktop.write_text('\n'.join(lines) + '\n')
+PY
+    else
+        sed -i "s/^Exec=.*/Exec=$PACKAGE/" "$DESKTOP"
+    fi
     # Private copies are visible to Qt even when Sailjail hides the launcher paths.
     install -m 0644 "$DESKTOP" "$DATA/qt-host.desktop"
     install -m 0644 "$STAGE/usr/share/icons/hicolor/172x172/apps/$PACKAGE.png" "$DATA/qt-host.png"
     install -m 0755 "$HOST_BIN" "$STAGE/usr/bin/$PACKAGE"
-    install -Dm0644 "$RUST/pengudroid-gui" "$DATA/runtime-bin/pengudroid"
-    for lib in libpengudroid_shim.so libpengudroid_hybris_pthread.so \
+    if (( ORIGINAL_LIBS )); then
+        rm -f -- "$DATA/runtime-bin/pengudroid"
+        if [[ -d $DATA/runtime-bin ]]; then
+            rmdir --ignore-fail-on-non-empty "$DATA/runtime-bin"
+        fi
+        install -Dm0755 "$RUST/pengudroid-gui" "$STAGE/usr/libexec/$PACKAGE/pengudroid"
+    else
+        install -Dm0644 "$RUST/pengudroid-gui" "$DATA/runtime-bin/pengudroid"
+    fi
+    for lib in libpengudroid_hybris_pthread.so \
                libpengudroid_hybris_pthread_bionic.so libpengudroid_vkshim.so; do
         install -m 0644 "$RUST/$lib" "$DATA/lib/$lib"
     done
+    provider="$DATA/lib/libpengudroid_shim.so"
+    if (( ORIGINAL_LIBS )); then
+        # The guest libc provider is also the preload shim. Keep its SONAME,
+        # but keep libc.so out of the host library search directory.
+        rm -f -- "$provider"
+        mkdir -p "$DATA/lib/pengudroid-bionic"
+        provider="$DATA/lib/pengudroid-bionic/libc.so"
+    elif [[ -f $DATA/lib/pengudroid-bionic/libc.so ]]; then
+        provider="$DATA/lib/pengudroid-bionic/libc.so"
+    fi
+    install -m 0644 "$RUST/libpengudroid_shim.so" "$provider"
     # EGL and these host audio entry points must match the new broker and shim.
     rm -f -- "$DATA/lib/libpengudroid_gleshim.so"
     install -m 0644 "$RUST/libpengudroid_gleshim.so" "$DATA/lib/libEGL.so"
-    install -m 0644 "$RUST/libpengudroid_shim.so" "$DATA/lib/libaaudio.so"
-    install -m 0644 "$RUST/libpengudroid_shim.so" "$DATA/lib/libOpenSLES.so"
+    if (( ORIGINAL_LIBS )); then
+        # APM rejects hard links. ensure_compat_dir already resolves both
+        # aliases to the single, signed preload provider on every ART launch.
+        rm -f -- "$DATA/lib/libaaudio.so" "$DATA/lib/libOpenSLES.so"
+        if [[ ${PENGUDROID_QT_GUEST_PROVIDERS:-0} == 1 ]]; then
+            python3 "$ROOT/tools/aurora_guest_providers.py" "$DATA/lib" "$ARCH"
+        fi
+    else
+        install -m 0644 "$RUST/libpengudroid_shim.so" "$DATA/lib/libaaudio.so"
+        install -m 0644 "$RUST/libpengudroid_shim.so" "$DATA/lib/libOpenSLES.so"
+    fi
 fi
 
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
@@ -127,7 +196,7 @@ rpmbuild -bb "$ROOT/rpm/aurora/qthost.spec" --target "$ARCH-linux" \
     --define "_topdir $TEMP/rpm" --define "_builddir $TEMP/rpm/BUILD" \
     --define "qthost_package $PACKAGE" --define "qthost_version $VERSION" \
     --define "qthost_release $RELEASE" --define 'qthost_release_suffix .qt' \
-    --define "qthost_license $LICENSE"
+    --define "qthost_license $LICENSE" --define "qthost_libexec $ORIGINAL_LIBS"
 NAME="$PACKAGE-$VERSION-$RELEASE.qt.$ARCH.rpm"
 RPM="$TEMP/rpm/RPMS/$ARCH/$NAME"
 SDK=${PENGUDROID_AURORA_SDK:-$HOME/AuroraPlatformSDK-5.2.0.180}

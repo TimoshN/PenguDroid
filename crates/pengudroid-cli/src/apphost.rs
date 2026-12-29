@@ -11,13 +11,19 @@
 //!
 //! 1. `ActivityThread.currentActivityThread()` — the instance `main()` created;
 //! 2. `new ActivityThread$AppBindData()` and set its fields directly;
-//! 3. call the *private* `handleBindApplication(AppBindData)` on that instance.
+//! 3. post `H.BIND_APPLICATION` to its Handler and drive the main queue.
 //!
 //! That is what the binder callback does, minus the marshalling.
 
 use std::ffi::c_void;
 
 use crate::android_id;
+#[path = "package_archive.rs"]
+mod package_archive;
+use package_archive::Archive;
+#[path = "package_query.rs"]
+mod package_query;
+pub use package_query::probe as probe_package_queries;
 #[path = "webview.rs"]
 mod webview;
 #[path = "attachment_provider.rs"]
@@ -164,6 +170,9 @@ pub struct AppSpec<'a> {
     /// instantiate a plain `android.app.Application`, so the app's own
     /// `onCreate` (where Roblox loads its native library) never runs.
     pub app_class: Option<&'a str>,
+    pub app_component_factory: Option<&'a str>,
+    pub application_flags: i32,
+    pub process_name: &'a str,
     /// The manifest's `<provider>` entries.
     ///
     /// `handleBindApplication` calls `installContentProviders(app, providers)`,
@@ -203,8 +212,8 @@ pub struct AppSpec<'a> {
     /// answered the version check with an "Important Update — please update to
     /// 2026.10.05, your current version is 1.0" dialog instead of the game.
     pub version_name: Option<&'a str>,
-    /// `android:versionCode` from the manifest.
-    pub version_code: u32,
+    /// Combined versionCodeMajor and versionCode from the manifest.
+    pub long_version_code: i64,
     /// `<application>`'s `<meta-data>`, references already resolved.
     pub application_meta: &'a [(String, crate::apk::MetaValue)],
 }
@@ -217,8 +226,11 @@ fn new_instance(env: &JniEnv, class_name: &str) -> Option<(JClass, JObject)> {
 }
 
 /// Build an `ApplicationInfo` describing the APK we are about to run.
-fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
-    let (class, info) = new_instance(env, "android/content/pm/ApplicationInfo")?;
+fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>, archive: Option<&Archive>) -> Option<JObject> {
+    let (class, info) = match archive {
+        Some(parsed) => (env.find_class("android/content/pm/ApplicationInfo")?, parsed.application),
+        None => new_instance(env, "android/content/pm/ApplicationInfo")?,
+    };
 
     let set_str = |field: &str, value: &str| match env.field_id(class, field, "Ljava/lang/String;")
     {
@@ -233,13 +245,79 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
         None => eprintln!("apphost: ApplicationInfo.{field} not found"),
     };
 
-    set_str("packageName", spec.package);
-    // Match AppBindData.processName for our single guest process. WorkManager
-    // compares Application.getProcessName() with this field before it runs work.
-    set_str("processName", spec.package);
-    if let Some(app_class) = spec.app_class {
-        set_str("className", app_class);
+    if archive.is_none() {
+        set_str("packageName", spec.package);
+        if let Some(app_class) = spec.app_class {
+            set_str("className", app_class);
+            set_str("name", app_class);
+        }
+        if let Some(factory) = spec.app_component_factory {
+            set_str("appComponentFactory", factory);
+        }
+        if let Some(theme) = spec.application_theme {
+            set_int("theme", theme as i32);
+        }
+        let set_version = env.method_id(class, "setVersionCode", "(J)V")?;
+        if !env.call_void(info, set_version, &[JValue { j: spec.long_version_code }]) {
+            return None;
+        }
+        set_int("targetSdkVersion", spec.target_sdk);
+        set_int("minSdkVersion", spec.min_sdk);
+        let mut application_flags = spec.application_flags;
+        if spec.uses_cleartext_traffic.unwrap_or(spec.target_sdk < 28) {
+            application_flags |= 1 << 27;
+        }
+        set_int("flags", application_flags);
+        if let Some(resource) = spec.label_res {
+            set_int("labelRes", resource as i32);
+        }
+        if let Some(resource) = spec.network_security_config {
+            set_int("networkSecurityConfigRes", resource as i32);
+            println!("apphost: ApplicationInfo.networkSecurityConfigRes = 0x{resource:08x}");
+        }
+        // `BillingClient$Builder.build()` calls `metaData.getBoolean(...)` straight
+        // off ApplicationInfo; a null metaData NPEs there (seen in BBR2's
+        // VuBillingHelper). Fill it from the manifest's `<application>` meta-data:
+        // GMS reads `com.google.android.gms.version` out of it and throws when the
+        // tag is missing entirely (seen in Genshin's `OSParamsProvider.attachInfo`).
+        if let Some(id) = env.field_id(class, "metaData", "Landroid/os/Bundle;") {
+            // `android:value="@integer/..."` references must land in the Bundle as
+            // the resolved literal (GMS compares against 12451000, not the 0x7f id),
+            // while `android:resource` ids stay raw. Resolve value references
+            // through the APK's own resources.arsc here; provider meta-data is
+            // built separately and keeps its ids.
+            let arsc =
+                crate::apk::extract_named(&spec.apk.display().to_string(), "resources.arsc").ok();
+            let resolved: Vec<(String, crate::apk::MetaValue)> = spec
+                .application_meta
+                .iter()
+                .map(|(k, v)| {
+                    let v = match (v, &arsc) {
+                        (crate::apk::MetaValue::ValueRef(r), Some(data)) => {
+                            crate::apk::resolve_value_reference(data, *r)
+                                .map(crate::apk::MetaValue::Int)
+                                .unwrap_or(crate::apk::MetaValue::Ref(*r))
+                        }
+                        _ => v.clone(),
+                    };
+                    (k.clone(), v)
+                })
+                .collect();
+            let bundle = build_meta_bundle(env, &resolved)
+                .or_else(|| new_instance(env, "android/os/Bundle").map(|(_, b)| b));
+            match bundle {
+                Some(bundle) => env.set_object_field(info, id, bundle),
+                None => eprintln!("apphost: could not instantiate metaData Bundle"),
+            }
+        }
+    } else {
+        // Preserve the framework's manifest-derived flags and defaults.
+        let installed = env.static_int_field(class, env.static_field_id(class, "FLAG_INSTALLED", "I")?);
+        let flags = env.field_id(class, "flags", "I")?;
+        env.set_int_field(info, flags, env.int_field(info, flags) | installed);
     }
+    set_str("processName", spec.process_name);
+    set_int("uid", spec.uid);
     set_str("sourceDir", &spec.apk.display().to_string());
     set_str("publicSourceDir", &spec.apk.display().to_string());
     // A split bundle's other APKs go into `splitSourceDirs`, which is what
@@ -295,70 +373,10 @@ fn build_app_info(env: &JniEnv, spec: &AppSpec<'_>) -> Option<JObject> {
         "nativeLibraryDir",
         &spec.native_lib_dir.display().to_string(),
     );
+    // The launcher stages one ABI in a flat directory (no ISA subdirectory).
+    set_str("nativeLibraryRootDir", &spec.native_lib_dir.display().to_string());
     set_str("primaryCpuAbi", spec.native_abi);
-    set_int("targetSdkVersion", spec.target_sdk);
-    set_int("minSdkVersion", spec.min_sdk);
-    set_int("uid", spec.uid);
-    // `FLAG_HARDWARE_ACCELERATED` (0x10000000) is what makes `ViewRootImpl`
-    // create a `ThreadedRenderer`; without it the window is added but nothing is
-    // ever drawn. `FLAG_HAS_CODE` (0x4) and `FLAG_SUPPORTS_SCREEN_DENSITIES`
-    // (0x2000) are what a normal APK declares.
-    let mut application_flags = 0x1000_0000 | 0x2000 | 0x4;
-    if let Some(uses_cleartext) = spec.uses_cleartext_traffic {
-        // FLAG_USES_CLEARTEXT_TRAFFIC_SET and FLAG_USES_CLEARTEXT_TRAFFIC.
-        // Preserve an explicit false instead of treating it as an absent value.
-        application_flags |= 1 << 28;
-        if uses_cleartext {
-            application_flags |= 1 << 27;
-        }
-        match env.field_id(class, "usesCleartextTraffic", "Z") {
-            Some(id) => env.set_boolean_field(info, id, uses_cleartext),
-            None => eprintln!("apphost: ApplicationInfo.usesCleartextTraffic not found"),
-        }
-    }
-    set_int("flags", application_flags);
-    if let Some(resource) = spec.label_res {
-        set_int("labelRes", resource as i32);
-    }
-    if let Some(resource) = spec.network_security_config {
-        set_int("networkSecurityConfigRes", resource as i32);
-        println!("apphost: ApplicationInfo.networkSecurityConfigRes = 0x{resource:08x}");
-    }
-    // `BillingClient$Builder.build()` calls `metaData.getBoolean(...)` straight
-    // off ApplicationInfo; a null metaData NPEs there (seen in BBR2's
-    // VuBillingHelper). Fill it from the manifest's `<application>` meta-data:
-    // GMS reads `com.google.android.gms.version` out of it and throws when the
-    // tag is missing entirely (seen in Genshin's `OSParamsProvider.attachInfo`).
-    if let Some(id) = env.field_id(class, "metaData", "Landroid/os/Bundle;") {
-        // `android:value="@integer/..."` references must land in the Bundle as
-        // the resolved literal (GMS compares against 12451000, not the 0x7f id),
-        // while `android:resource` ids stay raw. Resolve value references
-        // through the APK's own resources.arsc here; provider meta-data is
-        // built separately and keeps its ids.
-        let arsc =
-            crate::apk::extract_named(&spec.apk.display().to_string(), "resources.arsc").ok();
-        let resolved: Vec<(String, crate::apk::MetaValue)> = spec
-            .application_meta
-            .iter()
-            .map(|(k, v)| {
-                let v = match (v, &arsc) {
-                    (crate::apk::MetaValue::ValueRef(r), Some(data)) => {
-                        crate::apk::resolve_value_reference(data, *r)
-                            .map(crate::apk::MetaValue::Int)
-                            .unwrap_or(crate::apk::MetaValue::Ref(*r))
-                    }
-                    _ => v.clone(),
-                };
-                (k.clone(), v)
-            })
-            .collect();
-        let bundle = build_meta_bundle(env, &resolved)
-            .or_else(|| new_instance(env, "android/os/Bundle").map(|(_, b)| b));
-        match bundle {
-            Some(bundle) => env.set_object_field(info, id, bundle),
-            None => eprintln!("apphost: could not instantiate metaData Bundle"),
-        }
-    }
+
     // Read back the fields `LoadedApk` depends on: a silently failed write here
     // shows up much later as "No data directory found for package".
     if let Some(id) = env.field_id(class, "dataDir", "Ljava/lang/String;") {
@@ -1045,7 +1063,7 @@ fn show_webview_stub_toast(env: &JniEnv) {
 }
 
 /// API 37's ApplicationThread.bindApplication initializes this before posting
-/// AppBindData. We call handleBindApplication directly, so reproduce that step.
+/// AppBindData. The host builds AppBindData itself, so reproduce that step.
 /// Validate the loaded framework, not the APK's declared target SDK.
 fn require_android17(env: &JniEnv) -> Option<()> {
     let version = env.find_class("android/os/Build$VERSION")?;
@@ -1251,7 +1269,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     let signing = SigningJob::start(env, spec);
     let camera = camera_discovery::install(env);
     if !camera.discovery {
-        max_camera::configure(spec.package, spec.version_code);
+        max_camera::configure(spec.package, spec.long_version_code as u32);
     }
     if install_application_transactions(env).is_none() {
         eprintln!("apphost: cannot resolve application service transactions");
@@ -1376,11 +1394,18 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         return false;
     };
 
-    let Some(app_info) = build_app_info(env, spec) else {
+    let archive = Archive::parse(env, thread, spec);
+    if archive.is_none() {
+        println!("apphost: using bundle manifest metadata (split APK or archive parser unavailable)");
+    }
+    let Some(app_info) = build_app_info(env, spec, archive.as_ref()) else {
         eprintln!("apphost: cannot build ApplicationInfo");
         return false;
     };
-    install_package_manager_replies(env, app_info, spec, signing);
+    if !install_package_manager_replies(env, app_info, spec, signing, archive.as_ref()) {
+        eprintln!("apphost: cannot initialize PackageManager metadata");
+        return false;
+    }
     if install_storage_volumes(env, spec).is_none() {
         env.exception_check();
         eprintln!("apphost: no primary storage volume; getExternalFilesDir() will be null");
@@ -1425,14 +1450,22 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         eprintln!("apphost: cannot build provider list");
         return false;
     };
-    install_provider_list(env, providers, app_info, spec);
+    install_provider_list(env, providers, app_info, spec, archive.as_ref());
+    if std::env::var_os("PENGUDROID_PROBE_BIND_APPLICATION").is_some()
+        && std::env::var_os("PENGUDROID_LAUNCH_ACTIVITY").is_none()
+        && archive.is_some()
+        && package_query::probe_archive(env, app_info, providers).is_none()
+    {
+        eprintln!("apphost: archive Binder round trip failed");
+        return false;
+    }
     // `LoadedApk` needs a CompatibilityInfo. There is no public constant or
     // constructor to build one in this release, so borrow the system's:
     // `ActivityThread.currentActivityThread().getSystemContext()` exposes the
     // resources-backed instance via `Resources`.
     let compat = system_compat_info(env);
 
-    let process_name = env.new_string(spec.package);
+    let process_name = env.new_string(spec.process_name);
 
     let mut set_obj =
         |field: &str, sig: &str, value: JObject| match env.field_id(bind_class, field, sig) {
@@ -1499,11 +1532,8 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     let Some(thread_class) = env.find_class("android/app/ActivityThread") else {
         return false;
     };
-    // `mCoreSettings` is normally pushed in by `ActivityManagerService` through
-    // `IApplicationThread.updateCoreSettings`; with no system server it stays
-    // null and `handleBindApplication` dereferences it a few lines in
-    // (`mCoreSettings.getString(Settings.System.TIME_12_24)`). An empty Bundle
-    // is exactly what the framework treats as "no overrides".
+    // ApplicationThread.bindApplication normally queues setCoreSettings
+    // before BIND_APPLICATION. The hosted bind does not receive that IPC.
     ensure_core_settings(env, thread_class, thread);
     crate::launcher::report_launch_stage("21/25 CREATING APK CLASS LOADER...");
     // Create the `LoadedApk` and give it a working class loader *before* the
@@ -1540,7 +1570,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
                         spec.package,
                         spec.version_name,
                         crate::apk::runtime_dex_class_path().or(split_path.as_deref()),
-                        ApkLoaderParent::System,
+                        ApkLoaderParent::System { factory: spec.app_component_factory },
                     ) {
                         return false;
                     }
@@ -1559,14 +1589,6 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             }
         }
     }
-    let Some(handle) = env.method_id(
-        thread_class,
-        "handleBindApplication",
-        "(Landroid/app/ActivityThread$AppBindData;)V",
-    ) else {
-        eprintln!("apphost: ActivityThread.handleBindApplication not found");
-        return false;
-    };
     if !configure_protolog(env) {
         eprintln!("apphost: warning: could not select logcat-only ProtoLog");
     }
@@ -1584,7 +1606,7 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
     }
     crate::launcher::report_launch_stage("22/25 BINDING APPLICATION AND PROVIDERS...");
     println!(
-        "apphost: calling handleBindApplication for {} (Application={}, providers={})",
+        "apphost: dispatching BIND_APPLICATION for {} (Application={}, providers={})",
         spec.package,
         spec.app_class.unwrap_or("android.app.Application"),
         spec.providers.len()
@@ -1605,20 +1627,25 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
         .then(|| webview::ArchiveJob::start(env, thread))
         .flatten();
     report_runtime_environment(env);
+    crate::bind_trace::report_providers(env, thread, data, providers, "before");
     let bind_started = std::time::Instant::now();
     let bind_trace = crate::bind_trace::BindTrace::start(env, bind_started, spec.providers);
-    let ok = {
+    let bind = {
         let _span = crate::launcher::launch_span("android.handle_bind_application");
-        env.call_void(thread, handle, &[JValue { l: data }])
+        crate::main_dispatch::bind_application(env, thread, data)
     };
     if let Some(trace) = bind_trace {
         trace.finish();
     }
-    if ok {
+    if let Err(error) = bind {
+        eprintln!("apphost: BIND_APPLICATION dispatch failed: {error}");
+        false
+    } else {
         println!(
-            "apphost: handleBindApplication returned normally in {} ms",
+            "apphost: handleBindApplication returned normally in {} ms (main Handler)",
             bind_started.elapsed().as_millis()
         );
+        crate::bind_trace::report_providers(env, thread, data, providers, "after");
         if !accounts_installed && authenticator_types::install(env, thread, None, spec).is_none() {
             eprintln!("apphost: local AccountManager unavailable");
         }
@@ -1662,12 +1689,18 @@ pub fn bind_application(env: &JniEnv, thread: JObject, spec: &AppSpec<'_>) -> bo
             enable_texture_view(env, thread, spec.package);
         }
         if let Ok(name) = std::env::var("PENGUDROID_LAUNCH_ACTIVITY") {
-            launch_activity(env, thread, data, spec, &name);
+            if let Err(error) = crate::main_dispatch::before_activity(env, thread) {
+                eprintln!("apphost: main dispatch failed after application bind: {error}");
+                return false;
+            }
+            println!("apphost: reached initial Activity on the main queue");
+            if !launch_activity(env, thread, data, spec, &name) {
+                eprintln!("apphost: initial Activity launch failed: {name}");
+                return false;
+            }
         }
-    } else {
-        eprintln!("apphost: handleBindApplication threw");
+        true
     }
-    ok
 }
 
 /// Print the state of every `SurfaceView` in the window hierarchy.
@@ -6100,62 +6133,13 @@ impl ServiceHost {
 
     /// Post a `Message` to `ActivityThread.mH`, the app's main-thread handler.
     fn post_to_h(&self, what_field: &str, data: JObject) -> bool {
-        let Some(handler_class) = self.env.find_class("android/app/ActivityThread$H") else {
-            eprintln!("service: ActivityThread$H not found");
-            return false;
-        };
-        let Some(handler_field) =
-            self.env
-                .field_id(self.thread_class, "mH", "Landroid/app/ActivityThread$H;")
-        else {
-            eprintln!("service: ActivityThread.mH not found");
-            return false;
-        };
-        let handler = self.env.object_field(self.thread, handler_field);
-        if handler.is_null() {
-            eprintln!("service: ActivityThread.mH is null");
-            return false;
+        match crate::main_dispatch::post_to_h(&self.env, self.thread, what_field, data) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("service: cannot post {what_field}: {error}");
+                false
+            }
         }
-        // Read the message code out of the framework instead of hardcoding it:
-        // it is a `static final int` on `H` and stable, but the value is not part
-        // of any public API.
-        let Some(field) = self.env.static_field_id(handler_class, what_field, "I") else {
-            eprintln!("service: required ActivityThread$H.{what_field} contract missing");
-            return false;
-        };
-        let what = self.env.static_int_field(handler_class, field);
-        let Some(message_class) = self.env.find_class("android/os/Message") else {
-            return false;
-        };
-        let Some(obtain) = self.env.static_method_id(
-            message_class,
-            "obtain",
-            "(Landroid/os/Handler;ILjava/lang/Object;)Landroid/os/Message;",
-        ) else {
-            eprintln!("service: Message.obtain(Handler,int,Object) not found");
-            return false;
-        };
-        let Some(send) = self.env.method_id(message_class, "sendToTarget", "()V") else {
-            eprintln!("service: Message.sendToTarget not found");
-            return false;
-        };
-        let Some(message) = self.env.call_static_object(
-            message_class,
-            obtain,
-            &[
-                JValue { l: handler },
-                JValue { i: what },
-                JValue { l: data },
-            ],
-        ) else {
-            eprintln!("service: Message.obtain threw");
-            return false;
-        };
-        if message.is_null() {
-            eprintln!("service: Message.obtain returned null");
-            return false;
-        }
-        self.env.call_void(message, send, &[])
     }
 
     fn set_field(&self, class: JClass, obj: JObject, field: &str, sig: &str, value: JObject) {
@@ -11947,8 +11931,7 @@ fn loaded_apk_application_info(env: &JniEnv, loaded_apk: JObject) -> JObject {
 /// Start an Activity through `ActivityThread.handleLaunchActivity`.
 ///
 /// This is what `system_server` triggers with `scheduleLaunchActivity`; calling
-/// it directly skips the parcel and the binder round trip, which is the same
-/// shortcut `--bind-app` takes for `handleBindApplication`.
+/// it directly skips the parcel and the binder round trip.
 fn preload_activity_class(env: &JniEnv, loaded_apk: JObject, activity_name: &str) -> bool {
     let Some(apk_class) = env.find_class("android/app/LoadedApk") else {
         return false;
@@ -12010,6 +11993,22 @@ fn preload_activity_class(env: &JniEnv, loaded_apk: JObject, activity_name: &str
     }
 }
 
+fn configure_launcher_intent(env: &JniEnv, class: JClass, intent: JObject) -> Option<()> {
+    for (method, value) in [
+        ("setAction", "android.intent.action.MAIN"),
+        ("addCategory", "android.intent.category.LAUNCHER"),
+    ] {
+        let id = env.method_id(class, method, "(Ljava/lang/String;)Landroid/content/Intent;")?;
+        env.call_object(intent, id, &[JValue { l: env.new_string(value) }])?;
+    }
+    const NEW_TASK: i32 = 0x1000_0000;
+    const RESET_TASK_IF_NEEDED: i32 = 0x0020_0000;
+    let add_flags = env.method_id(class, "addFlags", "(I)Landroid/content/Intent;")?;
+    env.call_object(intent, add_flags, &[JValue { i: NEW_TASK | RESET_TASK_IF_NEEDED }])?;
+    println!("apphost: MAIN/LAUNCHER intent with NEW_TASK | RESET_TASK_IF_NEEDED");
+    Some(())
+}
+
 fn launch_activity(
     env: &JniEnv,
     thread: JObject,
@@ -12044,7 +12043,13 @@ fn launch_activity(
         eprintln!("apphost: cannot launch an Activity before the app is bound");
         return false;
     }
-    if !preload_activity_class(env, loaded_apk, activity_name) {
+    // Instrumentation.newActivity delegates to AppComponentFactory. A factory
+    // can supply an Activity for a manifest name that is not itself a class.
+    // Do not reject it first with ClassLoader.loadClass or instantiate it twice.
+    if (spec.app_component_factory.is_none()
+        || std::env::var_os("PENGUDROID_PROBE_ACTIVITY_INSTANCE").is_some())
+        && !preload_activity_class(env, loaded_apk, activity_name)
+    {
         return false;
     }
     let app_info = loaded_apk_application_info(env, loaded_apk);
@@ -12115,6 +12120,13 @@ fn launch_activity(
             }
         } else {
             eprintln!("apphost: cannot attach a data URI to the launch intent");
+        }
+    } else if spec.activities.iter().any(|a| a.name == activity_name && a.is_launcher_activity()) {
+        // An alias can declare the launcher filter on a second entry for
+        // this class. Never add launcher semantics to a VIEW intent.
+        if configure_launcher_intent(env, intent_class, intent).is_none() {
+            eprintln!("apphost: cannot configure MAIN/LAUNCHER intent");
+            return false;
         }
     }
 
@@ -14394,9 +14406,61 @@ fn resume_activity(env: &JniEnv, thread_class: JClass, thread: JObject, record: 
     ok
 }
 
-enum ApkLoaderParent {
-    System,
+enum ApkLoaderParent<'a> {
+    System { factory: Option<&'a str> },
     Boot,
+}
+
+/// LoadedApk normally performs these steps when it constructs the default
+/// loader. We supply that loader ourselves, so preserve the framework's
+/// factory selection, fallback and ApplicationInfo copy semantics as well.
+fn install_component_factory(
+    env: &JniEnv,
+    apk_class: JClass,
+    apk: JObject,
+    default_loader: JObject,
+) -> Option<JObject> {
+    let info = env.object_field(
+        apk,
+        env.field_id(apk_class, "mApplicationInfo", "Landroid/content/pm/ApplicationInfo;")?,
+    );
+    if info.is_null() {
+        return None;
+    }
+    let create = env.method_id(
+        apk_class,
+        "createAppFactory",
+        "(Landroid/content/pm/ApplicationInfo;Ljava/lang/ClassLoader;)Landroid/app/AppComponentFactory;",
+    )?;
+    let factory = env.call_object(apk, create, &[JValue { l: info }, JValue { l: default_loader }])?;
+    if factory.is_null() {
+        return None;
+    }
+    let field = env.field_id(apk_class, "mAppComponentFactory", "Landroid/app/AppComponentFactory;")?;
+    env.set_object_field(apk, field, factory);
+    let info_class = env.find_class("android/content/pm/ApplicationInfo")?;
+    let copy = env.method_id(info_class, "<init>", "(Landroid/content/pm/ApplicationInfo;)V")?;
+    let snapshot = env.new_object(info_class, copy, &[JValue { l: info }])?;
+    let factory_class = env.find_class("android/app/AppComponentFactory")?;
+    let instantiate = env.method_id(
+        factory_class,
+        "instantiateClassLoader",
+        "(Ljava/lang/ClassLoader;Landroid/content/pm/ApplicationInfo;)Ljava/lang/ClassLoader;",
+    )?;
+    let loader = env.call_object(
+        factory,
+        instantiate,
+        &[JValue { l: default_loader }, JValue { l: snapshot }],
+    )?;
+    if loader.is_null() {
+        return None;
+    }
+    println!(
+        "apphost: AppComponentFactory={} class loader={}",
+        class_name_of(env, factory).unwrap_or_default(),
+        class_name_of(env, loader).unwrap_or_default(),
+    );
+    Some(loader)
 }
 
 /// Point the app's `LoadedApk` at a class loader that actually has the APK.
@@ -14414,7 +14478,7 @@ fn install_class_loader_on(
     package: &str,
     version_name: Option<&str>,
     unpacked_dex: Option<&str>,
-    parent: ApkLoaderParent,
+    parent: ApkLoaderParent<'_>,
 ) -> bool {
     let _span = crate::launcher::startup_span("android.install_class_loader");
     if loaded_apk.is_null() {
@@ -14423,6 +14487,42 @@ fn install_class_loader_on(
     let Some(apk_class) = env.find_class("android/app/LoadedApk") else {
         return false;
     };
+
+    let original_class_path = match crate::psb_compat::class_path(apk, package, version_name) {
+        Ok(Some(path)) => path,
+        Ok(None) => apk.display().to_string(),
+        Err(error) => {
+            eprintln!("apphost: {error}");
+            return false;
+        }
+    };
+    if matches!(parent, ApkLoaderParent::System { .. })
+        && std::env::var("PENGUDROID_APK_CLASSPATH").as_deref() == Ok("1")
+        && original_class_path == apk.display().to_string()
+    {
+        // For an unmodified APK class path let LoadedApk use ApplicationLoaders
+        // and register the namespace with libnativeloader. A manually constructed
+        // PathClassLoader gets a late, anonymous namespace with no APK location.
+        // Do not retry on failure: the factory may already have run app code.
+        let Some(loader) = env.method_id(apk_class, "getClassLoader", "()Ljava/lang/ClassLoader;")
+            .and_then(|get| env.call_object(loaded_apk, get, &[]))
+            .filter(|loader| !loader.is_null())
+        else {
+            eprintln!("apphost: framework APK class loader creation failed");
+            return false;
+        };
+        let factory = env.method_id_quiet(
+            apk_class,
+            "getAppFactory",
+            "()Landroid/app/AppComponentFactory;",
+        ).and_then(|get| env.call_object(loaded_apk, get, &[]));
+        println!(
+            "apphost: framework APK class loader={} AppComponentFactory={}",
+            class_name_of(env, loader).unwrap_or_default(),
+            factory.and_then(|f| class_name_of(env, f)).unwrap_or_default(),
+        );
+        return true;
+    }
 
     let Some(pcl_class) = env.find_class("dalvik/system/PathClassLoader") else {
         eprintln!("apphost: PathClassLoader not found");
@@ -14449,8 +14549,8 @@ fn install_class_loader_on(
     let Some(system) = env.call_static_object(cl_class, get_system, &[]) else {
         return false;
     };
-    let parent = match parent {
-        ApkLoaderParent::System => system,
+    let (parent, factory) = match parent {
+        ApkLoaderParent::System { factory } => (system, factory),
         ApkLoaderParent::Boot => {
             // WebView must resolve Chromium classes from its own provider,
             // even if the system loader has a guest or diagnostic class path.
@@ -14461,15 +14561,7 @@ fn install_class_loader_on(
             let Some(boot) = env.call_object(system, get_parent, &[]) else {
                 return false;
             };
-            boot
-        }
-    };
-    let original_class_path = match crate::psb_compat::class_path(apk, package, version_name) {
-        Ok(Some(path)) => path,
-        Ok(None) => apk.display().to_string(),
-        Err(error) => {
-            eprintln!("apphost: {error}");
-            return false;
+            (boot, None)
         }
     };
     let class_path = if let Some(dex_path) = unpacked_dex {
@@ -14505,35 +14597,43 @@ fn install_class_loader_on(
         eprintln!("apphost: PathClassLoader construction threw");
         return false;
     };
-    let mut installed = false;
-    for field in ["mClassLoader", "mDefaultClassLoader"] {
-        if let Some(id) = env.field_id(apk_class, field, "Ljava/lang/ClassLoader;") {
-            env.set_object_field(loaded_apk, id, loader);
-            installed = true;
-        }
+    let Some(default) = env.field_id(apk_class, "mDefaultClassLoader", "Ljava/lang/ClassLoader;") else {
+        return false;
+    };
+    let Some(active) = env.field_id(apk_class, "mClassLoader", "Ljava/lang/ClassLoader;") else {
+        return false;
+    };
+    env.set_object_field(loaded_apk, default, loader);
+    let app_loader = if let Some(name) = factory {
+        let Some(app_loader) = install_component_factory(env, apk_class, loaded_apk, loader) else {
+            eprintln!("apphost: cannot initialize AppComponentFactory {name}");
+            return false;
+        };
+        app_loader
+    } else {
+        loader
+    };
+    env.set_object_field(loaded_apk, active, app_loader);
+    // LoadedApk computes the class-loader namespace from mLibDir during
+    // application binding. The hosted framework created this object before
+    // we install the APK's PathClassLoader, so keep its native-library
+    // directory in sync or isolated `System.loadLibrary` cannot see the
+    // extracted guest libraries.
+    if let Some(id) = env.field_id(apk_class, "mLibDir", "Ljava/lang/String;") {
+        let lib_dir = env.new_string(&native_lib_dir.display().to_string());
+        env.set_object_field(loaded_apk, id, lib_dir);
+    } else {
+        eprintln!("apphost: LoadedApk.mLibDir not found");
     }
-    if installed {
-        // LoadedApk computes the class-loader namespace from mLibDir during
-        // application binding. The hosted framework created this object before
-        // we install the APK's PathClassLoader, so keep its native-library
-        // directory in sync or isolated `System.loadLibrary` cannot see the
-        // extracted guest libraries.
-        if let Some(id) = env.field_id(apk_class, "mLibDir", "Ljava/lang/String;") {
-            let lib_dir = env.new_string(&native_lib_dir.display().to_string());
-            env.set_object_field(loaded_apk, id, lib_dir);
-        } else {
-            eprintln!("apphost: LoadedApk.mLibDir not found");
-        }
-        if unpacked_dex.is_some() {
-            println!(
-                "apphost: installed a PathClassLoader for unpacked DEX; resources and signatures use {}",
-                apk.display()
-            );
-        } else {
-            println!("apphost: installed a PathClassLoader for {}", apk.display());
-        }
+    if unpacked_dex.is_some() {
+        println!(
+            "apphost: installed a PathClassLoader for unpacked DEX; resources and signatures use {}",
+            apk.display()
+        );
+    } else {
+        println!("apphost: installed a PathClassLoader for {}", apk.display());
     }
-    installed
+    true
 }
 
 /// Read `LoadedApk.mIncludeCode` for the bind's package info and for a fresh
@@ -15201,12 +15301,13 @@ fn install_running_app_process(env: &JniEnv, spec: &AppSpec<'_>) -> Option<()> {
     let process = env.find_class("android/os/Process")?;
     let my_pid = env.static_method_id(process, "myPid", "()I")?;
     let pid = env.call_static_int(process, my_pid, &[])?;
-    let name = env.new_string(spec.package);
-    if name.is_null() || pid <= 0 {
+    let name = env.new_string(spec.process_name);
+    let package = env.new_string(spec.package);
+    if name.is_null() || package.is_null() || pid <= 0 {
         return None;
     }
     let string = env.find_class("java/lang/String")?;
-    let packages = env.new_object_array(1, string, name)?;
+    let packages = env.new_object_array(1, string, package)?;
     let class_name = "android/app/ActivityManager$RunningAppProcessInfo";
     let class = env.find_class(class_name)?;
     let ctor = env.method_id(class, "<init>", "(Ljava/lang/String;I[Ljava/lang/String;)V")?;
@@ -16984,7 +17085,7 @@ fn install_reply(data: &[u8], symbol: &str) {
 
 /// Run on a newly spawned native thread only. Local JNI handles are never
 /// returned to the caller; detach after releasing worker frames, even on unwind.
-fn with_attached_worker<T>(vm: usize, work: impl FnOnce(&JniEnv) -> Option<T>) -> Option<T> {
+pub(crate) fn with_attached_worker<T>(vm: usize, work: impl FnOnce(&JniEnv) -> Option<T>) -> Option<T> {
     struct Detach(*mut c_void);
     impl Drop for Detach {
         fn drop(&mut self) {
@@ -17004,12 +17105,6 @@ fn with_attached_worker<T>(vm: usize, work: impl FnOnce(&JniEnv) -> Option<T>) -
     work(&env)
 }
 
-fn signing_apk(spec: &AppSpec<'_>) -> std::path::PathBuf {
-    std::env::var_os("PENGUDROID_SIGNATURE_APK")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| spec.apk.to_path_buf())
-}
-
 // Only global references cross the thread boundary. The owner remains on
 // the main thread through publication and joins even on an earlier bind error.
 struct SigningJob<'a> {
@@ -17024,7 +17119,7 @@ impl<'a> SigningJob<'a> {
             return None;
         }
         let vm = env.get_java_vm()? as usize;
-        let apk = signing_apk(spec);
+        let apk = spec.apk.to_path_buf();
         let sdk = spec.target_sdk;
         let task = crate::launcher::StartupJob::start("android.verify_app_signature", move || {
             with_attached_worker(vm, |worker| {
@@ -17080,7 +17175,7 @@ fn parse_apk_signing(env: &JniEnv, apk: &Path, target_sdk: i32) -> Option<(JObje
         )?,
         &[JValue { i: target_sdk }],
     )?;
-    let mut result = env.call_static_object(
+    let result = env.call_static_object(
         verifier,
         env.static_method_id(
             verifier,
@@ -17096,51 +17191,14 @@ fn parse_apk_signing(env: &JniEnv, apk: &Path, target_sdk: i32) -> Option<(JObje
     let result_class = env.find_class("android/content/pm/parsing/result/ParseResult")?;
     let is_error = env.method_id(result_class, "isError", "()Z")?;
     let error_message = env.method_id(result_class, "getErrorMessage", "()Ljava/lang/String;")?;
-    let mut verified = true;
     if env.call_boolean(result, is_error, &[])? {
         let message = env.call_object(result, error_message, &[])?;
         eprintln!(
             "apphost: APK signature verification failed: {:?}",
             env.get_string(message)
         );
-        // Diagnostic copies may intentionally modify DEX and therefore invalidate
-        // the original signature. Their embedded certificate is still real, but
-        // it is explicitly reported as unverified rather than presented as a
-        // successful integrity check. Request scheme 1 here even when targetSdk
-        // requires v2: the target policy check already failed above, while this
-        // fallback's purpose is to preserve the original certificate rather than
-        // replace it with a placeholder.
-        if minimum > 1 {
-            if let Some((info, signatures)) = parse_v1_apk_signing(env, apk) {
-                println!(
-                    "apphost: using UNVERIFIED original v1 APK signing certificate(s): {}",
-                    env.array_length(signatures)
-                );
-                return Some((info, signatures));
-            }
-        }
-        result = env.call_static_object(
-            verifier,
-            env.static_method_id(
-                verifier,
-                "unsafeGetCertsWithoutVerification",
-                "(Landroid/content/pm/parsing/result/ParseInput;Ljava/lang/String;I)Landroid/content/pm/parsing/result/ParseResult;",
-            )?,
-            &[
-                JValue { l: input },
-                JValue { l: env.new_string(&apk.display().to_string()) },
-                JValue { i: minimum },
-            ],
-        )?;
-        if env.call_boolean(result, is_error, &[])? {
-            let message = env.call_object(result, error_message, &[])?;
-            eprintln!(
-                "apphost: cannot read embedded APK certificates: {:?}",
-                env.get_string(message)
-            );
-            return None;
-        }
-        verified = false;
+        // Never publish unverified certificates or placeholder signatures.
+        return None;
     }
     let details = env.call_object(
         result,
@@ -17176,131 +17234,24 @@ fn parse_apk_signing(env: &JniEnv, apk: &Path, target_sdk: i32) -> Option<(JObje
         &[JValue { l: details }],
     )?;
     println!(
-        "apphost: {} {} embedded APK signing certificate(s), scheme {scheme}",
-        if verified {
-            "verified"
-        } else {
-            "using UNVERIFIED diagnostic"
-        },
+        "apphost: verified {} embedded APK signing certificate(s), scheme {scheme}",
         env.array_length(signatures)
     );
-    Some((info, signatures))
-}
-
-/// Read an original JAR/v1 certificate without claiming that the rest of the
-/// APK passed integrity verification. StrictJarFile verifies the manifest entry
-/// while collecting its signer chain; DEX-only diagnostic changes therefore do
-/// not force us to replace the vendor certificate with a placeholder.
-fn parse_v1_apk_signing(env: &JniEnv, apk: &Path) -> Option<(JObject, JObject)> {
-    let jar_class = env.find_class("android/util/jar/StrictJarFile")?;
-    let jar = env.new_object(
-        jar_class,
-        env.method_id(jar_class, "<init>", "(Ljava/lang/String;ZZ)V")?,
-        &[
-            JValue {
-                l: env.new_string(&apk.display().to_string()),
-            },
-            JValue { z: 1 }, // collect certificates
-            JValue { z: 0 }, // no newer-scheme rollback enforcement
-        ],
+    // GET_SIGNATURES predates key rotation and exposes the oldest signer
+    // in the verified lineage. SigningInfo retains the complete history.
+    let history = env.call_object(
+        info,
+        env.method_id(info_class, "getSigningCertificateHistory", "()[Landroid/content/pm/Signature;")?,
+        &[],
     )?;
-    let result = (|| -> Option<(JObject, JObject)> {
-        let entry = env.call_object(
-            jar,
-            env.method_id(
-                jar_class,
-                "findEntry",
-                "(Ljava/lang/String;)Ljava/util/zip/ZipEntry;",
-            )?,
-            &[JValue {
-                l: env.new_string("AndroidManifest.xml"),
-            }],
-        )?;
-        if entry.is_null() {
-            return None;
-        }
-        let stream = env.call_object(
-            jar,
-            env.method_id(
-                jar_class,
-                "getInputStream",
-                "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;",
-            )?,
-            &[JValue { l: entry }],
-        )?;
-        let input_class = env.find_class("java/io/InputStream")?;
-        let read = env.method_id(input_class, "read", "([BII)I")?;
-        let buffer = env.new_byte_array(8192)?;
-        loop {
-            let count = env.call_int(
-                stream,
-                read,
-                &[JValue { l: buffer }, JValue { i: 0 }, JValue { i: 8192 }],
-            )?;
-            if count < 0 {
-                break;
-            }
-            if count == 0 {
-                continue;
-            }
-        }
-        env.call_void(stream, env.method_id(input_class, "close", "()V")?, &[]);
-        let chains = env.call_object(
-            jar,
-            env.method_id(
-                jar_class,
-                "getCertificateChains",
-                "(Ljava/util/zip/ZipEntry;)[[Ljava/security/cert/Certificate;",
-            )?,
-            &[JValue { l: entry }],
-        )?;
-        if chains.is_null() || env.array_length(chains) == 0 {
-            return None;
-        }
-        let signature_class = env.find_class("android/content/pm/Signature")?;
-        let signature_ctor = env.method_id(
-            signature_class,
-            "<init>",
-            "([Ljava/security/cert/Certificate;)V",
-        )?;
-        let signatures = env.new_object_array(
-            env.array_length(chains),
-            signature_class,
-            std::ptr::null_mut(),
-        )?;
-        for index in 0..env.array_length(chains) {
-            let chain = env.array_get(chains, index);
-            let signature =
-                env.new_object(signature_class, signature_ctor, &[JValue { l: chain }])?;
-            env.set_object_array_element(signatures, index, signature);
-            if !env.exception_check() {
-                return None;
-            }
-        }
-        let details_class = env.find_class("android/content/pm/SigningDetails")?;
-        let details = env.new_object(
-            details_class,
-            env.method_id(
-                details_class,
-                "<init>",
-                "([Landroid/content/pm/Signature;I)V",
-            )?,
-            &[JValue { l: signatures }, JValue { i: 1 }],
-        )?;
-        let info_class = env.find_class("android/content/pm/SigningInfo")?;
-        let info = env.new_object(
-            info_class,
-            env.method_id(
-                info_class,
-                "<init>",
-                "(Landroid/content/pm/SigningDetails;)V",
-            )?,
-            &[JValue { l: details }],
-        )?;
-        Some((info, signatures))
-    })();
-    env.call_void(jar, env.method_id(jar_class, "close", "()V")?, &[]);
-    result
+    let legacy = if env.array_length(history) > 1 {
+        let first = env.array_get(history, 0);
+        let class = env.find_class("android/content/pm/Signature")?;
+        env.new_object_array(1, class, first)?
+    } else {
+        signatures
+    };
+    Some((info, legacy))
 }
 
 /// Answer the `IPackageManager` queries `handleBindApplication` makes.
@@ -17315,7 +17266,8 @@ fn install_package_manager_replies(
     app_info: JObject,
     spec: &AppSpec<'_>,
     mut signing: Option<SigningJob<'_>>,
-) {
+    archive: Option<&Archive>,
+) -> bool {
     if install_service_info_replies(env, app_info, spec).is_none() {
         eprintln!("apphost: could not publish manifest ServiceInfo metadata");
     }
@@ -17330,95 +17282,65 @@ fn install_package_manager_replies(
     let package = spec.package;
     let Some(pi_class) = env.find_class("android/content/pm/PackageInfo") else {
         eprintln!("apphost: PackageInfo not found");
-        return;
+        return false;
     };
-    let Some(ctor) = env.method_id(pi_class, "<init>", "()V") else {
-        return;
-    };
-    let Some(pi) = env.new_object(pi_class, ctor, &[]) else {
-        eprintln!("apphost: cannot allocate PackageInfo");
-        return;
-    };
-    if let Some(id) = env.field_id(pi_class, "packageName", "Ljava/lang/String;") {
-        env.set_object_field(pi, id, env.new_string(package));
-    }
-    if let Some(id) = env.field_id(
-        pi_class,
-        "applicationInfo",
-        "Landroid/content/pm/ApplicationInfo;",
-    ) {
-        env.set_object_field(pi, id, app_info);
-    }
-    // The real manifest values, not a placeholder: apps compare `versionName`
-    // against a server-advertised minimum and refuse to start when it is older.
-    if let Some(id) = env.field_id(pi_class, "versionName", "Ljava/lang/String;") {
-        env.set_object_field(pi, id, env.new_string(spec.version_name.unwrap_or("1.0")));
-    }
-    if let Some(id) = env.field_id(pi_class, "versionCode", "I") {
-        env.set_int_field(pi, id, spec.version_code as i32);
-    }
-    if let Some(names) = spec.split_names {
-        if let Some(id) = env.field_id(pi_class, "splitNames", "[Ljava/lang/String;") {
-            if let Some(arr) = env.string_array(names) {
-                env.set_object_field(pi, id, arr);
-            }
+    let pi = if let Some(parsed) = archive {
+        parsed.package
+    } else {
+        let Some(ctor) = env.method_id(pi_class, "<init>", "()V") else {
+            return false;
+        };
+        let Some(pi) = env.new_object(pi_class, ctor, &[]) else {
+            eprintln!("apphost: cannot allocate PackageInfo");
+            return false;
+        };
+        if let Some(id) = env.field_id(pi_class, "packageName", "Ljava/lang/String;") {
+            env.set_object_field(pi, id, env.new_string(package));
         }
-    }
-    // A diagnostic APK may have its DEX changed after the vendor signed it.
-    // In that case an explicitly supplied original APK is the only acceptable
-    // source of the vendor certificate chain; never invent a replacement.
-    let result = signing.as_mut().and_then(SigningJob::result).or_else(|| {
-        let _span = crate::launcher::launch_span("android.verify_app_signature");
-        parse_apk_signing(env, &signing_apk(spec), spec.target_sdk)
-    });
-    let (real_signing_info, real_signatures) = result.unzip();
-    // Keep the legacy signatures field populated for unsigned fixtures.
-    // This metadata belongs to the hosted package, not the Android platform.
-    if let Some(array) = real_signatures {
-        if let Some(id) = env.field_id(pi_class, "signatures", "[Landroid/content/pm/Signature;") {
-            env.set_object_field(pi, id, array);
+        if let Some(id) = env.field_id(
+            pi_class,
+            "applicationInfo",
+            "Landroid/content/pm/ApplicationInfo;",
+        ) {
+            env.set_object_field(pi, id, app_info);
         }
-    } else if let Some(signature_class) = env.find_class("android/content/pm/Signature") {
-        if let Some(signature_ctor) = env.method_id(signature_class, "<init>", "([B)V") {
-            if let Some(bytes) = env.new_byte_array(32) {
-                let digest: Vec<u8> = (0u8..32).map(|b| b.wrapping_mul(7)).collect();
-                env.set_byte_array_region(bytes, 0, &digest);
-                if let Some(signature) =
-                    env.new_object(signature_class, signature_ctor, &[JValue { l: bytes }])
-                {
-                    if let Some(array) =
-                        env.new_object_array(1, signature_class, std::ptr::null_mut())
-                    {
-                        env.set_object_array_element(array, 0, signature);
-                        if let Some(id) =
-                            env.field_id(pi_class, "signatures", "[Landroid/content/pm/Signature;")
-                        {
-                            env.set_object_field(pi, id, array);
-                        }
-                    }
+        // The real manifest values, not a placeholder: apps compare `versionName`
+        // against a server-advertised minimum and refuse to start when it is older.
+        if let (Some(version), Some(id)) = (spec.version_name, env.field_id(pi_class, "versionName", "Ljava/lang/String;")) {
+            env.set_object_field(pi, id, env.new_string(version));
+        }
+        if let Some(set) = env.method_id(pi_class, "setLongVersionCode", "(J)V") {
+            env.call_void(pi, set, &[JValue { j: spec.long_version_code }]);
+        }
+        if let Some(names) = spec.split_names {
+            if let Some(id) = env.field_id(pi_class, "splitNames", "[Ljava/lang/String;") {
+                if let Some(arr) = env.string_array(names) {
+                    env.set_object_field(pi, id, arr);
                 }
             }
         }
-    }
-    // Publish the certificate chain verified from this APK. The default
-    // fallback is retained only for an unsigned/unparseable fixture.
-    if let Some(signing) = real_signing_info {
-        if let Some(id) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;")
-        {
-            env.set_object_field(pi, id, signing);
+        pi
+    };
+    // Never use signing fields supplied by an archive-only parse.
+    let Some(legacy) = env.field_id(pi_class, "signatures", "[Landroid/content/pm/Signature;") else {
+        return false;
+    };
+    let Some(modern) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;") else {
+        return false;
+    };
+    let result = match signing.as_mut() {
+        Some(job) => job.result(),
+        None => {
+            let _span = crate::launcher::launch_span("android.verify_app_signature");
+            parse_apk_signing(env, spec.apk, spec.target_sdk)
         }
-    } else if let Some((_, signing)) = new_instance(env, "android/content/pm/SigningInfo") {
-        if let Some(id) = env.field_id(pi_class, "signingInfo", "Landroid/content/pm/SigningInfo;")
-        {
-            env.set_object_field(pi, id, signing);
-        }
-    }
-
-    if let Some(data) = marshal_object(env, pi, "android/content/pm/PackageInfo") {
-        install_reply(&data, "__pengudroid_binder_set_package_info");
-    }
-    if let Some(data) = marshal_object(env, app_info, "android/content/pm/ApplicationInfo") {
-        install_reply(&data, "__pengudroid_binder_set_application_info");
+    };
+    let (signing, signatures) = result.unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
+    env.set_object_field(pi, legacy, signatures);
+    env.set_object_field(pi, modern, signing);
+    if package_query::publish(env, pi).is_none() {
+        eprintln!("apphost: could not publish PackageManager query variants; check shim ABI");
+        return false;
     }
     install_install_source_reply(env);
     if install_package_installer_transactions(env).is_none() {
@@ -17428,6 +17350,7 @@ fn install_package_manager_replies(
         env.describe_exception();
         eprintln!("apphost: RuStore APK export unavailable; installer remains read-only");
     }
+    true
 }
 
 fn install_rustore_export(env: &JniEnv) -> Option<()> {
@@ -17573,7 +17496,11 @@ fn manifest_service_info(
     service: &crate::apk::Component,
 ) -> Option<JObject> {
     let (class, info) = new_instance(env, "android/content/pm/ServiceInfo")?;
-    for (name, value) in [("name", service.name.as_str()), ("packageName", package), ("processName", package)] {
+    let application = env.find_class("android/content/pm/ApplicationInfo")?;
+    let field = env.field_id(application, "processName", "Ljava/lang/String;")?;
+    let inherited = env.get_string_utf16(env.object_field(app_info, field));
+    let process = service.process.as_deref().or(inherited.as_deref()).unwrap_or(package);
+    for (name, value) in [("name", service.name.as_str()), ("packageName", package), ("processName", process)] {
         let field = env.field_id(class, name, "Ljava/lang/String;")?;
         env.set_object_field(info, field, env.new_string(value));
     }
@@ -17700,7 +17627,7 @@ fn install_view_replies(
         for (field, value) in [
             ("name", activity.name.as_str()),
             ("packageName", spec.package),
-            ("processName", spec.package),
+            ("processName", activity.process.as_deref().unwrap_or(spec.process_name)),
         ] {
             let id = env.field_id(class, field, "Ljava/lang/String;")?;
             env.set_object_field(info, id, env.new_string(value));
@@ -18560,7 +18487,7 @@ fn dump_ime_aidl(env: &JniEnv) {
 /// `ActivityThread.installContentProviders` walks this list and calls
 /// `provider.attachInfo()` + `provider.onCreate()` for each entry, which is how
 /// `androidx.startup.InitializationProvider` gets to run its initializers.
-fn install_provider_list(env: &JniEnv, list: JObject, app_info: JObject, spec: &AppSpec<'_>) {
+fn install_provider_list(env: &JniEnv, list: JObject, app_info: JObject, spec: &AppSpec<'_>, archive: Option<&Archive>) {
     if spec.providers.is_empty() {
         return;
     }
@@ -18573,43 +18500,56 @@ fn install_provider_list(env: &JniEnv, list: JObject, app_info: JObject, spec: &
     let Some(pi_class) = env.find_class("android/content/pm/ProviderInfo") else {
         return;
     };
+    let Some(app_field) = env.field_id(
+        pi_class, "applicationInfo", "Landroid/content/pm/ApplicationInfo;",
+    ) else {
+        return;
+    };
     let mut added = 0usize;
     for provider in spec.providers {
-        let Some((_, info)) = new_instance(env, "android/content/pm/ProviderInfo") else {
-            continue;
+        let Some(_frame) = env.local_frame(32) else { return };
+        let info = if let Some(parsed) = archive {
+            let Some(info) = parsed.provider(env, &provider.name) else { continue };
+            info
+        } else {
+            let Some((_, info)) = new_instance(env, "android/content/pm/ProviderInfo") else {
+                continue;
+            };
+            if let Some(id) = env.field_id(pi_class, "name", "Ljava/lang/String;") {
+                env.set_object_field(info, id, env.new_string(&provider.name));
+            }
+            if let Some(id) = env.field_id(pi_class, "packageName", "Ljava/lang/String;") {
+                env.set_object_field(info, id, env.new_string(spec.package));
+            }
+            if let Some(authority) = &provider.authority {
+                if let Some(id) = env.field_id(pi_class, "authority", "Ljava/lang/String;") {
+                    env.set_object_field(info, id, env.new_string(authority));
+                }
+            }
+            if let Some(id) = env.field_id(pi_class, "exported", "Z") {
+                env.set_boolean_field(info, id, provider.exported);
+            }
+            if let Some(id) = env.field_id(pi_class, "enabled", "Z") {
+                env.set_boolean_field(info, id, true);
+            }
+            if let Some(id) = env.field_id(pi_class, "initOrder", "I") {
+                env.set_int_field(info, id, provider.init_order);
+            }
+            if let Some(id) = env.field_id(pi_class, "processName", "Ljava/lang/String;") {
+                env.set_object_field(info, id, env.new_string(spec.process_name));
+            }
+            if let Some(id) = env.field_id(pi_class, "grantUriPermissions", "Z") {
+                env.set_boolean_field(info, id, provider.grant_uri_permissions);
+            }
+            if let Some(bundle) = build_meta_bundle(env, &provider.meta) {
+                if let Some(id) = env.field_id(pi_class, "metaData", "Landroid/os/Bundle;") {
+                    env.set_object_field(info, id, bundle);
+                }
+            }
+            info
         };
-        if let Some(id) = env.field_id(pi_class, "name", "Ljava/lang/String;") {
-            env.set_object_field(info, id, env.new_string(&provider.name));
-        }
-        if let Some(id) = env.field_id(pi_class, "packageName", "Ljava/lang/String;") {
-            env.set_object_field(info, id, env.new_string(spec.package));
-        }
-        if let Some(authority) = &provider.authority {
-            if let Some(id) = env.field_id(pi_class, "authority", "Ljava/lang/String;") {
-                env.set_object_field(info, id, env.new_string(authority));
-            }
-        }
-        if let Some(id) = env.field_id(
-            pi_class,
-            "applicationInfo",
-            "Landroid/content/pm/ApplicationInfo;",
-        ) {
-            env.set_object_field(info, id, app_info);
-        }
-        if let Some(id) = env.field_id(pi_class, "exported", "Z") {
-            env.set_boolean_field(info, id, provider.exported);
-        }
-        if let Some(id) = env.field_id(pi_class, "enabled", "Z") {
-            env.set_boolean_field(info, id, true);
-        }
-        if let Some(id) = env.field_id(pi_class, "grantUriPermissions", "Z") {
-            env.set_boolean_field(info, id, provider.grant_uri_permissions);
-        }
-        if let Some(bundle) = build_meta_bundle(env, &provider.meta) {
-            if let Some(id) = env.field_id(pi_class, "metaData", "Landroid/os/Bundle;") {
-                env.set_object_field(info, id, bundle);
-            }
-        }
+        // The archive may have produced a separate ApplicationInfo copy.
+        env.set_object_field(info, app_field, app_info);
         // `androidx.startup.InitializationProvider.onCreate` asks the package
         // manager for its own `ProviderInfo` (IPM code 15) by ComponentName, so
         // publish the object under the class name. `FileProvider` instead calls
@@ -18618,9 +18558,13 @@ fn install_provider_list(env: &JniEnv, list: JObject, app_info: JObject, spec: &
         // so publish the same object under the authority too.
         if let Some(bytes) = marshal_object(env, info, "android/content/pm/ProviderInfo") {
             install_provider_entry(&provider.name, &bytes);
-            if let Some(authority) = &provider.authority {
-                install_provider_authority(&provider.name, authority);
-                install_provider_entry(&format!("auth:{authority}"), &bytes);
+            let authority = env.field_id(pi_class, "authority", "Ljava/lang/String;")
+                .and_then(|id| env.get_string_utf16(env.object_field(info, id)));
+            if let Some(authorities) = authority {
+                install_provider_authority(&provider.name, &authorities);
+                for authority in authorities.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    install_provider_entry(&format!("auth:{authority}"), &bytes);
+                }
             }
         }
         if env.call_boolean(list, add, &[JValue { l: info }]) == Some(true) {
@@ -18817,7 +18761,9 @@ fn install_setting(key: &str, data: &[u8]) {
     }
 }
 
-/// Give the `ActivityThread` an empty core-settings `Bundle` if it has none.
+/// Supply the framework's "no overrides" settings for the default device.
+/// Older ActivityThread implementations read the settings directly, while
+/// Android 17 looks up a nested Bundle keyed by the decimal device ID.
 fn ensure_core_settings(env: &JniEnv, thread_class: JClass, thread: JObject) {
     let Some(field) = env.field_id(thread_class, "mCoreSettings", "Landroid/os/Bundle;") else {
         eprintln!("apphost: ActivityThread.mCoreSettings not found");
@@ -18830,9 +18776,30 @@ fn ensure_core_settings(env: &JniEnv, thread_class: JClass, thread: JObject) {
         eprintln!("apphost: cannot allocate a Bundle for mCoreSettings");
         return;
     };
-    let _ = bundle_class;
+    let per_device = env.method_id_quiet(
+        thread_class,
+        "getCoreSettingsForDeviceLocked",
+        "(I)Landroid/os/Bundle;",
+    ).is_some();
+    if per_device {
+        let Some((_, settings)) = new_instance(env, "android/os/Bundle") else {
+            return;
+        };
+        let Some(put) = env.method_id(
+            bundle_class,
+            "putBundle",
+            "(Ljava/lang/String;Landroid/os/Bundle;)V",
+        ) else {
+            return;
+        };
+        // Context.DEVICE_ID_DEFAULT = 0 (not the Android user or display ID).
+        let key = env.new_string("0");
+        if !env.call_void(bundle, put, &[JValue { l: key }, JValue { l: settings }]) {
+            return;
+        }
+    }
     env.set_object_field(thread, field, bundle);
-    println!("apphost: seeded an empty mCoreSettings Bundle");
+    println!("apphost: seeded mCoreSettings (per-device={per_device})");
 }
 
 /// Find a `CompatibilityInfo` instance the framework already made.

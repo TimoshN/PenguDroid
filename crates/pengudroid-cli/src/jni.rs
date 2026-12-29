@@ -961,10 +961,35 @@ impl JniEnv {
         method: JMethodId,
         args: &[JValue],
     ) -> Option<bool> {
+        let value = self.call_static_boolean_raw(class, method, args);
+        self.exception_check().then_some(value)
+    }
+
+    /// Like call_static_boolean, but retain the thrown object in the caller's
+    /// local frame. ExceptionDescribe can call an overridden toString() that
+    /// omits the Throwable's message. Preserve the normal stack trace too.
+    pub(crate) fn call_static_boolean_result(
+        &self,
+        class: JClass,
+        method: JMethodId,
+        args: &[JValue],
+    ) -> Result<bool, JObject> {
+        let value = self.call_static_boolean_raw(class, method, args);
+        let occurred: unsafe extern "C" fn(*mut c_void) -> JObject =
+            unsafe { self.func(slot::EXCEPTION_OCCURRED) };
+        let thrown = unsafe { occurred(self.0) };
+        if self.exception_check() {
+            Ok(value)
+        } else {
+            Err(thrown)
+        }
+    }
+
+    // The caller must handle a pending exception before using the result.
+    fn call_static_boolean_raw(&self, class: JClass, method: JMethodId, args: &[JValue]) -> bool {
         let f: unsafe extern "C" fn(*mut c_void, JClass, JMethodId, *const JValue) -> u8 =
             unsafe { self.func(slot::CALL_STATIC_BOOLEAN_METHOD_A) };
-        let value = unsafe { f(self.0, class, method, args.as_ptr()) };
-        self.exception_check().then_some(value != 0)
+        unsafe { f(self.0, class, method, args.as_ptr()) != 0 }
     }
 
     /// `CallStaticIntMethodA(clazz, method, args)`.

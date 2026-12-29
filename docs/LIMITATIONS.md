@@ -95,7 +95,7 @@ unreachable, because starting one means `system_server` calls back into the app
 with `bindApplication`, and there is no `system_server`: no package manager, no
 window manager, no SurfaceFlinger. PenguDroid now closes that gap from the other
 side: with `--bind-app` the *host* plays `system_server`'s part over JNI — it
-builds `AppBindData`, calls `handleBindApplication`, then
+builds `AppBindData`, dispatches `BIND_APPLICATION` on the main Handler, then calls
 `handleLaunchActivity`/`handleResumeActivity` for the manifest's launcher
 activity, fakes the window session's `relayout`/`setInsets` replies, and lets
 `ViewRootImpl` drive its own traversal. NewPipe 0.29.1 goes all the way through

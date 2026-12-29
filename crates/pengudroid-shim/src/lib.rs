@@ -133,7 +133,9 @@ mod video_handoff;
 mod font_io_trace;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod funopen;
-#[cfg(all(target_arch = "aarch64", target_env = "gnu", not(test)))]
+#[cfg(all(target_os = "linux", target_env = "gnu", any(test, target_arch = "arm", target_arch = "aarch64")))]
+mod accounts;
+#[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), target_env = "gnu", not(test)))]
 mod guest_libc;
 mod gralloc_buffer;
 mod host_surface;
@@ -2068,14 +2070,16 @@ pub unsafe extern "C" fn ashmem_set_size(fd: c_int, size: usize) -> c_int {
 // ---------------------------------------------------------------------------
 
 /// `android_get_device_api_level()` — the API level we advertise to guests.
-#[no_mangle]
+#[cfg_attr(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")), export_name = "__pengudroid_android_get_device_api_level")]
+#[cfg_attr(not(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64"))), no_mangle)]
 pub unsafe extern "C" fn android_get_device_api_level() -> c_int {
     ANDROID_API_LEVEL
 }
 
 /// `android_get_application_target_sdk_version()` — the target SDK a guest
 /// declared, or the device level if it never declared one.
-#[no_mangle]
+#[cfg_attr(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")), export_name = "__pengudroid_android_get_application_target_sdk_version")]
+#[cfg_attr(not(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64"))), no_mangle)]
 pub unsafe extern "C" fn android_get_application_target_sdk_version() -> c_int {
     match TARGET_SDK.load(Ordering::Relaxed) {
         0 => ANDROID_API_LEVEL,
@@ -2147,7 +2151,8 @@ static TARGET_SDK: AtomicU32 = AtomicU32::new(0);
 /// load elsewhere, after which ART's `dl_iterate_phdr` reservation lookup
 /// aborts. Returning `NULL` selects ART's upstream `ElfOatFile` fallback, which
 /// maps OAT into the reservation without involving the host dynamic loader.
-#[no_mangle]
+#[cfg_attr(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")), export_name = "__pengudroid_android_dlopen_ext")]
+#[cfg_attr(not(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64"))), no_mangle)]
 pub unsafe extern "C" fn android_dlopen_ext(
     filename: *const c_char,
     flags: c_int,
@@ -2484,7 +2489,8 @@ pub unsafe extern "C" fn android_dlwarning(_obj: *mut c_void, _f: *mut c_void, _
 
 /// `android_set_application_target_sdk_version(target)` — remember the target
 /// and report success.
-#[no_mangle]
+#[cfg_attr(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")), export_name = "__pengudroid_android_set_application_target_sdk_version")]
+#[cfg_attr(not(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64"))), no_mangle)]
 pub unsafe extern "C" fn android_set_application_target_sdk_version(target: u32) -> bool {
     TARGET_SDK.store(target, Ordering::Relaxed);
     true
@@ -2639,6 +2645,9 @@ pub unsafe extern "C" fn __loader_android_update_LD_LIBRARY_PATH(ld_library_path
 /// `__loader_dlopen(filename, flags)` — see `dlopen(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlopen(filename: *const c_char, flags: c_int) -> *mut c_void {
+    if filename.is_null() {
+        return libc::dlopen(filename, host_dlopen_mode(flags));
+    }
     open_android_library(resolve_app_library_path(cstr_lossy(filename)), flags)
 }
 
@@ -2659,6 +2668,10 @@ unsafe fn open_android_library(path: String, flags: c_int) -> *mut c_void {
     let Ok(path) = CString::new(path) else {
         return std::ptr::null_mut();
     };
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
+    if let Some(handle) = memdl::open_original(&path, flags) {
+        return handle;
+    }
     let handle = during_dlopen(|| libc::dlopen(path.as_ptr(), flags));
     #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if handle.is_null() {
@@ -2815,6 +2828,18 @@ fn resolve_app_library_path(name: String) -> String {
     name
 }
 
+// Bionic LP32 uses -1/-2 for DEFAULT/NEXT. On LP64 these already
+// match glibc. Never translate calls through the host's public interposer.
+fn guest_lookup_handle(handle: *mut c_void) -> *mut c_void {
+    #[cfg(target_arch = "arm")]
+    match handle as isize {
+        -1 => return libc::RTLD_DEFAULT,
+        -2 => return libc::RTLD_NEXT,
+        _ => {}
+    }
+    handle
+}
+
 /// `__loader_dlsym(handle, symbol)` — see `dlsym(3)`.
 #[no_mangle]
 pub unsafe extern "C" fn __loader_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
@@ -2822,25 +2847,45 @@ pub unsafe extern "C" fn __loader_dlsym(handle: *mut c_void, symbol: *const c_ch
     if memdl::is_handle(handle) {
         return memdl::dlsym(handle, symbol);
     }
-    libc::dlsym(handle, symbol)
-}
-
-/// `__loader_dlvsym(handle, symbol, version)` — versioned `dlsym`. glibc's
-/// versioning is unrelated to Android's, so the version is ignored.
-#[no_mangle]
-pub unsafe extern "C" fn __loader_dlvsym(
-    handle: *mut c_void,
-    symbol: *const c_char,
-    _version: *const c_char,
-) -> *mut c_void {
-    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
-    if memdl::is_handle(handle) {
-        return memdl::dlsym(handle, symbol);
+    let handle = guest_lookup_handle(handle);
+    if handle == libc::RTLD_DEFAULT && !symbol.is_null() {
+        // Indirect libdl calls must use the same guest ABI as PLT imports.
+        match CStr::from_ptr(symbol).to_bytes() {
+            b"dlvsym" => return __loader_dlvsym as *const () as *mut c_void,
+            b"dlsym" => return __loader_dlsym as *const () as *mut c_void,
+            b"dlopen" => return __loader_dlopen as *const () as *mut c_void,
+            _ => {}
+        }
     }
     libc::dlsym(handle, symbol)
 }
 
-#[cfg(any(test, target_arch = "arm", target_arch = "aarch64"))]
+/// Resolve the requested version in the guest object or host provider.
+#[no_mangle]
+pub unsafe extern "C" fn __loader_dlvsym(
+    handle: *mut c_void,
+    symbol: *const c_char,
+    version: *const c_char,
+) -> *mut c_void {
+    if version.is_null() {
+        return __loader_dlsym(handle, symbol);
+    }
+    #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
+    if memdl::is_handle(handle) {
+        return memdl::dlvsym(handle, symbol, version);
+    }
+    libc::dlvsym(guest_lookup_handle(handle), symbol, version)
+}
+
+#[test]
+fn android_special_lookup_handles_follow_the_guest_abi() {
+    let (default, next) = if cfg!(target_arch = "arm") { (-1isize, -2isize) } else { (0, -1) };
+    assert_eq!(guest_lookup_handle(default as *mut c_void), libc::RTLD_DEFAULT);
+    assert_eq!(guest_lookup_handle(next as *mut c_void), libc::RTLD_NEXT);
+    let ordinary = std::ptr::dangling_mut::<u8>().cast();
+    assert_eq!(guest_lookup_handle(ordinary), ordinary);
+}
+
 fn host_dlopen_mode(flags: c_int) -> c_int {
     // Bionic accepts mode 0 (and NOLOAD/NODELETE without a binding mode),
     // while glibc requires LAZY or NOW. Preserve all other flag bits.
@@ -2928,6 +2973,12 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
             return during_dlopen(|| real(alias.as_ptr(), host_flags));
         }
     }
+    #[cfg(feature = "memdl")]
+    if !filename.is_null() {
+        if let Some(handle) = memdl::open_original(CStr::from_ptr(filename), host_flags) {
+            return handle;
+        }
+    }
     let handle = during_dlopen(|| real(filename, host_flags));
     if handle.is_null() && std::env::var_os("PENGUDROID_TRACE_DLOPEN").is_some() {
         let name = if filename.is_null() {
@@ -2935,13 +2986,9 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, flags: c_int) -> *mut c
         } else {
             std::ffi::CStr::from_ptr(filename).to_string_lossy()
         };
-        let error = libc::dlerror();
-        let error = if error.is_null() {
-            "<none>".into()
-        } else {
-            std::ffi::CStr::from_ptr(error).to_string_lossy()
-        };
-        eprintln!("[pengudroid:dlopen] {name} flags={flags:#x}: {error}");
+        // dlerror() is destructive. Tracing must not consume the caller's
+        // only diagnostic, including after an RTLD_NOLOAD miss.
+        eprintln!("[pengudroid:dlopen] host load failed: {name} flags={flags:#x}");
     }
     #[cfg(all(feature = "memdl", any(target_arch = "aarch64", target_arch = "arm")))]
     if handle.is_null() {
@@ -6522,10 +6569,11 @@ pub unsafe extern "C" fn sigaction64(
 
 /// `pthread_gettid_np(thread)` — Bionic's accessor for a thread's kernel TID.
 ///
-/// A guest record carries its TID. Otherwise glibc 2.42+ answers for any host
-/// thread; an older glibc has no such call, so only the caller's own TID can
-/// be given (the common case: a thread asking about itself).
-#[no_mangle]
+/// A translated guest record carries its own TID. Native guests have host
+/// pthread handles. Aurora's glibc predates pthread_gettid_np, but NPTL
+/// exposes a live thread's kernel TID in its Linux CPU clock ID.
+#[cfg_attr(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")), export_name = "__pengudroid_pthread_gettid_np")]
+#[cfg_attr(not(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64"))), no_mangle)]
 pub unsafe extern "C" fn pthread_gettid_np(thread: libc::pthread_t) -> libc::pid_t {
     #[cfg(all(
         target_os = "linux",
@@ -6536,11 +6584,47 @@ pub unsafe extern "C" fn pthread_gettid_np(thread: libc::pthread_t) -> libc::pid
     if let Some(tid) = bridge_tls::guest_record_tid(thread as usize) {
         return tid;
     }
-    type Gettid = unsafe extern "C" fn(libc::pthread_t) -> libc::pid_t;
-    static NEXT: OnceLock<Option<Gettid>> = OnceLock::new();
-    match NEXT.get_or_init(|| dlsym_next(b"pthread_gettid_np\0")) {
-        Some(next) => next(thread),
-        None => libc::gettid(),
+    if thread == libc::pthread_self() {
+        return libc::gettid();
+    }
+    let mut clock = 0;
+    if thread == 0 || libc::pthread_getcpuclockid(thread, &mut clock) != 0 {
+        return -1;
+    }
+    thread_clock_tid(clock).unwrap_or(-1)
+}
+
+/// Invert Linux MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED). clockid_t is
+/// signed 32-bit on both ARM ABIs, independent of pthread_t's width. Do not
+/// interpret a process clock, a fixed POSIX clock or a dead thread as a TID.
+fn thread_clock_tid(clock: libc::clockid_t) -> Option<libc::pid_t> {
+    const THREAD_SCHED: i32 = 4 | 2;
+    let tid = !(clock >> 3);
+    (clock & 7 == THREAD_SCHED && tid > 0).then_some(tid)
+}
+
+#[cfg(test)]
+mod thread_id_tests {
+    use super::*;
+
+    #[test]
+    fn only_live_thread_sched_clocks_encode_a_tid() {
+        assert_eq!(thread_clock_tid(-10), Some(1));
+        assert_eq!(thread_clock_tid((!12345 << 3) | 6), Some(12345));
+        for other in [libc::CLOCK_THREAD_CPUTIME_ID, libc::CLOCK_REALTIME, -2, -14, -11, 6] {
+            assert_eq!(thread_clock_tid(other), None);
+        }
+    }
+
+    #[test]
+    fn worker_can_query_its_parent_tid() {
+        let parent = unsafe { libc::pthread_self() };
+        let expected = unsafe { libc::gettid() };
+        std::thread::spawn(move || unsafe {
+            assert_ne!(libc::gettid(), expected);
+            assert_eq!(pthread_gettid_np(libc::pthread_self()), libc::gettid());
+            assert_eq!(pthread_gettid_np(parent), expected);
+        }).join().unwrap();
     }
 }
 
@@ -6745,7 +6829,8 @@ pub unsafe extern "C" fn pthread_getattr_np(
 }
 
 #[cfg(target_arch = "arm")]
-#[no_mangle]
+#[cfg_attr(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")), export_name = "__pengudroid_dl_unwind_find_exidx")]
+#[cfg_attr(not(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64"))), no_mangle)]
 pub unsafe extern "C" fn dl_unwind_find_exidx(pc: *mut c_void, count: *mut c_int) -> *mut c_void {
     #[cfg(feature = "memdl")]
     if let Some(table) = memdl::find_exidx(pc, count) {
@@ -6968,6 +7053,9 @@ host_pthread_call!(pthread_getname_np, b"pthread_getname_np\0", (name: *mut c_ch
 host_pthread_call!(pthread_getschedparam, b"pthread_getschedparam\0", (policy: *mut c_int, param: *mut libc::sched_param) -> c_int);
 host_pthread_call!(pthread_setschedparam, b"pthread_setschedparam\0", (policy: c_int, param: *const libc::sched_param) -> c_int);
 host_pthread_call!(pthread_setschedprio, b"pthread_setschedprio\0", (priority: c_int) -> c_int);
+// Native ARM uses the ABI-compatible LIBC forwarder; only translated
+// handles need the wrapper to map back to their host pthread.
+#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
 host_pthread_call!(pthread_getcpuclockid, b"pthread_getcpuclockid\0", (clock: *mut libc::clockid_t) -> c_int);
 host_pthread_call!(pthread_sigqueue, b"pthread_sigqueue\0", (signal: c_int, value: libc::sigval) -> c_int);
 
@@ -7028,15 +7116,15 @@ pub unsafe extern "C" fn __assert2(
 /// being `&__sF[0..2]`). glibc has no such symbol, so Bionic-built libraries
 /// that reference it fail to load.
 ///
-// CAVEAT: this 1024-byte blob is deliberately *not* ABI-compatible with
-// glibc's `FILE`. The stdio entry points below ([`fprintf`], [`vfprintf`],
-// [`fputs`], [`fwrite`], [`fputc`], [`fflush`], [`fclose`]) recognise pointers
-// into it and redirect them to glibc's real standard streams; other stdio
-// functions that receive `&__sF[..]` directly are still unsupported.
+/// Keep Bionic's stride and alignment. These are stream identities, not
+/// glibc FILE objects: every supported stdio call must translate them.
 #[no_mangle]
-pub static mut __sF: [u64; 128] = [0u64; 128];
+pub static mut __sF: [usize; 3 * BIONIC_FILE_SIZE / size_of::<usize>()] =
+    [0; 3 * BIONIC_FILE_SIZE / size_of::<usize>()];
 
-/// Size in bytes of a Bionic `FILE` on LP64 (the only ABI we support here).
+#[cfg(target_pointer_width = "32")]
+pub const BIONIC_FILE_SIZE: usize = 84;
+#[cfg(target_pointer_width = "64")]
 pub const BIONIC_FILE_SIZE: usize = 152;
 
 /// Map an address into the Bionic `__sF` array to a standard-stream index
@@ -7044,14 +7132,8 @@ pub const BIONIC_FILE_SIZE: usize = 152;
 /// outside the array.
 pub fn bionic_stream_index(stream: usize) -> Option<usize> {
     let base = (&raw const __sF) as usize;
-    if stream < base || stream >= base + 1024 {
-        return None;
-    }
-    Some(match (stream - base) / BIONIC_FILE_SIZE {
-        0 => 0,
-        1 => 1,
-        _ => 2,
-    })
+    let index = stream.checked_sub(base)? / BIONIC_FILE_SIZE;
+    (index < 3).then_some(index)
 }
 
 /// `RTLD_NEXT` — search for symbols after this object. Not exported by the
@@ -7554,6 +7636,23 @@ pub unsafe extern "C" fn fputc(c: c_int, stream: *mut c_void) -> c_int {
                 c
             }
         }
+    }
+}
+
+/// Bionic and glibc share the buffering mode values, but not FILE layouts.
+/// Streams created by funopen are already glibc cookies and pass through.
+#[cfg(all(target_env = "gnu", any(target_arch = "arm", target_arch = "aarch64")))]
+#[export_name = "__pengudroid_setvbuf"]
+pub unsafe extern "C" fn setvbuf(
+    stream: *mut c_void,
+    buffer: *mut c_char,
+    mode: c_int,
+    size: usize,
+) -> c_int {
+    type Setvbuf = unsafe extern "C" fn(*mut c_void, *mut c_char, c_int, usize) -> c_int;
+    match dlsym_next::<Setvbuf>(b"setvbuf\0") {
+        Some(real) => real(translate_stream(stream), buffer, mode, size),
+        None => -1,
     }
 }
 
@@ -9563,12 +9662,12 @@ mod tests {
     }
 
     #[test]
-    fn sf_array_is_at_least_bionic_sized() {
-        // 1024 bytes: comfortably larger than three Bionic `FILE`s on 64-bit.
-        // Use a raw pointer round-trip so we don't take a reference to a
-        // `static mut` (which the `static_mut_refs` lint rejects).
-        let p: *const [u64; 128] = &raw const __sF;
-        assert_eq!(std::mem::size_of_val(unsafe { &*p }), 1024);
+    fn sf_array_matches_bionic_abi() {
+        fn storage_size<T>(_: *const T) -> usize {
+            std::mem::size_of::<T>()
+        }
+        let expected = if cfg!(target_pointer_width = "32") { 252 } else { 456 };
+        assert_eq!(storage_size(&raw const __sF), expected);
     }
 
     #[test]
@@ -9630,7 +9729,7 @@ mod tests {
         assert_eq!(bionic_stream_index(base), Some(0));
         assert_eq!(bionic_stream_index(base + BIONIC_FILE_SIZE), Some(1));
         assert_eq!(bionic_stream_index(base + 2 * BIONIC_FILE_SIZE), Some(2));
-        assert_eq!(bionic_stream_index(base + 3 * BIONIC_FILE_SIZE), Some(2));
+        assert_eq!(bionic_stream_index(base + 3 * BIONIC_FILE_SIZE), None);
         assert_eq!(bionic_stream_index(base - 1), None);
         assert_eq!(bionic_stream_index(base + 1024), None);
     }

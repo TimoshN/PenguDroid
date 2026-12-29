@@ -183,6 +183,8 @@ mod tests {
             is_launcher: false,
             theme: None,
             authority: None,
+            process: None,
+            init_order: 0,
             grant_uri_permissions: false,
             isolated_process: false,
             service_actions: vec![ACTION.into()],

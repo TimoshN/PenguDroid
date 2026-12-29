@@ -31,8 +31,21 @@ struct RuleNames {
     options: *const c_char,
 }
 
+// The guest only needs XKB while constructing its KeyCharacterMap. Own one
+// dlopen reference per layout so no host code stays mapped solely for a
+// cached function pointer after the last keymap has been released.
+struct Library(*mut c_void);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { libc::dlclose(self.0) };
+    }
+}
+
 struct Api {
+    _library: Library,
     context_new: ContextNew,
+    context_unref: unsafe extern "C" fn(*mut c_void),
     keymap_new_from_string: KeymapNewFromString,
     keymap_unref: KeymapUnref,
     state_new: StateNew,
@@ -43,9 +56,8 @@ struct Api {
     keymap_new_from_names: KeymapNewFromNames,
 }
 
-fn api() -> Option<&'static Api> {
-    static API: std::sync::OnceLock<Option<Api>> = std::sync::OnceLock::new();
-    API.get_or_init(|| unsafe {
+fn api() -> Option<Api> {
+    unsafe {
         let handle = libc::dlopen(
             c"libxkbcommon.so.0".as_ptr(),
             libc::RTLD_NOW | libc::RTLD_LOCAL,
@@ -53,6 +65,7 @@ fn api() -> Option<&'static Api> {
         if handle.is_null() {
             return None;
         }
+        let library = Library(handle);
         macro_rules! sym {
             ($name:literal) => {{
                 let p = libc::dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
@@ -63,7 +76,9 @@ fn api() -> Option<&'static Api> {
             }};
         }
         Some(Api {
+            _library: library,
             context_new: sym!("xkb_context_new"),
+            context_unref: sym!("xkb_context_unref"),
             keymap_new_from_string: sym!("xkb_keymap_new_from_string"),
             keymap_unref: sym!("xkb_keymap_unref"),
             state_new: sym!("xkb_state_new"),
@@ -73,12 +88,12 @@ fn api() -> Option<&'static Api> {
             keymap_mod_get_index: sym!("xkb_keymap_mod_get_index"),
             keymap_new_from_names: sym!("xkb_keymap_new_from_names"),
         })
-    })
-    .as_ref()
+    }
 }
 
 /// One compiled keymap and its modifier/layout state.
 pub struct Layout {
+    api: Api,
     keymap: *mut c_void,
     state: *mut c_void,
 }
@@ -97,7 +112,9 @@ impl Layout {
             }
             // XKB_KEYMAP_FORMAT_TEXT_V1 = 1, no compile flags. The keymap keeps
             // its own reference to the context.
-            Self::with_keymap((api.keymap_new_from_string)(context, text.as_ptr(), 1, 0))
+            let keymap = (api.keymap_new_from_string)(context, text.as_ptr(), 1, 0);
+            (api.context_unref)(context);
+            Self::with_keymap(api, keymap)
         }
     }
 
@@ -118,12 +135,13 @@ impl Layout {
             if context.is_null() {
                 return None;
             }
-            Self::with_keymap((api.keymap_new_from_names)(context, &names, 0))
+            let keymap = (api.keymap_new_from_names)(context, &names, 0);
+            (api.context_unref)(context);
+            Self::with_keymap(api, keymap)
         }
     }
 
-    unsafe fn with_keymap(keymap: *mut c_void) -> Option<Layout> {
-        let api = api()?;
+    unsafe fn with_keymap(api: Api, keymap: *mut c_void) -> Option<Layout> {
         if keymap.is_null() {
             return None;
         }
@@ -132,7 +150,7 @@ impl Layout {
             (api.keymap_unref)(keymap);
             return None;
         }
-        Some(Layout { keymap, state })
+        Some(Layout { api, keymap, state })
     }
 
     /// What evdev key `keycode` types in layout `group` with exactly these
@@ -146,7 +164,7 @@ impl Layout {
         altgr: bool,
         caps: bool,
     ) -> Option<char> {
-        let api = api()?;
+        let api = &self.api;
         let keymap = self.keymap;
         let bit = |name: &CStr| -> u32 {
             let index = unsafe { (api.keymap_mod_get_index)(keymap, name.as_ptr()) };
@@ -173,29 +191,24 @@ impl Layout {
     /// `wl_keyboard.modifiers`: the compositor is the authority on Shift,
     /// AltGr, Caps Lock and which layout group (e.g. TR or US) is active.
     pub fn update_modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
-        if let Some(api) = api() {
-            unsafe { (api.state_update_mask)(self.state, depressed, latched, locked, 0, 0, group) };
-        }
+        unsafe { (self.api.state_update_mask)(self.state, depressed, latched, locked, 0, 0, group) };
     }
 
     /// The character evdev key `keycode` types now, if it types one.
     /// Control characters (Enter, Tab, Backspace, Escape, Ctrl chords) are not
     /// text and stay key events.
     pub fn character(&self, keycode: u32) -> Option<char> {
-        let api = api()?;
         // XKB keycodes are evdev codes + 8.
-        let code = unsafe { (api.state_key_get_utf32)(self.state, keycode + 8) };
+        let code = unsafe { (self.api.state_key_get_utf32)(self.state, keycode + 8) };
         char::from_u32(code).filter(|c| !c.is_control())
     }
 }
 
 impl Drop for Layout {
     fn drop(&mut self) {
-        if let Some(api) = api() {
-            unsafe {
-                (api.state_unref)(self.state);
-                (api.keymap_unref)(self.keymap);
-            }
+        unsafe {
+            (self.api.state_unref)(self.state);
+            (self.api.keymap_unref)(self.keymap);
         }
     }
 }
@@ -233,6 +246,16 @@ mod tests {
         // Enter and Backspace are keys, not text.
         assert_eq!(tr.character(28), None);
         assert_eq!(tr.character(14), None);
+    }
+
+    #[test]
+    fn layouts_survive_peer_drop_and_reopen() {
+        let Some(first) = keymap("us") else { return };
+        let other = keymap("us").unwrap();
+        drop(first);
+        assert_eq!(other.character(23), Some('i'));
+        drop(other);
+        assert_eq!(keymap("us").unwrap().character(23), Some('i'));
     }
 
     #[test]
